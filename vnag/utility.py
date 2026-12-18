@@ -9,6 +9,40 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_HOME_DIR_NAME: str = ".vnag"
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_WINDOWS_ILLEGAL_CHARS: frozenset[str] = frozenset('<>:"/\\|?*')
+
+
+def validate_safe_name(name: str, *, label: str = "名称") -> str:
+    """校验跨平台安全文件/目录名，拒绝路径穿越、非法字符与 Windows 保留设备名。"""
+    if not name or not name.strip():
+        raise ValueError(f"{label} 不能为空")
+
+    # 拒绝首尾空白与末尾点号（Windows 文件系统会静默吞掉尾随点号和空格）
+    if name != name.strip() or name.endswith("."):
+        raise ValueError(f"{label} 不能包含首尾空白或以点号结尾: {name!r}")
+
+    if name in (".", ".."):
+        raise ValueError(f"{label} 不能为相对目录引用: {name!r}")
+
+    if any(ord(ch) < 32 or ch in _WINDOWS_ILLEGAL_CHARS for ch in name):
+        raise ValueError(f"{label} 包含非法路径字符或控制字符: {name!r}")
+
+    # 检查 Windows 保留设备名（含带扩展名形式，如 NUL.json）
+    stem: str = name.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"{label} 不能使用系统保留设备名: {name!r}")
+
+    return name
 
 
 def get_default_home_dir() -> Path:

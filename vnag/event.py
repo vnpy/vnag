@@ -55,7 +55,7 @@ class QuestionItem(BaseModel):
     multi_select: bool = False
 
 
-class EventBase(BaseModel):
+class BaseEvent(BaseModel):
     """
     全部 AgentEvent 的公共基类，携带会话、轮次、尝试次序与子代理嵌套标识。
     """
@@ -66,7 +66,7 @@ class EventBase(BaseModel):
     parent_tool_id: str | None = None
 
 
-class TextDelta(EventBase):
+class TextDelta(BaseEvent):
     """
     助手文本增量事件。
     """
@@ -75,7 +75,7 @@ class TextDelta(EventBase):
     text: str
 
 
-class ThinkingDelta(EventBase):
+class ThinkingDelta(BaseEvent):
     """
     助手思考过程增量事件。
     """
@@ -84,7 +84,7 @@ class ThinkingDelta(EventBase):
     text: str
 
 
-class ToolStarted(EventBase):
+class ToolStarted(BaseEvent):
     """
     工具调用开始事件。
     """
@@ -96,7 +96,7 @@ class ToolStarted(EventBase):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
-class ToolUpdated(EventBase):
+class ToolUpdated(BaseEvent):
     """
     工具执行过程中的增量输出或文件差异事件。
     """
@@ -107,7 +107,7 @@ class ToolUpdated(EventBase):
     diffs: list[FileDiff] = Field(default_factory=list)
 
 
-class ToolFinished(EventBase):
+class ToolFinished(BaseEvent):
     """
     工具调用完成事件。
     """
@@ -120,7 +120,7 @@ class ToolFinished(EventBase):
     diffs: list[FileDiff] = Field(default_factory=list)
 
 
-class FileChanged(EventBase):
+class FileChanged(BaseEvent):
     """
     文件变更摘要事件。
     """
@@ -130,7 +130,7 @@ class FileChanged(EventBase):
     source: FileChangeSource = "native"
 
 
-class PlanUpdated(EventBase):
+class PlanUpdated(BaseEvent):
     """
     任务计划列表更新事件。
     """
@@ -139,7 +139,7 @@ class PlanUpdated(EventBase):
     entries: list[dict[str, str]] = Field(default_factory=list)
 
 
-class ApprovalRequested(EventBase):
+class ApprovalRequested(BaseEvent):
     """
     权限审批请求事件（由会话层的 respond_approval 按 request_id 幂等结算）。
     """
@@ -152,7 +152,7 @@ class ApprovalRequested(EventBase):
     diffs: list[FileDiff] = Field(default_factory=list)
 
 
-class QuestionAsked(EventBase):
+class QuestionAsked(BaseEvent):
     """
     交互式提问事件（由会话层的 respond_question 按 request_id 幂等结算）。
     """
@@ -162,7 +162,7 @@ class QuestionAsked(EventBase):
     questions: list[QuestionItem]
 
 
-class UsageReported(EventBase):
+class UsageReported(BaseEvent):
     """
     模型 Token 用量上报事件。
     """
@@ -171,7 +171,7 @@ class UsageReported(EventBase):
     usage: Usage
 
 
-class TurnEnded(EventBase):
+class TurnEnded(BaseEvent):
     """
     单轮会话结束事件（diagnostic 须为不含凭据的安全摘要）。
     """

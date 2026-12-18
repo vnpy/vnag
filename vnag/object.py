@@ -4,12 +4,11 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .constant import FinishReason, Role
+from .constant import ErrorCode, FinishReason, Role
 
 ProtocolKind = Literal["messages", "responses", "completions"]
 ReplayBinding = Literal["prefix_bound", "model_bound", "allow_empty", "drop"]
-ReplayBlockKind = Literal["text", "thinking", "tool_call"]
-StreamBlockType = Literal["text", "thinking", "tool_call"]
+BlockType = Literal["text", "thinking", "tool_call"]
 
 
 class TextBlock(BaseModel):
@@ -37,7 +36,7 @@ class ToolCallBlock(BaseModel):
     """
 
     type: Literal["tool_call"] = "tool_call"
-    id: str
+    call_id: str
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     raw_arguments: str = ""
@@ -53,7 +52,7 @@ class ToolResultBlock(BaseModel):
     name: str
     content: str
     is_error: bool = False
-    error_code: str | None = None
+    error_code: ErrorCode | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -91,7 +90,7 @@ class ReplayBlockMeta(BaseModel):
     与 Message.blocks 按索引对齐的厂商私有回放元数据（不进入展示文本）。
     """
 
-    kind: ReplayBlockKind
+    kind: BlockType
     signature: str | None = None
     redacted_data: str | None = None
     encrypted_content: str | None = None
@@ -391,7 +390,7 @@ class BlockStartChunk(BaseModel):
 
     kind: Literal["block_start"] = "block_start"
     index: int = Field(ge=0)
-    block_type: StreamBlockType
+    block_type: BlockType
     call_id: str = ""
     tool_name: str = ""
 

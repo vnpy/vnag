@@ -9,6 +9,8 @@ import pytest
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 _ORIGINAL_CWD: str = os.getcwd()
+_HOME_ENV_KEYS: tuple[str, ...] = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+_ORIGINAL_HOME_ENV: dict[str, str | None] = {}
 _AGENT_TEMP: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(
     prefix="vnag_pytest_"
 )
@@ -27,6 +29,17 @@ def pytest_configure(config: pytest.Config) -> None:
     if _ISOLATED:
         return
 
+    for key in _HOME_ENV_KEYS:
+        _ORIGINAL_HOME_ENV[key] = os.environ.get(key)
+
+    home_str: str = str(WORKING_TEMP_DIR)
+    os.environ["HOME"] = home_str
+    os.environ["USERPROFILE"] = home_str
+    drive, tail = os.path.splitdrive(home_str)
+    if drive:
+        os.environ["HOMEDRIVE"] = drive
+        os.environ["HOMEPATH"] = tail or "\\"
+
     VNAG_DIR.mkdir(exist_ok=True)
     os.chdir(_AGENT_TEMP.name)
     _ISOLATED = True
@@ -41,4 +54,10 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
     if _ISOLATED:
         os.chdir(_ORIGINAL_CWD)
+        for key, original in _ORIGINAL_HOME_ENV.items():
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+        _ORIGINAL_HOME_ENV.clear()
     _AGENT_TEMP.cleanup()

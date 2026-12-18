@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from enum import StrEnum
 from typing import Any, get_args
 
@@ -15,7 +15,7 @@ from vnag.constant import (
 from vnag.event import (
     AgentEvent,
     ApprovalRequested,
-    EventBase,
+    BaseEvent,
     FileChanged,
     FileDiff,
     PermissionOption,
@@ -31,9 +31,11 @@ from vnag.event import (
     TurnEnded,
     UsageReported,
 )
+from vnag.gateway import BaseGateway, project_messages_for_replay
 from vnag.object import (
     BlockEndChunk,
     BlockStartChunk,
+    BlockType,
     Chunk,
     ContentBlock,
     FinishChunk,
@@ -70,6 +72,7 @@ def _make_signed_assistant_message(
     redacted_data: str | None = None,
     encrypted_content: str | None = None,
     item_id: str | None = None,
+    call_id: str = "call_1",
 ) -> Message:
     return Message(
         role=Role.ASSISTANT,
@@ -80,7 +83,7 @@ def _make_signed_assistant_message(
             ),
             TextBlock(text="我来读取配置文件。"),
             ToolCallBlock(
-                id="call_1",
+                call_id=call_id,
                 name="read",
                 arguments={"file_path": "pyproject.toml"},
                 raw_arguments='{"file_path": "pyproject.toml"}',
@@ -155,14 +158,14 @@ def test_constant_enums_frozen() -> None:
     assert FinishReason.TOOL_CALLS == "tool_calls"
 
 
-def test_content_blocks_json_roundtrip() -> None:
+def test_content_blocks_json_roundtrip_and_strict_error_code() -> None:
     adapter: TypeAdapter[Any] = TypeAdapter(ContentBlock)
     blocks: list[ContentBlock] = [
         TextBlock(text="hello"),
         ThinkingBlock(text="reasoning", redacted=False),
         ThinkingBlock(text="", redacted=True),
         ToolCallBlock(
-            id="tc_1",
+            call_id="tc_1",
             name="grep",
             arguments={"pattern": "AgentEvent"},
             raw_arguments='{"pattern": "AgentEvent"}',
@@ -191,6 +194,17 @@ def test_content_blocks_json_roundtrip() -> None:
 
     with pytest.raises(ValidationError):
         adapter.validate_python({"type": "unknown", "text": "bad"})
+
+    with pytest.raises(ValidationError):
+        ToolResultBlock.model_validate(
+            {
+                "call_id": "tc_1",
+                "name": "grep",
+                "content": "err",
+                "is_error": True,
+                "error_code": "not_a_valid_error_code",
+            }
+        )
 
 
 def test_usage_model_info_request_and_profile_contracts() -> None:
@@ -248,6 +262,8 @@ def test_usage_model_info_request_and_profile_contracts() -> None:
 
 
 def test_chunk_union_json_roundtrip() -> None:
+    assert get_args(BlockType) == ("text", "thinking", "tool_call")
+
     adapter: TypeAdapter[Any] = TypeAdapter(Chunk)
     envelope = ReplayEnvelope(
         protocol="messages",
@@ -304,7 +320,7 @@ def test_message_and_replay_envelope_roundtrip_and_properties() -> None:
     assert restored.text == "我来读取配置文件。"
     assert restored.thinking == "先检查测试目录。"
     assert len(restored.tool_calls) == 1
-    assert restored.tool_calls[0].id == "call_1"
+    assert restored.tool_calls[0].call_id == "call_1"
     assert restored.tool_results == []
     assert restored.replay is not None
     assert restored.replay.version == 1
@@ -325,7 +341,6 @@ def test_replay_cross_model_degradation_and_lossless_roundtrip_aba() -> None:
     )
     snapshot_before: str = original.model_dump_json()
 
-    # A -> B（切换至不同协议与模型）自动安全降级：剥离 ThinkingBlock 与 ReplayEnvelope
     projected_b: Message = original.project_for_replay(
         protocol="completions",
         provider="openai",
@@ -338,10 +353,8 @@ def test_replay_cross_model_degradation_and_lossless_roundtrip_aba() -> None:
     assert len(projected_b.tool_calls) == 1
     assert projected_b.tool_calls[0].name == "read"
 
-    # 持久日志中的原消息保持 100% 无损
     assert original.model_dump_json() == snapshot_before
 
-    # B -> A（切回原模型）可无损恢复原生回放信封与思考块
     projected_a: Message = original.project_for_replay(
         protocol="messages",
         provider="deepseek",
@@ -354,52 +367,97 @@ def test_replay_cross_model_degradation_and_lossless_roundtrip_aba() -> None:
     assert projected_a.replay.blocks[0].signature == "sig-ds-xyz"
 
 
-def test_replay_prefix_bound_digest_and_open_tool_turn_exception() -> None:
-    anthropic_msg: Message = _make_signed_assistant_message(
-        protocol="messages",
-        provider="anthropic",
-        model="claude-sonnet-4-5",
-        prefix_digest="sha256:digest-old",
-        signature="sig-ant-1",
+def test_gateway_project_messages_for_replay_open_tool_turn_and_closed_turn() -> None:
+    def _prefix_digest(messages: list[Message], schemas: Sequence[ToolSchema]) -> str:
+        return f"digest:{len(messages)}:{'|'.join(m.text for m in messages)}"
+
+    sys_msg = Message(role=Role.SYSTEM, blocks=[TextBlock(text="System")])
+    user_1 = Message(role=Role.USER, blocks=[TextBlock(text="检查文件")])
+    asst_1 = _make_signed_assistant_message(
+        prefix_digest="digest:changed-old",
+        signature="sig-step-1",
+        call_id="c1",
+    )
+    tool_1 = Message(
+        role=Role.TOOL,
+        blocks=[ToolResultBlock(call_id="c1", name="read", content="r1")],
+    )
+    asst_2 = _make_signed_assistant_message(
+        prefix_digest="digest:changed-old-2",
+        signature="sig-step-2",
+        call_id="c2",
+    )
+    tool_2 = Message(
+        role=Role.TOOL,
+        blocks=[ToolResultBlock(call_id="c2", name="read", content="r2")],
     )
 
-    # 前缀摘要一致 -> 保留原生思考块与签名
-    same_prefix: Message = anthropic_msg.project_for_replay(
+    # 工具结果全部落盘后发起下一轮模型续调：仍处于开放工具轮次，保留最后 user 之后的助手签名
+    open_sequence: list[Message] = [sys_msg, user_1, asst_1, tool_1, asst_2, tool_2]
+    projected_open: list[Message] = project_messages_for_replay(
+        open_sequence,
         protocol="messages",
         provider="anthropic",
         model="claude-sonnet-4-5",
         replay_binding="prefix_bound",
-        current_prefix_digest="sha256:digest-old",
+        preserve_open_tool_turn=True,
+        prefix_digest_fn=_prefix_digest,
     )
-    assert same_prefix.replay is not None
-    assert any(isinstance(b, ThinkingBlock) for b in same_prefix.blocks)
+    assert projected_open[2].replay is not None
+    assert projected_open[2].replay.blocks[0].signature == "sig-step-1"
+    assert projected_open[4].replay is not None
+    assert projected_open[4].replay.blocks[0].signature == "sig-step-2"
 
-    # 剪枝/压缩导致前缀摘要变化 -> 剥除过期签名思考块防止 HTTP 400
-    changed_prefix: Message = anthropic_msg.project_for_replay(
+    # 新一轮用户消息到达后，上一轮工具轮次已闭合：过期前缀签名必须剥离
+    closed_sequence: list[Message] = [
+        *open_sequence,
+        Message(role=Role.ASSISTANT, blocks=[TextBlock(text="完成")]),
+        Message(role=Role.USER, blocks=[TextBlock(text="下一轮")]),
+    ]
+    projected_closed: list[Message] = project_messages_for_replay(
+        closed_sequence,
         protocol="messages",
         provider="anthropic",
         model="claude-sonnet-4-5",
         replay_binding="prefix_bound",
-        current_prefix_digest="sha256:digest-new",
+        preserve_open_tool_turn=True,
+        prefix_digest_fn=_prefix_digest,
     )
-    assert changed_prefix.replay is None
-    assert all(not isinstance(b, ThinkingBlock) for b in changed_prefix.blocks)
-    assert len(changed_prefix.tool_calls) == 1
+    assert projected_closed[2].replay is None
+    assert projected_closed[2].thinking == ""
+    assert projected_closed[4].replay is None
+    assert projected_closed[4].thinking == ""
 
-    # 未闭合工具轮次的最后一条 assistant 例外 -> 保留原生回放
-    open_turn: Message = anthropic_msg.project_for_replay(
-        protocol="messages",
-        provider="anthropic",
-        model="claude-sonnet-4-5",
-        replay_binding="prefix_bound",
-        current_prefix_digest="sha256:digest-new",
+    # 跨模型投影自动剥离，同时不修改入参对象
+    projected_cross: list[Message] = project_messages_for_replay(
+        open_sequence,
+        protocol="completions",
+        provider="openai",
+        model="gpt-5",
+        replay_binding="model_bound",
         preserve_open_tool_turn=True,
     )
-    assert open_turn == anthropic_msg
+    assert projected_cross[2].replay is None
+    assert asst_1.replay is not None
+
+
+def test_base_gateway_abstract_contract() -> None:
+    with pytest.raises(TypeError):
+        BaseGateway()  # type: ignore[abstract]
+
+    class _MinimalGateway(BaseGateway):
+        async def stream(self, request: Request) -> AsyncIterator[Chunk]:
+            if False:
+                yield  # pragma: no cover
+
+        async def list_models(self) -> list[ModelInfo]:
+            return []
+
+    gw = _MinimalGateway()
+    assert isinstance(gw, BaseGateway)
 
 
 def test_replay_binding_modes_and_alignment_validation() -> None:
-    # 无签名思考块：model_bound 降级，allow_empty 允许原生回放，drop 一律降级
     unsigned_msg: Message = _make_signed_assistant_message(
         protocol="messages",
         provider="minimax",
@@ -416,7 +474,6 @@ def test_replay_binding_modes_and_alignment_validation() -> None:
         "messages", "minimax", "MiniMax-M2", replay_binding="drop"
     )
 
-    # Responses 加密推理块（encrypted_content + item_id）同模型保留、跨模型剥离
     responses_msg: Message = _make_signed_assistant_message(
         protocol="responses",
         provider="openai",
@@ -434,7 +491,6 @@ def test_replay_binding_modes_and_alignment_validation() -> None:
     assert degraded_resp.replay is None
     assert all(not isinstance(b, ThinkingBlock) for b in degraded_resp.blocks)
 
-    # Completions 纯文本推理在同模型 model_bound 下不强制密文签名
     completions_msg: Message = _make_signed_assistant_message(
         protocol="completions",
         provider="deepseek",
@@ -445,7 +501,6 @@ def test_replay_binding_modes_and_alignment_validation() -> None:
         "completions", "deepseek", "deepseek-reasoner", replay_binding="model_bound"
     )
 
-    # redacted=True 缺少密文载荷（仅有 signature）也必须降级，防止发送畸形 redacted_thinking
     malformed_redacted: Message = _make_signed_assistant_message(
         protocol="messages",
         provider="anthropic",
@@ -462,7 +517,6 @@ def test_replay_binding_modes_and_alignment_validation() -> None:
         replay_binding="model_bound",
     )
 
-    # 块对齐损坏（数量不一致或类型错位）必须降级
     broken_msg: Message = _make_signed_assistant_message()
     assert broken_msg.replay is not None
     broken_msg.replay.blocks.pop()
@@ -569,17 +623,15 @@ def test_agent_events_json_roundtrip_and_no_callbacks() -> None:
         assert type(restored) is type(event)
         assert restored == event
 
-    # 守卫：所有 AgentEvent 子类严禁声明 PrivateAttr 回调或不可序列化字段
     union_type = get_args(AgentEvent)[0]
     event_classes = get_args(union_type)
     assert len(event_classes) == 11
     for cls in event_classes:
-        assert issubclass(cls, EventBase)
+        assert issubclass(cls, BaseEvent)
         assert cls.__private_attributes__ == {}
         for field_info in cls.model_fields.values():
             assert field_info.annotation is not Callable
 
-    # 守卫：纯原生契约不包含外部 Driver 残留字段与来源值
     default_change = FileChanged(session_id="s1", diffs=[diff])
     assert default_change.source == "native"
     assert FileChanged(session_id="s1", diffs=[diff], source="git_probe").source == "git_probe"

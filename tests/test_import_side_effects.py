@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import vnag
 from vnag import utility
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -25,24 +26,38 @@ import sys
 before_path = list(sys.path)
 import vnag
 import vnag.constant
+import vnag.engine
 import vnag.event
+import vnag.gateway
 import vnag.object
+import vnag.policy
+import vnag.prompt
+import vnag.runtime
+import vnag.session
+import vnag.skill
+import vnag.tracer
 import vnag.utility
 after_path = list(sys.path)
 
 print(json.dumps({
     "version": vnag.__version__,
+    "export_count": len(vnag.__all__),
     "path_unchanged": before_path == after_path,
     "prompt_toolkit_loaded": "prompt_toolkit" in sys.modules,
     "rich_loaded": "rich" in sys.modules,
     "httpx_loaded": "httpx" in sys.modules,
     "loguru_loaded": "loguru" in sys.modules,
+    "yaml_loaded": "yaml" in sys.modules,
 }))
 """
 
     env: dict[str, str] = os.environ.copy()
     env["HOME"] = str(fake_home)
     env["USERPROFILE"] = str(fake_home)
+    drive, tail = os.path.splitdrive(str(fake_home))
+    if drive:
+        env["HOMEDRIVE"] = drive
+        env["HOMEPATH"] = tail or "\\"
     env["PYTHONPATH"] = str(_REPO_ROOT)
 
     proc = subprocess.run(
@@ -56,15 +71,20 @@ print(json.dumps({
 
     payload = json.loads(proc.stdout)
     assert payload["version"] == "1.0.0a1"
+    assert payload["export_count"] <= 25
     assert payload["path_unchanged"] is True
     assert payload["prompt_toolkit_loaded"] is False
     assert payload["rich_loaded"] is False
     assert payload["httpx_loaded"] is False
     assert payload["loguru_loaded"] is False
+    assert payload["yaml_loaded"] is False
 
     # 导入期绝不能在当前目录或用户主目录创建任何文件或 .vnag 目录
     assert list(work_dir.iterdir()) == []
     assert list(fake_home.iterdir()) == []
+    assert "BaseGateway" in vnag.__all__
+    assert "BasePolicy" in vnag.__all__
+    assert "Session" in vnag.__all__
 
 
 def test_pyproject_freezes_python_and_six_core_dependencies() -> None:
@@ -84,7 +104,19 @@ def test_pyproject_freezes_python_and_six_core_dependencies() -> None:
     assert "optional-dependencies" not in project
 
 
-def test_utility_explicit_home_dir_and_file_helpers(tmp_path: Path) -> None:
+def test_utility_home_dir_isolation_and_safe_name_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 即使当前工作目录存在 .vnag 目录，默认 resolve_home_dir(None) 也绝不被隐式劫持
+    untrusted_project: Path = tmp_path / "untrusted_repo"
+    (untrusted_project / ".vnag").mkdir(parents=True)
+    monkeypatch.chdir(untrusted_project)
+
+    default_home: Path = utility.resolve_home_dir(None)
+    assert default_home == Path.home() / ".vnag"
+    assert default_home != untrusted_project / ".vnag"
+
     home_dir: Path = utility.resolve_home_dir(tmp_path / "custom_home")
     assert home_dir == (tmp_path / "custom_home").resolve()
     assert not home_dir.exists()
@@ -120,3 +152,25 @@ def test_utility_explicit_home_dir_and_file_helpers(tmp_path: Path) -> None:
     note_file: Path = home_dir / "notes" / "readme.txt"
     utility.write_text_file(note_file, "你好 VNAG 1.0")
     assert utility.read_text_file(note_file) == "你好 VNAG 1.0"
+
+    # 跨平台安全名称校验：支持中文名，拒绝路径穿越、非法字符、尾随点与 Windows 保留名
+    assert utility.validate_safe_name("聊天助手") == "聊天助手"
+    assert utility.validate_safe_name("coder_v1-beta") == "coder_v1-beta"
+    for bad_name in (
+        "",
+        "   ",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "C:other",
+        "bad\x00id",
+        "trailing.",
+        " leading",
+        "CON",
+        "nul.json",
+        "com1",
+    ):
+        with pytest.raises(ValueError):
+            utility.validate_safe_name(bad_name, label="名称")
