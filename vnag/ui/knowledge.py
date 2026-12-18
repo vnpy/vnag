@@ -1,16 +1,21 @@
 """知识库管理模块"""
-from typing import Any
-from pathlib import Path
-from datetime import datetime
-import json
+from __future__ import annotations
 
-from ..utility import get_folder_path, get_file_path
-from ..embedder import BaseEmbedder
-from ..vectors.duckdb_vector import DuckdbVector
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..utility import TEMP_DIR, get_file_path, get_folder_path
+
+if TYPE_CHECKING:
+    from ..embedder import BaseEmbedder
+    from ..vectors.duckdb_vector import DuckdbVector
 
 
 # 知识库存储目录
 KNOWLEDGE_DIR: str = "knowledge"
+VECTOR_DIR: str = "duckdb_vector"
 
 
 def _get_metadata_path(name: str) -> Path:
@@ -20,8 +25,8 @@ def _get_metadata_path(name: str) -> Path:
 
 
 def _get_db_path(name: str) -> Path:
-    """获取知识库数据库文件路径"""
-    return get_file_path(f"{name}.duckdb")
+    """获取知识库数据库文件路径（与 DuckdbVector 实际落盘路径一致）"""
+    return TEMP_DIR.joinpath(VECTOR_DIR, f"{name}.duckdb")
 
 
 def list_knowledge_bases() -> list[dict[str, str]]:
@@ -106,12 +111,10 @@ def delete_knowledge_base(name: str) -> None:
     # 删除元数据文件
     _get_metadata_path(name).unlink(missing_ok=True)
 
-    # 删除数据库文件
-    _get_db_path(name).unlink(missing_ok=True)
-
-    # 删除 WAL 文件
-    wal_path: Path = _get_db_path(name).with_suffix(".duckdb.wal")
-    wal_path.unlink(missing_ok=True)
+    # 删除实际向量库文件及 WAL，同时清理历史版本遗留在 TEMP_DIR 根下的错位文件
+    for db_path in (_get_db_path(name), get_file_path(f"{name}.duckdb")):
+        db_path.unlink(missing_ok=True)
+        db_path.with_suffix(".duckdb.wal").unlink(missing_ok=True)
 
 
 def _create_embedder(embedder_type: str, setting: dict[str, Any]) -> BaseEmbedder:

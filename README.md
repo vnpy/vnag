@@ -264,7 +264,7 @@ ruff check .
 mypy vnag
 
 # 运行测试
-python -m unittest discover -s tests -p "test_*.py" -v
+python -m pytest
 ```
 
 ### 问题反馈

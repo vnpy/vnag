@@ -6,7 +6,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast, NamedTuple
+from typing import NamedTuple, cast
 
 from ..constant import Role, AttachmentKind
 from ..engine import AgentEngine, default_profile
@@ -15,7 +15,6 @@ from ..agent import Profile, TaskAgent
 from ..utility import get_folder_path, read_text_file
 from ..gateways import GATEWAY_CLASSES, get_gateway_class
 from ..embedders import get_embedder_names, get_embedder_class
-from ..embedder import BaseEmbedder
 
 from .qt import (
     QtCore,
@@ -1940,7 +1939,7 @@ class KnowledgeCreateDialog(QtWidgets.QDialog):
                 item.widget().deleteLater()
         self.inputs.clear()
 
-        embedder_cls: type[BaseEmbedder] = get_embedder_class(embedder_type)
+        embedder_cls = get_embedder_class(embedder_type)
         for key, default_value in embedder_cls.default_setting.items():
             if key == "api_key":
                 text: str = "API 密钥"

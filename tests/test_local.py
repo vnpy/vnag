@@ -1,5 +1,3 @@
-import unittest
-
 from vnag.local import generate_function_schema
 
 
@@ -12,20 +10,12 @@ def sample_tool(
     return path
 
 
-class LocalSchemaTestCase(unittest.TestCase):
-    def test_optional_type_generates_nullable_schema(self) -> None:
-        schema: dict = generate_function_schema(sample_tool)
-        properties: dict = schema["properties"]
+def test_optional_type_generates_nullable_schema() -> None:
+    schema: dict = generate_function_schema(sample_tool)
+    properties: dict = schema["properties"]
 
-        self.assertEqual(properties["path"], {"type": "string"})
-        self.assertEqual(properties["replace_all"], {"type": "boolean"})
-        self.assertEqual(
-            properties["expected_occurrences"],
-            {"type": "integer", "nullable": True},
-        )
-        self.assertEqual(properties["alt_value"], {"type": "string"})
-        self.assertEqual(schema["required"], ["path"])
-
-
-if __name__ == "__main__":
-    unittest.main()
+    assert properties["path"] == {"type": "string"}
+    assert properties["replace_all"] == {"type": "boolean"}
+    assert properties["expected_occurrences"] == {"type": "integer", "nullable": True}
+    assert properties["alt_value"] == {"type": "string"}
+    assert schema["required"] == ["path"]

@@ -1,17 +1,11 @@
-"""调用真实 Bedrock 的可选集成测试。
-
-默认跳过。设置 VNAG_BEDROCK_LIVE=1 后，使用 VNAG 的 connect_bedrock.json
-（区域、代理、密钥）跑一轮 set_targets 工具调用，确认第二轮请求被服务端接受。
-
-模型列表可用 VNAG_BEDROCK_MODELS 覆盖，逗号分隔。未设置时从账号的
-system inference profile 里挑选 Opus 5.5、Fable 5.1、gpt-5.6-sol、grok-4.7。
-"""
-
+import json
 import os
-import unittest
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from botocore.exceptions import ClientError, ParamValidationError
 
 from vnag.agent import TaskAgent
@@ -56,12 +50,10 @@ UNAVAILABLE_MARKERS: tuple[str, ...] = (
 
 
 class ModelUnavailable(Exception):
-    """模型在当前区域未开通，或推理配置 ID 不存在。"""
+    pass
 
 
 class TargetSink:
-    """记录 set_targets 是否真的被执行。"""
-
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
@@ -72,8 +64,6 @@ class TargetSink:
 
 
 class GatewayEngine:
-    """只把 TaskAgent 接到 BedrockGateway 和一个本地工具上。"""
-
     def __init__(self, gateway: BedrockGateway, tool: LocalTool) -> None:
         self.gateway: BedrockGateway = gateway
         self.tool: LocalTool = tool
@@ -105,8 +95,15 @@ class GatewayEngine:
         return self.gateway.stream(request)
 
 
+def _load_live_bedrock_setting() -> dict[str, Any]:
+    # 实网模式显式读取用户 ~/.vnag/connect_bedrock.json，同时保持会话和日志继续隔离在临时目录。
+    home_config: Path = Path.home().joinpath(".vnag", "connect_bedrock.json")
+    if home_config.is_file():
+        return dict(json.loads(home_config.read_text(encoding="utf-8")))
+    return dict(load_json("connect_bedrock.json"))
+
+
 def _error_text(exc: BaseException) -> str:
-    """取出服务端错误码和消息，不带请求凭证。"""
     response: Any = getattr(exc, "response", None)
     if isinstance(response, dict):
         error: dict[str, Any] = response.get("Error", {})
@@ -137,7 +134,6 @@ def _rank_profile(model_id: str) -> tuple[int, int]:
 
 
 def _candidates_for(profile_ids: list[str], fragment: str) -> list[str]:
-    """同一模型的候选推理配置，优先 global，其次区域前缀。"""
     matches: list[str] = sorted(
         (
             profile_id
@@ -153,7 +149,6 @@ def _candidates_for(profile_ids: list[str], fragment: str) -> list[str]:
 
 
 def _discover_profile_ids(gateway: BedrockGateway) -> list[str]:
-    """读取账号中的 system inference profile ID。失败时返回空列表。"""
     if gateway.meta_client is None:
         return []
 
@@ -206,128 +201,126 @@ def _completed_second_round(messages: list[Message]) -> bool:
     return any(message.role == Role.ASSISTANT for message in messages[tool_index + 1:])
 
 
-@unittest.skipUnless(
-    os.environ.get(LIVE_FLAG) == "1",
-    "set VNAG_BEDROCK_LIVE=1 to call Bedrock",
-)
-class BedrockLiveTest(unittest.TestCase):
-    gateway: BedrockGateway
-    models: list[str]
-    profile_ids: list[str]
-    _previous_token: str | None
+@pytest.fixture
+def live_bedrock_context() -> Iterator[tuple[BedrockGateway, list[str], list[str]]]:
+    setting: dict[str, Any] = _load_live_bedrock_setting()
+    if not setting.get("region_name") or not setting.get("api_key"):
+        pytest.skip("connect_bedrock.json 缺少 region_name 或 api_key")
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        setting: dict[str, Any] = load_json("connect_bedrock.json")
-        if not setting.get("region_name") or not setting.get("api_key"):
-            raise unittest.SkipTest("connect_bedrock.json 缺少 region_name 或 api_key")
+    previous_token: str | None = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+    gateway = BedrockGateway()
+    if not gateway.init(setting):
+        raise AssertionError("BedrockGateway.init 失败，请检查区域、代理和密钥")
 
-        cls._previous_token = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
-        cls.gateway = BedrockGateway()
-        if not cls.gateway.init(setting):
-            raise AssertionError("BedrockGateway.init 失败，请检查区域、代理和密钥")
-
-        configured: list[str] = _models_from_env()
-        cls.profile_ids = [] if configured else _discover_profile_ids(cls.gateway)
-        cls.models = configured
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        if cls._previous_token is None:
+    configured: list[str] = _models_from_env()
+    profile_ids: list[str] = [] if configured else _discover_profile_ids(gateway)
+    try:
+        yield gateway, configured, profile_ids
+    finally:
+        if previous_token is None:
             os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
         else:
-            os.environ["AWS_BEARER_TOKEN_BEDROCK"] = cls._previous_token
+            os.environ["AWS_BEARER_TOKEN_BEDROCK"] = previous_token
 
-    def _run_once(self, model_id: str, tool: LocalTool, sink: TargetSink) -> TaskAgent:
-        profile = Profile(
-            name="AI Trader",
-            prompt="You are a trading agent. Use tools for decisions. Be brief.",
-            tools=[tool.name],
-            max_tokens=8192,
-            max_iterations=4,
-        )
-        session = Session(
-            id=uuid4().hex,
-            profile=profile.name,
-            name="live-decision",
-        )
-        agent = TaskAgent(
-            GatewayEngine(self.gateway, tool),
-            profile,
-            session,
-            save=False,
-        )
-        agent.set_model(model_id)
-        prompt: str = (
-            f"Call the tool named {tool.name} exactly once now. "
-            "The targets argument must be a JSON object with one key, "
-            "BTC-PERP, whose value is an object with direction set to 1. "
-            "Do not answer in plain text before the tool returns."
-        )
-        try:
-            agent.invoke(prompt)
-        except ParamValidationError:
-            raise
-        except ClientError as exc:
-            if _is_unavailable(exc):
-                raise ModelUnavailable(_error_text(exc)) from exc
-            raise AssertionError(f"{model_id}: {_error_text(exc)}") from exc
-        return agent
 
-    def test_multiturn_set_targets_against_bedrock(self) -> None:
-        sink = TargetSink()
-        tool = LocalTool(sink.set_targets)
-        failures: list[str] = []
-        unavailable: list[str] = []
-        model_groups: list[list[str]] = (
-            [[model_id] for model_id in self.models]
-            if self.models
-            else [_candidates_for(self.profile_ids, fragment) for fragment in MODEL_FRAGMENTS]
-        )
+def _run_once(
+    gateway: BedrockGateway,
+    model_id: str,
+    tool: LocalTool,
+    sink: TargetSink,
+) -> TaskAgent:
+    profile = Profile(
+        name="AI Trader",
+        prompt="You are a trading agent. Use tools for decisions. Be brief.",
+        tools=[tool.name],
+        max_tokens=8192,
+        max_iterations=4,
+    )
+    session = Session(
+        id=uuid4().hex,
+        profile=profile.name,
+        name="live-decision",
+    )
+    agent = TaskAgent(
+        GatewayEngine(gateway, tool),  # type: ignore[arg-type]
+        profile,
+        session,
+        save=False,
+    )
+    agent.set_model(model_id)
+    prompt: str = (
+        f"Call the tool named {tool.name} exactly once now. "
+        "The targets argument must be a JSON object with one key, "
+        "BTC-PERP, whose value is an object with direction set to 1. "
+        "Do not answer in plain text before the tool returns."
+    )
+    try:
+        agent.invoke(prompt)
+    except ParamValidationError:
+        raise
+    except ClientError as exc:
+        if _is_unavailable(exc):
+            raise ModelUnavailable(_error_text(exc)) from exc
+        raise AssertionError(f"{model_id}: {_error_text(exc)}") from exc
+    return agent
 
-        for candidates in model_groups:
-            group_unavailable: list[str] = []
-            hard_failure = False
-            succeeded = False
-            for model_id in candidates:
-                sink.calls.clear()
-                agent: TaskAgent | None = None
-                try:
-                    agent = self._run_once(model_id, tool, sink)
-                    if not sink.calls:
-                        agent = self._run_once(model_id, tool, sink)
-                except ModelUnavailable as exc:
-                    group_unavailable.append(f"{model_id}: {exc}")
-                    continue
-                except Exception as exc:
-                    failures.append(f"{model_id}: {exc}")
-                    hard_failure = True
-                    break
 
-                if (
-                    agent is not None
-                    and sink.calls
-                    and _completed_second_round(agent.messages)
-                ):
-                    print(
-                        f"{model_id}: targets={sink.calls[-1]} "
-                        f"signature_only={_signature_only_count(agent.messages)} "
-                        f"redacted={_redacted_count(agent.messages)}"
-                    )
-                    succeeded = True
-                    break
+@pytest.mark.skipif(
+    os.environ.get(LIVE_FLAG) != "1",
+    reason="set VNAG_BEDROCK_LIVE=1 to call Bedrock",
+)
+def test_multiturn_set_targets_against_bedrock(
+    live_bedrock_context: tuple[BedrockGateway, list[str], list[str]],
+) -> None:
+    gateway, models, profile_ids = live_bedrock_context
+    sink = TargetSink()
+    tool = LocalTool(sink.set_targets)
+    failures: list[str] = []
+    unavailable: list[str] = []
+    model_groups: list[list[str]] = (
+        [[model_id] for model_id in models]
+        if models
+        else [_candidates_for(profile_ids, fragment) for fragment in MODEL_FRAGMENTS]
+    )
 
-                failures.append(f"{model_id}: 模型没有完成 set_targets 后的第二轮请求")
+    for candidates in model_groups:
+        group_unavailable: list[str] = []
+        hard_failure = False
+        succeeded = False
+        for model_id in candidates:
+            sink.calls.clear()
+            agent: TaskAgent | None = None
+            try:
+                agent = _run_once(gateway, model_id, tool, sink)
+                if not sink.calls:
+                    agent = _run_once(gateway, model_id, tool, sink)
+            except ModelUnavailable as exc:
+                group_unavailable.append(f"{model_id}: {exc}")
+                continue
+            except Exception as exc:
+                failures.append(f"{model_id}: {exc}")
                 hard_failure = True
                 break
 
-            if not succeeded and not hard_failure:
-                unavailable.extend(group_unavailable)
+            if (
+                agent is not None
+                and sink.calls
+                and _completed_second_round(agent.messages)
+            ):
+                print(
+                    f"{model_id}: targets={sink.calls[-1]} "
+                    f"signature_only={_signature_only_count(agent.messages)} "
+                    f"redacted={_redacted_count(agent.messages)}"
+                )
+                succeeded = True
+                break
 
-        problems: list[str] = failures + unavailable
-        if problems:
-            self.fail("\n".join(problems))
+            failures.append(f"{model_id}: 模型没有完成 set_targets 后的第二轮请求")
+            hard_failure = True
+            break
 
+        if not succeeded and not hard_failure:
+            unavailable.extend(group_unavailable)
 
-if __name__ == "__main__":
-    unittest.main()
+    problems: list[str] = failures + unavailable
+    assert not problems, "\n".join(problems)

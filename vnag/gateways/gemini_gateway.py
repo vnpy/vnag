@@ -21,6 +21,18 @@ GEMINI_FINISH_REASON_MAP: dict[str, FinishReason] = {
     "RECITATION": FinishReason.STOP,
 }
 
+
+def _map_finish_reason(raw_reason: Any) -> FinishReason:
+    """将 Gemini SDK 结束原因枚举或字符串映射为统一 FinishReason。"""
+    if raw_reason is None:
+        return FinishReason.UNKNOWN
+
+    value: Any = getattr(raw_reason, "value", raw_reason)
+    key: str = str(value).upper()
+    if "." in key:
+        key = key.rsplit(".", 1)[-1]
+    return GEMINI_FINISH_REASON_MAP.get(key, FinishReason.UNKNOWN)
+
 class GeminiGateway(BaseGateway):
     """连接 Google AI Studio Gemini API 的网关，提供统一接口"""
 
@@ -170,7 +182,17 @@ class GeminiGateway(BaseGateway):
                         parts.append(part)
 
                 elif part_type == "function_call":
-                    args: dict[str, Any] = item.get("arguments", {})
+                    raw_args: Any = item.get("arguments")
+                    if isinstance(raw_args, dict):
+                        args: dict[str, Any] = raw_args
+                    else:
+                        # 兼容旧版本仅保存 JSON 字符串 data 的会话记录
+                        raw_data: str = item.get("data", "")
+                        try:
+                            parsed: Any = json.loads(raw_data) if raw_data else {}
+                            args = parsed if isinstance(parsed, dict) else {}
+                        except json.JSONDecodeError:
+                            args = {}
                     part = types.Part.from_function_call(
                         name=item.get("name", ""),
                         args=args,
@@ -320,12 +342,7 @@ class GeminiGateway(BaseGateway):
         if tool_calls:
             finish_reason = FinishReason.TOOL_CALLS
         elif candidate:
-            raw_reason: str = str(
-                candidate.finish_reason or ""
-            ).upper()
-            finish_reason = GEMINI_FINISH_REASON_MAP.get(
-                raw_reason, FinishReason.UNKNOWN
-            )
+            finish_reason = _map_finish_reason(candidate.finish_reason)
 
         # usage
         usage: Usage = Usage()
@@ -488,17 +505,28 @@ class GeminiGateway(BaseGateway):
             first_chunk = None
 
         response_id: str = str(uuid4())
-        accumulated_tool_calls: dict[int, dict[str, Any]] = {}
-        seen_function_call: bool = False
+        accumulated_tool_calls: list[ToolCall] = []
+        last_finish_reason: FinishReason | None = None
+        next_part_index: int = 0
+        active_text_index: int | None = None
+        active_text_type: str = ""
+        active_text_signed: bool = False
 
         def _process_chunk(
             chunk: types.GenerateContentResponse,
         ) -> Generator[Delta, None, None]:
-            nonlocal seen_function_call
+            nonlocal last_finish_reason
+            nonlocal next_part_index
+            nonlocal active_text_index
+            nonlocal active_text_type
+            nonlocal active_text_signed
 
             candidate: types.Candidate | None = (
                 chunk.candidates[0] if chunk.candidates else None
             )
+            if candidate and candidate.finish_reason is not None:
+                last_finish_reason = _map_finish_reason(candidate.finish_reason)
+
             if not candidate or not candidate.content:
                 # 仅 usage 的尾块
                 if chunk.usage_metadata:
@@ -513,7 +541,7 @@ class GeminiGateway(BaseGateway):
                 return
 
             parts = candidate.content.parts or []
-            for idx, part in enumerate(parts):
+            for part in parts:
                 # thought_signature 序列化
                 sig: bytes | None = getattr(
                     part, "thought_signature", None
@@ -523,38 +551,33 @@ class GeminiGateway(BaseGateway):
                     sig_b64 = base64.b64encode(sig).decode("ascii")
 
                 if part.function_call:
-                    seen_function_call = True
+                    # 每个 function_call 分配独立单调索引，避免跨 chunk 覆盖或误拼 JSON
+                    part_index: int = next_part_index
+                    next_part_index += 1
+                    active_text_index = None
+                    active_text_type = ""
+                    active_text_signed = False
+
                     fc = part.function_call
                     fc_id: str = getattr(fc, "id", "") or ""
                     fc_name: str = fc.name or ""
-                    fc_args_str: str = ""
+                    fc_args: dict[str, Any] = dict(fc.args) if fc.args else {}
+                    fc_args_str: str = json.dumps(fc_args, ensure_ascii=False)
 
-                    if fc.args:
-                        fc_args_str = json.dumps(
-                            dict(fc.args), ensure_ascii=False
-                        )
+                    accumulated_tool_calls.append(ToolCall(
+                        id=fc_id,
+                        name=fc_name,
+                        arguments=fc_args,
+                    ))
 
-                    # 累积工具调用
-                    if idx not in accumulated_tool_calls:
-                        accumulated_tool_calls[idx] = {
-                            "id": fc_id,
-                            "name": fc_name,
-                            "data": fc_args_str,
-                        }
-                    else:
-                        if fc_id:
-                            accumulated_tool_calls[idx]["id"] = fc_id
-                        if fc_name:
-                            accumulated_tool_calls[idx]["name"] = fc_name
-                        accumulated_tool_calls[idx]["data"] += fc_args_str
-
-                    # 发送 reasoning 增量
+                    # 同步写入 arguments 与 data，确保多轮回传恢复完整参数
                     reasoning_item: dict[str, Any] = {
-                        "index": idx,
+                        "index": part_index,
                         "type": "gemini_part",
                         "part_type": "function_call",
                         "id": fc_id,
                         "name": fc_name,
+                        "arguments": fc_args,
                         "data": fc_args_str,
                     }
                     if sig_b64:
@@ -567,11 +590,29 @@ class GeminiGateway(BaseGateway):
 
                 elif part.text is not None:
                     is_thought: bool = getattr(part, "thought", False)
+                    part_type: str = "thought" if is_thought else "text"
+
+                    # 连续同类型文本/思考块复用同一索引供上层拼接；类型切换或已有签名时开启新块
+                    if (
+                        active_text_index is not None
+                        and active_text_type == part_type
+                        and not active_text_signed
+                    ):
+                        part_index = active_text_index
+                    else:
+                        part_index = next_part_index
+                        next_part_index += 1
+                        active_text_index = part_index
+                        active_text_type = part_type
+                        active_text_signed = False
+
+                    if sig_b64:
+                        active_text_signed = True
 
                     reasoning_item = {
-                        "index": idx,
+                        "index": part_index,
                         "type": "gemini_part",
-                        "part_type": "thought" if is_thought else "text",
+                        "part_type": part_type,
                         "text": part.text,
                     }
                     if sig_b64:
@@ -610,31 +651,16 @@ class GeminiGateway(BaseGateway):
             yield from _process_chunk(chunk)
 
         # 尾事件：工具调用或结束原因
-        if seen_function_call and accumulated_tool_calls:
-            tool_calls: list[ToolCall] = []
-            for tc_data in accumulated_tool_calls.values():
-                try:
-                    arguments: dict[str, Any] = json.loads(
-                        tc_data["data"]
-                    )
-                except (json.JSONDecodeError, KeyError):
-                    arguments = {}
-
-                tool_calls.append(ToolCall(
-                    id=tc_data.get("id", ""),
-                    name=tc_data.get("name", ""),
-                    arguments=arguments,
-                ))
-
+        if accumulated_tool_calls:
             yield Delta(
                 id=response_id,
                 finish_reason=FinishReason.TOOL_CALLS,
-                tool_calls=tool_calls,
+                tool_calls=accumulated_tool_calls,
             )
         else:
             yield Delta(
                 id=response_id,
-                finish_reason=FinishReason.STOP,
+                finish_reason=last_finish_reason or FinishReason.STOP,
             )
 
     def _to_model_infos(self, names: list[str]) -> list[ModelInfo]:

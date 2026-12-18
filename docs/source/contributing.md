@@ -37,7 +37,7 @@ source venv/bin/activate
 
 ```bash
 pip install -e .
-pip install ruff mypy
+pip install ruff mypy pytest
 ```
 
 ### 5. 创建功能分支
@@ -58,6 +58,9 @@ ruff check .
 
 # 类型检查
 mypy vnag
+
+# 运行离线测试
+python -m pytest
 ```
 
 ### 8. 提交更改

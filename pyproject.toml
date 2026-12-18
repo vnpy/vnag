@@ -57,6 +57,7 @@ rag = [
     # 向量数据库
     "chromadb",
     "qdrant-client",
+    "duckdb",
     "numpy",
 ]
 
@@ -75,8 +76,12 @@ include-package-data = true
 [tool.hatch.build.targets.sdist]
 include = ["vnag*"] 
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--tb=short"
+
 [tool.ruff]
-target-version = "py310"
+target-version = "py313"
 output-format = "full"
 
 [tool.ruff.lint]
@@ -87,10 +92,13 @@ select = [
     "UP",  # pyupgrade
     "W",  # pycodestyle warning
 ]
-ignore = ["E501"]
+ignore = [
+    "E501",
+    "UP043",  # requires-python >=3.10，Python 3.10-3.12 不支持省略 Generator 默认类型参数
+]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
