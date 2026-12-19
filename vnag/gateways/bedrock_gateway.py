@@ -1,7 +1,7 @@
 import os
 import json
 import base64
-from typing import Any
+from typing import Any, Final
 from pathlib import Path
 from collections.abc import Generator
 import mimetypes
@@ -10,7 +10,8 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateways.catalog import merge_model_infos
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Attachment, ModelInfo
 
 
@@ -40,6 +41,26 @@ _ADAPTIVE_ONLY_MARKERS: tuple[str, ...] = (
     "claude-fable-5",
     "claude-mythos-5",
 )
+
+_BEDROCK_VALID_EFFORTS: Final[frozenset[str]] = frozenset({
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+})
+
+
+def _extract_bedrock_usage(raw_usage: dict[str, Any] | None) -> Usage:
+    """从 Bedrock Converse usage 字典提取四桶用量。"""
+    if not isinstance(raw_usage, dict):
+        return Usage()
+    return Usage(
+        input_tokens=non_neg_int(raw_usage.get("inputTokens")),
+        output_tokens=non_neg_int(raw_usage.get("outputTokens")),
+        cache_read_tokens=non_neg_int(raw_usage.get("cacheReadInputTokens")),
+        cache_write_tokens=non_neg_int(raw_usage.get("cacheWriteInputTokens")),
+    )
 
 
 class BedrockGateway(BaseGateway):
@@ -343,30 +364,48 @@ class BedrockGateway(BaseGateway):
         """Fable / Mythos 不接受 budget_tokens，也不接受 disabled。"""
         return self._model_has_marker(model_id, _ADAPTIVE_ONLY_MARKERS)
 
-    def _adaptive_request_fields(self, thinking_type: str) -> dict[str, Any]:
+    def _adaptive_request_fields(
+        self,
+        thinking_type: str,
+        *,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
         """构造 adaptive 代际的 thinking 与 effort。effort 必须放在 output_config。"""
         fields: dict[str, Any] = {"thinking": {"type": thinking_type}}
-        if self.thinking_effort:
-            fields["output_config"] = {"effort": self.thinking_effort}
+        resolved_effort: str = self.thinking_effort if effort is None else effort
+        if resolved_effort:
+            fields["output_config"] = {"effort": resolved_effort}
         return fields
 
     def _get_additional_model_request_fields(
-        self, model_id: str
+        self,
+        model_id: str,
+        *,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any] | None:
-        """按模型能力构造 Bedrock 的 thinking 配置。"""
+        """按模型能力与请求推理强度构造 Bedrock 的 thinking 配置。"""
         normalized_model_id: str = model_id.lower()
         if "anthropic" not in normalized_model_id:
             return None
 
+        req_effort: str = (reasoning_effort or "").strip().lower()
+        adaptive_effort: str | None = (
+            req_effort if req_effort in _BEDROCK_VALID_EFFORTS else None
+        )
+
         if self._adaptive_only_thinking(normalized_model_id):
-            return self._adaptive_request_fields("adaptive")
+            return self._adaptive_request_fields("adaptive", effort=adaptive_effort)
 
         if self._supports_adaptive_thinking(normalized_model_id):
-            if self.thinking_mode == "disabled":
+            if req_effort == "off":
+                return {"thinking": {"type": "disabled"}}
+            if not req_effort and self.thinking_mode == "disabled":
                 return self._adaptive_request_fields("disabled")
-            return self._adaptive_request_fields("adaptive")
+            return self._adaptive_request_fields("adaptive", effort=adaptive_effort)
 
-        if self.thinking_mode == "disabled":
+        if req_effort == "off" or (
+            not req_effort and self.thinking_mode == "disabled"
+        ):
             return None
 
         return {
@@ -420,31 +459,25 @@ class BedrockGateway(BaseGateway):
 
         return True
 
-    def invoke(self, request: Request) -> Response:
-        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
-        if not self.client:
-            self.write_log("LLM客户端未初始化，请检查配置")
-            return Response(id="", content="", usage=Usage())
-
-        system_prompts, bedrock_messages = self._convert_messages(
-            request.messages
-        )
-
+    def _build_converse_params(self, request: Request) -> dict[str, Any]:
+        """统一构造 converse() 与 converse_stream() 的请求参数。"""
+        system_prompts, bedrock_messages = self._convert_messages(request.messages)
         converse_params: dict[str, Any] = {
             "modelId": request.model,
             "messages": bedrock_messages,
         }
-
         if system_prompts:
             converse_params["system"] = system_prompts
 
         additional_fields: dict[str, Any] | None = (
-            self._get_additional_model_request_fields(request.model)
+            self._get_additional_model_request_fields(
+                request.model,
+                reasoning_effort=request.reasoning_effort,
+            )
         )
         if additional_fields:
             converse_params["additionalModelRequestFields"] = additional_fields
 
-        # 推理参数
         inference_config: dict[str, Any] = {}
         if request.max_tokens:
             inference_config["maxTokens"] = request.max_tokens
@@ -455,32 +488,33 @@ class BedrockGateway(BaseGateway):
         if inference_config:
             converse_params["inferenceConfig"] = inference_config
 
-        # 工具定义
         if request.tool_schemas:
-            tool_config: dict[str, Any] = {
+            converse_params["toolConfig"] = {
                 "tools": [
                     {
                         "toolSpec": {
                             "name": schema.name,
                             "description": schema.description,
-                            "inputSchema": {
-                                "json": schema.parameters,
-                            },
+                            "inputSchema": {"json": schema.parameters},
                         }
                     }
                     for schema in request.tool_schemas
                 ]
             }
-            converse_params["toolConfig"] = tool_config
 
+        return converse_params
+
+    def invoke(self, request: Request) -> Response:
+        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
+        if not self.client:
+            self.write_log("LLM客户端未初始化，请检查配置")
+            return Response(id="", content="", usage=Usage())
+
+        converse_params: dict[str, Any] = self._build_converse_params(request)
         response: dict[str, Any] = self.client.converse(**converse_params)
 
         # 提取 usage
-        response_usage: dict[str, Any] = response.get("usage", {})
-        usage: Usage = Usage(
-            input_tokens=response_usage.get("inputTokens", 0),
-            output_tokens=response_usage.get("outputTokens", 0),
-        )
+        usage: Usage = _extract_bedrock_usage(response.get("usage"))
 
         # 提取 finish reason
         stop_reason: str = response.get("stopReason", "")
@@ -543,53 +577,7 @@ class BedrockGateway(BaseGateway):
             self.write_log("LLM客户端未初始化，请检查配置")
             return
 
-        system_prompts, bedrock_messages = self._convert_messages(
-            request.messages
-        )
-
-        converse_params: dict[str, Any] = {
-            "modelId": request.model,
-            "messages": bedrock_messages,
-        }
-
-        if system_prompts:
-            converse_params["system"] = system_prompts
-
-        additional_fields: dict[str, Any] | None = (
-            self._get_additional_model_request_fields(request.model)
-        )
-        if additional_fields:
-            converse_params["additionalModelRequestFields"] = additional_fields
-
-        # 推理参数
-        inference_config: dict[str, Any] = {}
-        if request.max_tokens:
-            inference_config["maxTokens"] = request.max_tokens
-        if request.temperature is not None:
-            inference_config["temperature"] = request.temperature
-        if request.top_p is not None:
-            inference_config["topP"] = request.top_p
-        if inference_config:
-            converse_params["inferenceConfig"] = inference_config
-
-        # 工具定义
-        if request.tool_schemas:
-            tool_config: dict[str, Any] = {
-                "tools": [
-                    {
-                        "toolSpec": {
-                            "name": schema.name,
-                            "description": schema.description,
-                            "inputSchema": {
-                                "json": schema.parameters,
-                            },
-                        }
-                    }
-                    for schema in request.tool_schemas
-                ]
-            }
-            converse_params["toolConfig"] = tool_config
-
+        converse_params: dict[str, Any] = self._build_converse_params(request)
         response: dict[str, Any] = self.client.converse_stream(
             **converse_params
         )
@@ -702,15 +690,10 @@ class BedrockGateway(BaseGateway):
 
             # metadata：包含 usage 信息
             elif "metadata" in event:
-                meta: dict[str, Any] = event["metadata"]
-                meta_usage: dict[str, Any] = meta.get("usage", {})
-
+                meta: dict[str, Any] = event["metadata"] or {}
                 yield Delta(
                     id=response_id,
-                    usage=Usage(
-                        input_tokens=meta_usage.get("inputTokens", 0),
-                        output_tokens=meta_usage.get("outputTokens", 0),
-                    ),
+                    usage=_extract_bedrock_usage(meta.get("usage")),
                 )
 
     def list_models(self) -> list[ModelInfo]:
@@ -742,4 +725,4 @@ class BedrockGateway(BaseGateway):
             provider: str = (s.get("providerName") or "").lower()
             infos.append(ModelInfo(id=model_id, provider=provider, name=model_id))
 
-        return sorted(infos, key=lambda x: x.id)
+        return merge_model_infos(sorted(infos, key=lambda x: x.id))

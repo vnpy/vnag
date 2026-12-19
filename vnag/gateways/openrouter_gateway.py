@@ -2,7 +2,7 @@ from typing import Any
 import json
 
 from .completion_gateway import CompletionGateway
-from vnag.object import Message
+from vnag.object import Message, Request
 from vnag.constant import Role
 
 
@@ -22,12 +22,17 @@ class OpenrouterGateway(CompletionGateway):
         "base_url": "https://openrouter.ai/api/v1",
         "api_key": "",
         "proxy": "",
-        "reasoning_effort": ["high", "medium", "low"],
+        "reasoning_effort": ["high", "medium", "low", "off"],
     }
+
+    def __init__(self, gateway_name: str = "") -> None:
+        """构造函数"""
+        super().__init__(gateway_name)
+        self.reasoning_effort: str = "medium"
 
     def init(self, setting: dict[str, Any]) -> bool:
         """初始化连接和内部服务组件，返回是否成功。"""
-        self.reasoning_effort: str = setting.get("reasoning_effort", "medium")
+        self.reasoning_effort = str(setting.get("reasoning_effort") or "medium").strip()
         return super().init(setting)
 
     def _get_reasoning_data(self, obj: Any) -> list[dict[str, Any]] | None:
@@ -71,9 +76,21 @@ class OpenrouterGateway(CompletionGateway):
         data: list[dict[str, Any]] | None = self._get_reasoning_data(delta)
         return data if data else []
 
-    def _get_extra_body(self) -> dict[str, Any]:
-        """获取请求的额外参数，启用 OpenRouter 的 reasoning 功能"""
-        return {"reasoning": {"effort": self.reasoning_effort}}
+    def _build_reasoning_extra_body(self, effort: str) -> dict[str, Any] | None:
+        """按推理强度构造 OpenRouter 的 reasoning 额外参数；空值或 off 时省略。"""
+        normalized: str = effort.strip().lower()
+        if not normalized or normalized == "off":
+            return None
+        return {"reasoning": {"effort": normalized}}
+
+    def _get_extra_body(self) -> dict[str, Any] | None:
+        """获取默认推理配置对应的额外参数。"""
+        return self._build_reasoning_extra_body(self.reasoning_effort)
+
+    def _get_request_extra_body(self, request: Request) -> dict[str, Any] | None:
+        """优先读取请求级 reasoning_effort，缺省回退网关默认配置。"""
+        effort: str = request.reasoning_effort or self.reasoning_effort
+        return self._build_reasoning_extra_body(effort)
 
     def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         """
@@ -100,24 +117,31 @@ class OpenrouterGateway(CompletionGateway):
 
             # 对于 assistant 消息
             if msg.role == Role.ASSISTANT:
+                # 跳过无正文且无工具调用的未完成助手消息，避免发出非法空思考块
+                if not msg.content and not msg.tool_calls:
+                    continue
+
                 # 有 reasoning_details 时，使用 OpenRouter 格式
                 if msg.reasoning:
                     if msg.content:
                         message_dict["content"] = msg.content
                     message_dict["reasoning_details"] = msg.reasoning
-                else:
-                    # 降级：使用 content 数组格式（Claude extended thinking）
-                    content_parts: list[dict[str, Any]] = []
-                    content_parts.append({
-                        "type": "thinking",
-                        "thinking": msg.thinking or ""
-                    })
+                elif msg.thinking:
+                    # 仅在确有思考文本时构造 content 数组（Claude extended thinking）
+                    content_parts: list[dict[str, Any]] = [
+                        {
+                            "type": "thinking",
+                            "thinking": msg.thinking,
+                        }
+                    ]
                     if msg.content:
                         content_parts.append({
                             "type": "text",
-                            "text": msg.content
+                            "text": msg.content,
                         })
                     message_dict["content"] = content_parts
+                elif msg.content:
+                    message_dict["content"] = msg.content
             else:
                 content: str | list[dict[str, Any]] = self._build_chat_content(msg)
                 if content:

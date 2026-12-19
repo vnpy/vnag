@@ -80,26 +80,16 @@ from vnag.gateways.anthropic_gateway import AnthropicGateway
 gateway = AnthropicGateway()
 gateway.init({
     "api_key": "sk-ant-xxx",
-    "base_url": "https://api.anthropic.com"
+    "base_url": "https://api.anthropic.com",
+    "reasoning_effort": "auto",       # auto / off / low / medium / high / max
+    "thinking_budget_tokens": 8192,   # 旧代际 Claude budget 模式思考预算
+    "enable_cache": "auto"            # auto / true / false（Anthropic 默认开启，DeepSeek 默认关闭）
 })
 ```
+
+当 `base_url` 指向 DeepSeek 原生 Anthropic 兼容端点（如 `https://api.deepseek.com/anthropic`）时，网关会自动适配 DeepSeek Messages 协议（支持 `output_config.effort`、自动关闭 `cache_control` 断点，并在模型列表接口不可用时回退内置 DeepSeek 目录）。
 
 **配置文件**：`.vnag/connect_anthropic.json`
-
-### DashscopeGateway
-
-阿里云 Dashscope API。
-
-```python
-from vnag.gateways.dashscope_gateway import DashscopeGateway
-
-gateway = DashscopeGateway()
-gateway.init({
-    "api_key": "sk-xxx"
-})
-```
-
-**配置文件**：`.vnag/connect_dashscope.json`
 
 ### OllamaGateway
 
@@ -213,36 +203,6 @@ gateway.init({
 | `reasoning_effort` | str | 推理强度（low/medium/high） |
 
 **配置文件**：`.vnag/connect_openrouter.json`
-
-### LitellmGateway
-
-LiteLLM 网关代理服务，支持统一接入多种模型。
-
-```python
-from vnag.gateways.litellm_gateway import LitellmGateway
-
-gateway = LitellmGateway()
-gateway.init({
-    "api_key": "sk-xxx",
-    "base_url": "http://localhost:4000/",
-    "reasoning_effort": "medium"  # 可选
-})
-```
-
-**特点**：
-- 支持 reasoning_content 格式的 thinking 提取（所有模型）
-- 支持 thinking_blocks 格式的 thinking 提取（Anthropic 模型）
-- 支持回传 thinking_blocks 内容到后续请求（Interleaved Thinking）
-
-**配置说明**：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `api_key` | str | LiteLLM API 密钥 |
-| `base_url` | str | LiteLLM 服务地址 |
-| `reasoning_effort` | str | 推理强度（low/medium/high） |
-
-**配置文件**：`.vnag/connect_litellm.json`
 
 ## 使用网关
 
@@ -379,7 +339,6 @@ for delta in gateway.stream(request):
 - `MinimaxGateway`
 - `BailianGateway`
 - `OpenrouterGateway`（取决于模型）
-- `LitellmGateway`（取决于模型）
 
 ## 自定义网关
 

@@ -14,6 +14,7 @@ class Segment(BaseModel):
 
 class Message(BaseModel):
     """标准化的消息对象"""
+
     role: Role
     content: str = ""
     thinking: str = ""
@@ -22,22 +23,35 @@ class Message(BaseModel):
     tool_results: list["ToolResult"] = Field(default_factory=list)
     attachments: list["Attachment"] = Field(default_factory=list)
     usage: "Usage" = Field(default_factory=lambda: Usage())
+    source_gateway: str = ""
+    source_model: str = ""
+    history_epoch: int = 0
 
 
 class Usage(BaseModel):
-    """标准化的大模型用量统计"""
+    """标准化的大模型用量统计（非重叠四分桶：input/cache_read/cache_write/output）。"""
+
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
+    @property
+    def total_input_tokens(self) -> int:
+        """返回含缓存读写在内的总输入 token 数。"""
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
 
 
 class Request(BaseModel):
     """标准化的LLM请求对象"""
+
     model: str
     messages: list[Message]
     tool_schemas: list["ToolSchema"] = Field(default_factory=list)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, gt=0)
+    reasoning_effort: str | None = None
 
 
 class Response(BaseModel):
@@ -106,6 +120,7 @@ class ToolResult(BaseModel):
 
 class Profile(BaseModel):
     """智能体配置数据"""
+
     name: str
     prompt: str
     tools: list[str]
@@ -115,10 +130,12 @@ class Profile(BaseModel):
     max_iterations: int = 10
     compaction_threshold: int = 0
     compaction_turns: int = 3
+    reasoning_effort: str | None = None
 
 
 class Session(BaseModel):
     """聊天交互会话历史"""
+
     id: str
     profile: str
     name: str
@@ -126,6 +143,8 @@ class Session(BaseModel):
     messages: list[Message] = Field(default_factory=list)
     summary: str = ""
     offset: int = 1
+    reasoning_effort: str | None = None
+    history_epoch: int = 0
 
 
 class Attachment(BaseModel):
@@ -138,7 +157,12 @@ class Attachment(BaseModel):
 
 
 class ModelInfo(BaseModel):
-    """标准化的模型信息"""
+    """标准化的模型信息与能力元数据。"""
+
     id: str
     provider: str = ""
     name: str = ""
+    context_window: int = 0
+    max_output_tokens: int = 0
+    reasoning_efforts: list[str] = Field(default_factory=list)
+    default_reasoning_effort: str | None = None

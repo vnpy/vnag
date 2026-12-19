@@ -90,9 +90,9 @@ class StreamWorker(QtCore.QRunnable):
                 # 收到 content 数据块
                 if delta.content:
                     self._safe_emit(self.signals.content, delta.content)
-                # 累积 Token 使用量
+                # 累积 Token 使用量（含缓存读写输入）
                 if delta.usage:
-                    total_input += delta.usage.input_tokens
+                    total_input += delta.usage.total_input_tokens
                     total_output += delta.usage.output_tokens
 
                 # 结构化事件分发

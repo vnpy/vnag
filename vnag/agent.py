@@ -28,6 +28,9 @@ class StepResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     finish_reason: FinishReason | None = None
+    source_gateway: str = ""
+    source_model: str = ""
+    history_epoch: int = 0
 
 
 # 构建总结请求的提示词
@@ -55,6 +58,14 @@ COMPACTION_PROMPT: str = f"""
 """
 
 SUMMARY_PREFIX: str = "[vnag:session_summary]"
+
+
+def _add_usage(target: Usage, incoming: Usage) -> None:
+    """将单次增量用量累加到聚合 Usage 对象。"""
+    target.input_tokens += incoming.input_tokens
+    target.output_tokens += incoming.output_tokens
+    target.cache_read_tokens += incoming.cache_read_tokens
+    target.cache_write_tokens += incoming.cache_write_tokens
 
 
 class TaskAgent:
@@ -222,19 +233,84 @@ class TaskAgent:
                 collected.append(new_item)
 
     def _get_last_input_tokens(self) -> int:
-        """返回最近一次模型请求的输入 token 数。"""
+        """返回最近一次模型请求的总输入 token 数（含缓存读写）。"""
         for message in reversed(self.session.messages):
             if message.role == Role.ASSISTANT:
-                return message.usage.input_tokens
+                return message.usage.total_input_tokens
 
         return 0
+
+    def _current_gateway_id(self) -> str:
+        """返回当前引擎绑定网关的标识名称。"""
+        gateway = getattr(self.engine, "gateway", None)
+        if gateway is None:
+            return ""
+        return str(
+            getattr(gateway, "gateway_name", "")
+            or getattr(gateway, "default_name", "")
+        )
+
+    def _resolve_reasoning_effort(self) -> str | None:
+        """按 session > profile > 网关默认（None）优先级解析推理强度。"""
+        return self.session.reasoning_effort or self.profile.reasoning_effort or None
+
+    def _can_replay_reasoning(
+        self,
+        msg: Message,
+        current_gateway: str,
+        current_model: str,
+    ) -> bool:
+        """判断历史 assistant 消息的原生推理块与思考文本是否可安全回放。"""
+        if msg.history_epoch != self.session.history_epoch:
+            return False
+        if (
+            msg.source_gateway
+            and current_gateway
+            and msg.source_gateway != current_gateway
+        ):
+            return False
+        if (
+            msg.source_model
+            and current_model
+            and msg.source_model != current_model
+        ):
+            return False
+        return True
+
+    def _project_messages_for_request(
+        self,
+        messages: list[Message],
+    ) -> list[Message]:
+        """对出站消息执行跨模型/跨网关/跨 epoch 的安全降级投影（不改写持久化历史）。"""
+        current_gateway: str = self._current_gateway_id()
+        current_model: str = self.session.model
+        projected: list[Message] = []
+
+        for msg in messages:
+            if (
+                msg.role == Role.ASSISTANT
+                and (msg.reasoning or msg.thinking)
+                and not self._can_replay_reasoning(
+                    msg, current_gateway, current_model
+                )
+            ):
+                projected.append(
+                    msg.model_copy(
+                        update={"thinking": "", "reasoning": []},
+                        deep=True,
+                    )
+                )
+            else:
+                projected.append(msg)
+
+        return projected
 
     def _get_request_messages(self) -> list[Message]:
         """构造发送给模型的请求消息"""
         messages: list[Message] = list(self.session.messages)
 
         if not self.session.summary:
-            return messages
+            return self._project_messages_for_request(messages)
 
         self._normalize_offset()
 
@@ -243,7 +319,12 @@ class TaskAgent:
             content=f"{SUMMARY_PREFIX}\n{self.session.summary}",
         )
 
-        return [messages[0], summary_message, *messages[self.session.offset:]]
+        window: list[Message] = [
+            messages[0],
+            summary_message,
+            *messages[self.session.offset:],
+        ]
+        return self._project_messages_for_request(window)
 
     def _build_plaintext_messages(self, messages: list[Message]) -> list[Message]:
         """构造仅含纯文本上下文的消息列表，供标题/摘要等派生请求使用。"""
@@ -343,6 +424,7 @@ class TaskAgent:
             tool_schemas=[],
             temperature=1.0,
             max_tokens=self.profile.max_tokens,
+            reasoning_effort=self._resolve_reasoning_effort(),
         )
 
         summary: str = self._request_text(request)
@@ -374,6 +456,7 @@ class TaskAgent:
 
         self.session.summary = summary
         self.session.offset = preserve_start
+        self.session.history_epoch += 1
 
         self._save_session()
 
@@ -390,8 +473,7 @@ class TaskAgent:
         if delta.tool_calls:
             step.tool_calls.extend(delta.tool_calls)
         if delta.usage:
-            step.usage.input_tokens += delta.usage.input_tokens
-            step.usage.output_tokens += delta.usage.output_tokens
+            _add_usage(step.usage, delta.usage)
         if delta.finish_reason:
             step.finish_reason = delta.finish_reason
 
@@ -450,6 +532,9 @@ class TaskAgent:
                     content=step.content,
                     thinking=step.thinking,
                     usage=step.usage,
+                    source_gateway=step.source_gateway,
+                    source_model=step.source_model,
+                    history_epoch=step.history_epoch,
                 )
                 self.session.messages.append(partial_msg)
 
@@ -470,6 +555,11 @@ class TaskAgent:
     def model(self) -> str:
         """模型名称"""
         return self.session.model
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        """当前生效的推理强度（会话级覆盖优先，其次 Profile 级）。"""
+        return self._resolve_reasoning_effort()
 
     @property
     def messages(self) -> list[Message]:
@@ -527,6 +617,9 @@ class TaskAgent:
         # ReAct 主循环，每次迭代包含一次完整的 Thought → Action → Observation
         # 当 LLM 不再请求工具调用时退出循环
         try:
+            # 仅在新用户轮次开始前按需压缩旧消息，避免工具调用续轮中途递增 epoch 剥离活跃签名
+            self._maybe_compact_session()
+
             while iteration < self.profile.max_iterations:
                 # 检查中止标志
                 if self.aborted:
@@ -534,28 +627,35 @@ class TaskAgent:
 
                 iteration += 1
 
-                # 在发送请求前按需压缩旧消息
-                self._maybe_compact_session()
-
                 # 更新回滚点
                 checkpoint = len(self.session.messages)
+
+                # 在发包前快照来源与代际，防止流式暂停期间切换模型导致误标来源
+                req_gateway: str = self._current_gateway_id()
+                req_model: str = self.session.model
+                req_epoch: int = self.session.history_epoch
 
                 request_messages: list[Message] = self._get_request_messages()
 
                 # 构造 LLM 请求
                 request: Request = Request(
-                    model=self.session.model,
+                    model=req_model,
                     messages=request_messages,
                     tool_schemas=tool_schemas,
                     temperature=self.profile.temperature,
-                    max_tokens=self.profile.max_tokens
+                    max_tokens=self.profile.max_tokens,
+                    reasoning_effort=self._resolve_reasoning_effort(),
                 )
 
                 # 调用追踪器：记录请求发送
                 self.tracer.on_llm_start(request)
 
                 # Thought: 流式收集单步响应并实时透传给上层，首尾检查中止以尽早停流
-                step: StepResult = StepResult()
+                step: StepResult = StepResult(
+                    source_gateway=req_gateway,
+                    source_model=req_model,
+                    history_epoch=req_epoch,
+                )
                 self.current_step = step
 
                 delta_stream: Generator[Delta] = self.engine.stream(request)
@@ -589,6 +689,9 @@ class TaskAgent:
                     reasoning=step.reasoning,
                     tool_calls=step.tool_calls,
                     usage=step.usage,
+                    source_gateway=step.source_gateway,
+                    source_model=step.source_model,
+                    history_epoch=step.history_epoch,
                 )
                 self.session.messages.append(assistant_msg)
 
@@ -700,8 +803,7 @@ class TaskAgent:
 
             # 累加 Token 使用量
             if delta.usage:
-                total_usage.input_tokens += delta.usage.input_tokens
-                total_usage.output_tokens += delta.usage.output_tokens
+                _add_usage(total_usage, delta.usage)
 
         # 将所有收集到的信息组装成一个 Response 对象并返回
         return Response(
@@ -717,11 +819,12 @@ class TaskAgent:
         self._save_session()
 
     def delete_round(self) -> None:
-        """删除最后一轮对话，截断到轮次起始位置"""
+        """删除最后一轮对话，截断到轮次起始位置并更新历史代际。"""
         if self.round_start >= len(self.session.messages):
             return
 
         del self.session.messages[self.round_start:]
+        self.session.history_epoch += 1
         self._normalize_offset()
         self._init_round()
         self._save_session()
@@ -734,8 +837,16 @@ class TaskAgent:
         return prompt, attachments
 
     def set_model(self, model: str) -> None:
-        """设置模型"""
+        """设置模型；跨模型切换时递增 history_epoch 以安全降级旧签名。"""
+        if self.session.model and model != self.session.model:
+            self.session.history_epoch += 1
         self.session.model = model
+
+        self._save_session()
+
+    def set_reasoning_effort(self, reasoning_effort: str | None) -> None:
+        """设置会话级推理强度覆盖并持久化（传 None 或空白串恢复继承）。"""
+        self.session.reasoning_effort = (reasoning_effort or "").strip() or None
 
         self._save_session()
 
@@ -753,7 +864,8 @@ class TaskAgent:
             messages=messages,
             tool_schemas=[],
             temperature=1.0,
-            max_tokens=self.profile.max_tokens
+            max_tokens=self.profile.max_tokens,
+            reasoning_effort=self._resolve_reasoning_effort(),
         )
 
         # 调用 LLM 生成标题
