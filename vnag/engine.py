@@ -61,6 +61,32 @@ def _validate_profile_name(name: str) -> str:
     return name
 
 
+def _validate_gateway_instance(gateway: BaseGateway) -> BaseGateway:
+    """校验传入对象为 BaseGateway 实例。"""
+    if not isinstance(gateway, BaseGateway):
+        raise TypeError(
+            f"gateway 必须为 BaseGateway 实例，实际为 {type(gateway).__name__}"
+        )
+    return gateway
+
+
+def _validate_gateway_name(name: str) -> str:
+    """校验网关名称为非空且不含首尾空白的字符串。"""
+    stripped: str = name.strip()
+    if not stripped or stripped != name:
+        raise ValueError(f"网关名称不合法: {name!r}")
+    return name
+
+
+def _resolve_default_gateway_name(gateway: BaseGateway) -> str:
+    """推导主网关在注册表中的默认名称，全部缺失时回退为 'default'。"""
+    for attr in ("gateway_name", "default_name"):
+        raw_name: object = getattr(gateway, attr, "")
+        if isinstance(raw_name, str) and raw_name.strip():
+            return raw_name.strip()
+    return "default"
+
+
 class AgentEngine:
     """
     智能体引擎：负责智能体类的发现和注册，并提供智能体实例创建的工厂方法。
@@ -70,10 +96,20 @@ class AgentEngine:
         self,
         gateway: BaseGateway,
         *,
+        gateway_name: str | None = None,
         home_dir: str | Path | None = None,
     ) -> None:
-        """初始化引擎并配置隔离路径，不在构造期创建目录。"""
-        self.gateway: BaseGateway = gateway
+        """初始化引擎、注册默认主网关并配置隔离路径，不在构造期创建目录。"""
+        _validate_gateway_instance(gateway)
+
+        self._default_gateway_name: str = (
+            _validate_gateway_name(gateway_name)
+            if gateway_name is not None
+            else _resolve_default_gateway_name(gateway)
+        )
+        self._gateways: dict[str, BaseGateway] = {
+            self._default_gateway_name: gateway
+        }
 
         self.home_dir: Path = resolve_home_dir(home_dir)
         self.profile_dir: Path = self.home_dir / "profile"
@@ -100,7 +136,49 @@ class AgentEngine:
 
         self._profiles: dict[str, Profile] = {}
         self._agents: dict[str, TaskAgent] = {}
-        self._models: list[ModelInfo] = []
+        self._models_by_gateway: dict[str, list[ModelInfo]] = {}
+
+    @property
+    def gateway(self) -> BaseGateway:
+        """默认主网关实例（与多网关注册表中的主网关槽位共用单一数据源）。"""
+        return self._gateways[self._default_gateway_name]
+
+    @gateway.setter
+    def gateway(self, value: BaseGateway) -> None:
+        """替换默认主网关实例并清理主网关模型缓存，保持旧属性赋值语义兼容。"""
+        self._gateways[self._default_gateway_name] = _validate_gateway_instance(value)
+        self._models_by_gateway.pop(self._default_gateway_name, None)
+
+    @property
+    def default_gateway_name(self) -> str:
+        """默认主网关在引擎注册表中的名称。"""
+        return self._default_gateway_name
+
+    def _resolve_gateway_name(self, name: str | None) -> str:
+        """将空串或 None 解析为默认主网关名，否则校验指定网关已注册。"""
+        if not name:
+            return self._default_gateway_name
+        if name not in self._gateways:
+            raise ValueError(f"网关 [{name}] 未注册")
+        return name
+
+    def add_gateway(self, name: str, gateway: BaseGateway) -> None:
+        """向引擎注册额外网关；名称非法、类型不符或重名时抛出异常。"""
+        valid_name: str = _validate_gateway_name(name)
+        _validate_gateway_instance(gateway)
+        if valid_name in self._gateways:
+            raise ValueError(f"网关 [{valid_name}] 已注册")
+
+        self._gateways[valid_name] = gateway
+
+    def get_gateway(self, name: str | None = None) -> BaseGateway:
+        """按名称获取已注册网关（缺省或空串返回默认主网关），未注册时抛出 ValueError。"""
+        resolved_name: str = self._resolve_gateway_name(name)
+        return self._gateways[resolved_name]
+
+    def list_gateways(self) -> list[str]:
+        """按注册顺序列出全部已注册网关名称（默认主网关位于首位）。"""
+        return list(self._gateways.keys())
 
     def init(self) -> None:
         """初始化引擎"""
@@ -228,15 +306,26 @@ class AgentEngine:
             suffix += 1
         return candidate
 
-    def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:
-        """新建智能体"""
+    def create_agent(
+        self,
+        profile: Profile,
+        save: bool = False,
+        *,
+        gateway_name: str | None = None,
+    ) -> TaskAgent:
+        """新建智能体，可选通过 gateway_name 绑定引擎中已注册的指定网关。"""
+        target_gateway: str = gateway_name or ""
+        if target_gateway:
+            self.get_gateway(target_gateway)
+
         session_id: str = self._generate_session_id()
 
         # 创建会话
         session: Session = Session(
             id=session_id,
             profile=profile.name,
-            name="默认会话"
+            name="默认会话",
+            gateway_name=target_gateway,
         )
 
         # 创建智能体
@@ -310,16 +399,23 @@ class AgentEngine:
         else:
             return all_schemas
 
-    def list_models(self) -> list[ModelInfo]:
-        """查询可用模型列表"""
-        if not self._models:
-            try:
-                self._models = self.gateway.list_models()
-            except Exception as e:
-                self.gateway.write_log(f"查询模型列表失败: {e}")
-                self._models = []
+    def list_models(self, gateway_name: str | None = None) -> list[ModelInfo]:
+        """按网关查询并缓存可用模型列表（缺省或空串查询默认主网关）。"""
+        resolved_name: str = self._resolve_gateway_name(gateway_name)
+        cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
+        if cached:
+            return list(cached)
 
-        return self._models
+        gateway: BaseGateway = self._gateways[resolved_name]
+        try:
+            models: list[ModelInfo] = list(gateway.list_models())
+        except Exception as e:
+            gateway.write_log(sanitize_diagnostic(f"查询模型列表失败: {e}"))
+            return []
+
+        if models:
+            self._models_by_gateway[resolved_name] = models
+        return list(models)
 
     def execute_tool(self, tool_call: ToolCall) -> ToolResult:
         """执行单个工具并返回结果，统一将参数解析失败与执行异常标为 is_error=True。"""
@@ -383,14 +479,12 @@ class AgentEngine:
             is_error=False,
         )
 
-    def stream(self, request: Request) -> Generator[Delta]:
-        """
-        流式对话接口，通过生成器（Generator）实时返回 AI 的思考和回复。
-
-        Args:
-            request (Request): 请求对象。
-
-        Yields:
-            Generator[Delta]: 一个增量数据（Delta）的生成器。
-        """
-        return self.gateway.stream(request)
+    def stream(
+        self,
+        request: Request,
+        *,
+        gateway_name: str | None = None,
+    ) -> Generator[Delta]:
+        """按指定网关或默认主网关发起流式对话，实时返回增量 Delta 生成器。"""
+        gateway: BaseGateway = self.get_gateway(gateway_name)
+        return gateway.stream(request)
