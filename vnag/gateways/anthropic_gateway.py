@@ -1,4 +1,3 @@
-import json
 from typing import Any
 from pathlib import Path
 from collections.abc import Generator
@@ -10,7 +9,7 @@ from anthropic import Anthropic, Stream
 from anthropic.types import Message as AnthropicMessage, MessageStreamEvent
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, build_tool_call
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Attachment, ModelInfo
 
 
@@ -236,16 +235,9 @@ class AnthropicGateway(BaseGateway):
                 if hasattr(block, "text"):
                     content += block.text
                 elif hasattr(block, "type") and block.type == "tool_use":
-                    arguments: dict[str, Any] = {}
-                    if isinstance(block.input, dict):
-                        arguments = block.input
-
-                    tool_call: ToolCall = ToolCall(
-                        id=block.id,
-                        name=block.name,
-                        arguments=arguments
+                    tool_calls.append(
+                        build_tool_call(block.id, block.name, block.input)
                     )
-                    tool_calls.append(tool_call)
 
         # 确定结束原因
         finish_reason: FinishReason = FinishReason.UNKNOWN
@@ -313,66 +305,73 @@ class AnthropicGateway(BaseGateway):
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
         current_block_index: int = -1
 
-        for stream_event in stream:
-            if stream_event.type == "message_start":
-                response_id = stream_event.message.id
-                input_tokens = stream_event.message.usage.input_tokens
+        try:
+            for stream_event in stream:
+                if stream_event.type == "message_start":
+                    response_id = stream_event.message.id
+                    input_tokens = stream_event.message.usage.input_tokens
 
-            elif stream_event.type == "content_block_start":
-                # 记录当前内容块的索引
-                current_block_index = stream_event.index
-                if stream_event.content_block.type == "tool_use":
-                    accumulated_tool_calls[current_block_index] = {
-                        "id": stream_event.content_block.id,
-                        "name": stream_event.content_block.name,
-                        "input": ""
-                    }
+                elif stream_event.type == "content_block_start":
+                    # 记录当前内容块的索引
+                    current_block_index = stream_event.index
+                    if stream_event.content_block.type == "tool_use":
+                        accumulated_tool_calls[current_block_index] = {
+                            "id": stream_event.content_block.id,
+                            "name": stream_event.content_block.name,
+                            "input": "",
+                            "initial_input": getattr(
+                                stream_event.content_block, "input", None
+                            ),
+                        }
 
-            elif stream_event.type == "content_block_delta":
-                if stream_event.delta.type == "text_delta":
-                    yield Delta(
+                elif stream_event.type == "content_block_delta":
+                    if stream_event.delta.type == "text_delta":
+                        yield Delta(
+                            id=response_id,
+                            content=stream_event.delta.text,
+                        )
+                    elif stream_event.delta.type == "input_json_delta":
+                        # 累积工具调用的参数
+                        if stream_event.index in accumulated_tool_calls:
+                            accumulated_tool_calls[stream_event.index]["input"] += stream_event.delta.partial_json
+
+                elif stream_event.type == "message_delta":
+                    finish_reason: FinishReason = FinishReason.UNKNOWN
+                    if stream_event.delta.stop_reason:
+                        finish_reason = ANTHROPIC_FINISH_REASON_MAP.get(
+                            stream_event.delta.stop_reason, FinishReason.UNKNOWN
+                        )
+
+                    delta = Delta(
                         id=response_id,
-                        content=stream_event.delta.text,
-                    )
-                elif stream_event.delta.type == "input_json_delta":
-                    # 累积工具调用的参数
-                    if stream_event.index in accumulated_tool_calls:
-                        accumulated_tool_calls[stream_event.index]["input"] += stream_event.delta.partial_json
-
-            elif stream_event.type == "message_delta":
-                finish_reason: FinishReason = FinishReason.UNKNOWN
-                if stream_event.delta.stop_reason:
-                    finish_reason = ANTHROPIC_FINISH_REASON_MAP.get(
-                        stream_event.delta.stop_reason, FinishReason.UNKNOWN
+                        finish_reason=finish_reason,
+                        usage=Usage(
+                            input_tokens=input_tokens,
+                            output_tokens=stream_event.usage.output_tokens,
+                        ),
                     )
 
-                delta = Delta(
-                    id=response_id,
-                    finish_reason=finish_reason,
-                    usage=Usage(
-                        input_tokens=input_tokens,
-                        output_tokens=stream_event.usage.output_tokens,
-                    ),
-                )
+                    # 如果是工具调用结束，转换累积的工具调用
+                    if finish_reason == FinishReason.TOOL_CALLS and accumulated_tool_calls:
+                        tool_calls: list[ToolCall] = []
+                        for idx in sorted(accumulated_tool_calls):
+                            tc_data: dict[str, Any] = accumulated_tool_calls[idx]
+                            raw_input: Any = tc_data["input"]
+                            if not raw_input:
+                                initial_input: Any = tc_data["initial_input"]
+                                raw_input = "" if initial_input is None else initial_input
 
-                # 如果是工具调用结束，转换累积的工具调用
-                if finish_reason == FinishReason.TOOL_CALLS and accumulated_tool_calls:
-                    tool_calls: list[ToolCall] = []
-                    for tc_data in accumulated_tool_calls.values():
-                        try:
-                            arguments: dict[str, Any] = json.loads(tc_data["input"])
-                        except json.JSONDecodeError:
-                            arguments = {}
+                            tool_calls.append(
+                                build_tool_call(tc_data["id"], tc_data["name"], raw_input)
+                            )
 
-                        tool_calls.append(ToolCall(
-                            id=tc_data["id"],
-                            name=tc_data["name"],
-                            arguments=arguments
-                        ))
+                        delta.tool_calls = tool_calls
+                        accumulated_tool_calls.clear()
 
-                    delta.tool_calls = tool_calls
-
-                yield delta
+                    yield delta
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
 
     def list_models(self) -> list[ModelInfo]:
         """通过 Anthropic GET /v1/models 查询可用模型列表"""

@@ -10,7 +10,7 @@ from openai import OpenAI
 from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, build_tool_call
 from vnag.object import (
     FinishReason,
     Request,
@@ -207,15 +207,9 @@ class OpenaiGateway(BaseGateway):
                         content += part.text
 
             elif item.type == "function_call":
-                try:
-                    arguments: dict[str, Any] = json.loads(item.arguments)
-                except json.JSONDecodeError:
-                    arguments = {}
-                tool_calls.append(ToolCall(
-                    id=item.call_id,
-                    name=item.name,
-                    arguments=arguments,
-                ))
+                tool_calls.append(
+                    build_tool_call(item.call_id, item.name, item.arguments)
+                )
 
             elif item.type == "reasoning":
                 parts: list[str] = [s.text for s in item.summary if s.text]
@@ -360,14 +354,10 @@ class OpenaiGateway(BaseGateway):
                 elif event.type == "response.output_item.done":
                     item = event.item
                     if item.type == "function_call":
-                        try:
-                            arguments: dict[str, Any] = json.loads(item.arguments)
-                        except json.JSONDecodeError:
-                            arguments = {}
-                        tc = ToolCall(
-                            id=item.call_id,
-                            name=item.name,
-                            arguments=arguments,
+                        tc: ToolCall = build_tool_call(
+                            item.call_id,
+                            item.name,
+                            item.arguments,
                         )
                         yield Delta(
                             id=response_id,

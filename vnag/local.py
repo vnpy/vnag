@@ -11,7 +11,8 @@ import importlib.util
 import sys
 import traceback
 
-from .object import ToolSchema
+from .gateway import sanitize_diagnostic
+from .object import ToolError, ToolSchema
 from .utility import get_working_dir
 
 
@@ -165,16 +166,22 @@ class LocalManager:
         return list([tool.get_schema() for tool in self.tools.values()])
 
     def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
-        """执行本地工具"""
+        """执行本地工具；工具缺失或执行异常时抛出 ToolError。"""
         tool: LocalTool | None = self.tools.get(tool_name)
         if not tool:
-            return f"Error: Tool [{tool_name}] not found"
+            raise ToolError(f"工具 [{tool_name}] 未找到")
 
         try:
             result: Any = tool.function(**arguments)
             return str(result)
-        except Exception:
-            return f"Error executing tool [{tool_name}]: {traceback.format_exc()}"
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                sanitize_diagnostic(
+                    f"工具 [{tool_name}] 执行失败: {type(exc).__name__}: {exc}"
+                )
+            ) from exc
 
 
 def convert_python_type(python_type: Any) -> dict[str, Any]:

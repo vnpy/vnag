@@ -10,6 +10,7 @@ from .object import (
     Usage, ToolCall, ToolResult, ToolSchema, Attachment
 )
 from .constant import Role, FinishReason, DeltaEvent
+from .gateway import sanitize_diagnostic
 from .utility import get_session_dir
 from .tracer import LogTracer
 
@@ -376,15 +377,35 @@ class TaskAgent:
 
         self._save_session()
 
+    def _apply_delta(self, step: StepResult, delta: Delta) -> None:
+        """将单个流式 Delta 增量归并到当前步的聚合结果中。"""
+        if delta.id and not step.id:
+            step.id = delta.id
+        if delta.content:
+            step.content += delta.content
+        if delta.thinking:
+            step.thinking += delta.thinking
+        if delta.reasoning:
+            self._merge_reasoning(step.reasoning, delta.reasoning)
+        if delta.tool_calls:
+            step.tool_calls.extend(delta.tool_calls)
+        if delta.usage:
+            step.usage.input_tokens += delta.usage.input_tokens
+            step.usage.output_tokens += delta.usage.output_tokens
+        if delta.finish_reason:
+            step.finish_reason = delta.finish_reason
+
     def _execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        """执行单个工具调用（含异常隔离）"""
+        """执行单个工具调用，兜底捕获非预期异常并脱敏诊断。"""
         try:
             return self.engine.execute_tool(tool_call)
         except Exception as e:
             return ToolResult(
                 id=tool_call.id,
                 name=tool_call.name,
-                content=f"工具执行失败: {type(e).__name__}: {e}",
+                content=sanitize_diagnostic(
+                    f"工具 [{tool_call.name}] 执行失败: {type(e).__name__}: {e}"
+                ),
                 is_error=True,
             )
 
@@ -416,18 +437,18 @@ class TaskAgent:
         了部分文本/思考内容，则保留为一条不完整的 assistant 消息，避免
         用户侧丢失已展示的内容。最终无论是否中止都会持久化会话。
         """
-        if self.aborted and len(self.session.messages) > checkpoint:
+        if self.aborted:
             # 回滚 checkpoint 之后的所有消息（不完整的工具调用/结果）
-            del self.session.messages[checkpoint:]
+            if len(self.session.messages) > checkpoint:
+                del self.session.messages[checkpoint:]
 
-            # 如果已收集到部分内容，保留为不完整的 assistant 消息
+            # 仅保留可展示的正文与思考，丢弃未闭合的原生 reasoning 结构
             step: StepResult | None = self.current_step
             if step and (step.content or step.thinking):
                 partial_msg = Message(
                     role=Role.ASSISTANT,
                     content=step.content,
                     thinking=step.thinking,
-                    reasoning=step.reasoning,
                     usage=step.usage,
                 )
                 self.session.messages.append(partial_msg)
@@ -471,7 +492,7 @@ class TaskAgent:
         循环在以下任一条件满足时退出：
         - LLM 返回 finish_reason=STOP（正常结束）
         - 达到 max_iterations 上限（发出 WARNING 事件）
-        - 外部调用 abort()（中止）
+        - 外部调用 abort_stream()（中止）
         - 发生异常（标记中止后重新抛出）
 
         所有 Delta 均通过 yield 向上层（UI / Worker）传递，
@@ -533,44 +554,28 @@ class TaskAgent:
                 # 调用追踪器：记录请求发送
                 self.tracer.on_llm_start(request)
 
-                # Thought: 流式收集 LLM 响应，并实时 yield 给上层消费
+                # Thought: 流式收集单步响应并实时透传给上层，首尾检查中止以尽早停流
                 step: StepResult = StepResult()
                 self.current_step = step
 
-                for delta in self.engine.stream(request):
-                    # 拼接 ID
-                    if delta.id and not step.id:
-                        step.id = delta.id
+                delta_stream: Generator[Delta] = self.engine.stream(request)
+                try:
+                    for delta in delta_stream:
+                        if self.aborted:
+                            break
 
-                    # 拼接内容
-                    if delta.content:
-                        step.content += delta.content
+                        self._apply_delta(step, delta)
+                        self.tracer.on_llm_delta(delta)
+                        yield delta
 
-                    # 拼接思考
-                    if delta.thinking:
-                        step.thinking += delta.thinking
+                        if self.aborted:
+                            break
+                finally:
+                    if hasattr(delta_stream, "close"):
+                        delta_stream.close()
 
-                    # 合并底层推理信息
-                    if delta.reasoning:
-                        self._merge_reasoning(step.reasoning, delta.reasoning)
-
-                    # 拼接工具调用
-                    if delta.tool_calls:
-                        step.tool_calls.extend(delta.tool_calls)
-
-                    # 累加 Token 使用量
-                    if delta.usage:
-                        step.usage.input_tokens += delta.usage.input_tokens
-                        step.usage.output_tokens += delta.usage.output_tokens
-
-                    # 拼接结束原因
-                    if delta.finish_reason:
-                        step.finish_reason = delta.finish_reason
-
-                    # 调用追踪器：记录 delta 接收
-                    self.tracer.on_llm_delta(delta)
-
-                    yield delta
+                if self.aborted:
+                    break
 
                 # 记录首次响应 ID，后续工具事件复用此 ID
                 if not response_id and step.id:
@@ -636,34 +641,26 @@ class TaskAgent:
                     # 继续下一次 ReAct 迭代
                     continue
 
-                # 正常结束（LLM 不再需要工具），退出循环
-                if step.finish_reason == FinishReason.STOP:
-                    break
-
-                # 输出被 token 长度限制截断
-                if step.finish_reason == FinishReason.LENGTH:
-                    yield Delta(
-                        id=response_id or str(uuid4()),
-                        event=DeltaEvent.WARNING,
-                        payload={"message": "模型输出因长度限制被截断"},
-                    )
-                    break
-
-                # 其他非预期结束原因（unknown / error / None）
-                if step.finish_reason in {
-                    FinishReason.UNKNOWN, FinishReason.ERROR, None
-                }:
-                    yield Delta(
-                        id=response_id or str(uuid4()),
-                        event=DeltaEvent.WARNING,
-                        payload={"message": "模型以非预期结束原因结束"},
-                    )
-                    break
+                # 无工具调用时按结束原因收尾，均通过 break 退出以避免误入上限 else 分支
+                match step.finish_reason:
+                    case FinishReason.STOP:
+                        pass
+                    case FinishReason.LENGTH:
+                        yield Delta(
+                            id=response_id or str(uuid4()),
+                            event=DeltaEvent.WARNING,
+                            payload={"message": "模型输出因长度限制被截断"},
+                        )
+                    case FinishReason.UNKNOWN | FinishReason.ERROR | None:
+                        yield Delta(
+                            id=response_id or str(uuid4()),
+                            event=DeltaEvent.WARNING,
+                            payload={"message": "模型以非预期结束原因结束"},
+                        )
 
                 break
-
-            # 仅当循环因达到迭代上限而退出（非正常 STOP / break）时才发出警告
-            if not self.aborted and iteration >= self.profile.max_iterations:
+            else:
+                # 仅当循环自然耗尽迭代上限退出时才发出警告
                 yield Delta(
                     id=response_id or str(uuid4()),
                     event=DeltaEvent.WARNING,

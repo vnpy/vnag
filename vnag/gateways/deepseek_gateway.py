@@ -63,15 +63,13 @@ class DeepseekGateway(CompletionGateway):
         """
         return {"thinking": {"type": "enabled", "effort": self.reasoning_effort}}
 
-    def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any]:
+    def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """
         将 thinking 转换为请求格式
 
-        使用 DeepSeek 的 reasoning_content 格式回传 thinking 内容。
-
-        重要说明（来自官方文档）：
-        - 工具调用过程中：必须回传 reasoning_content，否则 API 返回 400 错误
-        - 普通多轮对话：API 会自动忽略回传的 reasoning_content
-        - 因此可以统一回传，让 API 自行决定是否使用
+        使用 DeepSeek 的 reasoning_content 格式回传 thinking 内容；
+        空思考不注入字段，避免向未产出思考的消息写入空 reasoning_content。
         """
+        if not thinking:
+            return None
         return {"reasoning_content": thinking}

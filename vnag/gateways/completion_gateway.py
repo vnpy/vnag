@@ -12,7 +12,7 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, build_tool_call
 from vnag.object import (
     FinishReason,
     Request,
@@ -237,9 +237,12 @@ class CompletionGateway(BaseGateway):
 
             # 处理普通消息或带 tool_calls 的消息
             else:
-                message_dict: dict[str, Any] = {"role": msg.role.value}
-
                 content: str | list[dict[str, Any]] = self._build_chat_content(msg)
+                # 跳过仅有思考而无正文与工具调用的未完成 assistant 消息，避免违反协议要求
+                if msg.role == Role.ASSISTANT and not content and not msg.tool_calls:
+                    continue
+
+                message_dict: dict[str, Any] = {"role": msg.role.value}
                 if content:
                     message_dict["content"] = content
 
@@ -257,10 +260,13 @@ class CompletionGateway(BaseGateway):
                         for tc in msg.tool_calls
                     ]
 
-                # 回传 thinking 内容（通过钩子方法，子类可定制）
-                thinking_data: dict[str, Any] | None = self._convert_thinking_for_request(msg.thinking)
-                if thinking_data:
-                    message_dict.update(thinking_data)
+                # 仅对含有效思考内容的 assistant 消息回传思考字段，避免污染其他角色或空思考消息
+                if msg.role == Role.ASSISTANT and msg.thinking:
+                    thinking_data: dict[str, Any] | None = (
+                        self._convert_thinking_for_request(msg.thinking)
+                    )
+                    if thinking_data:
+                        message_dict.update(thinking_data)
 
                 openai_messages.append(message_dict)
 
@@ -346,16 +352,14 @@ class CompletionGateway(BaseGateway):
         tool_calls: list[ToolCall] = []
         if choice.message.tool_calls:
             for tc in choice.message.tool_calls:
-                try:
-                    if hasattr(tc, "function"):
-                        arguments: dict[str, Any] = json.loads(tc.function.arguments)
-                        tool_calls.append(ToolCall(
-                            id=tc.id,
-                            name=tc.function.name,
-                            arguments=arguments
-                        ))
-                except json.JSONDecodeError:
-                    pass
+                if hasattr(tc, "function"):
+                    tool_calls.append(
+                        build_tool_call(
+                            tc.id,
+                            tc.function.name,
+                            tc.function.arguments,
+                        )
+                    )
 
         # 构建返回的消息对象
         message = Message(
@@ -409,105 +413,105 @@ class CompletionGateway(BaseGateway):
         # 用于累积 tool_calls（OpenAI 流式返回时可能分多次）
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
 
-        for chuck in stream:
-            if not response_id:
-                response_id = chuck.id
+        try:
+            for chuck in stream:
+                if not response_id:
+                    response_id = chuck.id
 
-            delta: Delta = Delta(id=response_id)
-            should_yield: bool = False
+                delta: Delta = Delta(id=response_id)
+                should_yield: bool = False
 
-            # 检查用量信息（流式尾事件可能只带 usage、不带 choices）
-            if chuck.usage:
-                delta.usage = Usage(
-                    input_tokens=chuck.usage.prompt_tokens or 0,
-                    output_tokens=chuck.usage.completion_tokens or 0,
-                )
-                should_yield = True
+                # 检查用量信息（流式尾事件可能只带 usage、不带 choices）
+                if chuck.usage:
+                    delta.usage = Usage(
+                        input_tokens=chuck.usage.prompt_tokens or 0,
+                        output_tokens=chuck.usage.completion_tokens or 0,
+                    )
+                    should_yield = True
 
-            if not chuck.choices:
+                if not chuck.choices:
+                    if should_yield:
+                        yield delta
+                    continue
+
+                choice: ChunkChoice = chuck.choices[0]
+
+                # 检查 thinking 增量（通过钩子方法，子类可定制）
+                thinking_delta: str = self._extract_thinking_delta(choice.delta)
+                if thinking_delta:
+                    delta.thinking = thinking_delta
+                    should_yield = True
+
+                # 检查 reasoning 增量（通过钩子方法，子类可定制）
+                reasoning_data: list[dict[str, Any]] = self._extract_reasoning_delta(choice.delta)
+                if reasoning_data:
+                    delta.reasoning = reasoning_data
+                    should_yield = True
+
+                # 检查内容增量
+                delta_content: str | None = choice.delta.content
+                if delta_content:
+                    delta.content = delta_content
+                    should_yield = True
+
+                # 检查 tool_calls 增量
+                if choice.delta.tool_calls:
+                    for tc_chunk in choice.delta.tool_calls:
+                        idx: int = tc_chunk.index
+
+                        # 初始化或更新累积的 tool_call
+                        if idx not in accumulated_tool_calls:
+                            accumulated_tool_calls[idx] = {
+                                "id": "",
+                                "name": "",
+                                "arguments": ""
+                            }
+
+                        if tc_chunk.id:
+                            accumulated_tool_calls[idx]["id"] = tc_chunk.id
+
+                        if tc_chunk.function:
+                            if tc_chunk.function.name:
+                                accumulated_tool_calls[idx]["name"] = tc_chunk.function.name
+                            if tc_chunk.function.arguments:
+                                accumulated_tool_calls[idx]["arguments"] += tc_chunk.function.arguments
+
+                # 检查结束原因
+                openai_finish_reason = choice.finish_reason
+                if openai_finish_reason:
+                    vnag_finish_reason: FinishReason = FINISH_REASON_MAP.get(
+                        openai_finish_reason, FinishReason.UNKNOWN
+                    )
+                    delta.finish_reason = vnag_finish_reason
+                    should_yield = True
+
+                    # 只要流中累积到完整的 tool_calls，就向上传递
+                    if accumulated_tool_calls:
+                        tool_calls: list[ToolCall] = [
+                            build_tool_call(
+                                accumulated_tool_calls[idx]["id"],
+                                accumulated_tool_calls[idx]["name"],
+                                accumulated_tool_calls[idx]["arguments"],
+                            )
+                            for idx in sorted(accumulated_tool_calls)
+                        ]
+
+                        delta.tool_calls = tool_calls
+
+                        accumulated_tool_calls.clear()
+
+                        # 若 finish_reason 被错误地标记为 stop/unknown，将其修正为 tool_calls
+                        if vnag_finish_reason not in {
+                            FinishReason.TOOL_CALLS,
+                            FinishReason.LENGTH,
+                        }:
+                            delta.finish_reason = FinishReason.TOOL_CALLS
+
                 if should_yield:
                     yield delta
-                continue
-
-            choice: ChunkChoice = chuck.choices[0]
-
-            # 检查 thinking 增量（通过钩子方法，子类可定制）
-            thinking_delta: str = self._extract_thinking_delta(choice.delta)
-            if thinking_delta:
-                delta.thinking = thinking_delta
-                should_yield = True
-
-            # 检查 reasoning 增量（通过钩子方法，子类可定制）
-            reasoning_data: list[dict[str, Any]] = self._extract_reasoning_delta(choice.delta)
-            if reasoning_data:
-                delta.reasoning = reasoning_data
-                should_yield = True
-
-            # 检查内容增量
-            delta_content: str | None = choice.delta.content
-            if delta_content:
-                delta.content = delta_content
-                should_yield = True
-
-            # 检查 tool_calls 增量
-            if choice.delta.tool_calls:
-                for tc_chunk in choice.delta.tool_calls:
-                    idx: int = tc_chunk.index
-
-                    # 初始化或更新累积的 tool_call
-                    if idx not in accumulated_tool_calls:
-                        accumulated_tool_calls[idx] = {
-                            "id": "",
-                            "name": "",
-                            "arguments": ""
-                        }
-
-                    if tc_chunk.id:
-                        accumulated_tool_calls[idx]["id"] = tc_chunk.id
-
-                    if tc_chunk.function:
-                        if tc_chunk.function.name:
-                            accumulated_tool_calls[idx]["name"] = tc_chunk.function.name
-                        if tc_chunk.function.arguments:
-                            accumulated_tool_calls[idx]["arguments"] += tc_chunk.function.arguments
-
-            # 检查结束原因
-            openai_finish_reason = choice.finish_reason
-            if openai_finish_reason:
-                vnag_finish_reason: FinishReason = FINISH_REASON_MAP.get(
-                    openai_finish_reason, FinishReason.UNKNOWN
-                )
-                delta.finish_reason = vnag_finish_reason
-                should_yield = True
-
-                # 只要流中累积到完整的 tool_calls，就向上传递，
-                if accumulated_tool_calls:
-                    tool_calls: list[ToolCall] = []
-                    for tc_data in accumulated_tool_calls.values():
-                        try:
-                            arguments: dict[str, Any] = json.loads(tc_data["arguments"])
-                        except json.JSONDecodeError:
-                            arguments = {}
-
-                        tool_calls.append(ToolCall(
-                            id=tc_data["id"],
-                            name=tc_data["name"],
-                            arguments=arguments
-                        ))
-
-                    delta.tool_calls = tool_calls
-
-                    accumulated_tool_calls.clear()
-
-                    # 若 finish_reason 被错误地标记为 stop/unknown，将其修正为 tool_calls
-                    if vnag_finish_reason not in {
-                        FinishReason.TOOL_CALLS,
-                        FinishReason.LENGTH,
-                    }:
-                        delta.finish_reason = FinishReason.TOOL_CALLS
-
-            if should_yield:
-                yield delta
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
 
     def list_models(self) -> list[ModelInfo]:
         """查询可用模型列表"""
