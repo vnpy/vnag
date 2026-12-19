@@ -22,6 +22,7 @@ from .object import (
 from .mcp import McpManager
 from .local import LocalManager, LocalTool
 from .agent import Profile, TaskAgent, AgentTool
+from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
 from .utility import resolve_home_dir, use_home_dir, write_json_atomic
 
@@ -98,9 +99,14 @@ class AgentEngine:
         *,
         gateway_name: str | None = None,
         home_dir: str | Path | None = None,
+        path_policy: PathPolicy | None = None,
     ) -> None:
         """初始化引擎、注册默认主网关并配置隔离路径，不在构造期创建目录。"""
         _validate_gateway_instance(gateway)
+        if path_policy is not None and not isinstance(path_policy, PathPolicy):
+            raise TypeError(
+                f"path_policy 必须为 PathPolicy 实例，实际为 {type(path_policy).__name__}"
+            )
 
         self._default_gateway_name: str = (
             _validate_gateway_name(gateway_name)
@@ -116,6 +122,7 @@ class AgentEngine:
         self.session_dir: Path = self.home_dir / "session"
         self.log_dir: Path = self.home_dir / "log"
         self._explicit_home_dir: bool = home_dir is not None
+        self.path_policy: PathPolicy | None = path_policy
 
         # 显式传入 home_dir 时，全部子管理器目录统一收口到该路径；
         # 未传入时保持旧版探测规则（tools/ 与 skills/ 位于工作目录）。
@@ -417,6 +424,17 @@ class AgentEngine:
             self._models_by_gateway[resolved_name] = models
         return list(models)
 
+    def _get_local_path_policy(self) -> PathPolicy:
+        """确定本地工具执行期生效的 PathPolicy，始终确保本引擎 home_dir 受硬拒绝保护。"""
+        base: PathPolicy | None = (
+            self.path_policy
+            if self.path_policy is not None
+            else get_active_path_policy()
+        )
+        if base is None:
+            return PathPolicy(cwd=Path.cwd(), home_dir=self.home_dir)
+        return base.with_denied_root(self.home_dir)
+
     def execute_tool(self, tool_call: ToolCall) -> ToolResult:
         """执行单个工具并返回结果，统一将参数解析失败与执行异常标为 is_error=True。"""
         error_message: str | None = tool_call.parse_error or None
@@ -425,12 +443,12 @@ class AgentEngine:
         if error_message is None:
             try:
                 if tool_call.name in self._local_schemas:
-                    context = (
+                    home_context = (
                         use_home_dir(self.home_dir)
                         if self._explicit_home_dir
                         else nullcontext()
                     )
-                    with context:
+                    with home_context, use_path_policy(self._get_local_path_policy()):
                         result_content = self._local_manager.execute_tool(
                             tool_call.name,
                             tool_call.arguments,

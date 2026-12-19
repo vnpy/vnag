@@ -20,6 +20,7 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
+from vnag.path_policy import PathPolicy
 from vnag.tools import search_tools, web_tools
 from vnag.tracer import LogTracer, remove_file_sink
 
@@ -118,6 +119,7 @@ import vnag.tracer
 import vnag.skill
 import vnag.local
 import vnag.mcp
+import vnag.path_policy
 import vnag.agent
 import vnag.engine
 import vnag.gateways
@@ -289,13 +291,13 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
     file_a.write_text("alpha-content", encoding="utf-8")
     file_b.write_text("beta-content", encoding="utf-8")
 
-    # 两个隔离目录配置相反的文件权限、搜索密钥与代理
+    # 两个隔离目录配置相反的搜索密钥与代理；即使遗留旧 tool_filesystem.json 也不生效
     (home_a / "tool_filesystem.json").write_text(
-        json.dumps({"read_allowed": [str(dir_a)], "write_allowed": None}),
+        json.dumps({"read_allowed": [str(dir_b)], "write_allowed": [str(dir_b)]}),
         encoding="utf-8",
     )
     (home_b / "tool_filesystem.json").write_text(
-        json.dumps({"read_allowed": [str(dir_b)], "write_allowed": []}),
+        json.dumps({"read_allowed": [str(dir_a)], "write_allowed": []}),
         encoding="utf-8",
     )
     (home_a / "tool_search.json").write_text(
@@ -315,12 +317,20 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    engine_a = AgentEngine(_EchoGateway(), home_dir=home_a)
-    engine_b = AgentEngine(_EchoGateway(), home_dir=home_b)
+    engine_a = AgentEngine(
+        _EchoGateway(),
+        home_dir=home_a,
+        path_policy=PathPolicy(cwd=dir_a, home_dir=home_a),
+    )
+    engine_b = AgentEngine(
+        _EchoGateway(),
+        home_dir=home_b,
+        path_policy=PathPolicy(cwd=dir_b, home_dir=home_b),
+    )
     engine_a.init()
     engine_b.init()
 
-    # 交替执行内置文件工具，两个引擎按各自 home_dir 白名单鉴权
+    # 交替执行内置文件工具，两个引擎按各自 PathPolicy 鉴权并硬拒绝运行目录
     res_a_ok = engine_a.execute_tool(
         ToolCall(id="1", name="file-tools_read-file", arguments={"path": str(file_a)})
     )
@@ -333,11 +343,24 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
     res_b_deny = engine_b.execute_tool(
         ToolCall(id="4", name="file-tools_read-file", arguments={"path": str(file_a)})
     )
+    res_a_home = engine_a.execute_tool(
+        ToolCall(
+            id="5",
+            name="file-tools_read-file",
+            arguments={"path": str(home_a / "tool_search.json")},
+        )
+    )
 
+    assert res_a_ok.is_error is False
     assert res_a_ok.content == "alpha-content"
-    assert "没有权限" in res_a_deny.content
+    assert res_a_deny.is_error is True
+    assert "路径访问被拒绝" in res_a_deny.content
+    assert res_b_ok.is_error is False
     assert res_b_ok.content == "beta-content"
-    assert "没有权限" in res_b_deny.content
+    assert res_b_deny.is_error is True
+    assert "路径访问被拒绝" in res_b_deny.content
+    assert res_a_home.is_error is True
+    assert "运行目录" in res_a_home.content
 
     # 搜索/网页工具与兼容路径常量在上下文内同步对齐各自 home_dir，且 null 不退化为 "None"
     with utility.use_home_dir(home_a):
@@ -633,29 +656,38 @@ def test_tool_configs_load_lazily_without_writing_files(tmp_path: Path) -> None:
     work_dir.mkdir()
     fake_home.mkdir()
 
-    # 1. 无配置文件时：导入和调用工具均不得落盘生成默认配置
+    # 1. 无配置文件时：导入和调用工具均不得落盘生成默认配置；file_tools 锚定工作目录
     probe_no_cfg: str = """
 import json
+from vnag.path_policy import PathAccessError
 from vnag.tools import file_tools, search_tools, web_tools
 
-read_result = file_tools.read_file("missing.txt")
+missing_result = file_tools.read_file("missing.txt")
+try:
+    file_tools.read_file("../outside.txt")
+    outside_denied = False
+except PathAccessError:
+    outside_denied = True
 search_providers = search_tools.get_auto_providers("")
 web_proxies = web_tools._get_requests_proxies()
 
 print(json.dumps({
-    "read_denied": "没有权限" in read_result,
+    "missing_reported": "不是一个有效的文件" in missing_result,
+    "outside_denied": outside_denied,
     "search_providers": search_providers,
     "web_proxies": web_proxies,
 }))
 """
     no_cfg_payload: dict[str, Any] = _run_probe(work_dir, fake_home, probe_no_cfg)
-    assert no_cfg_payload["read_denied"] is True
+    assert no_cfg_payload["missing_reported"] is True
+    assert no_cfg_payload["outside_denied"] is True
     assert no_cfg_payload["search_providers"] == ["jina"]
     assert no_cfg_payload["web_proxies"] is None
     assert list(work_dir.iterdir()) == []
     assert list(fake_home.iterdir()) == []
 
-    # 2. 导入前预置损坏 JSON：导入必须成功（真正未读取磁盘）；首次调用报错，修复后可自动恢复
+    # 2. 导入前预置损坏 JSON：导入必须成功（真正未读取磁盘）；file_tools 不读取旧 tool_filesystem.json，
+    #    search_tools / web_tools 首次调用报错并在修复后可自动恢复
     allowed_dir: Path = work_dir / "allowed"
     allowed_dir.mkdir()
     note_file: Path = allowed_dir / "note.txt"
@@ -676,9 +708,11 @@ from pathlib import Path
 # 即使配置文件已损坏，导入阶段也绝不触发磁盘读取
 from vnag.tools import file_tools, search_tools, web_tools
 
+# file_tools 不再依赖 tool_filesystem.json，损坏旧文件不影响工作区内读取
+file_content_before_fix = file_tools.read_file({str(note_file)!r})
+
 errors_on_first_call = []
 for fn in (
-    lambda: file_tools._check_read_allowed(Path({str(note_file)!r})),
     lambda: search_tools.get_auto_providers(""),
     lambda: web_tools._get_requests_proxies(),
 ):
@@ -690,10 +724,6 @@ for fn in (
         errors_on_first_call.append(False)
 
 # 修复配置文件后，同进程再次调用应能重新加载并生效
-Path({str(fs_cfg)!r}).write_text(
-    json.dumps({{"read_allowed": [{str(allowed_dir)!r}], "write_allowed": []}}),
-    encoding="utf-8",
-)
 Path({str(search_cfg)!r}).write_text(
     json.dumps({{"serper_key": "dummy-token", "proxy": "http://127.0.0.1:7890"}}),
     encoding="utf-8",
@@ -703,13 +733,12 @@ Path({str(web_cfg)!r}).write_text(
     encoding="utf-8",
 )
 
-content = file_tools.read_file({str(note_file)!r})
 providers = search_tools.get_auto_providers("")
 web_proxies = web_tools._get_requests_proxies()
 
 print(json.dumps({{
+    "file_content_before_fix": file_content_before_fix,
     "errors_on_first_call": errors_on_first_call,
-    "content": content,
     "providers": providers,
     "web_proxies": web_proxies,
 }}))
@@ -719,8 +748,8 @@ print(json.dumps({{
         fake_home,
         probe_corrupt_then_recover,
     )
-    assert recover_payload["errors_on_first_call"] == [True, True, True]
-    assert recover_payload["content"] == "lazy-ok"
+    assert recover_payload["file_content_before_fix"] == "lazy-ok"
+    assert recover_payload["errors_on_first_call"] == [True, True]
     assert recover_payload["providers"] == ["serper", "jina"]
     assert recover_payload["web_proxies"] == {
         "http": "http://127.0.0.1:7891",

@@ -33,6 +33,11 @@ def _detect_default_dirs(temp_name: str = DEFAULT_HOME_DIR_NAME) -> tuple[Path, 
     return home_path, home_path / temp_name
 
 
+def get_default_home_dir() -> Path:
+    """返回默认用户运行目录（`~/.vnag`）路径（不创建目录）。"""
+    return Path.home() / DEFAULT_HOME_DIR_NAME
+
+
 def get_working_dir() -> Path:
     """返回默认工作目录路径（不创建目录）。"""
     return _detect_default_dirs()[0]
