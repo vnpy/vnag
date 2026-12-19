@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from threading import Event, Thread
 
+from .gateway import sanitize_diagnostic
 from .utility import load_json
-from .object import ToolSchema
+from .object import ToolError, ToolSchema
 
 if TYPE_CHECKING:
     from fastmcp import Client
@@ -150,10 +151,11 @@ class McpManager:
         return future.result()
 
     def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
-        """执行 MCP 工具"""
-        # 如果客户端不存在（没有配置文件），则返回错误信息
-        if not self.client or not self.loop:
-            return ""
+        """执行 MCP 工具；未初始化、服务端标错或调用异常时抛出 ToolError。"""
+        client: Client | None = self.client
+        loop: asyncio.AbstractEventLoop | None = self.loop
+        if not client or not loop:
+            raise ToolError(f"MCP 客户端未初始化，无法执行工具 [{tool_name}]")
 
         # 等待后台服务启动完成
         self.started_event.wait()
@@ -166,19 +168,30 @@ class McpManager:
         async def _async_execute_tool() -> str:
             """用于在事件循环中运行的异步函数"""
             try:
-                assert self.client is not None
-
-                # 执行MCP工具调用
-                result: CallToolResult = await self.client.call_tool(
+                result: CallToolResult = await client.call_tool(
                     tool_name, arguments
                 )
+                if getattr(result, "is_error", False) or getattr(
+                    result, "isError", False
+                ):
+                    raise ToolError(
+                        sanitize_diagnostic(
+                            f"MCP 工具 [{tool_name}] 执行失败: {result}"
+                        )
+                    )
 
                 return str(result)
-            except Exception as e:
-                return f"Error executing MCP tool '{tool_name}': {str(e)}"
+            except ToolError:
+                raise
+            except Exception as exc:
+                raise ToolError(
+                    sanitize_diagnostic(
+                        f"MCP 工具 [{tool_name}] 执行失败: {type(exc).__name__}: {exc}"
+                    )
+                ) from exc
 
         future: Future[str] = asyncio.run_coroutine_threadsafe(
             coro=_async_execute_tool(),
-            loop=self.loop
+            loop=loop,
         )
         return future.result()

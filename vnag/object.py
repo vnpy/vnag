@@ -82,11 +82,18 @@ class ToolSchema(BaseModel):
         }
 
 
+class ToolError(RuntimeError):
+    """工具业务或参数错误，统一由引擎转换为 is_error=True 的 ToolResult。"""
+
+
 class ToolCall(BaseModel):
     """工具调用请求"""
+
     id: str
     name: str
     arguments: dict[str, Any]
+    raw_arguments: str | None = Field(default=None, exclude=True)
+    parse_error: str | None = None
 
 
 class ToolResult(BaseModel):

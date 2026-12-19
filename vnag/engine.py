@@ -5,12 +5,14 @@ import json
 from pathlib import Path
 from collections.abc import Generator
 from datetime import datetime
+from typing import Any
 
-from .gateway import BaseGateway
+from .gateway import BaseGateway, sanitize_diagnostic
 from .object import (
     Request,
     Delta,
     ToolCall,
+    ToolError,
     ToolResult,
     ToolSchema,
     Session,
@@ -262,37 +264,65 @@ class AgentEngine:
         return self._models
 
     def execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        """执行单个工具并返回结果"""
-        is_error: bool = False
+        """执行单个工具并返回结果，统一将参数解析失败与执行异常标为 is_error=True。"""
+        error_message: str | None = tool_call.parse_error or None
+        result_content: str = ""
 
-        if tool_call.name in self._local_schemas:
-            context = use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext()
-            with context:
-                result_content: str = self._local_manager.execute_tool(
-                    tool_call.name,
-                    tool_call.arguments
+        if error_message is None:
+            try:
+                if tool_call.name in self._local_schemas:
+                    context = (
+                        use_home_dir(self.home_dir)
+                        if self._explicit_home_dir
+                        else nullcontext()
+                    )
+                    with context:
+                        result_content = self._local_manager.execute_tool(
+                            tool_call.name,
+                            tool_call.arguments,
+                        )
+                elif tool_call.name in self._mcp_schemas:
+                    result_content = self._mcp_manager.execute_tool(
+                        tool_call.name,
+                        tool_call.arguments,
+                    )
+                elif tool_call.name in self._agent_tools:
+                    agent_tool: AgentTool = self._agent_tools[tool_call.name]
+                    prompt: Any = tool_call.arguments.get("prompt")
+                    if not isinstance(prompt, str):
+                        raise ToolError(
+                            f"工具 [{tool_call.name}] 缺少有效的字符串参数 prompt"
+                        )
+                    result_content = agent_tool.execute(prompt)
+                elif tool_call.name == SkillManager.TOOL_NAME:
+                    skill_name: Any = tool_call.arguments.get("skill_name")
+                    if not isinstance(skill_name, str):
+                        raise ToolError(
+                            "工具 [get_skill] 缺少有效的字符串参数 skill_name"
+                        )
+                    result_content = self._skill_manager.execute_tool(skill_name)
+                else:
+                    raise ToolError(f"工具 [{tool_call.name}] 未找到")
+            except ToolError as exc:
+                error_message = str(exc)
+            except Exception as exc:
+                error_message = (
+                    f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}"
                 )
-        elif tool_call.name in self._mcp_schemas:
-            result_content = self._mcp_manager.execute_tool(
-                tool_call.name,
-                tool_call.arguments
+
+        if error_message is not None:
+            return ToolResult(
+                id=tool_call.id,
+                name=tool_call.name,
+                content=sanitize_diagnostic(error_message),
+                is_error=True,
             )
-        elif tool_call.name in self._agent_tools:
-            agent_tool: AgentTool = self._agent_tools[tool_call.name]
-            prompt: str = tool_call.arguments.get("prompt", "")
-            result_content = agent_tool.execute(prompt)
-        elif tool_call.name == SkillManager.TOOL_NAME:
-            skill_name: str = tool_call.arguments.get("skill_name", "")
-            result_content = self._skill_manager.execute_tool(skill_name)
-        else:
-            result_content = f"Error: Tool [{tool_call.name}] not found"
-            is_error = True
 
         return ToolResult(
             id=tool_call.id,
             name=tool_call.name,
             content=result_content,
-            is_error=is_error
+            is_error=False,
         )
 
     def stream(self, request: Request) -> Generator[Delta]:

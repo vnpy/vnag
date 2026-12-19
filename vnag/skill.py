@@ -8,7 +8,7 @@ from typing import cast
 
 import yaml
 
-from .object import ToolSchema
+from .object import ToolError, ToolSchema
 from .utility import get_working_dir
 
 
@@ -196,9 +196,12 @@ class SkillManager:
         )
 
     def execute_tool(self, skill_name: str) -> str:
-        """执行 get_skill 工具调用，返回完整技能内容字符串"""
+        """执行 get_skill 工具调用，技能不存在时抛出 ToolError。"""
+        if not isinstance(skill_name, str) or not skill_name:
+            raise ToolError("技能名称不能为空")
+
         skill: Skill | None = self._skills.get(skill_name)
         if not skill:
             available: str = ", ".join(self._skills.keys())
-            return f"Error: 技能 [{skill_name}] 不存在。可用技能: {available}"
+            raise ToolError(f"技能 [{skill_name}] 不存在。可用技能: {available}")
         return skill.to_prompt()
