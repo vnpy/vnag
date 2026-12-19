@@ -145,6 +145,7 @@ class Session(BaseModel):
     offset: int = 1
     reasoning_effort: str | None = None
     history_epoch: int = 0
+    parent_id: str | None = None
 
 
 class Attachment(BaseModel):

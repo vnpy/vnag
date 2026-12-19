@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 from collections.abc import Generator
 from datetime import datetime
@@ -22,7 +23,7 @@ from .mcp import McpManager
 from .local import LocalManager, LocalTool
 from .agent import Profile, TaskAgent, AgentTool
 from .skill import SkillManager
-from .utility import resolve_home_dir, use_home_dir
+from .utility import resolve_home_dir, use_home_dir, write_json_atomic
 
 
 # 默认智能体配置
@@ -31,6 +32,33 @@ default_profile: Profile = Profile(
     prompt="你是一个乐于助人的聊天助手，请根据用户的问题回答。",
     tools=[]
 )
+
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_ILLEGAL_NAME_CHARS: frozenset[str] = frozenset('<>:"/\\|?*')
+
+
+def _validate_profile_name(name: str) -> str:
+    """校验 Profile 名称为单一合法文件名，防路径穿越与 Windows 保留设备名。"""
+    if not name or not name.strip():
+        raise ValueError("Profile 名称不能为空")
+    if name != name.strip() or name.endswith(".") or name in (".", ".."):
+        raise ValueError(f"Profile 名称不合法: {name!r}")
+    if any(ord(ch) < 32 or ch in _ILLEGAL_NAME_CHARS for ch in name):
+        raise ValueError(f"Profile 名称包含非法路径字符: {name!r}")
+
+    stem: str = name.split(".", 1)[0].upper()
+    if os.path.isreserved(name) or stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Profile 名称不能使用系统保留设备名: {name!r}")
+    return name
 
 
 class AgentEngine:
@@ -109,12 +137,15 @@ class AgentEngine:
                 profile: Profile = Profile.model_validate(data)
                 self._profiles[profile.name] = profile
 
+    def _profile_path(self, name: str) -> Path:
+        """校验配置名称并返回对应的 JSON 持久化路径。"""
+        safe_name: str = _validate_profile_name(name)
+        return self.profile_dir.joinpath(f"{safe_name}.json")
+
     def _save_profile(self, profile: Profile) -> None:
-        """保存智能体配置到JSON文件"""
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        profile_path: Path = self.profile_dir.joinpath(f"{profile.name}.json")
-        with open(profile_path, "w", encoding="UTF-8") as f:
-            json.dump(profile.model_dump(), f, indent=4, ensure_ascii=False)
+        """原子保存智能体配置到 JSON 文件。"""
+        profile_path: Path = self._profile_path(profile.name)
+        write_json_atomic(profile_path, profile.model_dump())
 
     def _load_agents(self) -> None:
         """从JSON文件加载所有智能体"""
@@ -150,9 +181,8 @@ class AgentEngine:
         if profile.name in self._profiles:
             return False
 
-        self._profiles[profile.name] = profile
-
         self._save_profile(profile)
+        self._profiles[profile.name] = profile
 
         return True
 
@@ -161,9 +191,8 @@ class AgentEngine:
         if profile.name not in self._profiles:
             return False
 
-        self._profiles[profile.name] = profile
-
         self._save_profile(profile)
+        self._profiles[profile.name] = profile
 
         return True
 
@@ -172,9 +201,8 @@ class AgentEngine:
         if name not in self._profiles:
             return False
 
+        profile_path: Path = self._profile_path(name)
         self._profiles.pop(name)
-
-        profile_path: Path = self.profile_dir.joinpath(f"{name}.json")
         profile_path.unlink(missing_ok=True)
 
         return True
@@ -187,11 +215,22 @@ class AgentEngine:
         """获取所有智能体配置"""
         return list(self._profiles.values())
 
+    def _generate_session_id(self) -> str:
+        """生成不与内存或磁盘已有会话冲突的会话编号。"""
+        base: str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        candidate: str = base
+        suffix: int = 1
+        while (
+            candidate in self._agents
+            or self.session_dir.joinpath(f"{candidate}.json").exists()
+        ):
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        return candidate
+
     def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:
         """新建智能体"""
-        # 使用时间戳作为会话编号
-        now: datetime = datetime.now()
-        session_id: str = now.strftime("%Y%m%d_%H%M%S_%f")
+        session_id: str = self._generate_session_id()
 
         # 创建会话
         session: Session = Session(
@@ -207,6 +246,25 @@ class AgentEngine:
         self._agents[session.id] = agent
 
         return agent
+
+    def fork_agent(
+        self,
+        session_id: str,
+        *,
+        message_count: int | None = None,
+        name: str | None = None,
+        save: bool | None = None,
+    ) -> TaskAgent:
+        """从指定会话的平衡前缀分叉创建新的智能体并注册到引擎。"""
+        parent: TaskAgent | None = self.get_agent(session_id)
+        if parent is None:
+            raise ValueError(f"会话 [{session_id}] 不存在")
+
+        return parent.fork(
+            message_count=message_count,
+            name=name,
+            save=save,
+        )
 
     def delete_agent(self, session_id: str) -> bool:
         """删除智能体"""
