@@ -21,6 +21,7 @@ from .policy import BasePolicy, PolicyManager
 from .runtime import AsyncRuntime
 from .session import SessionStore
 from .skill import SkillManager
+from .tool import LocalTool, ToolManager
 from .utility import resolve_home_dir, validate_safe_name
 
 EXTENSION_GROUP_PLUGINS: Final[str] = "vnag.plugins"
@@ -78,13 +79,14 @@ class PluginContext:
     """
     扩展插件装配上下文。
 
-    插件在 setup() 中向局部 policies 与 resources 注册能力，
+    插件在 setup() 中向局部 policies、tools 与 resources 注册能力，
     全部成功后再原子合入引擎，失败时局部回滚且不污染引擎既有状态。
     """
 
     home_dir: Path
     runtime: AsyncRuntime
     policies: PolicyManager
+    tools: ToolManager
     resources: AsyncExitStack
 
 
@@ -168,6 +170,7 @@ class AgentEngine:
         self.home_dir: Final[Path] = resolve_home_dir(home_dir)
         self.profiles_dir: Final[Path] = self.home_dir / "profiles"
         self.policies: Final[PolicyManager] = PolicyManager()
+        self.tools: Final[ToolManager] = ToolManager()
         self.sessions: Final[SessionStore] = SessionStore(self.home_dir / "sessions")
         self.skills: Final[SkillManager] = SkillManager(
             skill_dirs or (self.home_dir / "skills",)
@@ -329,6 +332,30 @@ class AgentEngine:
         """从引擎根 PolicyManager 移除指定名称的策略。"""
         self._ensure_open()
         return self.policies.remove_policy(name)
+
+    def add_tool(self, local_tool: LocalTool) -> None:
+        """向引擎根 ToolManager 注册工具，并纳入引擎关闭时的 LIFO 清理。"""
+        self._ensure_open()
+        try:
+            self.tools.add_tool(local_tool)
+        except ValueError as exc:
+            raise ExtensionConflictError(str(exc)) from exc
+
+        tool_name: str = local_tool.name
+        self.resources.callback(self.tools.remove_tool, tool_name)
+
+    def remove_tool(self, name: str) -> bool:
+        """从引擎根 ToolManager 移除指定名称的工具。"""
+        self._ensure_open()
+        return self.tools.remove_tool(name)
+
+    def get_tool(self, name: str) -> LocalTool | None:
+        """按名称查询已注册工具，不存在时返回 None。"""
+        return self.tools.get_tool(name)
+
+    def get_all_tools(self) -> list[LocalTool]:
+        """按工具名字典序返回全部已注册工具列表。"""
+        return self.tools.get_all_tools()
 
     def get_skill_catalog(self) -> str:
         """获取 Level 1 技能目录文本。"""
@@ -582,27 +609,37 @@ class AgentEngine:
             self._profiles[safe_name] = profile
 
     async def _setup_plugin_staged(self, plugin: BasePlugin) -> None:
-        """使用独立暂存策略表与资源栈装配单个插件，确保失败或冲突时零污染回滚。"""
+        """使用独立暂存策略表、工具表与资源栈装配单个插件，确保失败或冲突时零污染回滚。"""
         staged_policies = PolicyManager()
+        staged_tools = ToolManager()
         staged_resources = AsyncExitStack()
         ctx = PluginContext(
             home_dir=self.home_dir,
             runtime=self.runtime,
             policies=staged_policies,
+            tools=staged_tools,
             resources=staged_resources,
         )
 
         try:
             await plugin.setup(ctx)
+            # 插件异步装配期间引擎可能已被关闭，合入前复核运行状态以触发暂存资源释放
+            self._ensure_open()
             try:
-                added_policies, added_listeners = self.policies.merge_from(staged_policies)
+                self.tools.check_conflicts(staged_tools)
+                added_policies, added_listeners = self.policies.merge_from(
+                    staged_policies
+                )
             except ValueError as exc:
                 raise ExtensionConflictError(str(exc)) from exc
+            added_tools = self.tools.merge_from(staged_tools)
         except BaseException:
             await staged_resources.aclose()
             raise
 
-        # 按 LIFO 登记清理：关闭时先移交资源栈释放，再撤销策略与事件观察者
+        # 按 LIFO 登记清理：关闭时依次释放插件资源栈、策略、观察者与工具
+        for tool_name in added_tools:
+            self.resources.callback(self.tools.remove_tool, tool_name)
         for listener_name in added_listeners:
             self.resources.callback(self.policies.unregister_event, listener_name)
         for policy_name in added_policies:

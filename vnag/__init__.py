@@ -38,6 +38,7 @@ from .object import (
 from .policy import BasePolicy
 from .runtime import AsyncRuntime, EventStream
 from .session import Session, SessionStore
+from .tool import LocalTool, tool
 
 __version__ = "1.0.0a1"
 
@@ -64,5 +65,7 @@ __all__ = [
     "EventStream",
     "Session",
     "SessionStore",
+    "LocalTool",
+    "tool",
     "AgentEngine",
 ]

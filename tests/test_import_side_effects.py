@@ -29,12 +29,17 @@ import vnag.constant
 import vnag.engine
 import vnag.event
 import vnag.gateway
+import vnag.job
 import vnag.object
+import vnag.path_policy
+import vnag.policies
 import vnag.policy
 import vnag.prompt
 import vnag.runtime
 import vnag.session
 import vnag.skill
+import vnag.tool
+import vnag.tools
 import vnag.tracer
 import vnag.utility
 after_path = list(sys.path)
@@ -85,6 +90,8 @@ print(json.dumps({
     assert "BaseGateway" in vnag.__all__
     assert "BasePolicy" in vnag.__all__
     assert "Session" in vnag.__all__
+    assert "LocalTool" in vnag.__all__
+    assert "tool" in vnag.__all__
 
 
 def test_pyproject_freezes_python_and_six_core_dependencies() -> None:
