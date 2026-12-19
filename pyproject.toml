@@ -9,9 +9,6 @@ classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Office/Business :: Financial :: Investment",
     "Programming Language :: Python :: Implementation :: CPython",
@@ -22,28 +19,44 @@ dependencies = [
     # 核心框架
     "pydantic",
     "loguru",
-    # AI服务
+    "pyyaml",
+    # 默认 AI 服务（覆盖 OpenAI 与 8 家 OpenAI 兼容派生网关）
     "openai",
-    "anthropic",
-    "ollama",
-    "dashscope",
-    "boto3",
-    "google-genai",
-    # UI界面
-    "PySide6",
-    "PySide6-Addons",
-    "QDarkStyle",
-    # 工具调用
-    "fastmcp",
+    "httpx",
+    # 内置工具
     "requests",
     "chardet",
-    # 技能系统
-    "pyyaml",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 keywords = ["ai", "agent"]
 
 [project.optional-dependencies]
+ui = [
+    "PySide6",
+    "PySide6-Addons",
+    "QDarkStyle",
+]
+mcp = [
+    "fastmcp",
+]
+anthropic = [
+    "anthropic",
+]
+bedrock = [
+    "boto3",
+]
+gemini = [
+    "google-genai",
+]
+dashscope = [
+    "dashscope",
+]
+ollama = [
+    "ollama",
+]
+gateways = [
+    "vnag[anthropic,bedrock,gemini,dashscope,ollama]",
+]
 tui = [
     "prompt_toolkit",
     "rich",
@@ -59,6 +72,9 @@ rag = [
     "qdrant-client",
     "duckdb",
     "numpy",
+]
+all = [
+    "vnag[ui,mcp,tui,rag,gateways]",
 ]
 
 [build-system]
@@ -94,7 +110,6 @@ select = [
 ]
 ignore = [
     "E501",
-    "UP043",  # requires-python >=3.10，Python 3.10-3.12 不支持省略 Generator 默认类型参数
 ]
 
 [tool.mypy]

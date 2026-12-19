@@ -76,7 +76,7 @@ class CppSegmenter(BaseSegmenter):
         segment_index: int = 0
         section_order: int = 0
 
-        sections: Generator[tuple[str, str, str, str, str], None, None] = ast_split(text, source_name, clang_args)
+        sections: Generator[tuple[str, str, str, str, str]] = ast_split(text, source_name, clang_args)
 
         for title, content, section_type, summary, signature in sections:
             if not content.strip():
@@ -107,7 +107,7 @@ class CppSegmenter(BaseSegmenter):
         return segments
 
 
-def ast_split(text: str, source_name: str, clang_args: list[str]) -> Generator[tuple[str, str, str, str, str], None, None]:
+def ast_split(text: str, source_name: str, clang_args: list[str]) -> Generator[tuple[str, str, str, str, str]]:
     """
     使用 libclang 将 C++ 代码分割成结构化章节，依次产出：
     (section_title, content, section_type, summary, signature)

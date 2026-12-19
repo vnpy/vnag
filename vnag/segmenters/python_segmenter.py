@@ -39,7 +39,7 @@ class PythonSegmenter(BaseSegmenter):
         section_order: int = 0
 
         # 基于 AST 将代码分割成函数/类定义的章节
-        sections: Generator[tuple[str, str, str, str, str], None, None] = ast_split(text)
+        sections: Generator[tuple[str, str, str, str, str]] = ast_split(text)
 
         for title, content, section_type, summary, signature in sections:
             if not content.strip():
@@ -73,7 +73,7 @@ class PythonSegmenter(BaseSegmenter):
         return segments
 
 
-def ast_split(text: str) -> Generator[tuple[str, str, str, str, str], None, None]:
+def ast_split(text: str) -> Generator[tuple[str, str, str, str, str]]:
     """
     使用 AST 将 Python 代码递归地分割成基于函数和类的章节。
 
@@ -122,7 +122,7 @@ def traverse_body(
     body_nodes: Sequence[stmt],
     lines: list[str],
     prefix: str = ""
-) -> Generator[tuple[str, str, str, str, str], None, None]:
+) -> Generator[tuple[str, str, str, str, str]]:
     """递归遍历 AST 节点体，产出代码块。"""
     # 如果节点体为空，则直接返回。
     if not body_nodes:

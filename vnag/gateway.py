@@ -23,7 +23,7 @@ class BaseGateway(ABC):
         pass
 
     @abstractmethod
-    def stream(self, request: Request) -> Generator[Delta, None, None]:
+    def stream(self, request: Request) -> Generator[Delta]:
         """流式调用接口，返回一个StreamChunk的生成器"""
         pass
 
