@@ -6,13 +6,8 @@ import pytest
 
 from vnag.agent import TaskAgent
 from vnag.constant import AttachmentKind, Role
-from vnag.gateways.anthropic_gateway import AnthropicGateway
-from vnag.gateways.bedrock_gateway import BedrockGateway
 from vnag.gateways.completion_gateway import CompletionGateway
-from vnag.gateways.dashscope_gateway import DashscopeGateway
-from vnag.gateways.gemini_gateway import GeminiGateway
 from vnag.gateways.litellm_gateway import LitellmGateway
-from vnag.gateways.ollama_gateway import OllamaGateway
 from vnag.gateways.openai_gateway import OpenaiGateway
 from vnag.gateways.openrouter_gateway import OpenrouterGateway
 from vnag.object import Attachment, Delta, Message, Profile, Request, Session
@@ -31,7 +26,7 @@ class FakeEngine:
     def get_skill_schema(self) -> None:
         return None
 
-    def stream(self, request: Request) -> Generator[Delta, None, None]:
+    def stream(self, request: Request) -> Generator[Delta]:
         self.last_request = request
         yield Delta(id="resp-1", content="已处理")
 
@@ -374,6 +369,9 @@ def test_openai_gateway_builds_responses_api_multimodal_content() -> None:
 
 
 def test_anthropic_gateway_builds_multimodal_user_blocks(tmp_path: Path) -> None:
+    pytest.importorskip("anthropic")
+    from vnag.gateways.anthropic_gateway import AnthropicGateway
+
     gateway = AnthropicGateway()
     image_path: Path = tmp_path / "chart.png"
     image_path.write_bytes(b"fake image bytes")
@@ -406,6 +404,9 @@ def test_anthropic_gateway_builds_multimodal_user_blocks(tmp_path: Path) -> None
 
 
 def test_gemini_gateway_builds_multimodal_user_parts(tmp_path: Path) -> None:
+    pytest.importorskip("google.genai")
+    from vnag.gateways.gemini_gateway import GeminiGateway
+
     gateway = GeminiGateway()
     image_path: Path = tmp_path / "chart.png"
     image_path.write_bytes(b"fake image bytes")
@@ -439,6 +440,9 @@ def test_gemini_gateway_builds_multimodal_user_parts(tmp_path: Path) -> None:
 
 
 def test_bedrock_gateway_builds_multimodal_user_content(tmp_path: Path) -> None:
+    pytest.importorskip("boto3")
+    from vnag.gateways.bedrock_gateway import BedrockGateway
+
     gateway = BedrockGateway()
     image_path: Path = tmp_path / "chart.png"
     image_path.write_bytes(b"fake image bytes")
@@ -470,6 +474,9 @@ def test_bedrock_gateway_builds_multimodal_user_content(tmp_path: Path) -> None:
 
 
 def test_ollama_gateway_keeps_attachment_only_image_message(tmp_path: Path) -> None:
+    pytest.importorskip("ollama")
+    from vnag.gateways.ollama_gateway import OllamaGateway
+
     gateway = OllamaGateway()
     image_path: Path = tmp_path / "chart.png"
     image_path.write_bytes(b"fake image bytes")
@@ -494,6 +501,9 @@ def test_ollama_gateway_keeps_attachment_only_image_message(tmp_path: Path) -> N
 
 
 def test_ollama_gateway_rejects_file_attachment() -> None:
+    pytest.importorskip("ollama")
+    from vnag.gateways.ollama_gateway import OllamaGateway
+
     gateway = OllamaGateway()
     messages = [
         Message(
@@ -512,6 +522,9 @@ def test_ollama_gateway_rejects_file_attachment() -> None:
 
 
 def test_dashscope_gateway_builds_multimodal_user_content(tmp_path: Path) -> None:
+    pytest.importorskip("dashscope")
+    from vnag.gateways.dashscope_gateway import DashscopeGateway
+
     gateway = DashscopeGateway()
     image_path: Path = tmp_path / "chart.png"
     image_path.write_bytes(b"fake image bytes")
@@ -543,6 +556,9 @@ def test_dashscope_gateway_builds_multimodal_user_content(tmp_path: Path) -> Non
 
 
 def test_dashscope_gateway_prefers_multimodal_api_when_attachments_exist() -> None:
+    pytest.importorskip("dashscope")
+    from vnag.gateways.dashscope_gateway import DashscopeGateway
+
     gateway = DashscopeGateway()
     messages = [
         Message(
@@ -560,6 +576,9 @@ def test_dashscope_gateway_prefers_multimodal_api_when_attachments_exist() -> No
 
 
 def test_dashscope_gateway_rejects_non_image_attachment() -> None:
+    pytest.importorskip("dashscope")
+    from vnag.gateways.dashscope_gateway import DashscopeGateway
+
     gateway = DashscopeGateway()
     messages = [
         Message(

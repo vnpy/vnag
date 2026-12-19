@@ -5,14 +5,16 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from botocore.session import Session as BotocoreSession
-from botocore.validate import ParamValidator
 
 from vnag.agent import TaskAgent
 from vnag.constant import Role
-from vnag.gateways.bedrock_gateway import BedrockGateway
 from vnag.local import LocalTool
 from vnag.object import Message, Profile, Request, Session, ToolCall, ToolResult, ToolSchema
+
+pytest.importorskip("boto3")
+BotocoreSession = pytest.importorskip("botocore.session").Session
+ParamValidator = pytest.importorskip("botocore.validate").ParamValidator
+BedrockGateway = pytest.importorskip("vnag.gateways.bedrock_gateway").BedrockGateway
 
 
 def _converse_stream_shape() -> Any:
@@ -52,9 +54,16 @@ class ScriptedBedrockClient:
 
 
 class GatewayEngine:
-    def __init__(self, gateway: BedrockGateway, tool: LocalTool) -> None:
+    def __init__(
+        self,
+        gateway: BedrockGateway,
+        tool: LocalTool,
+        *,
+        session_dir: Path | None = None,
+    ) -> None:
         self.gateway: BedrockGateway = gateway
         self.tool: LocalTool = tool
+        self.session_dir: Path | None = session_dir
 
     def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
         schema: ToolSchema = self.tool.get_schema()
@@ -477,12 +486,7 @@ def test_opus_4_5_keeps_budget_tokens() -> None:
     _assert_valid(client.calls[0])
 
 
-def test_saved_session_roundtrips_redacted_content(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vnag.agent as agent_module
-
+def test_saved_session_roundtrips_redacted_content(tmp_path: Path) -> None:
     sink = TargetSink()
     tool = LocalTool(sink.set_targets)
     gateway = BedrockGateway()
@@ -499,9 +503,8 @@ def test_saved_session_roundtrips_redacted_content(
         name="decision",
     )
 
-    monkeypatch.setattr(agent_module, "SESSION_DIR", tmp_path)
     agent = TaskAgent(
-        GatewayEngine(gateway, tool),  # type: ignore[arg-type]
+        GatewayEngine(gateway, tool, session_dir=tmp_path),  # type: ignore[arg-type]  # 测试替身仅实现 TaskAgent 所需引擎接口
         profile,
         session,
         save=True,

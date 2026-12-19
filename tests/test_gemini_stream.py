@@ -2,13 +2,15 @@ import base64
 from types import SimpleNamespace
 from typing import Any
 
-from google.genai import types
+import pytest
 
 from vnag.agent import TaskAgent
 from vnag.constant import FinishReason, Role
-from vnag.gateways.gemini_gateway import GeminiGateway
 from vnag.local import LocalTool
 from vnag.object import Message, Profile, Request, Session, ToolCall, ToolResult, ToolSchema
+
+types = pytest.importorskip("google.genai.types")
+GeminiGateway = pytest.importorskip("vnag.gateways.gemini_gateway").GeminiGateway
 
 
 class _ScriptedGeminiModels:

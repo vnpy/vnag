@@ -6,14 +6,18 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from botocore.exceptions import ClientError, ParamValidationError
 
 from vnag.agent import TaskAgent
 from vnag.constant import Role
-from vnag.gateways.bedrock_gateway import BedrockGateway
 from vnag.local import LocalTool
 from vnag.object import Message, Profile, Request, Session, ToolCall, ToolResult, ToolSchema
 from vnag.utility import load_json
+
+pytest.importorskip("boto3")
+_botocore_exceptions = pytest.importorskip("botocore.exceptions")
+ClientError = _botocore_exceptions.ClientError
+ParamValidationError = _botocore_exceptions.ParamValidationError
+BedrockGateway = pytest.importorskip("vnag.gateways.bedrock_gateway").BedrockGateway
 
 
 LIVE_FLAG: str = "VNAG_BEDROCK_LIVE"

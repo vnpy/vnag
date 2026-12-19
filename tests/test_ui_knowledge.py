@@ -3,6 +3,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from vnag.ui.knowledge import (
     create_knowledge_base,
     delete_knowledge_base,
@@ -44,6 +46,8 @@ def test_delete_knowledge_base_removes_actual_duckdb_vector_files() -> None:
 
 
 def test_ui_knowledge_and_widget_import_without_duckdb_or_numpy() -> None:
+    pytest.importorskip("PySide6")
+    pytest.importorskip("qdarkstyle")
     repo_root: Path = Path(__file__).resolve().parents[1]
     script: str = (
         "import sys; "
