@@ -1,6 +1,6 @@
 import base64
 import json
-from typing import Any
+from typing import Any, Final
 from pathlib import Path
 from uuid import uuid4
 from collections.abc import Generator
@@ -10,7 +10,8 @@ import google.genai as genai
 from google.genai import types
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateways.catalog import merge_model_infos
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Attachment, ModelInfo
 
 
@@ -20,6 +21,51 @@ GEMINI_FINISH_REASON_MAP: dict[str, FinishReason] = {
     "SAFETY": FinishReason.STOP,
     "RECITATION": FinishReason.STOP,
 }
+
+
+_GEMINI_EFFORT_BUDGETS: Final[dict[str, int]] = {
+    "low": 1024,
+    "medium": 8192,
+    "high": 24576,
+}
+
+
+def _extract_gemini_usage(um: Any) -> Usage:
+    """从 Gemini usage_metadata 提取非重叠四桶用量（output 含 thoughts_token_count）。"""
+    prompt_tokens: int = non_neg_int(getattr(um, "prompt_token_count", None))
+    candidates_tokens: int = non_neg_int(getattr(um, "candidates_token_count", None))
+    thoughts_tokens: int = non_neg_int(getattr(um, "thoughts_token_count", None))
+    cache_read: int = non_neg_int(getattr(um, "cached_content_token_count", None))
+    return Usage(
+        input_tokens=max(0, prompt_tokens - cache_read),
+        output_tokens=candidates_tokens + thoughts_tokens,
+        cache_read_tokens=cache_read,
+    )
+
+
+def _build_thinking_config(
+    model: str,
+    reasoning_effort: str | None,
+) -> types.ThinkingConfig | None:
+    """按模型与请求推理强度构造 Gemini ThinkingConfig。"""
+    effort: str = (reasoning_effort or "").strip().lower()
+    if effort == "off":
+        # Flash 系列接受 thinking_budget=0 真正关闭思考；Pro 系列不支持 0 预算，省略配置避免 400
+        if "flash" in model.lower():
+            return types.ThinkingConfig(
+                include_thoughts=False,
+                thinking_budget=0,
+            )
+        return None
+
+    budget: int | None = _GEMINI_EFFORT_BUDGETS.get(effort)
+    if budget is not None:
+        return types.ThinkingConfig(
+            include_thoughts=True,
+            thinking_budget=budget,
+        )
+
+    return types.ThinkingConfig(include_thoughts=True)
 
 
 def _map_finish_reason(raw_reason: Any) -> FinishReason:
@@ -265,9 +311,12 @@ class GeminiGateway(BaseGateway):
             )
 
         if enable_thinking:
-            config_params["thinking_config"] = types.ThinkingConfig(
-                include_thoughts=True
+            thinking_config: types.ThinkingConfig | None = _build_thinking_config(
+                request.model,
+                request.reasoning_effort,
             )
+            if thinking_config is not None:
+                config_params["thinking_config"] = thinking_config
 
         return types.GenerateContentConfig(**config_params)
 
@@ -345,13 +394,11 @@ class GeminiGateway(BaseGateway):
             finish_reason = _map_finish_reason(candidate.finish_reason)
 
         # usage
-        usage: Usage = Usage()
-        if response.usage_metadata:
-            um = response.usage_metadata
-            usage = Usage(
-                input_tokens=um.prompt_token_count or 0,
-                output_tokens=um.candidates_token_count or 0,
-            )
+        usage: Usage = (
+            _extract_gemini_usage(response.usage_metadata)
+            if response.usage_metadata
+            else Usage()
+        )
 
         return content, thinking, reasoning, tool_calls, finish_reason, usage
 
@@ -404,6 +451,7 @@ class GeminiGateway(BaseGateway):
         config: types.GenerateContentConfig = self._build_config(
             request, system_instruction, tools, enable_thinking=True
         )
+        has_thinking_config: bool = config.thinking_config is not None
 
         try:
             response: types.GenerateContentResponse = (
@@ -414,7 +462,9 @@ class GeminiGateway(BaseGateway):
                 )
             )
         except Exception:
-            # 部分模型不支持 thinking，去掉后重试
+            if not has_thinking_config:
+                raise
+            # 部分模型不支持 thinking_config，去掉后重试一次
             config = self._build_config(
                 request, system_instruction, tools, enable_thinking=False
             )
@@ -463,39 +513,28 @@ class GeminiGateway(BaseGateway):
         config: types.GenerateContentConfig = self._build_config(
             request, system_instruction, tools, enable_thinking=True
         )
+        has_thinking_config: bool = config.thinking_config is not None
 
+        first_chunk: types.GenerateContentResponse | None = None
         try:
-            stream_response = self.client.models.generate_content_stream(
-                model=request.model,
-                contents=contents,
-                config=config,
+            stream_iter = iter(
+                self.client.models.generate_content_stream(
+                    model=request.model,
+                    contents=contents,
+                    config=config,
+                )
             )
-            # 尝试获取第一个 chunk 来确认 thinking 是否可用
-            first_chunk: types.GenerateContentResponse | None = None
-            try:
-                first_chunk = next(iter(stream_response))
-            except StopIteration:
+            first_chunk = next(stream_iter, None)
+            if first_chunk is None:
                 return
-            except Exception:
-                # thinking 不支持，去掉后重试
-                config = self._build_config(
-                    request, system_instruction, tools,
-                    enable_thinking=False,
-                )
-                stream_response = (
-                    self.client.models.generate_content_stream(
-                        model=request.model,
-                        contents=contents,
-                        config=config,
-                    )
-                )
-                first_chunk = None
         except Exception:
-            # thinking 不支持，去掉后重试
+            if not has_thinking_config:
+                raise
+            # 部分模型不支持 thinking_config，去掉后仅重试一次
             config = self._build_config(
                 request, system_instruction, tools, enable_thinking=False
             )
-            stream_response = (
+            stream_iter = iter(
                 self.client.models.generate_content_stream(
                     model=request.model,
                     contents=contents,
@@ -507,6 +546,7 @@ class GeminiGateway(BaseGateway):
         response_id: str = str(uuid4())
         accumulated_tool_calls: list[ToolCall] = []
         last_finish_reason: FinishReason | None = None
+        last_usage: Usage | None = None
         next_part_index: int = 0
         active_text_index: int | None = None
         active_text_type: str = ""
@@ -516,10 +556,15 @@ class GeminiGateway(BaseGateway):
             chunk: types.GenerateContentResponse,
         ) -> Generator[Delta]:
             nonlocal last_finish_reason
+            nonlocal last_usage
             nonlocal next_part_index
             nonlocal active_text_index
             nonlocal active_text_type
             nonlocal active_text_signed
+
+            # Gemini 每个 chunk 均可能携带累计 usage_metadata，仅保留最后快照避免上层重复累加
+            if chunk.usage_metadata:
+                last_usage = _extract_gemini_usage(chunk.usage_metadata)
 
             candidate: types.Candidate | None = (
                 chunk.candidates[0] if chunk.candidates else None
@@ -528,16 +573,6 @@ class GeminiGateway(BaseGateway):
                 last_finish_reason = _map_finish_reason(candidate.finish_reason)
 
             if not candidate or not candidate.content:
-                # 仅 usage 的尾块
-                if chunk.usage_metadata:
-                    um = chunk.usage_metadata
-                    yield Delta(
-                        id=response_id,
-                        usage=Usage(
-                            input_tokens=um.prompt_token_count or 0,
-                            output_tokens=um.candidates_token_count or 0,
-                        ),
-                    )
                 return
 
             parts = candidate.content.parts or []
@@ -631,44 +666,32 @@ class GeminiGateway(BaseGateway):
                             reasoning=[reasoning_item],
                         )
 
-            # usage
-            if chunk.usage_metadata:
-                um = chunk.usage_metadata
-                yield Delta(
-                    id=response_id,
-                    usage=Usage(
-                        input_tokens=um.prompt_token_count or 0,
-                        output_tokens=um.candidates_token_count or 0,
-                    ),
-                )
-
         # 处理第一个 chunk（如果有）
         if first_chunk is not None:
             yield from _process_chunk(first_chunk)
 
         # 处理剩余 chunks
-        for chunk in stream_response:
+        for chunk in stream_iter:
             yield from _process_chunk(chunk)
 
-        # 尾事件：工具调用或结束原因
-        if accumulated_tool_calls:
-            yield Delta(
-                id=response_id,
-                finish_reason=FinishReason.TOOL_CALLS,
-                tool_calls=accumulated_tool_calls,
-            )
-        else:
-            yield Delta(
-                id=response_id,
-                finish_reason=last_finish_reason or FinishReason.STOP,
-            )
+        # 尾事件：工具调用、结束原因与最终一次性 usage 快照
+        yield Delta(
+            id=response_id,
+            finish_reason=(
+                FinishReason.TOOL_CALLS
+                if accumulated_tool_calls
+                else last_finish_reason or FinishReason.STOP
+            ),
+            tool_calls=accumulated_tool_calls or None,
+            usage=last_usage,
+        )
 
     def _to_model_infos(self, names: list[str]) -> list[ModelInfo]:
-        """将模型 ID 列表转为 ModelInfo 列表"""
-        return [
+        """将模型 ID 列表转为 ModelInfo 列表并合并静态能力元数据。"""
+        return merge_model_infos([
             ModelInfo(id=name, provider="google", name=name)
             for name in sorted(names)
-        ]
+        ])
 
     def _model_supports_chat(self, model: Any) -> bool:
         """模型是否支持 generateContent（官方推荐的可对话模型判定）"""

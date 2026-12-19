@@ -1,5 +1,7 @@
 from typing import Any
 
+from vnag.object import Request
+
 from .completion_gateway import CompletionGateway
 
 
@@ -60,6 +62,12 @@ class VolcengineGateway(CompletionGateway):
         对于不支持思考的模型，此参数会被 API 自动忽略。
         """
         return {"thinking": {"type": "enabled"}}
+
+    def _get_request_extra_body(self, request: Request) -> dict[str, Any] | None:
+        """按请求推理强度决定火山方舟思考开关，off 时显式关闭。"""
+        if (request.reasoning_effort or "").strip().lower() == "off":
+            return {"thinking": {"type": "disabled"}}
+        return self._get_extra_body()
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """

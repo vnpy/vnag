@@ -6,7 +6,8 @@ from collections.abc import Generator
 from ollama import Client
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateways.catalog import merge_model_infos
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, ModelInfo
 
 
@@ -169,10 +170,21 @@ class OllamaGateway(BaseGateway):
 
         return ollama_messages
 
-    def _resolve_think(self, model: str) -> bool | str:
-        """根据模型名称计算 Ollama 的 think 参数（thinking 始终开启）"""
+    def _resolve_think(
+        self,
+        model: str,
+        *,
+        reasoning_effort: str | None = None,
+    ) -> bool | str:
+        """根据模型名称与请求推理强度计算 Ollama 的 think 参数。"""
+        effort: str = (reasoning_effort or "").strip().lower()
+        if effort == "off":
+            return False
+
         model_name: str = model.lower()
         if "gpt-oss" in model_name:
+            if effort in {"low", "medium", "high"}:
+                return effort
             return self.thinking_level
 
         return True
@@ -264,22 +276,21 @@ class OllamaGateway(BaseGateway):
 
         return True
 
-    def invoke(self, request: Request) -> Response:
-        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
-        if not self.client:
-            self.write_log("LLM客户端未初始化，请检查配置")
-            return Response(id="", content="", usage=Usage())
-
-        response_id: str = str(uuid4())
-        ollama_messages: list[dict[str, Any]] = self._convert_messages(
-            request.messages
-        )
-
+    def _build_chat_params(
+        self,
+        request: Request,
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        """统一拼装 invoke() 与 stream() 的 Ollama chat 请求参数。"""
         chat_params: dict[str, Any] = {
             "model": request.model,
-            "messages": ollama_messages,
-            "think": self._resolve_think(request.model),
-            "stream": False,
+            "messages": self._convert_messages(request.messages),
+            "think": self._resolve_think(
+                request.model,
+                reasoning_effort=request.reasoning_effort,
+            ),
+            "stream": stream,
             "keep_alive": self.keep_alive,
         }
 
@@ -289,6 +300,17 @@ class OllamaGateway(BaseGateway):
 
         if request.tool_schemas:
             chat_params["tools"] = [t.get_schema() for t in request.tool_schemas]
+
+        return chat_params
+
+    def invoke(self, request: Request) -> Response:
+        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
+        if not self.client:
+            self.write_log("LLM客户端未初始化，请检查配置")
+            return Response(id="", content="", usage=Usage())
+
+        response_id: str = str(uuid4())
+        chat_params: dict[str, Any] = self._build_chat_params(request, stream=False)
 
         try:
             response: Any = self.client.chat(**chat_params)
@@ -303,8 +325,8 @@ class OllamaGateway(BaseGateway):
         tool_calls: list[ToolCall] = self._parse_tool_calls(message, response_id)
 
         usage: Usage = Usage(
-            input_tokens=getattr(response, "prompt_eval_count", 0) or 0,
-            output_tokens=getattr(response, "eval_count", 0) or 0,
+            input_tokens=non_neg_int(getattr(response, "prompt_eval_count", None)),
+            output_tokens=non_neg_int(getattr(response, "eval_count", None)),
         )
 
         finish_reason: FinishReason = self._get_finish_reason(
@@ -336,24 +358,7 @@ class OllamaGateway(BaseGateway):
             return
 
         response_id: str = str(uuid4())
-        ollama_messages: list[dict[str, Any]] = self._convert_messages(
-            request.messages
-        )
-
-        chat_params: dict[str, Any] = {
-            "model": request.model,
-            "messages": ollama_messages,
-            "think": self._resolve_think(request.model),
-            "stream": True,
-            "keep_alive": self.keep_alive,
-        }
-
-        options: dict[str, Any] | None = self._build_options(request)
-        if options:
-            chat_params["options"] = options
-
-        if request.tool_schemas:
-            chat_params["tools"] = [t.get_schema() for t in request.tool_schemas]
+        chat_params: dict[str, Any] = self._build_chat_params(request, stream=True)
 
         try:
             stream: Any = self.client.chat(**chat_params)
@@ -387,8 +392,8 @@ class OllamaGateway(BaseGateway):
 
             if getattr(chunk, "done", False):
                 delta.usage = Usage(
-                    input_tokens=getattr(chunk, "prompt_eval_count", 0) or 0,
-                    output_tokens=getattr(chunk, "eval_count", 0) or 0,
+                    input_tokens=non_neg_int(getattr(chunk, "prompt_eval_count", None)),
+                    output_tokens=non_neg_int(getattr(chunk, "eval_count", None)),
                 )
                 delta.finish_reason = self._get_finish_reason(
                     getattr(chunk, "done_reason", None),
@@ -419,10 +424,12 @@ class OllamaGateway(BaseGateway):
             if model_name:
                 model_names.add(model_name)
 
-        return sorted(
-            [
-                ModelInfo(id=name, provider="ollama", name=name)
-                for name in model_names
-            ],
-            key=lambda x: x.id,
+        return merge_model_infos(
+            sorted(
+                [
+                    ModelInfo(id=name, provider="ollama", name=name)
+                    for name in model_names
+                ],
+                key=lambda x: x.id,
+            )
         )

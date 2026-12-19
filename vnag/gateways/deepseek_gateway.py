@@ -1,5 +1,6 @@
 from typing import Any
 
+from vnag.object import Request
 from .completion_gateway import CompletionGateway
 
 
@@ -26,12 +27,17 @@ class DeepseekGateway(CompletionGateway):
         "base_url": "https://api.deepseek.com",
         "api_key": "",
         "proxy": "",
-        "reasoning_effort": ["high", "max"],
+        "reasoning_effort": ["high", "max", "low", "off"],
     }
+
+    def __init__(self, gateway_name: str = "") -> None:
+        """构造函数"""
+        super().__init__(gateway_name)
+        self.reasoning_effort: str = "max"
 
     def init(self, setting: dict[str, Any]) -> bool:
         """初始化连接和内部服务组件，返回是否成功。"""
-        self.reasoning_effort: str = setting.get("reasoning_effort", "max")
+        self.reasoning_effort = str(setting.get("reasoning_effort") or "max").strip()
         return super().init(setting)
 
     def _extract_thinking(self, message: Any) -> str:
@@ -54,14 +60,28 @@ class DeepseekGateway(CompletionGateway):
             return str(delta.reasoning_content)
         return ""
 
-    def _get_extra_body(self) -> dict[str, Any]:
-        """
-        获取请求的额外参数
+    def _build_thinking_extra_body(self, effort: str) -> dict[str, Any] | None:
+        """按目标推理强度构造 DeepSeek Chat Completions 的额外载荷（顶层 reasoning_effort + thinking）。"""
+        normalized: str = effort.strip().lower()
+        if not normalized:
+            return None
+        if normalized in {"off", "none"}:
+            return {"thinking": {"type": "disabled"}}
+        if normalized == "on":
+            return {"thinking": {"type": "enabled"}}
+        return {
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": normalized,
+        }
 
-        启用 DeepSeek 的 thinking 模式
-        也可以直接使用 model="deepseek-reasoner" 启用
-        """
-        return {"thinking": {"type": "enabled", "effort": self.reasoning_effort}}
+    def _get_extra_body(self) -> dict[str, Any] | None:
+        """获取默认推理配置对应的额外参数。"""
+        return self._build_thinking_extra_body(self.reasoning_effort)
+
+    def _get_request_extra_body(self, request: Request) -> dict[str, Any] | None:
+        """优先读取请求级 reasoning_effort，缺省回退网关默认配置。"""
+        effort: str = request.reasoning_effort or self.reasoning_effort
+        return self._build_thinking_extra_body(effort)
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """

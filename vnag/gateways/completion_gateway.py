@@ -12,7 +12,8 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 
-from vnag.gateway import BaseGateway, build_tool_call
+from vnag.gateway import BaseGateway, build_tool_call, non_neg_int
+from vnag.gateways.catalog import merge_model_infos
 from vnag.object import (
     FinishReason,
     Request,
@@ -32,6 +33,32 @@ FINISH_REASON_MAP = {
     "length": FinishReason.LENGTH,
     "tool_calls": FinishReason.TOOL_CALLS,
 }
+
+
+def _extract_completion_usage(raw_usage: Any) -> Usage:
+    """从 Chat Completions usage 提取非重叠四桶用量（支持缓存读写明细）。"""
+    prompt_tokens: int = non_neg_int(getattr(raw_usage, "prompt_tokens", None))
+    output_tokens: int = non_neg_int(getattr(raw_usage, "completion_tokens", None))
+    cache_read: int = 0
+    cache_write: int = 0
+
+    details: Any = getattr(raw_usage, "prompt_tokens_details", None)
+    if isinstance(details, dict):
+        cache_read = non_neg_int(details.get("cached_tokens"))
+        cache_write = non_neg_int(details.get("cache_write_tokens"))
+    elif details is not None:
+        cache_read = non_neg_int(getattr(details, "cached_tokens", None))
+        cache_write = non_neg_int(getattr(details, "cache_write_tokens", None))
+
+    if not cache_read:
+        cache_read = non_neg_int(getattr(raw_usage, "prompt_cache_hit_tokens", None))
+
+    return Usage(
+        input_tokens=max(0, prompt_tokens - cache_read - cache_write),
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
 
 
 def parse_openai_model(model: OpenAIModel) -> ModelInfo:
@@ -111,6 +138,10 @@ class CompletionGateway(BaseGateway):
         标准 OpenAI API 不需要额外参数，返回 None。
         """
         return None
+
+    def _get_request_extra_body(self, request: Request) -> dict[str, Any] | None:
+        """按请求获取额外参数（默认回退至 _get_extra_body，子类可按 request 覆写）。"""
+        return self._get_extra_body()
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """
@@ -297,33 +328,39 @@ class CompletionGateway(BaseGateway):
 
         return True
 
+    def _build_create_params(
+        self,
+        request: Request,
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        """统一拼装 invoke() 与 stream() 的 Chat Completions 请求参数。"""
+        create_params: dict[str, Any] = {
+            "model": request.model,
+            "messages": self._convert_messages(request.messages),
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+        }
+        if stream:
+            create_params["stream"] = True
+            create_params["stream_options"] = {"include_usage": True}
+
+        extra_body: dict[str, Any] | None = self._get_request_extra_body(request)
+        if extra_body:
+            create_params["extra_body"] = extra_body
+
+        if request.tool_schemas:
+            create_params["tools"] = [t.get_schema() for t in request.tool_schemas]
+
+        return create_params
+
     def invoke(self, request: Request) -> Response:
         """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return Response(id="", content="", usage=Usage())
 
-        # 转换消息格式
-        openai_messages: list[dict[str, Any]] = self._convert_messages(request.messages)
-
-        # 准备请求参数
-        create_params: dict[str, Any] = {
-            "model": request.model,
-            "messages": openai_messages,
-            "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
-        }
-
-        # 添加额外参数（通过钩子方法，子类可定制）
-        extra_body: dict[str, Any] | None = self._get_extra_body()
-        if extra_body:
-            create_params["extra_body"] = extra_body
-
-        # 添加工具定义（如果有）
-        if request.tool_schemas:
-            create_params["tools"] = [t.get_schema() for t in request.tool_schemas]
-
-        # 发起请求并获取响应
+        create_params: dict[str, Any] = self._build_create_params(request, stream=False)
         response: ChatCompletion = self.client.chat.completions.create(**create_params)
 
         if not response.choices:
@@ -331,10 +368,11 @@ class CompletionGateway(BaseGateway):
             return Response(id=response.id or "", content="", usage=Usage())
 
         # 提取用量信息
-        usage: Usage = Usage()
-        if response.usage:
-            usage.input_tokens = response.usage.prompt_tokens
-            usage.output_tokens = response.usage.completion_tokens
+        usage: Usage = (
+            _extract_completion_usage(response.usage)
+            if response.usage
+            else Usage()
+        )
 
         # 提取响应内容和结束原因
         choice: Choice = response.choices[0]
@@ -385,28 +423,7 @@ class CompletionGateway(BaseGateway):
             self.write_log("LLM客户端未初始化，请检查配置")
             return
 
-        # 转换消息格式
-        openai_messages: list[dict[str, Any]] = self._convert_messages(request.messages)
-
-        # 准备请求参数
-        create_params: dict[str, Any] = {
-            "model": request.model,
-            "messages": openai_messages,
-            "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-
-        # 添加额外参数（通过钩子方法，子类可定制）
-        extra_body: dict[str, Any] | None = self._get_extra_body()
-        if extra_body:
-            create_params["extra_body"] = extra_body
-
-        # 添加工具定义（如果有）
-        if request.tool_schemas:
-            create_params["tools"] = [t.get_schema() for t in request.tool_schemas]
-
+        create_params: dict[str, Any] = self._build_create_params(request, stream=True)
         stream: Stream[ChatCompletionChunk] = self.client.chat.completions.create(**create_params)
 
         response_id: str = ""
@@ -423,10 +440,7 @@ class CompletionGateway(BaseGateway):
 
                 # 检查用量信息（流式尾事件可能只带 usage、不带 choices）
                 if chuck.usage:
-                    delta.usage = Usage(
-                        input_tokens=chuck.usage.prompt_tokens or 0,
-                        output_tokens=chuck.usage.completion_tokens or 0,
-                    )
+                    delta.usage = _extract_completion_usage(chuck.usage)
                     should_yield = True
 
                 if not chuck.choices:
@@ -524,4 +538,4 @@ class CompletionGateway(BaseGateway):
         for model in models:
             infos.append(parse_openai_model(model))
 
-        return sorted(infos, key=lambda x: x.id)
+        return merge_model_infos(sorted(infos, key=lambda x: x.id))

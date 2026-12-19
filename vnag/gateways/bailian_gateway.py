@@ -1,5 +1,7 @@
 from typing import Any
 
+from vnag.object import Request
+
 from .completion_gateway import CompletionGateway
 
 
@@ -51,6 +53,12 @@ class BailianGateway(CompletionGateway):
         启用百炼平台的思考模式
         """
         return {"enable_thinking": True}
+
+    def _get_request_extra_body(self, request: Request) -> dict[str, Any] | None:
+        """按请求推理强度决定百炼思考开关，off 时显式关闭。"""
+        if (request.reasoning_effort or "").strip().lower() == "off":
+            return {"enable_thinking": False}
+        return self._get_extra_body()
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """

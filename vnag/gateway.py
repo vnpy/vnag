@@ -19,6 +19,13 @@ _SK_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\b(sk-)[a-zA-Z0-9._-]{6
 _CONTROL_CHAR_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+def non_neg_int(value: Any) -> int:
+    """将厂商 usage 字段规范化为非负整数；缺失、布尔值、非整数或负数一律归零。"""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
 def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_LEN) -> str:
     """脱敏并截断错误诊断文本，确保合法 UTF-8 且避免凭据泄露或日志膨胀。"""
     # 替换孤立代理码位，保证后续 Pydantic JSON 序列化不会因非法 UTF-8 失败
@@ -138,6 +145,13 @@ class BaseGateway(ABC):
     def list_models(self) -> list[ModelInfo]:
         """查询可用模型列表"""
         pass
+
+    def get_model_info(self, model_id: str) -> ModelInfo | None:
+        """零网络开销查询单个已知模型的静态能力元数据，未知时返回 None。"""
+        from .gateways.catalog import get_model_info
+
+        provider: str = getattr(self, "gateway_name", "") or self.default_name
+        return get_model_info(model_id, provider=provider)
 
     def write_log(self, text: str) -> None:
         """写入日志"""

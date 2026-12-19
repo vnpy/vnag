@@ -10,7 +10,8 @@ from openai import OpenAI
 from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
-from vnag.gateway import BaseGateway, build_tool_call
+from vnag.gateway import BaseGateway, build_tool_call, non_neg_int
+from vnag.gateways.catalog import merge_model_infos
 from vnag.object import (
     FinishReason,
     Request,
@@ -23,6 +24,27 @@ from vnag.object import (
     ModelInfo,
 )
 from vnag.constant import Role, AttachmentKind
+
+
+def _extract_responses_usage(raw_usage: Any) -> Usage:
+    """将 OpenAI Responses API 的 usage 转换为非重叠四分桶 Usage。"""
+    if raw_usage is None:
+        return Usage()
+
+    raw_input: int = non_neg_int(getattr(raw_usage, "input_tokens", None))
+    output_tokens: int = non_neg_int(getattr(raw_usage, "output_tokens", None))
+    details: Any = getattr(raw_usage, "input_tokens_details", None)
+    cache_read: int = (
+        non_neg_int(details.get("cached_tokens"))
+        if isinstance(details, dict)
+        else non_neg_int(getattr(details, "cached_tokens", None))
+    )
+
+    return Usage(
+        input_tokens=max(0, raw_input - cache_read),
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+    )
 
 
 class OpenaiGateway(BaseGateway):
@@ -44,7 +66,7 @@ class OpenaiGateway(BaseGateway):
         "base_url": "",
         "api_key": "",
         "proxy": "",
-        "reasoning_effort": ["high", "medium", "low", "minimal"]
+        "reasoning_effort": ["high", "medium", "low", "minimal", "off"]
     }
 
     def __init__(self, gateway_name: str = "") -> None:
@@ -175,6 +197,8 @@ class OpenaiGateway(BaseGateway):
                 continue
 
             content: str | list[dict[str, Any]] = self._build_user_content(msg)
+            if msg.role == Role.ASSISTANT and not content:
+                continue
             input_items.append({
                 "role": msg.role.value,
                 "content": content,
@@ -226,10 +250,7 @@ class OpenaiGateway(BaseGateway):
         else:
             finish_reason = FinishReason.UNKNOWN
 
-        usage: Usage = Usage()
-        if oai_resp.usage:
-            usage.input_tokens = oai_resp.usage.input_tokens
-            usage.output_tokens = oai_resp.usage.output_tokens
+        usage: Usage = _extract_responses_usage(oai_resp.usage)
 
         message = Message(
             role=Role.ASSISTANT,
@@ -273,22 +294,27 @@ class OpenaiGateway(BaseGateway):
 
         return True
 
-    def invoke(self, request: Request) -> Response:
-        """常规调用接口：发送消息并一次性返回结果。"""
-        if not self.client:
-            self.write_log("LLM客户端未初始化，请检查配置")
-            return Response(id="", content="", usage=Usage())
-
+    def _build_create_params(
+        self,
+        request: Request,
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        """构造 Responses API 请求参数，优先采用请求级 reasoning_effort。"""
         input_items, instructions = self._convert_input(request.messages)
-
         create_params: dict[str, Any] = {
             "model": request.model,
             "input": input_items,
-            "reasoning": {
-                "effort": self.reasoning_effort,
-                "summary": "detailed",
-            },
         }
+        if stream:
+            create_params["stream"] = True
+
+        effort: str = (request.reasoning_effort or self.reasoning_effort or "").strip().lower()
+        if effort and effort != "off":
+            create_params["reasoning"] = {
+                "effort": effort,
+                "summary": "detailed",
+            }
 
         if instructions:
             create_params["instructions"] = instructions
@@ -302,6 +328,15 @@ class OpenaiGateway(BaseGateway):
         if request.tool_schemas:
             create_params["tools"] = self._build_tools(request)
 
+        return create_params
+
+    def invoke(self, request: Request) -> Response:
+        """常规调用接口：发送消息并一次性返回结果。"""
+        if not self.client:
+            self.write_log("LLM客户端未初始化，请检查配置")
+            return Response(id="", content="", usage=Usage())
+
+        create_params: dict[str, Any] = self._build_create_params(request, stream=False)
         oai_resp: OAIResponse = self.client.responses.create(**create_params)
 
         return self._parse_response(oai_resp)
@@ -312,30 +347,7 @@ class OpenaiGateway(BaseGateway):
             self.write_log("LLM客户端未初始化，请检查配置")
             return
 
-        input_items, instructions = self._convert_input(request.messages)
-
-        create_params: dict[str, Any] = {
-            "model": request.model,
-            "input": input_items,
-            "stream": True,
-            "reasoning": {
-                "effort": self.reasoning_effort,
-                "summary": "detailed",
-            },
-        }
-
-        if instructions:
-            create_params["instructions"] = instructions
-
-        if request.temperature is not None:
-            create_params["temperature"] = request.temperature
-
-        if request.max_tokens is not None:
-            create_params["max_output_tokens"] = request.max_tokens
-
-        if request.tool_schemas:
-            create_params["tools"] = self._build_tools(request)
-
+        create_params: dict[str, Any] = self._build_create_params(request, stream=True)
         response_id: str = ""
 
         event: ResponseStreamEvent
@@ -379,10 +391,7 @@ class OpenaiGateway(BaseGateway):
                     else:
                         finish_reason = FinishReason.STOP
 
-                    usage: Usage = Usage()
-                    if oai_resp.usage:
-                        usage.input_tokens = oai_resp.usage.input_tokens
-                        usage.output_tokens = oai_resp.usage.output_tokens
+                    usage: Usage = _extract_responses_usage(oai_resp.usage)
 
                     yield Delta(
                         id=response_id,
@@ -406,4 +415,4 @@ class OpenaiGateway(BaseGateway):
                     name=model.id,
                 )
             )
-        return sorted(infos, key=lambda x: x.id)
+        return merge_model_infos(sorted(infos, key=lambda x: x.id))

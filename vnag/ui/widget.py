@@ -674,8 +674,8 @@ class AgentWidget(QtWidgets.QWidget):
                         assistant_content += f"\n\n[执行工具: {tool_call.name}]\n\n"
                     last_type = "tool"
 
-                # 累积 usage 数据
-                assistant_input_tokens += message.usage.input_tokens
+                # 累积 usage 数据（含缓存读写输入）
+                assistant_input_tokens += message.usage.total_input_tokens
                 assistant_output_tokens += message.usage.output_tokens
 
         # 显示消息
@@ -1838,6 +1838,7 @@ class GatewayDialog(QtWidgets.QDialog):
             "thinking_mode": "思考模式",
             "thinking_effort": "思考强度",
             "thinking_budget_tokens": "思考预算",
+            "enable_cache": "提示词缓存",
             "proxy": "代理地址",
             "region_name": "区域",
         }
