@@ -45,10 +45,6 @@
 
     - 使用时需要将 `connect_anthropic.json` 文件放置在用户目录下的 `.vnag` 文件夹中
 
-- **run_dashscope_gateway**: 演示如何使用 `DashscopeGateway` 调用阿里云百炼大模型服务的 API 接口。
-
-    - 使用时需要将 `connect_dashscope.json` 文件放置在用户目录下的 `.vnag` 文件夹中
-
 ### Vector 示例
 
 - **run_chromadb_add**: 演示如何使用 `ChromadbVector` 将 Markdown 文件进行分段处理，并添加到 ChromaDB 向量数据库中。

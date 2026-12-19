@@ -29,7 +29,6 @@ _EXPECTED_GATEWAY_NAMES: list[str] = [
     "OpenAI",
     "Completion",
     "Anthropic",
-    "DashScope",
     "DeepSeek",
     "MiniMax",
     "BaiLian",
@@ -37,7 +36,6 @@ _EXPECTED_GATEWAY_NAMES: list[str] = [
     "OpenRouter",
     "Moonshot",
     "ZhiPu",
-    "LiteLLM",
     "Volcengine",
     "Bedrock",
     "Gemini",
@@ -151,7 +149,6 @@ heavy_modules = [
     "boto3",
     "botocore",
     "google.genai",
-    "dashscope",
     "ollama",
     "prompt_toolkit",
     "rich",
@@ -533,7 +530,6 @@ blocked = {
     "anthropic": "Anthropic",
     "boto3": "Bedrock",
     "google": "Gemini",
-    "dashscope": "DashScope",
     "ollama": "Ollama",
 }
 for pkg in blocked:
@@ -619,7 +615,6 @@ print(json.dumps({
     assert "pip install vnag[anthropic]" in payload["errors"]["Anthropic"]
     assert "pip install vnag[bedrock]" in payload["errors"]["Bedrock"]
     assert "pip install vnag[gemini]" in payload["errors"]["Gemini"]
-    assert "pip install vnag[dashscope]" in payload["errors"]["DashScope"]
     assert "pip install vnag[ollama]" in payload["errors"]["Ollama"]
     assert "pip install vnag[bedrock]" in payload["attr_error"]
     assert "pip install vnag[gemini]" in payload["gemini_ns_error"]
@@ -758,9 +753,8 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "anthropic": ["anthropic"],
         "bedrock": ["boto3"],
         "gemini": ["google-genai"],
-        "dashscope": ["dashscope"],
         "ollama": ["ollama"],
-        "gateways": ["vnag[anthropic,bedrock,gemini,dashscope,ollama]"],
+        "gateways": ["vnag[anthropic,bedrock,gemini,ollama]"],
         "tui": ["prompt_toolkit", "rich"],
         "rag": [
             "markdown-it-py",
