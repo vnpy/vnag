@@ -12,10 +12,8 @@ if TYPE_CHECKING:
     from .bailian_gateway import BailianGateway
     from .bedrock_gateway import BedrockGateway
     from .completion_gateway import CompletionGateway
-    from .dashscope_gateway import DashscopeGateway
     from .deepseek_gateway import DeepseekGateway
     from .gemini_gateway import GeminiGateway
-    from .litellm_gateway import LitellmGateway
     from .minimax_gateway import MinimaxGateway
     from .moonshot_gateway import MoonshotGateway
     from .ollama_gateway import OllamaGateway
@@ -41,7 +39,6 @@ _GATEWAY_SPECS: dict[str, _GatewaySpec] = {
     "OpenAI": _GatewaySpec("openai_gateway", "OpenaiGateway", "", _OPENAI_PACKAGES),
     "Completion": _GatewaySpec("completion_gateway", "CompletionGateway", "", _OPENAI_PACKAGES),
     "Anthropic": _GatewaySpec("anthropic_gateway", "AnthropicGateway", "anthropic", ("anthropic", "httpx")),
-    "DashScope": _GatewaySpec("dashscope_gateway", "DashscopeGateway", "dashscope", ("dashscope",)),
     "DeepSeek": _GatewaySpec("deepseek_gateway", "DeepseekGateway", "", _OPENAI_PACKAGES),
     "MiniMax": _GatewaySpec("minimax_gateway", "MinimaxGateway", "", _OPENAI_PACKAGES),
     "BaiLian": _GatewaySpec("bailian_gateway", "BailianGateway", "", _OPENAI_PACKAGES),
@@ -49,7 +46,6 @@ _GATEWAY_SPECS: dict[str, _GatewaySpec] = {
     "OpenRouter": _GatewaySpec("openrouter_gateway", "OpenrouterGateway", "", _OPENAI_PACKAGES),
     "Moonshot": _GatewaySpec("moonshot_gateway", "MoonshotGateway", "", _OPENAI_PACKAGES),
     "ZhiPu": _GatewaySpec("zhipu_gateway", "ZhipuGateway", "", _OPENAI_PACKAGES),
-    "LiteLLM": _GatewaySpec("litellm_gateway", "LitellmGateway", "", _OPENAI_PACKAGES),
     "Volcengine": _GatewaySpec("volcengine_gateway", "VolcengineGateway", "", _OPENAI_PACKAGES),
     "Bedrock": _GatewaySpec("bedrock_gateway", "BedrockGateway", "bedrock", ("boto3", "botocore")),
     "Gemini": _GatewaySpec("gemini_gateway", "GeminiGateway", "gemini", ("google.genai",)),
@@ -159,7 +155,6 @@ __all__ = [
     "OpenaiGateway",
     "CompletionGateway",
     "AnthropicGateway",
-    "DashscopeGateway",
     "DeepseekGateway",
     "MinimaxGateway",
     "BailianGateway",
@@ -167,7 +162,6 @@ __all__ = [
     "OpenrouterGateway",
     "MoonshotGateway",
     "ZhipuGateway",
-    "LitellmGateway",
     "VolcengineGateway",
     "BedrockGateway",
     "GeminiGateway",

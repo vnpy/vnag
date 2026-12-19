@@ -20,7 +20,7 @@ dependencies = [
     "pydantic",
     "loguru",
     "pyyaml",
-    # 默认 AI 服务（覆盖 OpenAI 与 8 家 OpenAI 兼容派生网关）
+    # 默认 AI 服务（覆盖 OpenAI 与 7 家 OpenAI 兼容派生网关）
     "openai",
     "httpx",
     # 内置工具
@@ -48,14 +48,11 @@ bedrock = [
 gemini = [
     "google-genai",
 ]
-dashscope = [
-    "dashscope",
-]
 ollama = [
     "ollama",
 ]
 gateways = [
-    "vnag[anthropic,bedrock,gemini,dashscope,ollama]",
+    "vnag[anthropic,bedrock,gemini,ollama]",
 ]
 tui = [
     "prompt_toolkit",

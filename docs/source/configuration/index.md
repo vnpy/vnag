@@ -19,13 +19,11 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 .vnag/
 ├── connect_openai.json      # OpenAI 网关配置
 ├── connect_anthropic.json   # Anthropic 网关配置
-├── connect_dashscope.json   # Dashscope 网关配置
 ├── connect_ollama.json      # Ollama 网关配置
 ├── connect_deepseek.json    # DeepSeek 网关配置
 ├── connect_minimax.json     # MiniMax 网关配置
 ├── connect_bailian.json     # 百炼网关配置
 ├── connect_openrouter.json  # OpenRouter 网关配置
-├── connect_litellm.json     # LiteLLM 网关配置
 ├── mcp_config.json          # MCP 工具配置
 ├── tool_filesystem.json     # 文件系统工具权限
 ├── tool_search.json         # 联网搜索工具配置
@@ -66,16 +64,6 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 {
     "api_key": "sk-ant-YourAnthropicKey",
     "base_url": "https://api.anthropic.com"
-}
-```
-
-### Dashscope
-
-**文件**：`.vnag/connect_dashscope.json`
-
-```json
-{
-    "api_key": "sk-YourDashscopeKey"
 }
 ```
 
@@ -151,26 +139,6 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 | 字段 | 说明 |
 |------|------|
 | `reasoning_effort` | 推理强度：`low`、`medium`、`high` |
-
-### LiteLLM
-
-**文件**：`.vnag/connect_litellm.json`
-
-```json
-{
-    "api_key": "sk-YourLiteLLMKey",
-    "base_url": "http://localhost:4000/",
-    "reasoning_effort": "medium"
-}
-```
-
-| 字段 | 说明 |
-|------|------|
-| `api_key` | LiteLLM 服务的 API 密钥 |
-| `base_url` | LiteLLM 服务地址 |
-| `reasoning_effort` | 推理强度：`low`、`medium`、`high` |
-
-LiteLLM 是一个 AI 网关代理服务，可以统一接入多种大模型，支持 OpenAI、Anthropic、Azure、AWS Bedrock 等多种后端。
 
 ## MCP 配置
 
