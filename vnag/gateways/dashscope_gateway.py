@@ -188,7 +188,7 @@ class DashscopeGateway(BaseGateway):
             message=message
         )
 
-    def stream(self, request: Request) -> Generator[Delta, None, None]:
+    def stream(self, request: Request) -> Generator[Delta]:
         """流式调用接口"""
         if not self.api_key:
             self.write_log("LLM客户端未初始化，请检查配置")
@@ -211,7 +211,7 @@ class DashscopeGateway(BaseGateway):
             if request.top_p is not None:
                 call_params["top_p"] = request.top_p
 
-            stream: Generator[MultiModalConversationResponse, None, None] = (
+            stream: Generator[MultiModalConversationResponse] = (
                 MultiModalConversation.call(**call_params)
             )
         else:

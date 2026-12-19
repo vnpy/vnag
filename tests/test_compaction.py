@@ -43,7 +43,7 @@ class FakeEngine:
     def execute_tool(self, tool_call: ToolCall) -> ToolResult:
         raise AssertionError("test should not execute tools")
 
-    def stream(self, request: Request) -> Generator[Delta, None, None]:
+    def stream(self, request: Request) -> Generator[Delta]:
         self.requests.append(request)
 
         # 根据摘要提示词识别压缩请求，避免将普通对话和摘要对话混淆。

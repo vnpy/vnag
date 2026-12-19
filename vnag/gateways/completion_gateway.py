@@ -375,7 +375,7 @@ class CompletionGateway(BaseGateway):
             message=message
         )
 
-    def stream(self, request: Request) -> Generator[Delta, None, None]:
+    def stream(self, request: Request) -> Generator[Delta]:
         """流式调用接口"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
