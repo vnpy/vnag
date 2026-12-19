@@ -1762,14 +1762,18 @@ class GatewayDialog(QtWidgets.QDialog):
     def init_gateway_pages(self) -> None:
         """预先创建所有 Gateway 的配置页面"""
         for gateway_type in sorted(GATEWAY_CLASSES.keys()):
-            gateway_cls = get_gateway_class(gateway_type)
-            if not gateway_cls:
-                continue
-
-            # 创建该 Gateway 的页面
             page_widget: QtWidgets.QWidget = QtWidgets.QWidget()
             page_layout: QtWidgets.QFormLayout = QtWidgets.QFormLayout()
             page_widget.setLayout(page_layout)
+
+            try:
+                gateway_cls = get_gateway_class(gateway_type)
+            except ImportError as exc:
+                hint_label: QtWidgets.QLabel = QtWidgets.QLabel(str(exc))
+                hint_label.setWordWrap(True)
+                page_layout.addRow(hint_label)
+                self.page_indices[gateway_type] = self.stack_widget.addWidget(page_widget)
+                continue
 
             # 获取默认配置和已保存配置
             default_setting: dict = gateway_cls.default_setting
