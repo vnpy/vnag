@@ -1,4 +1,3 @@
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -11,8 +10,8 @@ from .object import (
 )
 from .constant import Role, FinishReason, DeltaEvent
 from .gateway import sanitize_diagnostic
-from .utility import get_session_dir
-from .tracer import LogTracer
+from .utility import get_session_dir, write_json_atomic
+from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
@@ -31,6 +30,15 @@ class StepResult:
     source_gateway: str = ""
     source_model: str = ""
     history_epoch: int = 0
+
+
+@dataclass
+class _PendingToolBatch:
+    """已入历史、等待结算闭合的单轮工具调用批次。"""
+
+    calls: list[ToolCall]
+    results: list[ToolResult] = field(default_factory=list)
+    in_flight_index: int | None = None
 
 
 # 构建总结请求的提示词
@@ -66,6 +74,60 @@ def _add_usage(target: Usage, incoming: Usage) -> None:
     target.output_tokens += incoming.output_tokens
     target.cache_read_tokens += incoming.cache_read_tokens
     target.cache_write_tokens += incoming.cache_write_tokens
+
+
+def _validate_fork_prefix(messages: list[Message], message_count: int) -> None:
+    """校验分叉前缀边界与工具调用/结果配对完整性。"""
+    if not messages or messages[0].role != Role.SYSTEM:
+        raise ValueError("会话缺少首条系统消息，无法分叉")
+
+    if (
+        isinstance(message_count, bool)
+        or message_count < 1
+        or message_count > len(messages)
+    ):
+        raise ValueError(
+            f"分叉边界 message_count={message_count} 越界，有效范围为 [1, {len(messages)}]"
+        )
+
+    pending_call_ids: list[str] = []
+
+    for index, msg in enumerate(messages[:message_count]):
+        if msg.tool_calls and msg.role != Role.ASSISTANT:
+            raise ValueError(f"消息 #{index} 存在非助手角色的 tool_calls，无法分叉")
+        if msg.tool_results and msg.role != Role.USER:
+            raise ValueError(f"消息 #{index} 存在非用户角色的 tool_results，无法分叉")
+
+        if msg.tool_results:
+            if not pending_call_ids:
+                raise ValueError(f"消息 #{index} 存在未配对的工具结果，无法分叉")
+
+            for tool_result in msg.tool_results:
+                if tool_result.id not in pending_call_ids:
+                    raise ValueError(
+                        f"消息 #{index} 的工具结果 id={tool_result.id!r} 与待闭合调用不匹配"
+                    )
+                pending_call_ids.remove(tool_result.id)
+
+            # 工具调用尚未全部闭合前不得混入新的用户输入
+            if pending_call_ids and (msg.content or msg.attachments):
+                raise ValueError(
+                    f"消息 #{index} 未闭合工具调用 {pending_call_ids} 即混入用户输入"
+                )
+            continue
+
+        if pending_call_ids:
+            raise ValueError(
+                f"消息 #{index} 之前存在未闭合的工具调用: {pending_call_ids}"
+            )
+
+        if msg.tool_calls:
+            pending_call_ids = [tc.id for tc in msg.tool_calls]
+
+    if pending_call_ids:
+        raise ValueError(
+            f"分叉边界 message_count={message_count} 落在未闭合的工具调用之后，缺失工具结果: {pending_call_ids}"
+        )
 
 
 class TaskAgent:
@@ -182,23 +244,13 @@ class TaskAgent:
         return get_session_dir()
 
     def _save_session(self) -> None:
-        """保存会话状态到文件"""
+        """原子保存会话状态到文件。"""
         if not self.save:
             return
 
         session_dir: Path = self._get_session_dir()
-        session_dir.mkdir(parents=True, exist_ok=True)
-
-        data: dict = self.session.model_dump()
         file_path: Path = session_dir.joinpath(f"{self.session.id}.json")
-
-        with open(file_path, mode="w+", encoding="UTF-8") as f:
-            json.dump(
-                data,
-                f,
-                indent=4,
-                ensure_ascii=False
-            )
+        write_json_atomic(file_path, self.session.model_dump())
 
     def _merge_reasoning(
         self,
@@ -510,33 +562,63 @@ class TaskAgent:
 
         return schemas
 
-    def _finalize_stream(self, checkpoint: int) -> None:
-        """
-        流式结束后的清理：回滚不完整消息、保存会话
+    def _close_pending_tool_calls(self, batch: _PendingToolBatch) -> None:
+        """按原调用序为中止时未结算工具补齐闭合 ToolResult(is_error=True) 并入历史。"""
+        closed_results: list[ToolResult] = list(batch.results)
 
-        当流式过程被中止（self.aborted=True）时，checkpoint 之后追加的
-        消息（包含不完整的工具调用/结果）会被回滚删除；但如果 LLM 已产出
-        了部分文本/思考内容，则保留为一条不完整的 assistant 消息，避免
-        用户侧丢失已展示的内容。最终无论是否中止都会持久化会话。
+        for index in range(len(closed_results), len(batch.calls)):
+            tool_call: ToolCall = batch.calls[index]
+            if index == batch.in_flight_index:
+                content: str = f"工具 [{tool_call.name}] 在执行过程中被中止，执行结果未知"
+            else:
+                content = f"工具 [{tool_call.name}] 已中止，未执行"
+
+            aborted_result: ToolResult = ToolResult(
+                id=tool_call.id,
+                name=tool_call.name,
+                content=content,
+                is_error=True,
+            )
+            closed_results.append(aborted_result)
+            self.tracer.on_tool_end(aborted_result)
+
+        self.session.messages.append(
+            Message(role=Role.USER, tool_results=closed_results)
+        )
+
+    def _finalize_stream(
+        self,
+        checkpoint: int,
+        pending_tools: _PendingToolBatch | None,
+    ) -> None:
+        """
+        流式结束后的清理：闭合未结算工具或回滚未完成响应，并原子持久化会话。
+
+        当工具调用已入历史并在执行阶段中止时，保留该轮助手消息与已完成工具结果，
+        按原调用序补齐未结算工具的闭合错误结果；当流式生成尚未入历史即中止时，
+        回滚 checkpoint 之后的残留消息并仅保留可展示的正文与思考。
         """
         if self.aborted:
-            # 回滚 checkpoint 之后的所有消息（不完整的工具调用/结果）
-            if len(self.session.messages) > checkpoint:
-                del self.session.messages[checkpoint:]
+            if pending_tools is not None:
+                self._close_pending_tool_calls(pending_tools)
+            else:
+                # 回滚 checkpoint 之后的残留消息
+                if len(self.session.messages) > checkpoint:
+                    del self.session.messages[checkpoint:]
 
-            # 仅保留可展示的正文与思考，丢弃未闭合的原生 reasoning 结构
-            step: StepResult | None = self.current_step
-            if step and (step.content or step.thinking):
-                partial_msg = Message(
-                    role=Role.ASSISTANT,
-                    content=step.content,
-                    thinking=step.thinking,
-                    usage=step.usage,
-                    source_gateway=step.source_gateway,
-                    source_model=step.source_model,
-                    history_epoch=step.history_epoch,
-                )
-                self.session.messages.append(partial_msg)
+                # 仅保留可展示的正文与思考，丢弃未闭合的原生 reasoning 结构
+                step: StepResult | None = self.current_step
+                if step and (step.content or step.thinking):
+                    partial_msg: Message = Message(
+                        role=Role.ASSISTANT,
+                        content=step.content,
+                        thinking=step.thinking,
+                        usage=step.usage,
+                        source_gateway=step.source_gateway,
+                        source_model=step.source_model,
+                        history_epoch=step.history_epoch,
+                    )
+                    self.session.messages.append(partial_msg)
 
         self.current_step = None
         self._save_session()
@@ -545,6 +627,11 @@ class TaskAgent:
     def id(self) -> str:
         """任务ID"""
         return self.session.id
+
+    @property
+    def parent_id(self) -> str | None:
+        """父会话 ID（非分叉会话为 None）。"""
+        return self.session.parent_id
 
     @property
     def name(self) -> str:
@@ -610,6 +697,7 @@ class TaskAgent:
         iteration: int = 0                                  # 当前迭代次数
         response_id: str = ""                               # 首次 LLM 响应 ID，用于后续事件关联
         checkpoint: int = len(self.session.messages)        # 消息回滚点（中止时回滚到此位置）
+        pending_tools: _PendingToolBatch | None = None      # 已入历史待结算的工具批次
 
         # 查询工具定义（profile 声明的工具 + skill 工具）
         tool_schemas: list[ToolSchema] = self._get_tool_schemas()
@@ -681,7 +769,7 @@ class TaskAgent:
                 if not response_id and step.id:
                     response_id = step.id
 
-                # 将完整的 AI 回复追加到会话历史
+                # 提交完整的助手回复，并清空当前步暂存防止跨迭代重复追加
                 assistant_msg: Message = Message(
                     role=Role.ASSISTANT,
                     content=step.content,
@@ -694,6 +782,7 @@ class TaskAgent:
                     history_epoch=step.history_epoch,
                 )
                 self.session.messages.append(assistant_msg)
+                self.current_step = None
 
                 # 调用追踪器：记录响应接收
                 self.tracer.on_llm_end(assistant_msg)
@@ -703,9 +792,9 @@ class TaskAgent:
                 # 避免 OpenAI 兼容网关将工具调用轮误标为 "stop" 时 Agent 提前终止。
                 if step.tool_calls:
                     rid: str = response_id or str(uuid4())
-                    tool_results: list[ToolResult] = []
+                    pending_tools = _PendingToolBatch(calls=list(step.tool_calls))
 
-                    for tool_call in step.tool_calls:
+                    for idx, tool_call in enumerate(pending_tools.calls):
                         if self.aborted:
                             break
 
@@ -715,11 +804,18 @@ class TaskAgent:
                             event=DeltaEvent.TOOL_START,
                             payload={"name": tool_call.name}
                         )
+                        if self.aborted:
+                            break
+
                         self.tracer.on_tool_start(tool_call)
 
-                        # 执行工具（异常已在 _execute_tool 中隔离）
+                        # 记录执行中下标，供中断路径区分「结果未知」与「未执行」
+                        pending_tools.in_flight_index = idx
                         tool_result: ToolResult = self._execute_tool(tool_call)
-                        tool_results.append(tool_result)
+                        pending_tools.results.append(tool_result)
+                        pending_tools.in_flight_index = None
+
+                        self.tracer.on_tool_end(tool_result)
 
                         # 通知前端：工具执行完成
                         yield Delta(
@@ -730,19 +826,23 @@ class TaskAgent:
                                 "success": not tool_result.is_error,
                             },
                         )
-                        self.tracer.on_tool_end(tool_result)
 
-                    # 中止时不添加不完整的工具结果
+                    # 中止时交由 finally 按原序补齐未结算工具的闭合结果
                     if self.aborted:
                         break
 
-                    # Observation: 将工具结果注入会话
+                    # Observation: 注入完整工具结果并推进回滚点
                     self.session.messages.append(
-                        Message(role=Role.USER, tool_results=tool_results)
+                        Message(role=Role.USER, tool_results=pending_tools.results)
                     )
+                    pending_tools = None
+                    checkpoint = len(self.session.messages)
 
                     # 继续下一次 ReAct 迭代
                     continue
+
+                # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
+                checkpoint = len(self.session.messages)
 
                 # 无工具调用时按结束原因收尾，均通过 break 退出以避免误入上限 else 分支
                 match step.finish_reason:
@@ -770,13 +870,13 @@ class TaskAgent:
                     payload={"message": "达到最大迭代次数限制"},
                 )
 
-        except Exception:
-            # 异常时标记中止，确保 finally 中统一清理
+        except BaseException:
+            # 异常、KeyboardInterrupt 或生成器被关闭引发 GeneratorExit 时统一标记中止并结算
             self.aborted = True
             raise
         finally:
             # 无论正常结束还是异常/中止，都执行清理和会话持久化
-            self._finalize_stream(checkpoint)
+            self._finalize_stream(checkpoint, pending_tools)
 
     def abort_stream(self) -> None:
         """中止流式生成"""
@@ -849,6 +949,82 @@ class TaskAgent:
         self.session.reasoning_effort = (reasoning_effort or "").strip() or None
 
         self._save_session()
+
+    def fork(
+        self,
+        *,
+        message_count: int | None = None,
+        name: str | None = None,
+        save: bool | None = None,
+    ) -> "TaskAgent":
+        """
+        基于当前会话的合法平衡前缀创建分支智能体。
+
+        会校验工具调用与工具结果配对完整性、深拷贝前缀消息、递增 history_epoch，
+        并按分叉边界维护 summary/offset（分叉点回退至 offset 之前时清空摘要）。
+        """
+        self._normalize_offset()
+
+        prefix_len: int = (
+            len(self.session.messages)
+            if message_count is None
+            else message_count
+        )
+        _validate_fork_prefix(self.session.messages, prefix_len)
+
+        # 分叉点回退到摘要偏移之前时清空旧摘要，避免被裁掉的后续对话污染新分支
+        if self.session.summary and prefix_len >= self.session.offset:
+            new_summary: str = self.session.summary
+            new_offset: int = self.session.offset
+        else:
+            new_summary = ""
+            new_offset = 1
+
+        base_name: str = self.session.name or "默认会话"
+        new_name: str = (name or "").strip() or f"{base_name} (分支)"
+        effective_save: bool = self.save if save is None else save
+
+        # 持久化分叉前确认所属 Profile 已注册到引擎，防止写入重启无法加载的孤儿会话
+        if effective_save and self.engine.get_profile(self.session.profile) is None:
+            raise ValueError(
+                f"Profile [{self.session.profile}] 未注册到引擎，无法持久化分叉会话"
+            )
+
+        new_session_id: str = self.engine._generate_session_id()
+
+        new_messages: list[Message] = [
+            msg.model_copy(deep=True)
+            for msg in self.session.messages[:prefix_len]
+        ]
+
+        new_session: Session = Session(
+            id=new_session_id,
+            profile=self.session.profile,
+            name=new_name,
+            model=self.session.model,
+            messages=new_messages,
+            summary=new_summary,
+            offset=new_offset,
+            reasoning_effort=self.session.reasoning_effort,
+            history_epoch=self.session.history_epoch + 1,
+            parent_id=self.session.id,
+        )
+
+        child: TaskAgent = TaskAgent(
+            self.engine,
+            self.profile,
+            new_session,
+            save=effective_save,
+        )
+
+        try:
+            child._save_session()
+        except BaseException:
+            remove_file_sink(new_session.id, log_dir=self.engine.log_dir)
+            raise
+
+        self.engine._agents[new_session.id] = child
+        return child
 
     def generate_title(self, max_length: int = 20) -> str:
         """生成会话标题"""

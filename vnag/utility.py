@@ -1,10 +1,12 @@
 """通用路径解析与文件读写工具，保持零导入副作用。"""
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 DEFAULT_HOME_DIR_NAME: str = ".vnag"
@@ -125,23 +127,49 @@ def load_json(
     return data
 
 
+def write_json_atomic(
+    path: str | Path,
+    data: dict[str, Any] | list[Any],
+    *,
+    indent: int = 4,
+) -> None:
+    """以同目录临时文件 + flush/fsync + os.replace 原子写入 JSON 文件。"""
+    payload: str = json.dumps(data, indent=indent, ensure_ascii=False)
+    filepath: Path = Path(path)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=filepath.parent,
+            prefix=f".{filepath.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(tmp_path, filepath)
+    except BaseException:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_json(
     filename: str,
     data: dict[str, Any] | list[Any],
     *,
     home_dir: str | Path | None = None,
 ) -> None:
-    """向运行数据目录写入 JSON 文件，按需自动创建父目录。"""
+    """向运行数据目录原子写入 JSON 文件，按需自动创建父目录。"""
     filepath: Path = get_file_path(filename, home_dir=home_dir)
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(filepath, mode="w", encoding="UTF-8") as f:
-        json.dump(
-            data,
-            f,
-            indent=4,
-            ensure_ascii=False,
-        )
+    write_json_atomic(filepath, data)
 
 
 def read_text_file(path: str | Path) -> str:
