@@ -1,30 +1,52 @@
+from pathlib import Path
 from typing import Any
 
 import requests
 
 from vnag.local import LocalTool
-from vnag.utility import load_json, save_json
+from vnag.utility import get_active_home_dir, load_json
 
 
 # 配置文件名称
 SETTING_NAME: str = "tool_web.json"
 
-# 默认配置
-setting: dict[str, str] = {
+_DEFAULT_SETTING: dict[str, str] = {
     "proxy": "",
 }
 
-# 从文件加载配置
-_setting: dict[str, Any] = load_json(SETTING_NAME)
-if _setting:
-    setting.update(_setting)
-else:
-    save_json(SETTING_NAME, setting)
+# 默认配置（首次执行网页抓取工具时按需只读加载，不在导入期写盘）
+setting: dict[str, str] = dict(_DEFAULT_SETTING)
+_setting_loaded: bool = False
+
+
+def _get_setting() -> dict[str, str]:
+    """返回当前生效的网页工具配置；隔离上下文不共享全局状态。"""
+    active_home: Path | None = get_active_home_dir()
+    if active_home is not None:
+        isolated: dict[str, str] = dict(_DEFAULT_SETTING)
+        loaded: dict[str, Any] = load_json(SETTING_NAME, home_dir=active_home)
+        for key, value in loaded.items():
+            isolated[key] = "" if value is None else str(value)
+        return isolated
+
+    global _setting_loaded
+    if not _setting_loaded:
+        loaded = load_json(SETTING_NAME)
+        parsed: dict[str, str] = {
+            key: "" if value is None else str(value)
+            for key, value in loaded.items()
+        }
+        for key, value in parsed.items():
+            if not setting.get(key):
+                setting[key] = value
+        _setting_loaded = True
+
+    return setting
 
 
 def _get_requests_proxies() -> dict[str, str] | None:
     """将当前代理配置转换为 requests 可接受的 proxies 参数。"""
-    proxy: str = str(setting.get("proxy", "")).strip()
+    proxy: str = _get_setting().get("proxy", "").strip()
     if not proxy:
         return None
     return {"http": proxy, "https": proxy}

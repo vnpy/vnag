@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -6,14 +7,13 @@ import requests
 
 from vnag.local import LocalTool
 from vnag.tools.web_tools import fetch_markdown
-from vnag.utility import load_json, save_json
+from vnag.utility import get_active_home_dir, load_json
 
 
 # 配置文件名称
 SETTING_NAME: str = "tool_search.json"
 
-# 默认配置
-setting: dict[str, str] = {
+_DEFAULT_SETTING: dict[str, str] = {
     "bocha_key": "",
     "tavily_key": "",
     "serper_key": "",
@@ -21,17 +21,39 @@ setting: dict[str, str] = {
     "proxy": "",
 }
 
-# 从文件加载配置
-_setting: dict[str, Any] = load_json(SETTING_NAME)
-if _setting:
-    setting.update(_setting)
-else:
-    save_json(SETTING_NAME, setting)
+# 默认配置（首次执行搜索工具时按需只读加载，不在导入期写盘）
+setting: dict[str, str] = dict(_DEFAULT_SETTING)
+_setting_loaded: bool = False
+
+
+def _get_setting() -> dict[str, str]:
+    """返回当前生效的搜索工具配置；隔离上下文不共享全局状态。"""
+    active_home: Path | None = get_active_home_dir()
+    if active_home is not None:
+        isolated: dict[str, str] = dict(_DEFAULT_SETTING)
+        loaded: dict[str, Any] = load_json(SETTING_NAME, home_dir=active_home)
+        for key, value in loaded.items():
+            isolated[key] = "" if value is None else str(value)
+        return isolated
+
+    global _setting_loaded
+    if not _setting_loaded:
+        loaded = load_json(SETTING_NAME)
+        parsed: dict[str, str] = {
+            key: "" if value is None else str(value)
+            for key, value in loaded.items()
+        }
+        for key, value in parsed.items():
+            if not setting.get(key):
+                setting[key] = value
+        _setting_loaded = True
+
+    return setting
 
 
 def _get_requests_proxies() -> dict[str, str] | None:
     """将当前代理配置转换为 requests 可接受的 proxies 参数。"""
-    proxy: str = str(setting.get("proxy", "")).strip()
+    proxy: str = _get_setting().get("proxy", "").strip()
     if not proxy:
         return None
     return {"http": proxy, "https": proxy}
@@ -63,7 +85,7 @@ def bocha_search(
     Returns:
         搜索结果的 JSON 数据
     """
-    api_key: str = setting["bocha_key"]
+    api_key: str = _get_setting()["bocha_key"]
     if not api_key:
         return {"error": "未配置博查 API 密钥，请在 .vnag/tool_search.json 中配置"}
 
@@ -118,7 +140,7 @@ def tavily_search(
     Returns:
         搜索结果的 JSON 数据
     """
-    api_key: str = setting["tavily_key"]
+    api_key: str = _get_setting()["tavily_key"]
     if not api_key:
         return {"error": "未配置 Tavily API 密钥，请在 .vnag/tool_search.json 中配置"}
 
@@ -168,7 +190,7 @@ def serper_search(
     Returns:
         搜索结果的 JSON 数据
     """
-    api_key: str = setting["serper_key"]
+    api_key: str = _get_setting()["serper_key"]
     if not api_key:
         return {"error": "未配置 Serper API 密钥，请在 .vnag/tool_search.json 中配置"}
 
@@ -219,7 +241,7 @@ def jina_search(
     url: str = f"https://s.jina.ai/{quote(query)}"
     headers: dict[str, str] = {"Accept": "application/json"}
 
-    api_key: str = setting["jina_key"]
+    api_key: str = _get_setting()["jina_key"]
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -376,6 +398,7 @@ def _normalize_jina_results(raw: dict[str, Any], count: int) -> list[dict[str, A
 
 def get_auto_providers(freshness: str) -> list[str]:
     """根据当前配置和查询参数返回 auto 模式下的 provider 顺序。"""
+    current_setting: dict[str, str] = _get_setting()
     provider_names: list[str]
     if freshness.strip():
         provider_names = ["bocha", "serper", "tavily", "jina"]
@@ -384,11 +407,11 @@ def get_auto_providers(freshness: str) -> list[str]:
 
     available_providers: list[str] = []
     for provider_name in provider_names:
-        if provider_name == "serper" and setting["serper_key"]:
+        if provider_name == "serper" and current_setting["serper_key"]:
             available_providers.append(provider_name)
-        elif provider_name == "bocha" and setting["bocha_key"]:
+        elif provider_name == "bocha" and current_setting["bocha_key"]:
             available_providers.append(provider_name)
-        elif provider_name == "tavily" and setting["tavily_key"]:
+        elif provider_name == "tavily" and current_setting["tavily_key"]:
             available_providers.append(provider_name)
         elif provider_name == "jina":
             available_providers.append(provider_name)

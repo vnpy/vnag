@@ -1,3 +1,5 @@
+"""技能数据模型与两级加载管理器。"""
+
 import re
 import traceback
 from dataclasses import dataclass, field
@@ -7,7 +9,7 @@ from typing import cast
 import yaml
 
 from .object import ToolSchema
-from .utility import WORKING_DIR
+from .utility import get_working_dir
 
 
 @dataclass
@@ -34,13 +36,18 @@ class SkillManager:
 
     TOOL_NAME: str = "get_skill"
 
-    def __init__(self) -> None:
-        """构造函数"""
+    def __init__(self, *, skills_dir: Path | None = None) -> None:
+        """初始化技能管理器，支持显式指定隔离技能目录。"""
+        self._skills_dir: Path | None = skills_dir
         self._skills: dict[str, Skill] = {}
 
     def load_skills(self) -> None:
         """扫描 skills/ 目录，加载所有 SKILL.md 文件"""
-        skills_dir: Path = WORKING_DIR / "skills"
+        skills_dir: Path = (
+            self._skills_dir
+            if self._skills_dir is not None
+            else get_working_dir() / "skills"
+        )
 
         if not skills_dir.exists():
             return

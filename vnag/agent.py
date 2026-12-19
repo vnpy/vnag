@@ -10,7 +10,7 @@ from .object import (
     Usage, ToolCall, ToolResult, ToolSchema, Attachment
 )
 from .constant import Role, FinishReason, DeltaEvent
-from .utility import SESSION_DIR
+from .utility import get_session_dir
 from .tracer import LogTracer
 
 if TYPE_CHECKING:
@@ -74,9 +74,11 @@ class TaskAgent:
         self.session: Session = session
         self.save: bool = save
 
+        log_dir: Path | None = getattr(engine, "log_dir", None)
         self.tracer: LogTracer = LogTracer(
             session_id=self.session.id,
-            profile_name=self.profile.name
+            profile_name=self.profile.name,
+            log_dir=log_dir,
         )
 
         # 当前 step 的收集结果（中止时可通过此恢复部分内容）
@@ -160,13 +162,23 @@ class TaskAgent:
             len(self.session.messages),
         )
 
+    def _get_session_dir(self) -> Path:
+        """返回当前智能体关联的会话存储目录。"""
+        session_dir: Path | None = getattr(self.engine, "session_dir", None)
+        if session_dir is not None:
+            return session_dir
+        return get_session_dir()
+
     def _save_session(self) -> None:
         """保存会话状态到文件"""
         if not self.save:
             return
 
+        session_dir: Path = self._get_session_dir()
+        session_dir.mkdir(parents=True, exist_ok=True)
+
         data: dict = self.session.model_dump()
-        file_path: Path = SESSION_DIR.joinpath(f"{self.session.id}.json")
+        file_path: Path = session_dir.joinpath(f"{self.session.id}.json")
 
         with open(file_path, mode="w+", encoding="UTF-8") as f:
             json.dump(
@@ -447,7 +459,7 @@ class TaskAgent:
         self,
         prompt: str,
         attachments: list[Attachment] | None = None,
-    ) -> Generator[Delta, None, None]:
+    ) -> Generator[Delta]:
         """
         流式生成（ReAct 编排器）
 
