@@ -23,6 +23,7 @@ def _load_settings() -> dict[str, Any]:
 
 def _save_settings(data: dict[str, Any]) -> None:
     """保存所有设置"""
+    SETTING_FILEPATH.parent.mkdir(parents=True, exist_ok=True)
     with open(SETTING_FILEPATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 

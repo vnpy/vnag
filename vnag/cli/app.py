@@ -96,6 +96,7 @@ def main() -> None:
     # 用 list 包装 agent 引用，使 toolbar 和主循环能同步更新
     agent_ref: list[TaskAgent] = [agent]
 
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
     session: PromptSession = PromptSession(
         history=FileHistory(str(HISTORY_FILE)),
         completer=CliCompleter(),

@@ -1,3 +1,6 @@
+"""智能体引擎：协调网关、工具、技能、配置与会话生命周期。"""
+
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from collections.abc import Generator
@@ -17,7 +20,7 @@ from .mcp import McpManager
 from .local import LocalManager, LocalTool
 from .agent import Profile, TaskAgent, AgentTool
 from .skill import SkillManager
-from .utility import PROFILE_DIR, SESSION_DIR
+from .utility import resolve_home_dir, use_home_dir
 
 
 # 默认智能体配置
@@ -33,13 +36,33 @@ class AgentEngine:
     智能体引擎：负责智能体类的发现和注册，并提供智能体实例创建的工厂方法。
     """
 
-    def __init__(self, gateway: BaseGateway) -> None:
-        """构造函数"""
+    def __init__(
+        self,
+        gateway: BaseGateway,
+        *,
+        home_dir: str | Path | None = None,
+    ) -> None:
+        """初始化引擎并配置隔离路径，不在构造期创建目录。"""
         self.gateway: BaseGateway = gateway
 
-        self._local_manager: LocalManager = LocalManager()
-        self._mcp_manager: McpManager = McpManager()
-        self._skill_manager: SkillManager = SkillManager()
+        self.home_dir: Path = resolve_home_dir(home_dir)
+        self.profile_dir: Path = self.home_dir / "profile"
+        self.session_dir: Path = self.home_dir / "session"
+        self.log_dir: Path = self.home_dir / "log"
+        self._explicit_home_dir: bool = home_dir is not None
+
+        # 显式传入 home_dir 时，全部子管理器目录统一收口到该路径；
+        # 未传入时保持旧版探测规则（tools/ 与 skills/ 位于工作目录）。
+        if self._explicit_home_dir:
+            tools_dir: Path | None = self.home_dir / "tools"
+            skills_dir: Path | None = self.home_dir / "skills"
+        else:
+            tools_dir = None
+            skills_dir = None
+
+        self._local_manager: LocalManager = LocalManager(tools_dir=tools_dir)
+        self._mcp_manager: McpManager = McpManager(home_dir=self.home_dir)
+        self._skill_manager: SkillManager = SkillManager(skills_dir=skills_dir)
 
         self._local_schemas: dict[str, ToolSchema] = {}
         self._mcp_schemas: dict[str, ToolSchema] = {}
@@ -74,8 +97,11 @@ class AgentEngine:
         # 添加默认智能体配置
         self._profiles[default_profile.name] = default_profile
 
+        if not self.profile_dir.is_dir():
+            return
+
         # 加载用户自定义配置
-        for file_path in PROFILE_DIR.glob("*.json"):
+        for file_path in self.profile_dir.glob("*.json"):
             with open(file_path, encoding="UTF-8") as f:
                 data: dict = json.load(f)
                 profile: Profile = Profile.model_validate(data)
@@ -83,13 +109,17 @@ class AgentEngine:
 
     def _save_profile(self, profile: Profile) -> None:
         """保存智能体配置到JSON文件"""
-        profile_path: Path = PROFILE_DIR.joinpath(f"{profile.name}.json")
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        profile_path: Path = self.profile_dir.joinpath(f"{profile.name}.json")
         with open(profile_path, "w", encoding="UTF-8") as f:
             json.dump(profile.model_dump(), f, indent=4, ensure_ascii=False)
 
     def _load_agents(self) -> None:
         """从JSON文件加载所有智能体"""
-        for file_path in SESSION_DIR.glob("*.json"):
+        if not self.session_dir.is_dir():
+            return
+
+        for file_path in self.session_dir.glob("*.json"):
             with open(file_path, encoding="UTF-8") as f:
                 data: dict = json.load(f)
                 session: Session = Session.model_validate(data)
@@ -142,8 +172,8 @@ class AgentEngine:
 
         self._profiles.pop(name)
 
-        profile_path: Path = PROFILE_DIR.joinpath(f"{name}.json")
-        profile_path.unlink()
+        profile_path: Path = self.profile_dir.joinpath(f"{name}.json")
+        profile_path.unlink(missing_ok=True)
 
         return True
 
@@ -183,8 +213,8 @@ class AgentEngine:
 
         self._agents.pop(session_id)
 
-        session_path: Path = SESSION_DIR.joinpath(f"{session_id}.json")
-        session_path.unlink()
+        session_path: Path = self.session_dir.joinpath(f"{session_id}.json")
+        session_path.unlink(missing_ok=True)
 
         return True
 
@@ -236,10 +266,12 @@ class AgentEngine:
         is_error: bool = False
 
         if tool_call.name in self._local_schemas:
-            result_content: str = self._local_manager.execute_tool(
-                tool_call.name,
-                tool_call.arguments
-            )
+            context = use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext()
+            with context:
+                result_content: str = self._local_manager.execute_tool(
+                    tool_call.name,
+                    tool_call.arguments
+                )
         elif tool_call.name in self._mcp_schemas:
             result_content = self._mcp_manager.execute_tool(
                 tool_call.name,
@@ -263,7 +295,7 @@ class AgentEngine:
             is_error=is_error
         )
 
-    def stream(self, request: Request) -> Generator[Delta, None, None]:
+    def stream(self, request: Request) -> Generator[Delta]:
         """
         流式对话接口，通过生成器（Generator）实时返回 AI 的思考和回复。
 
@@ -271,6 +303,6 @@ class AgentEngine:
             request (Request): 请求对象。
 
         Yields:
-            Generator[Delta, None, None]: 一个增量数据（Delta）的生成器。
+            Generator[Delta]: 一个增量数据（Delta）的生成器。
         """
         return self.gateway.stream(request)

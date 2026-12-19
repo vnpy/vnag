@@ -7,32 +7,55 @@ from pathlib import Path
 
 import chardet
 
-from vnag.utility import load_json, save_json
+from vnag.utility import get_active_home_dir, load_json
 from vnag.local import LocalTool
 
 
 # 配置文件名称
 SETTING_NAME: str = "tool_filesystem.json"
 
-# 默认配置
+# 默认配置（首次执行文件工具时按需只读加载，不在导入期写盘）
 setting: dict[str, list[str]] = {
     "read_allowed": [],
     "write_allowed": []
 }
 
-# 从文件加载配置
-_setting: dict[str, list[str]] = load_json(SETTING_NAME)
-if _setting:
-    setting.update(_setting)
-else:
-    save_json(SETTING_NAME, setting)
+WRITE_ALLOWED_PATHS: set[Path] = set()
+ALL_READ_PATHS: set[Path] = set()
+_setting_loaded: bool = False
 
-# 将配置中的路径字符串转换为绝对路径对象，以便进行可靠的比较
-WRITE_ALLOWED_PATHS: set[Path] = {Path(p).resolve() for p in setting["write_allowed"]}
 
-# 读取权限路径包含 "read_allowed" 和 "write_allowed" 中的所有路径
-# 这样，用户只需将路径配置在 "write_allowed" 中，即可同时获得读写权限
-ALL_READ_PATHS: set[Path] = {Path(p).resolve() for p in setting["read_allowed"]}.union(WRITE_ALLOWED_PATHS)
+def _build_allowed_paths(
+    config: dict[str, list[str]],
+) -> tuple[set[Path], set[Path]]:
+    """根据配置构造读写白名单路径集合（写权限自动并入读权限）。"""
+    write_paths: set[Path] = {
+        Path(p).resolve() for p in (config.get("write_allowed") or [])
+    }
+    read_paths: set[Path] = {
+        Path(p).resolve() for p in (config.get("read_allowed") or [])
+    } | write_paths
+    return read_paths, write_paths
+
+
+def _get_allowed_paths() -> tuple[set[Path], set[Path]]:
+    """返回当前生效的（只读、可写）白名单路径集合；隔离上下文不共享全局配置。"""
+    active_home: Path | None = get_active_home_dir()
+    if active_home is not None:
+        loaded: dict[str, list[str]] = load_json(SETTING_NAME, home_dir=active_home)
+        return _build_allowed_paths(loaded)
+
+    global _setting_loaded
+    if not _setting_loaded:
+        loaded = load_json(SETTING_NAME)
+        if loaded:
+            read_paths, write_paths = _build_allowed_paths(loaded)
+            setting.update(loaded)
+            WRITE_ALLOWED_PATHS.update(write_paths)
+            ALL_READ_PATHS.update(read_paths)
+        _setting_loaded = True
+
+    return ALL_READ_PATHS, WRITE_ALLOWED_PATHS
 
 
 def _detect_encoding(raw: bytes) -> str:
@@ -81,14 +104,16 @@ def _check_read_allowed(path: Path) -> bool:
     """
     检查给定路径是否在任何允许读取的目录或其子目录中。
     """
-    return _is_path_allowed(path, ALL_READ_PATHS)
+    read_paths, _ = _get_allowed_paths()
+    return _is_path_allowed(path, read_paths)
 
 
 def _check_write_allowed(path: Path) -> bool:
     """
     检查给定路径是否在任何允许写入的目录或其子目录中。
     """
-    return _is_path_allowed(path, WRITE_ALLOWED_PATHS)
+    _, write_paths = _get_allowed_paths()
+    return _is_path_allowed(path, write_paths)
 
 
 def _resolve_allowed_path(

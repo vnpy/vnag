@@ -1,3 +1,5 @@
+"""基于 loguru 的分会话日志追踪模块。"""
+
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -30,8 +32,8 @@ _FILE_FORMAT: str = (
 _initialized: bool = False
 
 
-# 按 session_id 追踪文件 sink 的 handler ID，用于去重和移除。
-_file_sink_map: dict[str, int] = {}
+# 按 (session_id, resolved_log_file) 追踪文件 sink 的 handler ID，用于隔离与移除。
+_file_sink_map: dict[tuple[str, Path], int] = {}
 
 
 def _is_vnag_record(record: "Record") -> bool:
@@ -39,15 +41,22 @@ def _is_vnag_record(record: "Record") -> bool:
     return record["extra"].get("vnag_module") is True
 
 
-def _is_session_record(record: "Record", session_id: str) -> bool:
-    """判断日志记录是否来自 vnag 模块的指定会话。"""
-    return _is_vnag_record(record) and record["extra"].get("session_id") == session_id
+def _is_session_record(record: "Record", session_id: str, log_file: str) -> bool:
+    """判断日志记录是否来自 vnag 模块的指定会话与日志文件。"""
+    return (
+        _is_vnag_record(record)
+        and record["extra"].get("session_id") == session_id
+        and record["extra"].get("log_file") == log_file
+    )
 
 
-def _make_session_filter(session_id: str) -> Callable[["Record"], bool]:
-    """创建指定会话的日志过滤函数。"""
+def _make_session_filter(
+    session_id: str,
+    log_file: str,
+) -> Callable[["Record"], bool]:
+    """创建指定会话与日志文件的过滤函数。"""
     def _filter(record: "Record") -> bool:
-        return _is_session_record(record, session_id)
+        return _is_session_record(record, session_id, log_file)
     return _filter
 
 
@@ -82,31 +91,58 @@ def setup_logging(*, enable_console: bool = True) -> None:
     _initialized = True
 
 
-def _add_file_sink(session_id: str) -> None:
-    """为指定会话添加文件日志 sink（同一 session 只添加一次）。"""
-    if session_id in _file_sink_map:
-        return
+def _resolve_log_file(session_id: str, log_dir: Path | None = None) -> Path:
+    """解析指定会话对应的规范化日志文件路径（不创建目录）。"""
+    log_path: Path = (
+        log_dir
+        if log_dir is not None
+        else get_folder_path("log", create=False)
+    )
+    return (log_path / f"{session_id}.log").resolve()
 
-    log_path: Path = get_folder_path("log")
-    file_path: Path = log_path / f"{session_id}.log"
+
+def _add_file_sink(session_id: str, *, log_dir: Path | None = None) -> Path:
+    """为指定会话和日志目录添加文件日志 sink（按复合键去重，多目录互不干扰）。"""
+    file_path: Path = _resolve_log_file(session_id, log_dir)
+    sink_key: tuple[str, Path] = (session_id, file_path)
+
+    if sink_key in _file_sink_map:
+        return file_path
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
 
     handler_id: int = logger.add(
         file_path,
         level="DEBUG",
-        filter=_make_session_filter(session_id),
+        filter=_make_session_filter(session_id, str(file_path)),
         format=_FILE_FORMAT,
     )
-    _file_sink_map[session_id] = handler_id
+    _file_sink_map[sink_key] = handler_id
+    return file_path
 
 
-def remove_file_sink(session_id: str) -> None:
-    """移除指定会话的文件日志 sink。"""
-    handler_id: int | None = _file_sink_map.pop(session_id, None)
-    if handler_id is not None:
-        try:
-            logger.remove(handler_id)
-        except ValueError:
-            pass
+def remove_file_sink(
+    session_id: str,
+    *,
+    log_dir: Path | None = None,
+) -> None:
+    """移除指定会话的文件日志 sink；未传 log_dir 时移除该会话全部目录的 sink。"""
+    if log_dir is not None:
+        keys_to_remove: list[tuple[str, Path]] = [
+            (session_id, _resolve_log_file(session_id, log_dir))
+        ]
+    else:
+        keys_to_remove = [
+            key for key in list(_file_sink_map.keys()) if key[0] == session_id
+        ]
+
+    for key in keys_to_remove:
+        handler_id: int | None = _file_sink_map.pop(key, None)
+        if handler_id is not None:
+            try:
+                logger.remove(handler_id)
+            except ValueError:
+                pass
 
 
 class LogTracer:
@@ -114,13 +150,20 @@ class LogTracer:
     使用 loguru 库记录日志信息的追踪器。
     """
 
-    def __init__(self, session_id: str, profile_name: str) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        profile_name: str,
+        *,
+        log_dir: Path | None = None,
+    ) -> None:
         """
         初始化追踪器，绑定会话上下文并注册对应的文件日志 sink。
 
         Args:
             session_id: 会话唯一标识，用于日志文件命名和 filter 隔离。
             profile_name: 智能体 Profile 名称，会出现在日志的上下文字段中。
+            log_dir: 可选日志目录；未指定时默认使用运行目录下的 `log/`。
         """
         self.session_id: str = session_id
         self.profile_name: str = profile_name
@@ -128,15 +171,16 @@ class LogTracer:
         # 确保全局日志已初始化（入口未调用时按默认参数兜底）
         setup_logging()
 
-        # 绑定上下文字段；vnag_module=True 用于 filter，
-        # 确保只有 vnag 自身的日志被 handler 捕获，不影响宿主应用的其他 loguru 日志。
+        file_path: Path = _add_file_sink(self.session_id, log_dir=log_dir)
+
+        # 绑定上下文字段；vnag_module=True 与 log_file 用于 filter，
+        # 确保只有当前会话与目标目录的日志被对应 handler 捕获，不影响宿主应用或其他隔离目录。
         self.logger: Logger = logger.bind(
             session_id=self.session_id,
             profile_name=self.profile_name,
+            log_file=str(file_path),
             vnag_module=True,
         )
-
-        _add_file_sink(self.session_id)
 
     def on_llm_start(self, request: Request) -> None:
         """记录 LLM 调用开始事件。"""

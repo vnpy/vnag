@@ -1,89 +1,178 @@
+"""通用路径解析与文件读写工具，保持零导入副作用。"""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 import json
-import sys
-
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+DEFAULT_HOME_DIR_NAME: str = ".vnag"
+_active_home_dir: ContextVar[Path | None] = ContextVar(
+    "vnag_active_home_dir",
+    default=None,
+)
+
+if TYPE_CHECKING:
+    WORKING_DIR: Path
+    TEMP_DIR: Path
+    PROFILE_DIR: Path
+    SESSION_DIR: Path
 
 
-def _get_agent_dir(temp_name: str) -> tuple[Path, Path]:
-    """获取运行时目录"""
+def _detect_default_dirs(temp_name: str = DEFAULT_HOME_DIR_NAME) -> tuple[Path, Path]:
+    """探测默认工作目录与运行目录路径（纯路径计算，不创建目录）。"""
     cwd: Path = Path.cwd()
-    temp_path: Path = cwd.joinpath(temp_name)
+    cwd_temp: Path = cwd / temp_name
+    if cwd_temp.exists():
+        return cwd, cwd_temp
 
-    # 如果.vnag目录存在，则使用它作为运行时目录
-    if temp_path.exists():
-        return cwd, temp_path
-
-    # 否则使用系统用户目录
     home_path: Path = Path.home()
-    temp_path = home_path.joinpath(temp_name)
-
-    # 如果.vnag目录不存在，则创建它
-    if not temp_path.exists():
-        temp_path.mkdir()
-
-    return home_path, temp_path
+    return home_path, home_path / temp_name
 
 
-# 获取运行目录
-WORKING_DIR, TEMP_DIR = _get_agent_dir(".vnag")
-
-# 添加到path路径
-sys.path.append(str(WORKING_DIR))
+def get_working_dir() -> Path:
+    """返回默认工作目录路径（不创建目录）。"""
+    return _detect_default_dirs()[0]
 
 
-def get_file_path(filename: str) -> Path:
-    """获取临时文件路径"""
-    return TEMP_DIR.joinpath(filename)
+def get_temp_dir() -> Path:
+    """返回默认运行数据目录（`.vnag`）路径（不创建目录）。"""
+    return _detect_default_dirs()[1]
 
 
-def get_folder_path(folder_name: str) -> Path:
-    """获取临时文件夹路径"""
-    folder_path: Path = TEMP_DIR.joinpath(folder_name)
-    if not folder_path.exists():
-        folder_path.mkdir()
+def get_active_home_dir() -> Path | None:
+    """返回当前上下文显式激活的隔离运行目录；未激活时返回 None。"""
+    return _active_home_dir.get()
+
+
+@contextmanager
+def use_home_dir(home_dir: str | Path | None) -> Iterator[None]:
+    """在当前调用上下文临时绑定隔离运行目录，退出时自动恢复。"""
+    resolved: Path | None = (
+        Path(home_dir).expanduser().resolve()
+        if home_dir is not None
+        else None
+    )
+    token: Token[Path | None] = _active_home_dir.set(resolved)
+    try:
+        yield
+    finally:
+        _active_home_dir.reset(token)
+
+
+def resolve_home_dir(home_dir: str | Path | None = None) -> Path:
+    """
+    解析运行数据目录路径（不创建目录）。
+
+    显式传入时展开 `~` 并解析为绝对路径；未指定时优先采用上下文激活的隔离目录，
+    否则沿用旧路径探测规则（当前目录 `.vnag` 优先，或回退用户主目录 `.vnag`）。
+    """
+    if home_dir is not None:
+        return Path(home_dir).expanduser().resolve()
+
+    active: Path | None = _active_home_dir.get()
+    if active is not None:
+        return active
+
+    return get_temp_dir()
+
+
+def get_profile_dir(home_dir: str | Path | None = None) -> Path:
+    """返回智能体配置目录路径（不创建目录）。"""
+    return resolve_home_dir(home_dir) / "profile"
+
+
+def get_session_dir(home_dir: str | Path | None = None) -> Path:
+    """返回会话持久化目录路径（不创建目录）。"""
+    return resolve_home_dir(home_dir) / "session"
+
+
+def get_file_path(
+    filename: str,
+    *,
+    home_dir: str | Path | None = None,
+) -> Path:
+    """返回运行数据目录下的文件路径（不创建目录）。"""
+    return resolve_home_dir(home_dir) / filename
+
+
+def get_folder_path(
+    folder_name: str,
+    *,
+    home_dir: str | Path | None = None,
+    create: bool = True,
+) -> Path:
+    """返回运行数据目录下的子目录路径；`create=True` 时按需创建。"""
+    folder_path: Path = resolve_home_dir(home_dir) / folder_name
+    if create:
+        folder_path.mkdir(parents=True, exist_ok=True)
     return folder_path
 
 
-def load_json(filename: str) -> dict:
-    """加载JSON文件"""
-    filepath: Path = get_file_path(filename)
-
-    if filepath.exists():
-        with open(filepath, encoding="UTF-8") as f:
-            data: dict = json.load(f)
-        return data
-    else:
+def load_json(
+    filename: str,
+    *,
+    home_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """从运行数据目录读取 JSON 对象；文件不存在时返回空字典。"""
+    filepath: Path = get_file_path(filename, home_dir=home_dir)
+    if not filepath.exists():
         return {}
 
+    with open(filepath, encoding="UTF-8") as f:
+        data: dict[str, Any] = json.load(f)
+    return data
 
-def save_json(filename: str, data: dict | list) -> None:
-    """保存JSON文件"""
-    filepath: Path = get_file_path(filename)
 
-    with open(filepath, mode="w+", encoding="UTF-8") as f:
+def save_json(
+    filename: str,
+    data: dict[str, Any] | list[Any],
+    *,
+    home_dir: str | Path | None = None,
+) -> None:
+    """向运行数据目录写入 JSON 文件，按需自动创建父目录。"""
+    filepath: Path = get_file_path(filename, home_dir=home_dir)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(filepath, mode="w", encoding="UTF-8") as f:
         json.dump(
             data,
             f,
             indent=4,
-            ensure_ascii=False
+            ensure_ascii=False,
         )
 
 
 def read_text_file(path: str | Path) -> str:
     """读取文本文件，使用 UTF-8 编码。"""
     p: Path = Path(path)
-    text: str = p.read_text(encoding="utf-8")
-    return text
+    return p.read_text(encoding="utf-8")
 
 
 def write_text_file(path: str | Path, content: str) -> None:
-    """写入文本文件，使用 UTF-8 编码（覆盖写）。"""
+    """写入文本文件，使用 UTF-8 编码（按需创建父目录并覆盖写）。"""
     p: Path = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
 
 
-PROFILE_DIR: Path = TEMP_DIR.joinpath("profile")
-PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+_COMPAT_DIR_GETTERS: dict[str, Callable[[], Path]] = {
+    "WORKING_DIR": get_working_dir,
+    "TEMP_DIR": resolve_home_dir,
+    "PROFILE_DIR": get_profile_dir,
+    "SESSION_DIR": get_session_dir,
+}
 
-SESSION_DIR: Path = TEMP_DIR.joinpath("session")
-SESSION_DIR.mkdir(parents=True, exist_ok=True)
+
+def __getattr__(name: str) -> Path:
+    """通过 PEP 562 兼容旧版目录常量导入，且不创建目录或文件。"""
+    getter: Callable[[], Path] | None = _COMPAT_DIR_GETTERS.get(name)
+    if getter is not None:
+        return getter()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """返回模块公开属性列表（含 PEP 562 兼容目录常量）。"""
+    return sorted(set(globals().keys()) | set(_COMPAT_DIR_GETTERS.keys()))

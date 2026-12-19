@@ -1,14 +1,33 @@
+"""MCP 客户端桥接管理器，在独立后台线程运行 asyncio 事件循环。"""
+
 import asyncio
 from concurrent.futures import Future
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from threading import Event, Thread
-
-from mcp.types import Tool as McpToolType
-from fastmcp import Client
-from fastmcp.client.client import MCPConfig, CallToolResult
 
 from .utility import load_json
 from .object import ToolSchema
+
+if TYPE_CHECKING:
+    from fastmcp import Client
+    from fastmcp.client.client import CallToolResult, MCPConfig
+    from mcp.types import Tool as McpToolType
+
+
+def _import_fastmcp() -> tuple[type["Client"], type["MCPConfig"]]:
+    """按需导入 fastmcp 客户端组件；缺失可选依赖时给出明确安装指引。"""
+    try:
+        from fastmcp import Client
+        from fastmcp.client.client import MCPConfig
+    except ModuleNotFoundError as exc:
+        missing_root: str = (exc.name or "").split(".", 1)[0]
+        if missing_root in {"fastmcp", "mcp"}:
+            raise ImportError(
+                "使用 MCP 服务需要安装可选依赖 fastmcp，请运行: pip install vnag[mcp]"
+            ) from exc
+        raise
+    return Client, MCPConfig
 
 
 class McpManager:
@@ -16,27 +35,32 @@ class McpManager:
 
     config_path: str = "mcp_config.json"
 
-    def __init__(self) -> None:
-        """构造函数"""
+    def __init__(self, *, home_dir: str | Path | None = None) -> None:
+        """初始化 MCP 管理器；仅当存在非空配置时按需导入并启动客户端。"""
+        self._home_dir: str | Path | None = home_dir
         self.client: Client | None = None
 
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: Thread | None = None
 
-        self.shutdown_future: asyncio.Future | None = None
+        self.shutdown_future: asyncio.Future[Any] | None = None
         self.started_event: Event = Event()
 
         self.server_name: str = ""      # 当仅配置了一个MCP服务时，需要为工具拼接服务器名前缀
 
-        config_data: dict[str, Any] = load_json(self.config_path)
+        config_data: dict[str, Any] = load_json(
+            self.config_path,
+            home_dir=self._home_dir,
+        )
 
         if config_data:
-            mcp_config: MCPConfig = MCPConfig.from_dict(config_data)
+            client_cls, config_cls = _import_fastmcp()
+            mcp_config: MCPConfig = config_cls.from_dict(config_data)
 
             if len(mcp_config.mcpServers) == 1:
                 self.server_name = list(mcp_config.mcpServers.keys())[0]
 
-            self.client = Client(mcp_config)
+            self.client = client_cls(mcp_config)
 
             self.thread = Thread(target=self._run_loop, daemon=True)
             self.thread.start()
