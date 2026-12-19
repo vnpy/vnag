@@ -1,7 +1,6 @@
 from pathlib import Path
 from unittest.mock import patch
 
-import vnag.skill as skill_module
 from vnag.skill import SkillManager
 from vnag.tools import search_tools, web_tools
 
@@ -17,9 +16,8 @@ def test_skill_manager_loads_repo_skills_from_working_dir(tmp_path: Path) -> Non
         "mcp-tool-routing",
     }
 
-    manager = SkillManager()
-    with patch.object(skill_module, "WORKING_DIR", repo_root):
-        manager.load_skills()
+    manager = SkillManager(skills_dir=repo_root / "skills")
+    manager.load_skills()
 
     assert expected_skills.issubset(set(manager.list_skills()))
 
@@ -36,9 +34,8 @@ def test_skill_manager_loads_repo_skills_from_working_dir(tmp_path: Path) -> Non
     assert "先搜索候选来源，再阅读正文并交叉验证" in catalog
     assert "证据来源" in catalog
 
-    with patch.object(skill_module, "WORKING_DIR", tmp_path):
-        manager_without_skills = SkillManager()
-        manager_without_skills.load_skills()
+    manager_without_skills = SkillManager(skills_dir=tmp_path / "skills")
+    manager_without_skills.load_skills()
 
     assert manager_without_skills.list_skills() == []
 
