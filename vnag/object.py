@@ -139,6 +139,7 @@ class Session(BaseModel):
     id: str
     profile: str
     name: str
+    gateway_name: str = ""
     model: str = ""
     messages: list[Message] = Field(default_factory=list)
     summary: str = ""

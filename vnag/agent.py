@@ -293,14 +293,31 @@ class TaskAgent:
         return 0
 
     def _current_gateway_id(self) -> str:
-        """返回当前引擎绑定网关的标识名称。"""
-        gateway = getattr(self.engine, "gateway", None)
+        """返回当前会话生效网关在引擎注册表中的标识名称。"""
+        if self.session.gateway_name:
+            return self.session.gateway_name
+
+        default_name: object = getattr(self.engine, "default_gateway_name", "")
+        if isinstance(default_name, str) and default_name:
+            return default_name
+
+        gateway: object = getattr(self.engine, "gateway", None)
         if gateway is None:
             return ""
         return str(
             getattr(gateway, "gateway_name", "")
             or getattr(gateway, "default_name", "")
         )
+
+    def _stream_request(
+        self,
+        request: Request,
+        gateway_name: str = "",
+    ) -> Generator[Delta]:
+        """按会话网关路由流式请求；未绑定时保持单参数引擎调用以兼容轻量桩。"""
+        if gateway_name:
+            return self.engine.stream(request, gateway_name=gateway_name)
+        return self.engine.stream(request)
 
     def _resolve_reasoning_effort(self) -> str | None:
         """按 session > profile > 网关默认（None）优先级解析推理强度。"""
@@ -442,10 +459,10 @@ class TaskAgent:
         return messages_to_compact, preserve_start
 
     def _request_text(self, request: Request) -> str:
-        """聚合流式响应中的纯文本内容"""
+        """聚合流式响应中的纯文本内容。"""
         full_content: str = ""
 
-        for delta in self.engine.stream(request):
+        for delta in self._stream_request(request, self.session.gateway_name):
             if delta.content:
                 full_content += delta.content
 
@@ -639,6 +656,11 @@ class TaskAgent:
         return self.session.name
 
     @property
+    def gateway_name(self) -> str:
+        """当前会话绑定的网关名称（空串表示回退引擎默认主网关）。"""
+        return self.session.gateway_name
+
+    @property
     def model(self) -> str:
         """模型名称"""
         return self.session.model
@@ -675,6 +697,10 @@ class TaskAgent:
         所有 Delta 均通过 yield 向上层（UI / Worker）传递，
         stream() 是唯一的 yield 源，不使用子生成器。
         """
+        # 若会话显式绑定了网关，先确认该网关已注册，避免失败时向历史残留未发送的用户消息
+        if self.session.gateway_name:
+            self.engine.get_gateway(self.session.gateway_name)
+
         # 重置中止标志
         self.aborted = False
 
@@ -718,7 +744,8 @@ class TaskAgent:
                 # 更新回滚点
                 checkpoint = len(self.session.messages)
 
-                # 在发包前快照来源与代际，防止流式暂停期间切换模型导致误标来源
+                # 在发包前快照来源与代际，防止流式暂停期间切换网关或模型导致误标来源
+                req_gateway_name: str = self.session.gateway_name
                 req_gateway: str = self._current_gateway_id()
                 req_model: str = self.session.model
                 req_epoch: int = self.session.history_epoch
@@ -746,7 +773,10 @@ class TaskAgent:
                 )
                 self.current_step = step
 
-                delta_stream: Generator[Delta] = self.engine.stream(request)
+                delta_stream: Generator[Delta] = self._stream_request(
+                    request,
+                    req_gateway_name,
+                )
                 try:
                     for delta in delta_stream:
                         if self.aborted:
@@ -936,6 +966,28 @@ class TaskAgent:
         self.delete_round()
         return prompt, attachments
 
+    def set_gateway(self, gateway_name: str | None) -> None:
+        """设置会话绑定的网关并持久化；跨网关切换时递增 history_epoch 以安全降级旧签名。"""
+        target: str = gateway_name or ""
+        if target:
+            self.engine.get_gateway(target)
+
+        prev_gateway_name: str = self.session.gateway_name
+        prev_epoch: int = self.session.history_epoch
+        old_effective: str = self._current_gateway_id()
+
+        self.session.gateway_name = target
+        new_effective: str = self._current_gateway_id()
+        if old_effective != new_effective:
+            self.session.history_epoch += 1
+
+        try:
+            self._save_session()
+        except BaseException:
+            self.session.gateway_name = prev_gateway_name
+            self.session.history_epoch = prev_epoch
+            raise
+
     def set_model(self, model: str) -> None:
         """设置模型；跨模型切换时递增 history_epoch 以安全降级旧签名。"""
         if self.session.model and model != self.session.model:
@@ -1001,6 +1053,7 @@ class TaskAgent:
             id=new_session_id,
             profile=self.session.profile,
             name=new_name,
+            gateway_name=self.session.gateway_name,
             model=self.session.model,
             messages=new_messages,
             summary=new_summary,
@@ -1073,8 +1126,10 @@ class AgentTool:
         model: str,
         name: str = "",
         description: str = "",
+        *,
+        gateway_name: str | None = None,
     ) -> None:
-        """构造函数"""
+        """构造函数，可选通过 gateway_name 指定子智能体路由网关。"""
         if not name:
             name = profile.name
 
@@ -1089,6 +1144,7 @@ class AgentTool:
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.model: str = model
+        self.gateway_name: str = gateway_name or ""
 
         self.parameters: dict[str, Any] = {
             "type": "object",
@@ -1111,17 +1167,16 @@ class AgentTool:
 
     def execute(self, prompt: str) -> str:
         """执行工具"""
-        # 创建新的 TaskAgent 实例
-        agent: TaskAgent = self.engine.create_agent(
-            self.profile,
-            save=False      # 不保存会话，因为每次调用都是新的会话
-        )
+        # 未指定网关时维持旧两参数调用，兼容覆写 create_agent 的自定义引擎子类
+        if self.gateway_name:
+            agent: TaskAgent = self.engine.create_agent(
+                self.profile,
+                save=False,
+                gateway_name=self.gateway_name,
+            )
+        else:
+            agent = self.engine.create_agent(self.profile, save=False)
 
-        # 设置模型
         agent.set_model(self.model)
-
-        # 使用invoke方法执行任务
         response: Response = agent.invoke(prompt)
-
-        # 返回AI模型的回复内容
         return response.content
