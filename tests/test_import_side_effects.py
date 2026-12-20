@@ -376,7 +376,7 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
             "https": "http://127.0.0.1:20002",
         }
 
-    # 验证 AgentEngine 将 home_dir 传递给 McpManager（子进程阻断 fastmcp）
+    # 验证 AgentEngine 将 home_dir 传递给 McpManager（子进程阻断 mcp）
     work_dir: Path = tmp_path / "mcp_work"
     fake_home: Path = tmp_path / "mcp_home"
     work_dir.mkdir()
@@ -390,7 +390,7 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
 import json
 import sys
 
-sys.modules["fastmcp"] = None
+sys.modules["mcp"] = None
 
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
@@ -548,7 +548,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-# 1. 阻断全部可选厂商 SDK 与 fastmcp，验证懒加载报错指引与核心网关可用性
+# 1. 阻断全部可选厂商 SDK 与 mcp，验证懒加载报错指引与核心网关可用性
 blocked = {
     "anthropic": "Anthropic",
     "boto3": "Bedrock",
@@ -557,7 +557,7 @@ blocked = {
 }
 for pkg in blocked:
     sys.modules[pkg] = None
-sys.modules["fastmcp"] = None
+sys.modules["mcp"] = None
 
 import vnag.gateways as gateways
 from vnag.mcp import McpManager
@@ -602,12 +602,12 @@ core_checks = {
 }
 fallback_cls = gateways.get_gateway_class("NoSuchGateway")
 
-# 4. 无 mcp_config.json 时，即使未装 fastmcp 也不报错
+# 4. 无 mcp_config.json 时，即使未装 mcp 也不报错
 empty_mcp_home = Path.cwd() / "empty_mcp"
 empty_mcp = McpManager(home_dir=empty_mcp_home)
 assert empty_mcp.list_tools() == []
 
-# 5. 存在非空 mcp_config.json 且缺失 fastmcp 时，给出 pip install vnag[mcp] 提示
+# 5. 存在非空 mcp_config.json 且缺失 mcp 时，给出 pip install vnag[mcp] 提示
 configured_mcp_home = Path.cwd() / "configured_mcp"
 configured_mcp_home.mkdir()
 (configured_mcp_home / "mcp_config.json").write_text(
@@ -778,7 +778,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
     extras: dict[str, list[str]] = project["optional-dependencies"]
     expected_extras: dict[str, list[str]] = {
         "ui": ["PySide6", "PySide6-Addons", "QDarkStyle"],
-        "mcp": ["fastmcp"],
+        "mcp": ["mcp>=1.24"],
         "anthropic": ["anthropic"],
         "bedrock": ["boto3"],
         "gemini": ["google-genai"],

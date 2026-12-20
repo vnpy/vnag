@@ -1,7 +1,6 @@
-import asyncio
 from collections.abc import Generator, Iterator
+import json
 from pathlib import Path
-import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -259,35 +258,52 @@ def test_mcp_manager_marks_error_results_and_exceptions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
-    ready: threading.Event = threading.Event()
+    import traceback
 
-    def _run() -> None:
-        asyncio.set_event_loop(loop)
-        loop.call_soon(ready.set)
-        loop.run_forever()
+    import vnag.mcp as mcp_mod
+    from vnag.tools import _mcp
 
-    thread: threading.Thread = threading.Thread(target=_run, daemon=True)
-    thread.start()
-    assert ready.wait(timeout=5) is True
+    (tmp_path / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"demo": {"command": "fake-mcp"}}}),
+        encoding="utf-8",
+    )
 
-    class _FakeMcpClient:
-        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+    class _FakeMcpSession:
+        async def list_tools(self, cursor: str | None = None) -> Any:
+            return SimpleNamespace(
+                tools=[
+                    SimpleNamespace(name="ok_tool", description="ok", inputSchema={"type": "object", "properties": {}}),
+                    SimpleNamespace(name="flag_err", description="err", inputSchema={"type": "object", "properties": {}}),
+                    SimpleNamespace(name="camel_err", description="err", inputSchema={"type": "object", "properties": {}}),
+                    SimpleNamespace(name="boom", description="boom", inputSchema={"type": "object", "properties": {}}),
+                ],
+                nextCursor=None,
+            )
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            read_timeout_seconds: Any = None,
+        ) -> Any:
             if name == "flag_err":
                 return SimpleNamespace(is_error=True, content="bad input")
             if name == "camel_err":
                 return SimpleNamespace(isError=True, content="camel bad input")
             if name == "boom":
                 raise RuntimeError("failed with sk-live-987654321")
-            return SimpleNamespace(is_error=False, content="ok")
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="ok")])
 
-    mgr: McpManager = McpManager(home_dir=tmp_path)
-    monkeypatch.setattr(mgr, "client", _FakeMcpClient())
-    monkeypatch.setattr(mgr, "loop", loop)
-    mgr.started_event.set()
+    async def _fake_open_session(stack: Any, config: Any, sdk: Any) -> Any:
+        return _FakeMcpSession()
 
-    try:
-        assert "ok" in mgr.execute_tool("ok_tool", {})
+    dummy_sdk = _mcp.McpSdk(None, None, None, None, None)
+    monkeypatch.setattr(_mcp, "import_mcp_sdk", lambda: dummy_sdk)
+    monkeypatch.setattr(mcp_mod, "_open_mcp_session", _fake_open_session)
+
+    with McpManager(home_dir=tmp_path) as mgr:
+        assert mgr.execute_tool("demo_ok_tool", {}) == "ok"
+        assert mgr.execute_tool("ok_tool", {}) == "ok"
 
         with pytest.raises(ToolError, match="flag_err"):
             mgr.execute_tool("flag_err", {})
@@ -297,16 +313,10 @@ def test_mcp_manager_marks_error_results_and_exceptions(
 
         with pytest.raises(ToolError) as exc_info:
             mgr.execute_tool("boom", {})
+        formatted_tb: str = "".join(traceback.format_exception(exc_info.value))
         assert "987654321" not in str(exc_info.value)
+        assert "987654321" not in formatted_tb
         assert "sk-***" in str(exc_info.value)
-    finally:
-        # 避免 McpManager.__del__ 在测试退出时重复操作手动构造的 loop
-        mgr.client = None
-        mgr.loop = None
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        loop.close()
 
 
 def test_engine_execute_tool_error_contracts_and_parse_error_short_circuit(

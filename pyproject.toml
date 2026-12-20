@@ -37,7 +37,7 @@ ui = [
     "QDarkStyle",
 ]
 mcp = [
-    "fastmcp",
+    "mcp>=1.24",
 ]
 anthropic = [
     "anthropic",
