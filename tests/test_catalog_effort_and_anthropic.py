@@ -29,6 +29,7 @@ from vnag.object import (
     Request,
     Response,
     ToolCall,
+    ToolResult,
     Usage,
 )
 
@@ -835,6 +836,27 @@ def test_anthropic_gateway_settings_47_temperature_and_deepseek_endpoint(
     ds_meta: ModelInfo | None = gw_ds.get_model_info("deepseek-v4-pro")
     assert ds_meta is not None
     assert ds_meta.provider == "deepseek"
+
+
+@pytest.mark.parametrize("call_ids", [["a"], ["a", "b"]])
+def test_responses_text_precedes_tool_calls(call_ids: list[str]) -> None:
+    messages = [
+        Message(
+            role=Role.ASSISTANT,
+            content="正在查询",
+            tool_calls=[ToolCall(id=call_id, name="lookup", arguments={}) for call_id in call_ids],
+        ),
+        Message(
+            role=Role.USER,
+            tool_results=[ToolResult(id=call_id, name="lookup", content="完成") for call_id in call_ids],
+        ),
+    ]
+
+    items, _ = OpenaiGateway()._convert_input(messages)
+    assert items[0] == {"role": "assistant", "content": "正在查询"}
+    assert [(item["type"], item["call_id"]) for item in items[1:]] == [
+        (kind, call_id) for kind in ("function_call", "function_call_output") for call_id in call_ids
+    ]
 
 
 @pytest.mark.parametrize("content", ["", "部分正文"])

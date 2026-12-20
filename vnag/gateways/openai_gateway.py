@@ -183,17 +183,18 @@ class OpenaiGateway(BaseGateway):
                 continue
 
             if msg.tool_calls:
+                # DeepSeek 要求工具调用组与结果之间不能插入助手正文。
+                if msg.content:
+                    input_items.append({
+                        "role": msg.role.value,
+                        "content": msg.content,
+                    })
                 for tc in msg.tool_calls:
                     input_items.append({
                         "type": "function_call",
                         "call_id": tc.id,
                         "name": tc.name,
                         "arguments": json.dumps(tc.arguments),
-                    })
-                if msg.content:
-                    input_items.append({
-                        "role": msg.role.value,
-                        "content": msg.content,
                     })
                 continue
 
