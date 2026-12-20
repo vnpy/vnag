@@ -10,16 +10,7 @@ import threading
 from typing import Any
 
 from .gateway import BaseGateway, sanitize_diagnostic
-from .object import (
-    Request,
-    Delta,
-    ToolCall,
-    ToolError,
-    ToolResult,
-    ToolSchema,
-    Session,
-    ModelInfo,
-)
+from .object import Delta, ModelInfo, Request, Session, ToolCall, ToolError, ToolResult, ToolSchema
 from .mcp import McpManager
 from .local import LocalManager, LocalTool
 from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
@@ -38,14 +29,7 @@ default_profile: Profile = Profile(
 )
 
 _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 )
 _ILLEGAL_NAME_CHARS: frozenset[str] = frozenset('<>:"/\\|?*')
 
@@ -148,6 +132,7 @@ class AgentEngine:
         self._agents: dict[str, TaskAgent] = {}
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
         self._session_id_lock: threading.Lock = threading.Lock()
+        self._mcp_schema_lock: threading.Lock = threading.Lock()
         self._session_seq: int = 0
 
     @property
@@ -208,9 +193,9 @@ class AgentEngine:
             self._local_schemas[schema.name] = schema
 
     def _load_mcp_schemas(self) -> None:
-        """加载MCP工具"""
-        for schema in self._mcp_manager.list_tools():
-            self._mcp_schemas[schema.name] = schema
+        """原子加载并替换 MCP 工具 Schema 目录。"""
+        with self._mcp_schema_lock:
+            self._mcp_schemas = {s.name: s for s in self._mcp_manager.list_tools()}
 
     def _load_profiles(self) -> None:
         """加载智能体配置"""
@@ -255,8 +240,8 @@ class AgentEngine:
         return self._local_schemas
 
     def get_mcp_schemas(self) -> dict[str, ToolSchema]:
-        """获取MCP工具的Schema"""
-        return self._mcp_schemas
+        """获取 MCP 工具的 Schema 浅拷贝快照。"""
+        return dict(self._mcp_schemas)
 
     def get_skill_catalog(self) -> str:
         """获取技能目录文本（Level 1 元数据）"""
@@ -265,6 +250,20 @@ class AgentEngine:
     def get_skill_schema(self) -> ToolSchema | None:
         """获取 get_skill 工具的 Schema"""
         return self._skill_manager.get_tool_schema()
+
+    def reload_skills(self) -> list[str]:
+        """显式原子重建技能缓存，下一轮开始生效，不影响在途轮次工具表。"""
+        return self._skill_manager.reload()
+
+    def reconnect_mcp_server(self, name: str, *, timeout: float | None = None) -> list[ToolSchema]:
+        """重连单个 MCP 服务并原子替换引擎 MCP 工具目录；失败时保持旧连接与旧工具表不变。"""
+        schemas: list[ToolSchema] = self._mcp_manager.reconnect_server(name, timeout=timeout)
+        self._load_mcp_schemas()
+        return schemas
+
+    def close(self) -> None:
+        """显式幂等释放引擎持有的外部 MCP 后台会话资源。"""
+        self._mcp_manager.close()
 
     def add_profile(self, profile: Profile) -> bool:
         """添加智能体配置"""
@@ -313,30 +312,18 @@ class AgentEngine:
                 while True:
                     self._session_seq += 1
                     candidate: str = f"{base}_sub{self._session_seq}"
-                    if (
-                        candidate not in self._agents
-                        and not self.session_dir.joinpath(f"{candidate}.json").exists()
-                    ):
+                    if candidate not in self._agents and not self.session_dir.joinpath(f"{candidate}.json").exists():
                         return candidate
 
-            candidate = base
-            suffix: int = 1
-            while (
-                candidate in self._agents
-                or self.session_dir.joinpath(f"{candidate}.json").exists()
-            ):
+            candidate, suffix = base, 1
+            while candidate in self._agents or self.session_dir.joinpath(f"{candidate}.json").exists():
                 candidate = f"{base}_{suffix}"
                 suffix += 1
             return candidate
 
     def create_agent(
-        self,
-        profile: Profile,
-        save: bool = False,
-        *,
-        gateway_name: str | None = None,
-        approve: ToolApproveCallback | None = None,
-        register: bool = True,
+        self, profile: Profile, save: bool = False, *,
+        gateway_name: str | None = None, approve: ToolApproveCallback | None = None, register: bool = True,
     ) -> TaskAgent:
         """新建智能体；可通过 gateway_name 路由、approve 审批、register=False 避免临时子代理常驻注册。"""
         target_gateway: str = gateway_name or ""
@@ -344,42 +331,21 @@ class AgentEngine:
             self.get_gateway(target_gateway)
 
         session_id: str = self._generate_session_id(unique_suffix=not register)
-
-        session: Session = Session(
-            id=session_id,
-            profile=profile.name,
-            name="默认会话",
-            gateway_name=target_gateway,
-        )
-        agent: TaskAgent = TaskAgent(
-            self,
-            profile,
-            session,
-            save=save,
-            approve=approve,
-        )
+        session: Session = Session(id=session_id, profile=profile.name, name="默认会话", gateway_name=target_gateway)
+        agent: TaskAgent = TaskAgent(self, profile, session, save=save, approve=approve)
         if register:
             self._agents[session.id] = agent
         return agent
 
     def fork_agent(
-        self,
-        session_id: str,
-        *,
-        message_count: int | None = None,
-        name: str | None = None,
-        save: bool | None = None,
+        self, session_id: str, *,
+        message_count: int | None = None, name: str | None = None, save: bool | None = None,
     ) -> TaskAgent:
         """从指定会话的平衡前缀分叉创建新的智能体并注册到引擎。"""
         parent: TaskAgent | None = self.get_agent(session_id)
         if parent is None:
             raise ValueError(f"会话 [{session_id}] 不存在")
-
-        return parent.fork(
-            message_count=message_count,
-            name=name,
-            save=save,
-        )
+        return parent.fork(message_count=message_count, name=name, save=save)
 
     def delete_agent(self, session_id: str) -> bool:
         """删除智能体并释放其文件日志 sink 与持久化会话文件。"""
@@ -412,19 +378,14 @@ class AgentEngine:
 
     def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
         """获取所有工具的Schema"""
-        local_schemas: list[ToolSchema] = list(self._local_schemas.values())
-        mcp_schemas: list[ToolSchema] = list(self._mcp_schemas.values())
-        agent_schemas: list[ToolSchema] = [t.get_schema() for t in self._agent_tools.values()]
-        all_schemas: list[ToolSchema] = local_schemas + mcp_schemas + agent_schemas
-
+        all_schemas: list[ToolSchema] = [
+            *self._local_schemas.values(),
+            *self._mcp_schemas.values(),
+            *(t.get_schema() for t in self._agent_tools.values()),
+        ]
         if tools is not None:
-            tool_schemas: list[ToolSchema] = []
-            for schema in all_schemas:
-                if schema.name in tools:
-                    tool_schemas.append(schema)
-            return tool_schemas
-        else:
-            return all_schemas
+            return [s for s in all_schemas if s.name in tools]
+        return all_schemas
 
     def list_models(self, gateway_name: str | None = None) -> list[ModelInfo]:
         """按网关查询并缓存可用模型列表（缺省或空串查询默认主网关）。"""
@@ -451,17 +412,9 @@ class AgentEngine:
         local_tool: LocalTool | None = self._local_manager.get_tool(tool_name)
         return local_tool is not None and local_tool.concurrency_safe
 
-    def _get_local_path_policy(
-        self,
-        *,
-        spill_dir: Path | None = None,
-    ) -> PathPolicy:
+    def _get_local_path_policy(self, *, spill_dir: Path | None = None) -> PathPolicy:
         """确定本地工具执行期生效的 PathPolicy，保护引擎 home_dir 并按需挂载会话 spill_dir。"""
-        base: PathPolicy | None = (
-            self.path_policy
-            if self.path_policy is not None
-            else get_active_path_policy()
-        )
+        base: PathPolicy | None = self.path_policy if self.path_policy is not None else get_active_path_policy()
         policy: PathPolicy = (
             PathPolicy(cwd=Path.cwd(), home_dir=self.home_dir)
             if base is None
@@ -471,99 +424,52 @@ class AgentEngine:
             policy = policy.with_spill_dir(spill_dir)
         return policy
 
-    def execute_tool(
-        self,
-        tool_call: ToolCall,
-        *,
-        spill_dir: Path | None = None,
-    ) -> ToolResult:
+    def execute_tool(self, tool_call: ToolCall, *, spill_dir: Path | None = None) -> ToolResult:
         """执行单个工具并返回结果，统一收口异常为 is_error=True 并按需溢写超长输出。"""
         error_message: str | None = tool_call.parse_error or None
         result_content: str = ""
-        requested_spill: Path | None = (
-            spill_dir if spill_dir is not None else get_active_spill_dir()
-        )
+        requested_spill: Path | None = spill_dir if spill_dir is not None else get_active_spill_dir()
         effective_spill: Path | None = requested_spill
 
         if error_message is None:
             try:
-                local_policy: PathPolicy = self._get_local_path_policy(
-                    spill_dir=requested_spill
-                )
+                local_policy: PathPolicy = self._get_local_path_policy(spill_dir=requested_spill)
                 effective_spill = local_policy.spill_dir
 
+                mcp_schemas: dict[str, ToolSchema] = self._mcp_schemas
                 if tool_call.name in self._local_schemas:
-                    home_context = (
-                        use_home_dir(self.home_dir)
-                        if self._explicit_home_dir
-                        else nullcontext()
-                    )
-                    with (
-                        home_context,
-                        use_path_policy(local_policy),
-                        use_spill_dir(effective_spill),
-                    ):
-                        result_content = self._local_manager.execute_tool(
-                            tool_call.name,
-                            tool_call.arguments,
-                        )
-                elif tool_call.name in self._mcp_schemas:
-                    result_content = self._mcp_manager.execute_tool(
-                        tool_call.name,
-                        tool_call.arguments,
-                    )
+                    home_context = use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext()
+                    with home_context, use_path_policy(local_policy), use_spill_dir(effective_spill):
+                        result_content = self._local_manager.execute_tool(tool_call.name, tool_call.arguments)
+                elif tool_call.name in mcp_schemas:
+                    result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
                 elif tool_call.name in self._agent_tools:
                     agent_tool: AgentTool = self._agent_tools[tool_call.name]
                     prompt: Any = tool_call.arguments.get("prompt")
                     if not isinstance(prompt, str):
-                        raise ToolError(
-                            f"工具 [{tool_call.name}] 缺少有效的字符串参数 prompt"
-                        )
+                        raise ToolError(f"工具 [{tool_call.name}] 缺少有效的字符串参数 prompt")
                     result_content = agent_tool.execute(prompt)
                 elif tool_call.name == SkillManager.TOOL_NAME:
                     skill_name: Any = tool_call.arguments.get("skill_name")
                     if not isinstance(skill_name, str):
-                        raise ToolError(
-                            "工具 [get_skill] 缺少有效的字符串参数 skill_name"
-                        )
+                        raise ToolError("工具 [get_skill] 缺少有效的字符串参数 skill_name")
                     result_content = self._skill_manager.execute_tool(skill_name)
                 else:
                     raise ToolError(f"工具 [{tool_call.name}] 未找到")
             except ToolError as exc:
                 error_message = str(exc)
             except Exception as exc:
-                error_message = (
-                    f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}"
-                )
+                error_message = f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}"
 
         if error_message is not None:
-            return ToolResult(
-                id=tool_call.id,
-                name=tool_call.name,
-                content=sanitize_diagnostic(error_message),
-                is_error=True,
-            )
+            return ToolResult(id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(error_message), is_error=True)
 
         if effective_spill is not None:
-            result_content = spill_tool_output(
-                result_content,
-                spill_dir=effective_spill,
-                tool_name=tool_call.name,
-            )
+            result_content = spill_tool_output(result_content, spill_dir=effective_spill, tool_name=tool_call.name)
 
-        return ToolResult(
-            id=tool_call.id,
-            name=tool_call.name,
-            content=result_content,
-            is_error=False,
-        )
+        return ToolResult(id=tool_call.id, name=tool_call.name, content=result_content, is_error=False)
 
-    def stream(
-        self,
-        request: Request,
-        *,
-        gateway_name: str | None = None,
-    ) -> Generator[Delta]:
+    def stream(self, request: Request, *, gateway_name: str | None = None) -> Generator[Delta]:
         """按指定网关或默认主网关发起流式对话，实时返回增量 Delta 生成器。"""
         gateway: BaseGateway = self.get_gateway(gateway_name)
         return gateway.stream(request)
