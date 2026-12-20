@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from collections.abc import Generator
 from datetime import datetime
+import threading
 from typing import Any
 
 from .gateway import BaseGateway, sanitize_diagnostic
@@ -25,6 +26,7 @@ from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
 from .tools.spill import get_active_spill_dir, spill_tool_output, use_spill_dir
+from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_json_atomic
 
 
@@ -145,6 +147,8 @@ class AgentEngine:
         self._profiles: dict[str, Profile] = {}
         self._agents: dict[str, TaskAgent] = {}
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
+        self._session_id_lock: threading.Lock = threading.Lock()
+        self._session_seq: int = 0
 
     @property
     def gateway(self) -> BaseGateway:
@@ -301,18 +305,29 @@ class AgentEngine:
         """获取所有智能体配置"""
         return list(self._profiles.values())
 
-    def _generate_session_id(self) -> str:
-        """生成不与内存或磁盘已有会话冲突的会话编号。"""
-        base: str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        candidate: str = base
-        suffix: int = 1
-        while (
-            candidate in self._agents
-            or self.session_dir.joinpath(f"{candidate}.json").exists()
-        ):
-            candidate = f"{base}_{suffix}"
-            suffix += 1
-        return candidate
+    def _generate_session_id(self, *, unique_suffix: bool = False) -> str:
+        """线程安全生成进程内单调唯一且不与磁盘会话冲突的会话编号。"""
+        with self._session_id_lock:
+            base: str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            if unique_suffix:
+                while True:
+                    self._session_seq += 1
+                    candidate: str = f"{base}_sub{self._session_seq}"
+                    if (
+                        candidate not in self._agents
+                        and not self.session_dir.joinpath(f"{candidate}.json").exists()
+                    ):
+                        return candidate
+
+            candidate = base
+            suffix: int = 1
+            while (
+                candidate in self._agents
+                or self.session_dir.joinpath(f"{candidate}.json").exists()
+            ):
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            return candidate
 
     def create_agent(
         self,
@@ -321,23 +336,21 @@ class AgentEngine:
         *,
         gateway_name: str | None = None,
         approve: ToolApproveCallback | None = None,
+        register: bool = True,
     ) -> TaskAgent:
-        """新建智能体，可选通过 gateway_name 指定路由网关，通过 approve 绑定同步审批回调。"""
+        """新建智能体；可通过 gateway_name 路由、approve 审批、register=False 避免临时子代理常驻注册。"""
         target_gateway: str = gateway_name or ""
         if target_gateway:
             self.get_gateway(target_gateway)
 
-        session_id: str = self._generate_session_id()
+        session_id: str = self._generate_session_id(unique_suffix=not register)
 
-        # 创建会话
         session: Session = Session(
             id=session_id,
             profile=profile.name,
             name="默认会话",
             gateway_name=target_gateway,
         )
-
-        # 创建智能体
         agent: TaskAgent = TaskAgent(
             self,
             profile,
@@ -345,10 +358,8 @@ class AgentEngine:
             save=save,
             approve=approve,
         )
-
-        # 保存会话
-        self._agents[session.id] = agent
-
+        if register:
+            self._agents[session.id] = agent
         return agent
 
     def fork_agent(
@@ -371,11 +382,12 @@ class AgentEngine:
         )
 
     def delete_agent(self, session_id: str) -> bool:
-        """删除智能体"""
+        """删除智能体并释放其文件日志 sink 与持久化会话文件。"""
         if session_id not in self._agents:
             return False
 
         self._agents.pop(session_id)
+        remove_file_sink(session_id, log_dir=self.log_dir)
 
         session_path: Path = self.session_dir.joinpath(f"{session_id}.json")
         session_path.unlink(missing_ok=True)

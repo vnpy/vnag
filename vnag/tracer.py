@@ -1,8 +1,10 @@
 """基于 loguru 的分会话日志追踪模块。"""
 
-import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
+import sys
+import threading
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -28,9 +30,9 @@ _FILE_FORMAT: str = (
 )
 
 
-# setup_logging() 通过 _initialized 保证全局 handler 只注册一次；
+# 保护全局日志初始化与 _file_sink_map / loguru handler 并发增删
+_tracer_lock: threading.Lock = threading.Lock()
 _initialized: bool = False
-
 
 # 按 (session_id, resolved_log_file) 追踪文件 sink 的 handler ID，用于隔离与移除。
 _file_sink_map: dict[tuple[str, Path], int] = {}
@@ -61,34 +63,26 @@ def _make_session_filter(
 
 
 def setup_logging(*, enable_console: bool = True) -> None:
-    """
-    初始化 vnag 日志系统，应在应用入口处调用一次。
-
-    若未显式调用，LogTracer 首次实例化时会以默认参数自动初始化。
-
-    Args:
-        enable_console: 是否将日志输出到终端（CLI 模式应设为 False）。
-    """
+    """一次性初始化 vnag 日志系统（CLI 模式应传 enable_console=False）；入口未调用时由 LogTracer 自动兜底。"""
     global _initialized
 
-    if _initialized:
-        return
+    with _tracer_lock:
+        if _initialized:
+            return
 
-    # 移除 loguru 默认 handler，避免 DEBUG 日志输出到 stderr
-    try:
-        logger.remove(0)
-    except ValueError:
-        pass
+        # 移除 loguru 默认 handler，避免 DEBUG 日志输出到 stderr
+        with suppress(ValueError):
+            logger.remove(0)
 
-    if enable_console:
-        logger.add(
-            sys.stdout,
-            level="INFO",
-            filter=_is_vnag_record,
-            format=_CONSOLE_FORMAT,
-        )
+        if enable_console:
+            logger.add(
+                sys.stdout,
+                level="INFO",
+                filter=_is_vnag_record,
+                format=_CONSOLE_FORMAT,
+            )
 
-    _initialized = True
+        _initialized = True
 
 
 def _resolve_log_file(session_id: str, log_dir: Path | None = None) -> Path:
@@ -106,19 +100,25 @@ def _add_file_sink(session_id: str, *, log_dir: Path | None = None) -> Path:
     file_path: Path = _resolve_log_file(session_id, log_dir)
     sink_key: tuple[str, Path] = (session_id, file_path)
 
-    if sink_key in _file_sink_map:
-        return file_path
+    with _tracer_lock:
+        if sink_key in _file_sink_map:
+            return file_path
 
+    # 目录创建放在锁外，避免文件系统 I/O 阻塞其他线程日志注册
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
-    handler_id: int = logger.add(
-        file_path,
-        level="DEBUG",
-        filter=_make_session_filter(session_id, str(file_path)),
-        format=_FILE_FORMAT,
-    )
-    _file_sink_map[sink_key] = handler_id
-    return file_path
+    with _tracer_lock:
+        if sink_key in _file_sink_map:
+            return file_path
+
+        handler_id: int = logger.add(
+            file_path,
+            level="DEBUG",
+            filter=_make_session_filter(session_id, str(file_path)),
+            format=_FILE_FORMAT,
+        )
+        _file_sink_map[sink_key] = handler_id
+        return file_path
 
 
 def remove_file_sink(
@@ -127,28 +127,28 @@ def remove_file_sink(
     log_dir: Path | None = None,
 ) -> None:
     """移除指定会话的文件日志 sink；未传 log_dir 时移除该会话全部目录的 sink。"""
-    if log_dir is not None:
-        keys_to_remove: list[tuple[str, Path]] = [
-            (session_id, _resolve_log_file(session_id, log_dir))
-        ]
-    else:
-        keys_to_remove = [
-            key for key in list(_file_sink_map.keys()) if key[0] == session_id
-        ]
+    target_key: tuple[str, Path] | None = (
+        (session_id, _resolve_log_file(session_id, log_dir))
+        if log_dir is not None
+        else None
+    )
 
-    for key in keys_to_remove:
-        handler_id: int | None = _file_sink_map.pop(key, None)
-        if handler_id is not None:
-            try:
-                logger.remove(handler_id)
-            except ValueError:
-                pass
+    with _tracer_lock:
+        keys_to_remove: list[tuple[str, Path]] = (
+            [target_key]
+            if target_key is not None
+            else [key for key in list(_file_sink_map.keys()) if key[0] == session_id]
+        )
+
+        for key in keys_to_remove:
+            handler_id: int | None = _file_sink_map.pop(key, None)
+            if handler_id is not None:
+                with suppress(ValueError):
+                    logger.remove(handler_id)
 
 
 class LogTracer:
-    """
-    使用 loguru 库记录日志信息的追踪器。
-    """
+    """基于 loguru 的分会话日志追踪器。"""
 
     def __init__(
         self,
@@ -157,24 +157,14 @@ class LogTracer:
         *,
         log_dir: Path | None = None,
     ) -> None:
-        """
-        初始化追踪器，绑定会话上下文并注册对应的文件日志 sink。
-
-        Args:
-            session_id: 会话唯一标识，用于日志文件命名和 filter 隔离。
-            profile_name: 智能体 Profile 名称，会出现在日志的上下文字段中。
-            log_dir: 可选日志目录；未指定时默认使用运行目录下的 `log/`。
-        """
+        """初始化追踪器，绑定会话与日志目录上下文并注册独立文件 sink。"""
         self.session_id: str = session_id
         self.profile_name: str = profile_name
 
-        # 确保全局日志已初始化（入口未调用时按默认参数兜底）
         setup_logging()
-
         file_path: Path = _add_file_sink(self.session_id, log_dir=log_dir)
 
-        # 绑定上下文字段；vnag_module=True 与 log_file 用于 filter，
-        # 确保只有当前会话与目标目录的日志被对应 handler 捕获，不影响宿主应用或其他隔离目录。
+        # vnag_module 与 log_file 用于 filter 隔离，避免多目录或宿主应用日志串写
         self.logger: Logger = logger.bind(
             session_id=self.session_id,
             profile_name=self.profile_name,
