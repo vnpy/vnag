@@ -1,19 +1,39 @@
-"""常用的文件系统函数工具，统一经 PathPolicy 强制路径安全边界。"""
+"""常用的文件系统与本地检索函数工具，统一经 PathPolicy 强制路径安全边界。"""
 
 from collections.abc import Iterator
 import os
 from pathlib import Path, PurePath
 import traceback
+from typing import Final
 
 import chardet
 
 from vnag.local import LocalTool
+from vnag.object import ToolError
 from vnag.path_policy import (
     PathAccessError,
     PathMode,
     PathPolicy,
     resolve_path_policy,
 )
+from vnag.tools._local_search import (
+    run_glob_sync,
+    run_grep_sync,
+    validate_relative_glob,
+)
+from vnag.tools._patch import (
+    apply_patch_sync,
+    atomic_write_text,
+    check_not_binary,
+    ensure_regular_file,
+    is_terminal_symlink,
+)
+from vnag.tools.spill import slice_utf8_head
+
+READ_DEFAULT_OFFSET: Final[int] = 1
+READ_DEFAULT_LIMIT: Final[int] = 2000
+READ_MAX_LINE_LENGTH: Final[int] = 2000
+READ_MAX_BYTES: Final[int] = 50 * 1024
 
 
 def _detect_encoding(raw: bytes) -> str:
@@ -51,20 +71,15 @@ def _resolve_file(path: str, mode: PathMode) -> Path:
     return abs_path
 
 
-def _is_terminal_symlink(path: str, cwd: Path) -> bool:
-    """判断路径末级条目本身是否为符号链接（解析父目录但不解引用末级名称）。"""
-    raw_path: Path = Path(path).expanduser()
-    candidate: Path = raw_path if raw_path.is_absolute() else cwd / raw_path
-    if candidate.name in ("", ".", ".."):
-        return False
-    parent_real: Path = Path(os.path.realpath(candidate.parent))
-    return (parent_real / candidate.name).is_symlink()
-
-
-def _load_text_file(abs_path: Path) -> tuple[str, str]:
-    """按检测到的编码读取文本文件，并返回内容与编码。"""
+def _load_text_file(
+    abs_path: Path,
+    *,
+    preserve_newlines: bool = False,
+) -> tuple[str, str]:
+    """按检测到的编码读取文本文件；需要原地替换写回时可保留原始 CRLF/LF 换行。"""
     encoding: str = _get_encoding(abs_path)
-    with open(abs_path, encoding=encoding) as f:
+    newline: str | None = "" if preserve_newlines else None
+    with open(abs_path, encoding=encoding, newline=newline) as f:
         return f.read(), encoding
 
 
@@ -78,35 +93,183 @@ def _read_text_safe(abs_path: Path) -> str:
     return raw.decode(encoding, errors="replace")
 
 
-def _validate_glob_pattern(pattern: str) -> tuple[str, bool]:
-    """校验并规范化 glob 模式，拒绝绝对路径、UNC、驱动器前缀、NUL 与 `..` 穿越。"""
-    if not isinstance(pattern, str):
-        raise PathAccessError(
-            repr(pattern),
-            f"匹配模式必须为 str，实际为 {type(pattern).__name__}",
+def _read_windowed_file(
+    target: Path,
+    display_path: str,
+    *,
+    offset: int,
+    limit: int,
+    max_line_length: int = READ_MAX_LINE_LENGTH,
+    max_bytes: int = READ_MAX_BYTES,
+) -> tuple[list[tuple[int, str]], int, bool]:
+    """
+    按有界流式窗口读取 UTF-8 文本行并严格控制最终渲染输出不超过 max_bytes。
+
+    预留路径头与最坏续读页脚的 UTF-8 字节预算，每行按 `{line_no}: {text}` 渲染字节累计。
+    """
+    check_not_binary(target, display_path)
+
+    # 预留顶部路径行、正文与页脚分隔空行及最坏续读页脚的字节预算
+    worst_end: int = offset + limit
+    worst_footer: str = (
+        f"\n\n(Output capped. Showing lines {offset}-{worst_end}. "
+        f"Use offset={worst_end + 1} to continue.)"
+    )
+    overhead_bytes: int = (
+        len(f"{display_path}\n".encode())
+        + len(worst_footer.encode())
+        + 16
+    )
+    body_budget: int = max(0, max_bytes - overhead_bytes)
+
+    selected: list[tuple[int, str]] = []
+    total_lines: int = 0
+    output_bytes: int = 0
+    truncated_by_bytes: bool = False
+    line_cap: int = max_line_length + 2
+    line_buf: list[str] = []
+    line_buf_len: int = 0
+    line_has_text: bool = False
+
+    def _wants_next() -> bool:
+        return (
+            not truncated_by_bytes
+            and total_lines + 1 >= offset
+            and len(selected) < limit
         )
 
-    if not pattern or not pattern.strip():
-        raise ValueError("匹配模式 pattern 不能为空。")
+    def _flush_line() -> None:
+        nonlocal total_lines, output_bytes, truncated_by_bytes
+        nonlocal line_buf, line_buf_len
 
-    if "\x00" in pattern:
-        raise PathAccessError(pattern, "匹配模式不能包含 NUL 字节")
+        wanted: bool = _wants_next()
+        total_lines += 1
+        raw_line: str = "".join(line_buf)
+        line_buf = []
+        line_buf_len = 0
 
-    normalized: str = pattern.replace("\\", "/")
-    if normalized.startswith("/"):
-        raise PathAccessError(pattern, "匹配模式不能使用绝对路径或 UNC 路径")
+        if not wanted:
+            return
 
-    if ":" in normalized:
-        raise PathAccessError(pattern, "匹配模式不能包含驱动器前缀或非法冒号")
+        if raw_line.endswith("\r"):
+            raw_line = raw_line[:-1]
+
+        if len(raw_line) > max_line_length:
+            text: str = (
+                f"{raw_line[:max_line_length]}... "
+                f"(line truncated to {max_line_length} chars)"
+            )
+        else:
+            text = raw_line
+
+        prefix: str = f"{total_lines}: "
+        prefix_bytes: int = len(prefix.encode())
+        rendered_bytes: int = len(f"{prefix}{text}".encode()) + (
+            1 if selected else 0
+        )
+        if output_bytes + rendered_bytes > body_budget:
+            # 窗口首行即超出剩余预算时，截断首行文本以保证续读 offset 严格递增
+            if not selected and body_budget > prefix_bytes + 20:
+                allowed_text_bytes: int = body_budget - prefix_bytes - 18
+                clipped: str = (
+                    slice_utf8_head(text, allowed_text_bytes) + "... (truncated)"
+                )
+                output_bytes += len(f"{prefix}{clipped}".encode())
+                selected.append((total_lines, clipped))
+            truncated_by_bytes = True
+            return
+
+        output_bytes += rendered_bytes
+        selected.append((total_lines, text))
+
+    def _append_piece(chunk: str, start: int, stop: int) -> None:
+        nonlocal line_buf_len
+        if _wants_next() and line_buf_len < line_cap:
+            piece: str = chunk[start : min(stop, start + line_cap - line_buf_len)]
+            if piece:
+                line_buf.append(piece)
+                line_buf_len += len(piece)
+
+    # 分块流式扫描：在目标窗口外只计行数不缓存正文，防止超大单行撑爆内存
+    try:
+        with target.open("r", encoding="utf-8", newline="\n") as f:
+            while True:
+                chunk: str = f.read(65_536)
+                if not chunk:
+                    break
+                start: int = 0
+                while True:
+                    nl_pos: int = chunk.find("\n", start)
+                    if nl_pos == -1:
+                        break
+                    _append_piece(chunk, start, nl_pos)
+                    _flush_line()
+                    line_has_text = False
+                    start = nl_pos + 1
+
+                # 保存跨 64 KiB 块边界的残行片段，待遇到下一个换行或 EOF 时冲刷
+                if start < len(chunk):
+                    line_has_text = True
+                    _append_piece(chunk, start, len(chunk))
+    except UnicodeDecodeError as exc:
+        raise ToolError(f'无法读取 "{display_path}": 文件不是有效的 UTF-8 文本。') from exc
+    except OSError as exc:
+        raise ToolError(f'读取文件失败 "{display_path}": {exc}') from exc
+
+    # 文件末尾无换行时冲刷最后一段残行
+    if line_has_text:
+        _flush_line()
+
+    if not truncated_by_bytes and offset > total_lines and not (
+        total_lines == 0 and offset == 1
+    ):
+        raise ToolError(
+            f'offset={offset} 超出文件 "{display_path}" 总行数范围（共 {total_lines} 行）。'
+        )
+
+    return selected, total_lines, truncated_by_bytes
+
+
+def _format_windowed_read(
+    display_path: str,
+    lines: list[tuple[int, str]],
+    *,
+    offset: int,
+    total_lines: int,
+    truncated_by_bytes: bool,
+) -> str:
+    """将 1-based 窗口读取结果格式化为带行号和续读/文件尾提示的文本。"""
+    end_line: int = lines[-1][0] if lines else max(0, offset - 1)
+    if truncated_by_bytes:
+        footer: str = (
+            f"(Output capped. Showing lines {offset}-{end_line}. "
+            f"Use offset={end_line + 1} to continue.)"
+        )
+    elif end_line < total_lines:
+        footer = (
+            f"(Showing lines {offset}-{end_line} of {total_lines}. "
+            f"Use offset={end_line + 1} to continue.)"
+        )
+    else:
+        footer = f"(End of file - total {total_lines} lines)"
+
+    if lines:
+        numbered: str = "\n".join(f"{num}: {text}" for num, text in lines)
+        return f"{display_path}\n{numbered}\n\n{footer}"
+    return f"{display_path}\n{footer}"
+
+
+def _validate_glob_pattern(pattern: str) -> tuple[str, bool]:
+    """校验并规范化旧版 glob_files 模式，复用基础相对路径校验并提取目录标记。"""
+    try:
+        normalized: str = validate_relative_glob(pattern, "匹配模式")
+    except ToolError as exc:
+        raise ValueError("匹配模式 pattern 不能为空。") from exc
 
     dir_only: bool = normalized.endswith("/")
     cleaned: str = normalized.rstrip("/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-
-    segments: list[str] = cleaned.split("/")
-    if any(seg == ".." for seg in segments):
-        raise PathAccessError(pattern, "匹配模式禁止包含上级目录穿越 '..'")
 
     if not cleaned or cleaned == ".":
         raise ValueError("匹配模式 pattern 不能为空。")
@@ -182,6 +345,132 @@ def _iter_searchable_files(abs_path: Path, policy: PathPolicy) -> Iterator[Path]
                 yield resolved_file
 
 
+def read(
+    path: str,
+    offset: int = READ_DEFAULT_OFFSET,
+    limit: int = READ_DEFAULT_LIMIT,
+) -> str:
+    """
+    按 1-based 行号与 50 KiB 总输出上限流式读取 UTF-8 文本文件片段。
+
+    受 PathPolicy 只读边界约束（含当前会话只读 spill_dir）。单行超 2000 字符截断，
+    含头部路径、行号与续读页脚在内的整段输出不超过 50 KiB；抽样检查前 8 KiB 拒绝
+    含 NUL 字节的明显二进制文件，越界或失败抛出 ToolError。
+    """
+    if isinstance(offset, bool) or offset < 1:
+        raise ToolError("offset 必须为大于等于 1 的整数。")
+    if isinstance(limit, bool) or limit < 1:
+        raise ToolError("limit 必须为大于等于 1 的整数。")
+
+    abs_path, _ = _resolve_path(path, "read")
+    display_path: str = str(abs_path)
+    ensure_regular_file(abs_path, display_path)
+
+    lines, total_lines, truncated_by_bytes = _read_windowed_file(
+        abs_path,
+        display_path,
+        offset=offset,
+        limit=limit,
+    )
+    return _format_windowed_read(
+        display_path,
+        lines,
+        offset=offset,
+        total_lines=total_lines,
+        truncated_by_bytes=truncated_by_bytes,
+    )
+
+
+def edit(
+    path: str,
+    old_string: str,
+    new_string: str,
+    *,
+    replace_all: bool = False,
+) -> str:
+    """
+    严格匹配替换 UTF-8 文本文件中的字面片段并原子写回。
+
+    受 PathPolicy 写入边界约束。当 old_string 为空、与 new_string 相同、
+    0 命中或未设 replace_all=True 时出现多处匹配，一律抛出 ToolError 拒绝修改。
+    """
+    if not old_string:
+        raise ToolError("old_string 不能为空。")
+    if old_string == new_string:
+        raise ToolError("old_string 与 new_string 不能相同。")
+
+    abs_path, _ = _resolve_path(path, "write")
+    display_path: str = str(abs_path)
+    ensure_regular_file(abs_path, display_path)
+    check_not_binary(abs_path, display_path)
+
+    try:
+        with abs_path.open("r", encoding="utf-8", newline="") as f:
+            before: str = f.read()
+    except UnicodeDecodeError as exc:
+        raise ToolError(f'无法编辑 "{display_path}": 文件不是有效的 UTF-8 文本。') from exc
+    except OSError as exc:
+        raise ToolError(f'读取文件失败 "{display_path}": {exc}') from exc
+
+    count: int = before.count(old_string)
+    if count == 0:
+        raise ToolError(
+            f'未在文件 "{display_path}" 中找到 old_string，请重新读取文件核对缩进与内容。'
+        )
+    if count > 1 and not replace_all:
+        raise ToolError(
+            f'old_string 在文件 "{display_path}" 中匹配了 {count} 处；'
+            "请补充更多上下文以唯一匹配，或设置 replace_all=True 全部替换。"
+        )
+
+    after: str = (
+        before.replace(old_string, new_string)
+        if replace_all
+        else before.replace(old_string, new_string, 1)
+    )
+    try:
+        atomic_write_text(abs_path, after)
+    except OSError as exc:
+        raise ToolError(f'写入文件失败 "{display_path}": {exc}') from exc
+
+    if replace_all:
+        return f"成功更新文件 '{display_path}'（已替换全部 {count} 处匹配）。"
+    return f"成功更新文件 '{display_path}'（已唯一替换 1 处匹配）。"
+
+
+def apply_patch(patch: str) -> str:
+    """
+    按 `*** Begin Patch` ... `*** End Patch` 格式执行多文件新增、更新、移动或删除补丁。
+
+    全程受 PathPolicy 写入边界与末级符号链接拦截约束；先在内存中全量预检所有路径与 hunk，
+    全部通过后再逐项原子写盘，中途 I/O 失败时尽力逆序回滚已实际修改的文件。
+    """
+    policy: PathPolicy = resolve_path_policy()
+    return apply_patch_sync(patch, policy)
+
+
+def glob(pattern: str, path: str = ".") -> str:
+    """
+    按 glob 模式检索文件（优先 ripgrep，缺失时无感降级有界纯 Python 实现）。
+
+    仅返回普通文件并按修改时间排序，自动排除 VCS 目录、凭据文件、受保护运行目录、
+    越界符号链接与 Windows junction；结果超过 100 条时自动截断并在有会话 spill_dir 时落盘。
+    """
+    policy: PathPolicy = resolve_path_policy()
+    return run_glob_sync(pattern, path, policy)
+
+
+def grep(pattern: str, path: str = ".", include: str = "") -> str:
+    """
+    使用正则表达式搜索文件内容（优先 ripgrep，缺失时无感降级有界纯 Python 实现）。
+
+    支持通过 include 指定单个正向 glob 文件过滤规则；全程受 PathPolicy 只读边界与
+    symlink/junction 过滤约束，按文件分组返回行号与命中行预览，超过 250 条时截断并按需溢写。
+    """
+    policy: PathPolicy = resolve_path_policy()
+    return run_grep_sync(pattern, path, include, policy)
+
+
 def list_directory(path: str) -> str:
     """
     列出指定路径下的文件和目录。
@@ -207,12 +496,24 @@ def list_directory(path: str) -> str:
         return f"列出目录时发生未知错误: {traceback.format_exc()}"
 
 
-def read_file(path: str) -> str:
+def read_file(
+    path: str,
+    offset: int | None = None,
+    limit: int | None = None,
+) -> str:
     """
-    读取指定路径的文本文件内容。
+    读取指定路径的文本文件内容（可选 1-based 行号与行数窗口读取）。
 
-    受 PathPolicy 只读边界约束（默认锚定工作目录）。
+    未传入 offset/limit 时保持旧版全文读取语义；传入任一参数时按 1-based 行号与
+    50 KiB 上限执行有界窗口读取。受 PathPolicy 只读边界约束。
     """
+    if offset is not None or limit is not None:
+        return read(
+            path,
+            offset=READ_DEFAULT_OFFSET if offset is None else offset,
+            limit=READ_DEFAULT_LIMIT if limit is None else limit,
+        )
+
     try:
         abs_path: Path = _resolve_file(path, "read")
         content, _ = _load_text_file(abs_path)
@@ -227,7 +528,7 @@ def read_file(path: str) -> str:
 
 def read_file_snippet(path: str, offset: int = 0, limit: int = 200) -> str:
     """
-    按行读取文件片段，并返回带 1-based 行号的内容。
+    按 0-based 行索引读取文件片段，并返回带 1-based 行号的内容（旧版兼容入口）。
 
     参数:
         path: 目标文件路径（受 PathPolicy 只读边界约束）。
@@ -244,7 +545,7 @@ def read_file_snippet(path: str, offset: int = 0, limit: int = 200) -> str:
         text: str = _read_text_safe(abs_path)
         lines: list[str] = text.splitlines()
         snippet_limit: int = min(limit, 2000)
-        chunk: list[str] = lines[offset: offset + snippet_limit]
+        chunk: list[str] = lines[offset : offset + snippet_limit]
 
         if not chunk:
             return f"选定范围内无内容（{path}）。"
@@ -263,24 +564,17 @@ def read_file_snippet(path: str, offset: int = 0, limit: int = 200) -> str:
 
 def write_file(path: str, content: str) -> str:
     """
-    将文本内容写入到指定的文件。如果文件已存在，则会覆盖。
+    将文本内容原子写入到指定的文件。如果文件已存在，则会覆盖。
 
-    受 PathPolicy 写入边界约束（限定工作目录内且禁止写入受保护目录与 .git/hooks）。
+    受 PathPolicy 写入边界约束；权限拒绝抛出 PathAccessError，写盘 I/O 异常抛出 ToolError。
     """
+    abs_path, _ = _resolve_path(path, "write")
     try:
-        abs_path, _ = _resolve_path(path, "write")
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-
         encoding: str = _get_encoding(abs_path)
-        with open(abs_path, "w", encoding=encoding) as f:
-            f.write(content)
+        atomic_write_text(abs_path, content, encoding=encoding)
         return f"成功将内容写入到文件 '{path}'。"
-    except PathAccessError:
-        raise
-    except PermissionError as exc:
-        return f"错误：{exc}"
-    except Exception:
-        return f"写入文件时发生未知错误: {traceback.format_exc()}"
+    except OSError as exc:
+        raise ToolError(f"写入文件 '{path}' 失败: {exc}") from exc
 
 
 def delete_file(path: str) -> str:
@@ -291,7 +585,7 @@ def delete_file(path: str) -> str:
     """
     try:
         abs_path, policy = _resolve_path(path, "write")
-        if _is_terminal_symlink(path, policy.cwd):
+        if is_terminal_symlink(path, policy.cwd):
             raise PathAccessError(path, "禁止通过 delete_file 删除符号链接")
         if not abs_path.is_file():
             raise ValueError(f"路径 '{path}' 不是一个有效的文件。")
@@ -311,12 +605,6 @@ def check_file(path: str) -> str:
     检查指定路径的文件是否存在，并返回基本信息。
 
     受 PathPolicy 只读边界约束。
-
-    参数:
-        path (str): 要检查的文件路径。
-
-    返回:
-        str: 文件的存在状态和大小信息。
     """
     try:
         abs_path, _ = _resolve_path(path, "read")
@@ -337,7 +625,7 @@ def check_file(path: str) -> str:
 
 def glob_files(path: str, pattern: str) -> str:
     """
-    根据给定的模式和路径，匹配符合条件的文件或目录。
+    根据给定的模式和路径，匹配符合条件的文件或目录（兼容旧版 Path.glob 输出格式）。
 
     受 PathPolicy 只读边界约束，自动剪除越界链接、受保护运行目录与凭据文件。
     """
@@ -389,7 +677,7 @@ def glob_files(path: str, pattern: str) -> str:
 
 def search_content(path: str, content: str) -> str:
     """
-    在指定路径下搜索包含指定内容的文件。
+    在指定路径下搜索包含指定子串的文件（旧版兼容入口）。
 
     受 PathPolicy 只读边界约束，自动跳过越界链接、受保护运行目录与凭据文件。
     """
@@ -432,14 +720,9 @@ def replace_content(
     expected_occurrences: int | None = None,
 ) -> str:
     """
-    替换指定文件中的内容。
+    替换指定文件中的内容（旧版兼容入口，保留原始换行风格并采用原子写盘）。
 
-    受 PathPolicy 写入边界约束。
-
-    推荐用法:
-        - 唯一替换: replace_all=True, expected_occurrences=1
-        - 恰好 k 处全部替换: replace_all=True, expected_occurrences=k
-        - 只替换第一处且必须唯一: replace_all=False, expected_occurrences=1
+    受 PathPolicy 写入边界约束；0 命中且未显式预期 0、或写盘 I/O 失败时抛出 ToolError。
     """
     try:
         if old_content == "":
@@ -448,7 +731,7 @@ def replace_content(
             return "错误：expected_occurrences 不能小于 0。"
 
         abs_path: Path = _resolve_file(path, "write")
-        content, encoding = _load_text_file(abs_path)
+        content, encoding = _load_text_file(abs_path, preserve_newlines=True)
         match_count: int = content.count(old_content)
 
         if (
@@ -463,6 +746,9 @@ def replace_content(
         if expected_occurrences == 0:
             return f"匹配次数为 0，文件 '{path}' 未修改。"
 
+        if match_count == 0:
+            raise ToolError(f"文件 '{path}' 中未找到待替换内容（匹配 0 处）。")
+
         if replace_all:
             updated_content: str = content.replace(old_content, new_content)
             replace_summary: str = "已全部替换"
@@ -470,16 +756,17 @@ def replace_content(
             updated_content = content.replace(old_content, new_content, 1)
             replace_summary = "仅替换第一处"
 
-        with open(abs_path, "w", encoding=encoding) as f:
-            f.write(updated_content)
+        atomic_write_text(abs_path, updated_content, encoding=encoding)
 
         return (
             f"成功替换文件 '{path}' 中的内容"
             f"（写前匹配 {match_count} 处，{replace_summary}）。"
         )
-    except PathAccessError:
+    except (PathAccessError, ToolError):
         raise
-    except (ValueError, PermissionError) as exc:
+    except OSError as exc:
+        raise ToolError(f"替换文件 '{path}' 内容失败: {exc}") from exc
+    except ValueError as exc:
         return f"错误：{exc}"
     except Exception:
         return f"替换内容时发生未知错误: {traceback.format_exc()}"
@@ -492,10 +779,10 @@ def replace_line_block(
     new_content: str,
 ) -> str:
     """
-    按 1-based 闭区间替换文件行块。
+    按 1-based 闭区间替换文件行块（旧版兼容入口）。
 
-    受 PathPolicy 写入边界约束。会删除第 start_line 到 end_line 行，
-    并在原位置插入 new_content；该工具会按统一换行重组内容，写回后可能改变原文件的换行风格。
+    受 PathPolicy 写入边界约束并采用原子写盘；会按统一换行重组第 start_line
+    到 end_line 行，写盘 I/O 失败时抛出 ToolError。
     """
     try:
         if start_line < 1:
@@ -504,7 +791,8 @@ def replace_line_block(
             return "错误：end_line 不能小于 start_line。"
 
         abs_path: Path = _resolve_file(path, "write")
-        content, encoding = _load_text_file(abs_path)
+        content, encoding = _load_text_file(abs_path, preserve_newlines=True)
+        line_ending: str = "\r\n" if "\r\n" in content else "\n"
         lines: list[str] = content.splitlines()
 
         if end_line > len(lines):
@@ -515,23 +803,35 @@ def replace_line_block(
 
         insert_lines: list[str] = new_content.splitlines()
         updated_lines: list[str] = (
-            lines[:start_line - 1] + insert_lines + lines[end_line:]
+            lines[: start_line - 1] + insert_lines + lines[end_line:]
         )
-        updated_content: str = "\n".join(updated_lines)
+        updated_content: str = line_ending.join(updated_lines)
 
-        with open(abs_path, "w", encoding=encoding) as f:
-            f.write(updated_content)
+        atomic_write_text(abs_path, updated_content, encoding=encoding)
 
         return f"成功替换文件 '{path}' 的第 {start_line} 到 {end_line} 行。"
-    except PathAccessError:
+    except (PathAccessError, ToolError):
         raise
-    except (ValueError, PermissionError) as exc:
+    except OSError as exc:
+        raise ToolError(f"按行替换文件 '{path}' 失败: {exc}") from exc
+    except ValueError as exc:
         return f"错误：{exc}"
     except Exception:
         return f"按行替换内容时发生未知错误: {traceback.format_exc()}"
 
 
-# 注册工具
+# 注册工具（新一代标准工具）
+read_tool: LocalTool = LocalTool(read, concurrency_safe=True)
+
+edit_tool: LocalTool = LocalTool(edit)
+
+apply_patch_tool: LocalTool = LocalTool(apply_patch)
+
+glob_tool: LocalTool = LocalTool(glob, concurrency_safe=True)
+
+grep_tool: LocalTool = LocalTool(grep, concurrency_safe=True)
+
+# 注册工具（既有兼容工具）
 list_directory_tool: LocalTool = LocalTool(list_directory, concurrency_safe=True)
 
 read_file_tool: LocalTool = LocalTool(read_file, concurrency_safe=True)

@@ -1,40 +1,72 @@
-"""
-终端与系统级工具函数
-"""
+"""终端与系统级工具函数，支持显式 argv、PathPolicy 工作目录校验与进程树超时强杀。"""
+
+from contextlib import suppress
 import locale
 import os
+from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
-import traceback
-from pathlib import Path
+import threading
+import time
+from typing import IO, Any, Final
 
 from vnag.local import LocalTool
+from vnag.object import ToolError
+from vnag.path_policy import PathPolicy, resolve_path_policy
+from vnag.tools.spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
 
-
-_SENSITIVE_PATTERN: re.Pattern[str] = re.compile(
+_SENSITIVE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE)",
     re.IGNORECASE,
 )
 
+_MAX_OUTPUT_DEFAULT: Final[int] = 50_000
+_MIN_CHANNEL_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024
 
-_MAX_OUTPUT_DEFAULT: int = 50000
+
+class _TailPipeCapture:
+    """线程安全的单管道有界尾部字节收集器，允许主线程在读线程未退出时无阻塞读取快照。"""
+
+    def __init__(self, max_buffer_bytes: int) -> None:
+        self._max_bytes: int = max_buffer_bytes
+        self._buf: bytearray = bytearray()
+        self._dropped: bool = False
+        self._lock: threading.Lock = threading.Lock()
+
+    def append(self, chunk: bytes) -> None:
+        """追加最新字节块并在超过缓冲上限时滑动丢弃最旧头部。"""
+        with self._lock:
+            self._buf.extend(chunk)
+            if len(self._buf) > self._max_bytes:
+                del self._buf[: len(self._buf) - self._max_bytes]
+                self._dropped = True
+
+    def snapshot(self) -> tuple[bytes, bool]:
+        """无阻塞返回当前已捕获尾部字节快照与是否发生过环形丢弃。"""
+        with self._lock:
+            return bytes(self._buf), self._dropped
 
 
 def _get_shell_encoding() -> str:
-    """根据平台返回 shell 输出最可能的编码。"""
+    """根据平台返回 shell 输出最可能的兜底编码。"""
     if platform.system() == "Windows":
         return locale.getpreferredencoding(False)
     return "utf-8"
 
 
-def _truncate(text: str, max_length: int) -> str:
-    """截断过长文本并附加提示。"""
-    if len(text) <= max_length:
-        return text
-    return text[:max_length] + f"\n... (输出已截断，原始长度 {len(text)} 字符)"
+def _decode_shell_bytes(raw: bytes) -> str:
+    """优先按 UTF-8 严格解码子进程输出，失败时回退平台编码并规范化换行。"""
+    if not raw:
+        return ""
+    try:
+        text: str = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode(_get_shell_encoding(), errors="replace")
+    return text.replace("\r\n", "\n")
 
 
 def _mask_value(value: str) -> str:
@@ -44,6 +76,177 @@ def _mask_value(value: str) -> str:
     return f"{value[:4]}****{value[-4:]}"
 
 
+def _resolve_shell_argv(command: str) -> list[str]:
+    """按当前操作系统构造不依赖 shell=True 的显式可执行程序 argv 向量。"""
+    if sys.platform == "win32":
+        executable: str = (
+            shutil.which("pwsh")
+            or shutil.which("powershell")
+            or "powershell"
+        )
+        return [
+            executable,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command,
+        ]
+
+    executable = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+    return [executable, "-c", command]
+
+
+def _drain_pipe(pipe: IO[bytes] | None, capture: _TailPipeCapture) -> None:
+    """在后台 daemon 线程持续单次非凑整读取管道直至 EOF，确保超时前输出即时入缓冲。"""
+    if pipe is None:
+        return
+    read_once = getattr(pipe, "read1", pipe.read)
+    try:
+        while True:
+            chunk: bytes = read_once(65_536)
+            if not chunk:
+                break
+            capture.append(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        with suppress(OSError):
+            pipe.close()
+
+
+def _posix_group_alive(pgid: int) -> bool:
+    """探测 POSIX 进程组中是否仍有存活进程。"""
+    if sys.platform == "win32":
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _signal_posix_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """向 POSIX 进程组发送指定信号；权限受限时降级针对主进程发信号。"""
+    if sys.platform == "win32":
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if proc.poll() is None:
+            with suppress(OSError):
+                if sig == signal.SIGKILL:
+                    proc.kill()
+                else:
+                    proc.terminate()
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen[bytes],
+    *,
+    grace_seconds: float = 0.5,
+) -> None:
+    """跨平台终止子进程及其派生的整棵进程树并尽力回收进程句柄。"""
+    pid: int = proc.pid
+    if sys.platform == "win32":
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+        return
+
+    _signal_posix_group(proc, signal.SIGTERM)
+
+    deadline: float = time.monotonic() + max(0.05, grace_seconds)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _posix_group_alive(pid):
+            return
+        time.sleep(0.05)
+
+    if _posix_group_alive(pid):
+        _signal_posix_group(proc, signal.SIGKILL)
+
+    with suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def _append_line(body: str, suffix: str) -> str:
+    """将状态尾标或提示行衔接在主体文本之后，避免空主体产生前导空行。"""
+    if not body:
+        return suffix
+    sep: str = "" if body.endswith("\n") else "\n"
+    return f"{body}{sep}{suffix}"
+
+
+def _combine_streams(stdout: str, stderr: str) -> str:
+    """按 stdout 在前、单个 [stderr] 区块在后的约定合并输出文本。"""
+    if not stderr:
+        return stdout
+    return _append_line(stdout, f"[stderr]\n{stderr}")
+
+
+def _format_tail_output(
+    combined: str,
+    *,
+    max_output: int,
+    ring_dropped: bool,
+) -> str:
+    """按 UTF-8 字节上限保留尾部截断；超限时按需落盘会话 spill_dir 并附加诚实提示。"""
+    tail, truncated = slice_utf8_tail(combined, max_output)
+    notices: list[str] = []
+
+    if truncated:
+        spilled_path: Path | None = None
+        spill_dir: Path | None = get_active_spill_dir()
+        if spill_dir is not None:
+            with suppress(OSError):
+                spilled_path, _ = save_spill_text(
+                    spill_dir, "run-shell.txt", combined
+                )
+        if spilled_path is not None:
+            label: str = (
+                "captured tail saved at" if ring_dropped else "full output"
+            )
+            notices.append(f"[output truncated to tail; {label}: {spilled_path}]")
+        else:
+            notices.append(
+                f"[output truncated to tail; kept last {max_output} bytes]"
+            )
+
+    if ring_dropped:
+        notices.append("[earlier output exceeded memory capture buffer and was dropped]")
+
+    if not notices:
+        return tail
+    return _append_line(tail, "\n".join(notices))
+
+
+def _join_readers_until(
+    threads: tuple[threading.Thread, ...],
+    deadline: float,
+) -> bool:
+    """在统一截止时间内等待管道读线程收敛，全部退出返回 True。"""
+    for thread in threads:
+        remaining: float = deadline - time.monotonic()
+        if remaining > 0:
+            thread.join(timeout=remaining)
+    return all(not thread.is_alive() for thread in threads)
+
+
 def run_shell(
     command: str,
     cwd: str = "",
@@ -51,64 +254,107 @@ def run_shell(
     max_output: int = _MAX_OUTPUT_DEFAULT,
 ) -> str:
     """
-    通过系统默认 shell 执行命令并返回结果。
+    通过平台显式 Shell argv 执行命令并返回尾部输出及退出码。
 
-    Windows 下默认使用 cmd.exe，Linux/macOS 下默认使用 /bin/sh。
+    Windows 优先使用 `pwsh` 并回退 `powershell`，POSIX 优先使用 `bash` 并回退 `sh`
+    （禁用 `shell=True`）。工作目录受 PathPolicy 写入边界校验；输出自行按 `max_output`
+    UTF-8 字节上限保留尾部截断与按需溢写（不触发引擎二次 Spill），并在末尾正交追加
+    `[exit code: N]`（非零退出码不视作工具异常）；超时会强杀整个进程树并附带已捕获
+    尾部输出。
 
     安全警告:
-        此函数执行任意命令，未提供沙箱环境。
-        请仅对可信命令使用此功能。
-
-    参数:
-        command (str): 要执行的命令行命令。
-        cwd (str): 工作目录路径。为空时使用当前目录。
-        timeout (int): 超时时间（秒），默认300秒。
-        max_output (int): 最大输出字符数，默认50000。超出部分将被截断。
-
-    返回:
-        str: 命令的标准输出、标准错误及退出码的合并结果。
+        此函数在宿主机直接执行命令，不提供操作系统内核沙箱，请仅对可信命令使用。
     """
-    if cwd:
-        cwd_path: Path = Path(cwd)
-        if not cwd_path.exists():
-            return f"错误：工作目录 '{cwd}' 不存在。"
-        if not cwd_path.is_dir():
-            return f"错误：路径 '{cwd}' 不是一个目录。"
+    # 参数校验与 PathPolicy 工作目录写入边界检查
+    if not command or not command.strip():
+        raise ToolError("command 不能为空。")
+    if isinstance(timeout, bool) or timeout <= 0:
+        raise ToolError("timeout 必须为大于 0 的整数。")
+    if isinstance(max_output, bool) or max_output <= 0:
+        raise ToolError("max_output 必须为大于 0 的整数。")
+
+    policy: PathPolicy = resolve_path_policy()
+    workdir: Path = policy.resolve(cwd or ".", "write")
+    if not workdir.exists():
+        raise ToolError(f"工作目录 '{workdir}' 不存在。")
+    if not workdir.is_dir():
+        raise ToolError(f"路径 '{workdir}' 不是一个目录。")
+
+    # 启动独立进程组并拉起双后台线程并发排空 stdout/stderr 管道
+    argv: list[str] = _resolve_shell_argv(command)
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(workdir),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
 
     try:
-        work_dir: str | None = cwd if cwd else None
-        encoding: str = _get_shell_encoding()
+        proc: subprocess.Popen[bytes] = subprocess.Popen(argv, **popen_kwargs)
+    except OSError as exc:
+        raise ToolError(f"启动命令失败 ({argv[0]}): {exc}") from exc
 
-        process: subprocess.CompletedProcess = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=True,
-            check=False,
-            cwd=work_dir,
-            encoding=encoding,
-            errors="replace",
+    capture_cap: int = max(max_output * 4, _MIN_CHANNEL_CAPTURE_BYTES)
+    stdout_cap: _TailPipeCapture = _TailPipeCapture(capture_cap)
+    stderr_cap: _TailPipeCapture = _TailPipeCapture(capture_cap)
+    t_out = threading.Thread(
+        target=_drain_pipe, args=(proc.stdout, stdout_cap), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_drain_pipe, args=(proc.stderr, stderr_cap), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+    readers: tuple[threading.Thread, threading.Thread] = (t_out, t_err)
+
+    # 统一 deadline 下等待退出与管道收敛；超时或派生子进程占管道时强杀进程树
+    deadline: float = time.monotonic() + timeout
+    timed_out: bool = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_process_tree(proc)
+    except BaseException:
+        _terminate_process_tree(proc)
+        raise
+
+    if timed_out:
+        # 强杀后仅短暂等待读线程收敛，不向仍阻塞读取的 BufferedReader 同步调用 close()
+        _join_readers_until(readers, time.monotonic() + 0.5)
+    else:
+        # 主进程已退出但派生后台子进程仍占管道时，受同一 timeout 预算约束并清理进程组
+        drain_deadline: float = min(deadline, time.monotonic() + 1.0)
+        if not _join_readers_until(readers, drain_deadline):
+            _terminate_process_tree(proc)
+            _join_readers_until(readers, time.monotonic() + 0.5)
+
+    # 读取尾部快照、按 max_output 截尾落盘并正交追加状态尾标
+    stdout_raw, stdout_dropped = stdout_cap.snapshot()
+    stderr_raw, stderr_dropped = stderr_cap.snapshot()
+    combined: str = _combine_streams(
+        _decode_shell_bytes(stdout_raw),
+        _decode_shell_bytes(stderr_raw),
+    )
+    body: str = _format_tail_output(
+        combined,
+        max_output=max_output,
+        ring_dropped=stdout_dropped or stderr_dropped,
+    )
+
+    if timed_out:
+        return _append_line(
+            body,
+            f"[timed out after {timeout}s; process tree terminated]",
         )
 
-        output: str = ""
-        if process.stdout:
-            output += f"--- STDOUT ---\n{process.stdout}\n"
-        if process.stderr:
-            output += f"--- STDERR ---\n{process.stderr}\n"
-
-        exit_line: str = f"--- EXIT CODE: {process.returncode} ---"
-
-        if not output:
-            return f"执行完成，无输出。\n{exit_line}"
-
-        output = _truncate(output.strip(), max_output)
-        return f"{output}\n{exit_line}"
-
-    except subprocess.TimeoutExpired:
-        return f"错误: 执行超过 {timeout} 秒，已超时。"
-    except Exception:
-        return f"发生未知错误: {traceback.format_exc()}"
+    exit_code: int = 0 if proc.returncode is None else proc.returncode
+    exit_marker: str = f"[exit code: {exit_code}]"
+    return _append_line(body or "(no output)", exit_marker)
 
 
 def get_system_info() -> str:
@@ -117,9 +363,6 @@ def get_system_info() -> str:
 
     返回 OS 类型及版本、CPU 架构、Python 版本和当前工作目录。
     Agent 可据此判断应使用 Windows 还是 Linux/macOS 风格的命令。
-
-    返回:
-        str: 系统环境信息的多行文本。
     """
     info_lines: list[str] = [
         f"OS: {platform.system()} {platform.release()} ({platform.version()})",
@@ -135,15 +378,8 @@ def get_env_variable(name: str) -> str:
     """
     读取指定的系统环境变量的值。
 
-    比 run_shell("echo %VAR%") 更可靠，无跨平台差异。
-    对名称中包含 KEY、SECRET、TOKEN、PASSWORD 等敏感词的变量，
-    将自动脱敏显示（仅保留前 4 和后 4 字符）。
-
-    参数:
-        name (str): 环境变量名称，例如 "PATH"、"PYTHONPATH"。
-
-    返回:
-        str: 环境变量的值（敏感变量已脱敏），若未设置则返回提示信息。
+    比 run_shell 更可靠，无跨平台差异。对名称中包含 KEY、SECRET、TOKEN、PASSWORD
+    等敏感词的变量自动脱敏显示（仅保留前 4 和后 4 字符）。
     """
     value: str | None = os.environ.get(name)
     if value is None:
@@ -160,13 +396,6 @@ def which_command(command: str) -> str:
     查找可执行程序的完整路径。
 
     跨平台兼容，无需区分 where (Windows) 和 which (Linux/macOS)。
-    可用于在执行命令前确认工具是否已安装。
-
-    参数:
-        command (str): 要查找的可执行程序名称，例如 "python"、"git"。
-
-    返回:
-        str: 可执行程序的完整路径，若未找到则返回提示信息。
     """
     path: str | None = shutil.which(command)
     if path is None:

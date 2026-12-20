@@ -444,7 +444,10 @@ def test_builtin_tools_concurrency_safe_classification(tmp_path: Path) -> None:
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
 
     expected_safe: set[str] = {
-        # file_tools 只读工具
+        # file_tools 只读与本地检索工具
+        "file-tools_read",
+        "file-tools_glob",
+        "file-tools_grep",
         "file-tools_list-directory",
         "file-tools_read-file",
         "file-tools_read-file-snippet",
@@ -481,7 +484,9 @@ def test_builtin_tools_concurrency_safe_classification(tmp_path: Path) -> None:
     }
 
     expected_unsafe: set[str] = {
-        # file_tools 写/删/改
+        # file_tools 写/删/改/补丁
+        "file-tools_edit",
+        "file-tools_apply-patch",
         "file-tools_write-file",
         "file-tools_delete-file",
         "file-tools_replace-content",
