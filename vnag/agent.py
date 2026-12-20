@@ -1,9 +1,12 @@
+"""任务智能体（TaskAgent）ReAct 流式编排器与子智能体工具（AgentTool）。"""
+
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import contextvars
 from dataclasses import dataclass, field
 import inspect
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -30,6 +33,14 @@ from .tools._compaction import (
     validate_fork_prefix,
 )
 from .tools.spill import resolve_session_spill_dir, use_spill_dir
+from .tools.subagent_tools import (
+    DEFAULT_MAX_SUBAGENT_DEPTH,
+    SUBAGENT_TOOL_NAME,
+    SubagentContext,
+    get_active_subagent_context,
+    use_subagent_context,
+    validate_subagent_tool_call,
+)
 from .utility import get_session_dir, write_json_atomic
 from .tracer import LogTracer, remove_file_sink
 
@@ -156,6 +167,7 @@ class TaskAgent:
         )
         self.current_step: StepResult | None = None
         self.aborted: bool = False
+        self._cancel_event: threading.Event = threading.Event()
         self.round_prompt: str = ""
         self.round_attachments: list[Attachment] = []
         self.round_start: int = 0
@@ -540,10 +552,48 @@ class TaskAgent:
             self.session.id,
         )
 
+    def _build_subagent_context(self) -> SubagentContext:
+        """构造当前工具执行期的父代理快照，透传每轮独立取消信号、深度与只读白名单。"""
+        active: SubagentContext | None = get_active_subagent_context()
+        parent_aborted = active.aborted_check if active is not None else None
+        turn_cancel: threading.Event = self._cancel_event
+
+        def _is_aborted() -> bool:
+            return turn_cancel.is_set() or (parent_aborted() if parent_aborted is not None else False)
+
+        return SubagentContext(
+            engine=self.engine,
+            parent_profile=self.profile,
+            parent_gateway_name=self.session.gateway_name,
+            parent_model=self.session.model,
+            parent_reasoning_effort=self._resolve_reasoning_effort(),
+            parent_approve=self.approve,
+            parent_spill_dir=self._get_spill_dir(),
+            depth=active.depth if active is not None else 0,
+            max_depth=active.max_depth if active is not None else DEFAULT_MAX_SUBAGENT_DEPTH,
+            force_read_only=active.force_read_only if active is not None else False,
+            allowed_tools=active.allowed_tools if active is not None else None,
+            aborted_check=_is_aborted,
+        )
+
+    def _deny_subagent_tool(self, tool_call: ToolCall) -> ToolResult | None:
+        """若当前处于子代理上下文且工具越界，返回错误结果；允许执行返回 None。"""
+        err: str | None = validate_subagent_tool_call(self.engine, tool_call)
+        if err is None:
+            return None
+        return ToolResult(id=tool_call.id, name=tool_call.name, content=err, is_error=True)
+
     def _execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        """执行单个工具调用，绑定当前会话 spill_dir 并兜底捕获非预期异常。"""
+        """执行单个工具调用，先校验子代理工具白名单再绑定会话上下文执行。"""
+        denied: ToolResult | None = self._deny_subagent_tool(tool_call)
+        if denied is not None:
+            return denied
+
         try:
-            with use_spill_dir(self._get_spill_dir()):
+            with (
+                use_spill_dir(self._get_spill_dir()),
+                use_subagent_context(self._build_subagent_context()),
+            ):
                 return self.engine.execute_tool(tool_call)
         except Exception as e:
             return ToolResult(
@@ -565,7 +615,14 @@ class TaskAgent:
         return schemas
 
     def _is_tool_concurrency_safe(self, tool_call: ToolCall) -> bool:
-        """判断单次工具调用是否允许进入只读并发波次（写/未知/MCP/AgentTool 与轻量引擎桩均串行）。"""
+        """判断单次工具调用是否允许进入只读并发波次（可写 subagent 与写/未知工具均串行）。"""
+        if tool_call.parse_error:
+            return False
+        if (
+            tool_call.name == SUBAGENT_TOOL_NAME
+            and tool_call.arguments.get("read_only", True) is not True
+        ):
+            return False
         checker: Any = getattr(self.engine, "is_tool_concurrency_safe", None)
         if not callable(checker):
             return False
@@ -856,6 +913,7 @@ class TaskAgent:
             self.engine.get_gateway(self.session.gateway_name)
 
         self.aborted = False
+        self._cancel_event = threading.Event()
         user_attachments: list[Attachment] = attachments or []
         self.round_prompt = prompt
         self.round_attachments = user_attachments
@@ -1005,7 +1063,10 @@ class TaskAgent:
                                 break
 
                             self.tracer.on_tool_start(tool_call)
-                            denied: ToolResult | None = self._check_approval(tool_call)
+                            denied: ToolResult | None = (
+                                self._deny_subagent_tool(tool_call)
+                                or self._check_approval(tool_call)
+                            )
                             if denied is not None:
                                 pending_tools.results[idx] = denied
                             elif not self.aborted:
@@ -1082,14 +1143,20 @@ class TaskAgent:
         except BaseException:
             # 异常、KeyboardInterrupt 或生成器被关闭引发 GeneratorExit 时统一标记中止并结算
             self.aborted = True
+            self._cancel_event.set()
             raise
         finally:
             # 无论正常结束还是异常/中止，都执行清理和会话持久化
             self._finalize_stream(checkpoint, pending_tools)
 
+    def close(self) -> None:
+        """显式幂等释放当前智能体关联的日志文件 sink 资源。"""
+        remove_file_sink(self.session.id, log_dir=getattr(self.engine, "log_dir", None))
+
     def abort_stream(self) -> None:
-        """中止流式生成"""
+        """中止当前轮次流式生成并永久置位本轮取消信号。"""
         self.aborted = True
+        self._cancel_event.set()
 
     def invoke(
         self,
@@ -1247,11 +1314,7 @@ class TaskAgent:
 
 
 class AgentTool:
-    """
-    智能体工具：将 Profile 封装为可调用的工具。
-
-    每次调用时创建新的 TaskAgent 实例，不保留对话历史。
-    """
+    """智能体工具：将 Profile 封装为单入参可调用工具，每次调用使用独立临时会话。"""
 
     def __init__(
         self,
@@ -1264,53 +1327,47 @@ class AgentTool:
         gateway_name: str | None = None,
     ) -> None:
         """构造函数，可选通过 gateway_name 指定子智能体路由网关。"""
-        if not name:
-            name = profile.name
-
-        if not description:
-            description = f"调用智能体 [{profile.name}] 处理任务"
-
-        # 使用"-"替换"_"，和其他工具保持一致
-        name = name.replace("_", "-")
-        self.name: str = f"agent_{name}"
-
-        self.description: str = description
+        resolved_name: str = (name or profile.name).replace("_", "-")
+        self.name: str = f"agent_{resolved_name}"
+        self.description: str = description or f"调用智能体 [{profile.name}] 处理任务"
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.model: str = model
         self.gateway_name: str = gateway_name or ""
-
         self.parameters: dict[str, Any] = {
             "type": "object",
             "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "发送给智能体的提示词"
-                }
+                "prompt": {"type": "string", "description": "发送给智能体的提示词"}
             },
-            "required": ["prompt"]
+            "required": ["prompt"],
         }
 
     def get_schema(self) -> ToolSchema:
-        """获取工具的 Schema"""
+        """获取工具的 Schema。"""
         return ToolSchema(
-            name=self.name,
-            description=self.description,
-            parameters=self.parameters
+            name=self.name, description=self.description, parameters=self.parameters
         )
 
     def execute(self, prompt: str) -> str:
-        """执行工具"""
-        # 未指定网关时维持旧两参数调用，兼容覆写 create_agent 的自定义引擎子类
+        """执行子智能体任务，并在结束或异常时自动释放临时会话与日志句柄。"""
+        params = inspect.signature(self.engine.create_agent).parameters
+        accepts_register: bool = "register" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        kwargs: dict[str, Any] = {}
         if self.gateway_name:
-            agent: TaskAgent = self.engine.create_agent(
-                self.profile,
-                save=False,
-                gateway_name=self.gateway_name,
-            )
-        else:
-            agent = self.engine.create_agent(self.profile, save=False)
+            kwargs["gateway_name"] = self.gateway_name
+        if accepts_register:
+            kwargs["register"] = False
 
-        agent.set_model(self.model)
-        response: Response = agent.invoke(prompt)
-        return response.content
+        agent: TaskAgent = self.engine.create_agent(self.profile, save=False, **kwargs)
+        try:
+            agent.set_model(self.model)
+            response: Response = agent.invoke(prompt)
+            return response.content
+        finally:
+            if not accepts_register:
+                agents_map: Any = getattr(self.engine, "_agents", None)
+                if isinstance(agents_map, dict) and agents_map.get(agent.id) is agent:
+                    agents_map.pop(agent.id, None)
+            agent.close()

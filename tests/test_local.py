@@ -481,6 +481,9 @@ def test_builtin_tools_concurrency_safe_classification(tmp_path: Path) -> None:
         "network-tools_get-mac-address",
         # todo_tools 只读查看
         "todo-tools_read-todos",
+        # subagent_tools 按需模型发现与只读子代理（可写模式在 TaskAgent 降级为串行屏障）
+        "subagent-tools_list-subagent-models",
+        "subagent-tools_subagent",
     }
 
     expected_unsafe: set[str] = {
