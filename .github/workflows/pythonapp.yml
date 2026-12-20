@@ -34,7 +34,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[ui,mcp,tui,gateways]"
-          pip install ruff mypy pytest uv
+          pip install ruff mypy pytest pytest-qt uv
 
       - name: Lint with ruff
         run: |

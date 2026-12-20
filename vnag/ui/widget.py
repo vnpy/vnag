@@ -1,3 +1,5 @@
+"""PySide6 会话交互控件、WebEngine 增量历史视图及各类管理对话框。"""
+
 import json
 import mimetypes
 import os
@@ -10,10 +12,13 @@ from typing import NamedTuple, cast
 
 from ..constant import Role, AttachmentKind
 from ..engine import AgentEngine, default_profile
+from ..gateway import sanitize_diagnostic
 from ..object import ToolSchema, Segment, Attachment, ModelInfo
 from ..agent import Profile, TaskAgent
+from ..tools._compaction import validate_fork_prefix
 from ..utility import get_folder_path, read_text_file
 from ..gateways import GATEWAY_CLASSES, get_gateway_class
+from ..gateways.catalog import get_model_info
 from ..embedders import get_embedder_names, get_embedder_class
 
 from .qt import (
@@ -34,9 +39,13 @@ from .setting import (
     get_setting
 )
 from .factory import (
+    create_gateway_by_type,
     load_gateway_setting,
     save_gateway_setting,
 )
+
+
+_DEFAULT_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium", "high", "max")
 
 
 class QueuedMessage(NamedTuple):
@@ -47,6 +56,7 @@ class QueuedMessage(NamedTuple):
     attachments: list[Attachment]
     input_tokens: int
     output_tokens: int
+    fork_prefix_len: int = 0
 
 
 def get_attachment_source(attachment: Attachment) -> str:
@@ -282,7 +292,9 @@ class AttachmentPreviewWidget(QtWidgets.QWidget):
 
 
 class HistoryPage(QtWebEngineCore.QWebEnginePage):
-    """拦截历史消息中的链接点击并交给外部浏览器打开"""
+    """拦截历史消息中的链接点击（外链交外部浏览器，vnag://fork/<n> 触发分叉信号）。"""
+
+    fork_requested: QtCore.Signal = QtCore.Signal(int)
 
     def acceptNavigationRequest(
         self,
@@ -290,9 +302,22 @@ class HistoryPage(QtWebEngineCore.QWebEnginePage):
         nav_type: QtWebEngineCore.QWebEnginePage.NavigationType,
         is_main_frame: bool
     ) -> bool:
-        """将网络链接点击转发给系统默认浏览器"""
+        """拦截外链与自定义 vnag://fork/<prefix_len> 动作协议。"""
         if isinstance(url, str):
             url = QtCore.QUrl(url)
+
+        if url.scheme() == "vnag":
+            if (
+                is_main_frame
+                and nav_type == QtWebEngineCore.QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+                and url.host() == "fork"
+            ):
+                raw_len: str = url.path().strip("/")
+                if raw_len.isascii() and raw_len.isdigit() and len(raw_len) <= 7:
+                    prefix_len: int = int(raw_len)
+                    if prefix_len > 0:
+                        self.fork_requested.emit(prefix_len)
+            return False
 
         if (
             nav_type == QtWebEngineCore.QWebEnginePage.NavigationType.NavigationTypeLinkClicked
@@ -305,14 +330,18 @@ class HistoryPage(QtWebEngineCore.QWebEnginePage):
 
 
 class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
-    """会话历史控件"""
+    """会话历史控件（流式期采用增量 delta 传输与分块预览，定稿全量渲染确保一致性）。"""
 
-    def __init__(self,  profile_name: str, parent: QtWidgets.QWidget | None = None) -> None:
+    fork_requested: QtCore.Signal = QtCore.Signal(int)
+
+    def __init__(self, profile_name: str, parent: QtWidgets.QWidget | None = None) -> None:
         """构造函数"""
         super().__init__(parent)
 
         self.profile_name: str = profile_name
-        self.setPage(HistoryPage(self))
+        history_page: HistoryPage = HistoryPage(self)
+        history_page.fork_requested.connect(self.fork_requested)
+        self.setPage(history_page)
 
         # 设置页面背景色为透明，避免首次加载时闪烁
         self.page().setBackgroundColor(QtGui.QColor("transparent"))
@@ -322,14 +351,22 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         self.full_thinking: str = ""
         self.msg_id: str = ""
         self.last_type: str = ""
+        self._pending_content_deltas: list[str] = []
+        self._pending_thinking_deltas: list[str] = []
+
+        # 16ms 单次定时合并高频微小 delta，减少跨进程 runJavaScript IPC 频次
+        self._flush_timer: QtCore.QTimer = QtCore.QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(16)
+        self._flush_timer.timeout.connect(self._flush_deltas)
 
         # 流式请求的 Token 使用量
         self.stream_input_tokens: int = 0
         self.stream_output_tokens: int = 0
 
-        # 页面加载状态和消息队列
+        # 页面加载状态和统一有序操作缓冲（消息与流式脚本严格按到达顺序回放）
         self.page_loaded: bool = False
-        self.message_queue: list[QueuedMessage] = []
+        self._pending_actions: list[QueuedMessage | str] = []
 
         # 连接页面加载完成信号
         self.page().loadFinished.connect(self._on_load_finished)
@@ -349,6 +386,13 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         html_path: str = os.path.join(current_path, "resources", "chat.html")
         self.load(QtCore.QUrl.fromLocalFile(html_path))
 
+    def _run_js(self, script: str) -> None:
+        """执行前端 JS；页面尚未加载完成时安全入队并在 loadFinished 后按序回放。"""
+        if self.page_loaded:
+            self.page().runJavaScript(script)
+        else:
+            self._pending_actions.append(script)
+
     def _on_permission_requested(self, permission: QtWebEngineCore.QWebEnginePermission) -> None:
         """处理权限请求，自动授予剪贴板权限"""
         if permission.permissionType() == QtWebEngineCore.QWebEnginePermission.PermissionType.ClipboardReadWrite:
@@ -365,20 +409,24 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
 
         self._show_welcome_message()
 
-        # 设置页面加载完成标志，并处理消息队列
+        # 设置页面加载完成标志，并严格按原顺序回放所有排队消息与脚本
         self.page_loaded = True
+        actions: list[QueuedMessage | str] = self._pending_actions
+        self._pending_actions = []
 
-        for msg in self.message_queue:
-            self.append_message(
-                msg.role,
-                msg.content,
-                msg.thinking,
-                msg.attachments,
-                msg.input_tokens,
-                msg.output_tokens
-            )
-
-        self.message_queue.clear()
+        for action in actions:
+            if isinstance(action, str):
+                self.page().runJavaScript(action)
+            else:
+                self.append_message(
+                    action.role,
+                    action.content,
+                    action.thinking,
+                    action.attachments,
+                    action.input_tokens,
+                    action.output_tokens,
+                    action.fork_prefix_len,
+                )
 
     def _show_welcome_message(self) -> None:
         """显示助手欢迎消息"""
@@ -386,13 +434,23 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         js_name: str = json.dumps(self.profile_name)
         self.page().runJavaScript(f"appendAssistantMessage({js_content}, {js_name})")
 
+    def _reset_pending_buffers(self) -> None:
+        """停止合并定时器并清空未发送的增量与页面脚本缓冲。"""
+        self._flush_timer.stop()
+        self._pending_content_deltas.clear()
+        self._pending_thinking_deltas.clear()
+        self._pending_actions.clear()
+
     def clear(self) -> None:
-        """清空会话历史"""
+        """清空会话历史与前端活跃流式状态。"""
+        self._reset_pending_buffers()
         if self.page_loaded:
-            self.page().runJavaScript("document.getElementById('history').innerHTML = '';")
+            self.page().runJavaScript("clearHistory();")
             self._show_welcome_message()
-        else:
-            self.message_queue.clear()
+
+    def cleanup(self) -> None:
+        """停止合并定时器并清理未发送缓冲（用于退出或销毁清理）。"""
+        self._reset_pending_buffers()
 
     def append_message(
         self,
@@ -401,20 +459,22 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         thinking: str = "",
         attachments: list[Attachment] | None = None,
         input_tokens: int = 0,
-        output_tokens: int = 0
+        output_tokens: int = 0,
+        fork_prefix_len: int = 0,
     ) -> None:
         """在会话历史组件中添加消息"""
         attachments = list(attachments or [])
 
-        # 如果页面未加载完成，则将消息添加到消息队列
+        # 如果页面未加载完成，则按顺序记入统一操作队列
         if not self.page_loaded:
-            self.message_queue.append(QueuedMessage(
+            self._pending_actions.append(QueuedMessage(
                 role=role,
                 content=content,
                 thinking=thinking,
                 attachments=attachments,
                 input_tokens=input_tokens,
-                output_tokens=output_tokens
+                output_tokens=output_tokens,
+                fork_prefix_len=fork_prefix_len,
             ))
             return
 
@@ -448,83 +508,102 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
             js_thinking: str = json.dumps(thinking)
             self.page().runJavaScript(
                 f"appendAssistantMessage({js_content}, {js_name}, {js_thinking}, "
-                f"{input_tokens}, {output_tokens})"
+                f"{input_tokens}, {output_tokens}, {int(fork_prefix_len)})"
             )
 
     def start_stream(self) -> None:
         """开始新的流式输出"""
-        # 清空当前流式输出内容和消息ID
+        self._flush_timer.stop()
+        self._pending_content_deltas.clear()
+        self._pending_thinking_deltas.clear()
+
         self.full_content = ""
         self.full_thinking = ""
         self.msg_id = f"msg-{uuid.uuid4().hex}"
         self.last_type = ""
 
-        # 重置 Token 使用量统计
         self.stream_input_tokens = 0
         self.stream_output_tokens = 0
 
-        # 调用前端函数，开始新的流式输出
+        js_id: str = json.dumps(self.msg_id)
         js_name: str = json.dumps(self.profile_name)
-        self.page().runJavaScript(f"startAssistantMessage('{self.msg_id}', {js_name})")
+        self._run_js(f"startAssistantMessage({js_id}, {js_name})")
+
+    def _schedule_flush(self) -> None:
+        """调度 16ms 合并刷新，将待发增量切片发送到前端。"""
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+
+    def _flush_deltas(self) -> None:
+        """将当前周期累积的 thinking / content 增量切片发往 WebEngine。"""
+        if not self.msg_id:
+            return
+        js_id: str = json.dumps(self.msg_id)
+        if self._pending_thinking_deltas:
+            thinking_chunk: str = "".join(self._pending_thinking_deltas)
+            self._pending_thinking_deltas.clear()
+            self._run_js(f"appendThinkingDelta({js_id}, {json.dumps(thinking_chunk)})")
+        if self._pending_content_deltas:
+            content_chunk: str = "".join(self._pending_content_deltas)
+            self._pending_content_deltas.clear()
+            self._run_js(f"appendAssistantDelta({js_id}, {json.dumps(content_chunk)})")
 
     def update_content(self, content_delta: str) -> None:
-        """更新流式输出（content 内容）"""
-        # 记录当前类型为 content
+        """增量追加流式输出（仅发送新增 delta，不重传全文）。"""
+        if not content_delta:
+            return
         self.last_type = "content"
-
-        # 累积收到的内容
         self.full_content += content_delta
-
-        # 将内容转换为JSON字符串
-        js_content: str = json.dumps(self.full_content)
-
-        # 调用前端函数，更新流式输出
-        self.page().runJavaScript(f"updateAssistantMessage('{self.msg_id}', {js_content})")
+        self._pending_content_deltas.append(content_delta)
+        self._schedule_flush()
 
     def update_thinking(self, thinking_delta: str) -> None:
-        """更新流式输出（thinking 内容）"""
-        # 如果之前输出过其他类型的内容（如content），且已有thinking内容，则换行
+        """增量追加思考过程输出（仅发送新增 delta，不重传全文）。"""
+        if not thinking_delta:
+            return
+        chunk: str = thinking_delta
         if self.last_type and self.last_type != "thinking" and self.full_thinking:
-            self.full_thinking += "\n\n"
+            chunk = "\n\n" + chunk
 
-        # 记录当前类型为 thinking
         self.last_type = "thinking"
-
-        # 累积收到的 thinking 内容
-        self.full_thinking += thinking_delta
-
-        # 将内容转换为JSON字符串
-        js_thinking: str = json.dumps(self.full_thinking)
-
-        # 调用前端函数，更新 thinking 输出
-        self.page().runJavaScript(f"updateThinking('{self.msg_id}', {js_thinking})")
+        self.full_thinking += chunk
+        self._pending_thinking_deltas.append(chunk)
+        self._schedule_flush()
 
     def update_usage(self, input_tokens: int, output_tokens: int) -> None:
         """更新流式输出的 Token 使用量"""
         self.stream_input_tokens = input_tokens
         self.stream_output_tokens = output_tokens
 
-    def finish_stream(self) -> str:
-        """结束流式输出"""
-        # 调用前端函数，结束流式输出（传入 Token 使用量）
-        self.page().runJavaScript(
-            f"finishAssistantMessage('{self.msg_id}', "
-            f"{self.stream_input_tokens}, {self.stream_output_tokens})"
-        )
+    def finish_stream(self, fork_prefix_len: int = 0) -> str:
+        """冲刷最后剩余增量并定稿当前流式消息。"""
+        self._flush_timer.stop()
+        self._flush_deltas()
 
-        # 返回完整的流式输出内容
+        if self.msg_id:
+            js_id: str = json.dumps(self.msg_id)
+            self._run_js(
+                f"finishAssistantMessage({js_id}, "
+                f"{self.stream_input_tokens}, {self.stream_output_tokens}, {int(fork_prefix_len)})"
+            )
+
         return self.full_content
 
 
 class AgentWidget(QtWidgets.QWidget):
-    """会话控件"""
+    """会话控件（集成多网关、模型与推理强度切换、流式控制及从此处分叉入口）。"""
+
+    fork_requested: QtCore.Signal = QtCore.Signal(str, int)
 
     def __init__(
         self,
         engine: AgentEngine,
         agent: TaskAgent,
         update_list: Callable[[], None],
-        parent: QtWidgets.QWidget | None = None
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        thread_pool: QtCore.QThreadPool | None = None,
+        on_stop_ask: Callable[[str], None] | None = None,
     ) -> None:
         """构造函数"""
         super().__init__(parent)
@@ -533,21 +612,28 @@ class AgentWidget(QtWidgets.QWidget):
         self.agent: TaskAgent = agent
         self.worker: StreamWorker | None = None
         self.update_list: Callable[[], None] = update_list
+        self.thread_pool: QtCore.QThreadPool = (
+            thread_pool if thread_pool is not None else QtCore.QThreadPool.globalInstance()
+        )
+        self._on_stop_ask: Callable[[str], None] | None = on_stop_ask
+        self._pending_reload_models: bool = False
         self.pending_attachments: list[Attachment] = []
 
         self.init_ui()
+        self.refresh_gateways()
         self.load_favorite_models()
         self.display_history()
 
     def init_ui(self) -> None:
         """初始化UI"""
-        desktop: QtCore.QRect = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        screen: QtGui.QScreen | None = QtWidgets.QApplication.primaryScreen()
+        available_height: int = screen.availableGeometry().height() if screen else 900
 
         button_width: int = 80
         button_height: int = 50
 
         self.input_widget: AttachmentInputWidget = AttachmentInputWidget()
-        self.input_widget.setMaximumHeight(desktop.height() // 4)
+        self.input_widget.setMaximumHeight(available_height // 4)
         self.input_widget.setPlaceholderText("在这里输入消息，按下回车或者点击按钮发送")
         self.input_widget.setAcceptRichText(False)
         self.input_widget.installEventFilter(self)
@@ -561,6 +647,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.attachment_preview_widget.attachment_removed.connect(self.remove_attachment)
 
         self.history_widget: HistoryWidget = HistoryWidget(profile_name=self.agent.profile.name)
+        self.history_widget.fork_requested.connect(self._on_history_fork_requested)
 
         self.send_button: QtWidgets.QPushButton = QtWidgets.QPushButton("发送")
         self.send_button.clicked.connect(self.send_message)
@@ -585,15 +672,37 @@ class AgentWidget(QtWidgets.QWidget):
         self.delete_button.setFixedHeight(button_height)
         self.delete_button.setEnabled(False)
 
+        self.fork_button: QtWidgets.QPushButton = QtWidgets.QPushButton("分叉")
+        self.fork_button.setToolTip("基于当前会话创建新的分支会话")
+        self.fork_button.clicked.connect(self._on_fork_button_clicked)
+        self.fork_button.setFixedWidth(button_width)
+        self.fork_button.setFixedHeight(button_height)
+        self.fork_button.setEnabled(False)
+
+        self.gateway_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        self.gateway_combo.setToolTip("当前会话使用的 AI 服务网关")
+        self.gateway_combo.setFixedWidth(130)
+        self.gateway_combo.setFixedHeight(50)
+        self.gateway_combo.currentTextChanged.connect(self.on_gateway_changed)
+
         self.model_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
-        self.model_combo.setFixedWidth(400)
+        self.model_combo.setFixedWidth(280)
         self.model_combo.setFixedHeight(50)
         self.model_combo.currentTextChanged.connect(self.on_model_changed)
+
+        self.effort_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        self.effort_combo.setToolTip("会话级推理强度（默认继承智能体/网关配置）")
+        self.effort_combo.setFixedWidth(100)
+        self.effort_combo.setFixedHeight(50)
+        self.effort_combo.currentIndexChanged.connect(self.on_effort_changed)
 
         hbox = QtWidgets.QHBoxLayout()
         hbox.addWidget(self.attach_button)
         hbox.addStretch()
+        hbox.addWidget(self.gateway_combo)
         hbox.addWidget(self.model_combo)
+        hbox.addWidget(self.effort_combo)
+        hbox.addWidget(self.fork_button)
         hbox.addWidget(self.delete_button)
         hbox.addWidget(self.resend_button)
         hbox.addWidget(self.stop_button)
@@ -610,8 +719,28 @@ class AgentWidget(QtWidgets.QWidget):
         vbox.addWidget(self.history_widget)
         vbox.addLayout(composer_vbox)
 
+    def _safe_fork_prefix_len(self, prefix_len: int) -> int:
+        """校验给定前缀长度是否为合法工具平衡分叉点；不合法时返回 0。"""
+        try:
+            validate_fork_prefix(self.agent.messages, prefix_len)
+        except ValueError:
+            return 0
+        return prefix_len
+
+    def _on_history_fork_requested(self, prefix_len: int) -> None:
+        """转发消息气泡的「从此处分叉」请求（流式输出期间忽略）。"""
+        if self.worker is not None:
+            return
+        self.fork_requested.emit(self.agent.id, prefix_len)
+
+    def _on_fork_button_clicked(self) -> None:
+        """转发工具栏按钮的当前会话分叉请求。"""
+        if self.worker is not None:
+            return
+        self.fork_requested.emit(self.agent.id, 0)
+
     def display_history(self) -> None:
-        """显示当前会话的聊天记录"""
+        """显示当前会话的聊天记录（单遍追踪工具配对平衡边界以标记合法分叉点）。"""
         self.history_widget.clear()
 
         assistant_content: str = ""
@@ -619,76 +748,82 @@ class AgentWidget(QtWidgets.QWidget):
         assistant_input_tokens: int = 0
         assistant_output_tokens: int = 0
         last_type: str = ""
+        pending_tool_ids: list[str] = []
+        balanced_so_far: bool = bool(
+            self.agent.messages and self.agent.messages[0].role is Role.SYSTEM
+        )
 
-        for message in self.agent.messages:
-            # 系统消息，不显示
-            if message.role is Role.SYSTEM:
-                continue
-            # 用户消息
-            elif message.role is Role.USER:
-                if message.content or message.attachments:
-                    # 如果助手内容不为空，则先显示助手内容（包含之前的工具调用记录）
-                    if assistant_content:
-                        self.history_widget.append_message(
-                            Role.ASSISTANT,
-                            assistant_content,
-                            assistant_thinking,
-                            None,
-                            assistant_input_tokens,
-                            assistant_output_tokens
-                        )
-                        assistant_content = ""
-                        assistant_thinking = ""
-                        assistant_input_tokens = 0
-                        assistant_output_tokens = 0
-                        last_type = ""
-
-                    # 显示用户内容
-                    self.history_widget.append_message(
-                        Role.USER,
-                        message.content,
-                        attachments=message.attachments
-                    )
-                # 没有内容（工具调用结果返回），则跳过
-                else:
-                    continue
-            # 助手消息
-            elif message.role is Role.ASSISTANT:
-                # 累积 thinking 内容
-                if message.thinking:
-                    # 如果之前输出过其他类型的内容（如content），且已有thinking内容，则换行
-                    if last_type and last_type != "thinking" and assistant_thinking:
-                        assistant_thinking += "\n\n"
-
-                    assistant_thinking += message.thinking
-                    last_type = "thinking"
-
-                # 有内容，则添加到助手内容
-                if message.content:
-                    assistant_content += message.content
-                    last_type = "content"
-
-                # 有工具调用请求，则记录调用工具名称
-                if message.tool_calls:
-                    for tool_call in message.tool_calls:
-                        assistant_content += f"\n\n[执行工具: {tool_call.name}]\n\n"
-                    last_type = "tool"
-
-                # 累积 usage 数据（含缓存读写输入）
-                assistant_input_tokens += message.usage.total_input_tokens
-                assistant_output_tokens += message.usage.output_tokens
-
-        # 显示消息
-        if assistant_content:
+        def _flush_assistant(prefix_len: int) -> None:
+            nonlocal assistant_content, assistant_thinking
+            nonlocal assistant_input_tokens, assistant_output_tokens, last_type
+            if not assistant_content:
+                return
+            fork_len: int = prefix_len if (balanced_so_far and not pending_tool_ids) else 0
             self.history_widget.append_message(
                 Role.ASSISTANT,
                 assistant_content,
                 assistant_thinking,
                 None,
                 assistant_input_tokens,
-                assistant_output_tokens
+                assistant_output_tokens,
+                fork_len,
             )
+            assistant_content = ""
+            assistant_thinking = ""
+            assistant_input_tokens = 0
+            assistant_output_tokens = 0
+            last_type = ""
 
+        # 单遍按轮次归并连续助手/工具消息，并同步追踪工具调用配对状态
+        for idx, message in enumerate(self.agent.messages):
+            if message.role is Role.SYSTEM:
+                continue
+
+            if message.role is Role.USER:
+                if message.tool_results:
+                    for tr in message.tool_results:
+                        if tr.id in pending_tool_ids:
+                            pending_tool_ids.remove(tr.id)
+                        else:
+                            balanced_so_far = False
+                    if pending_tool_ids and (message.content or message.attachments):
+                        balanced_so_far = False
+                    if not message.content and not message.attachments:
+                        continue
+                elif pending_tool_ids:
+                    balanced_so_far = False
+
+                if message.content or message.attachments:
+                    _flush_assistant(idx)
+                    self.history_widget.append_message(
+                        Role.USER,
+                        message.content,
+                        attachments=message.attachments,
+                    )
+            elif message.role is Role.ASSISTANT:
+                if pending_tool_ids:
+                    balanced_so_far = False
+
+                if message.thinking:
+                    if last_type and last_type != "thinking" and assistant_thinking:
+                        assistant_thinking += "\n\n"
+                    assistant_thinking += message.thinking
+                    last_type = "thinking"
+
+                if message.content:
+                    assistant_content += message.content
+                    last_type = "content"
+
+                if message.tool_calls:
+                    pending_tool_ids = [tc.id for tc in message.tool_calls]
+                    for tool_call in message.tool_calls:
+                        assistant_content += f"\n\n[执行工具: {tool_call.name}]\n\n"
+                    last_type = "tool"
+
+                assistant_input_tokens += message.usage.total_input_tokens
+                assistant_output_tokens += message.usage.output_tokens
+
+        _flush_assistant(len(self.agent.messages))
         self.update_buttons()
 
     def build_markdown_text(self) -> str:
@@ -728,9 +863,12 @@ class AgentWidget(QtWidgets.QWidget):
 
     def send_message(self) -> None:
         """发送消息"""
-        # 检查是否已配置 AI Gateway
-        gateway_type: str = get_setting("gateway_type")
-        if not gateway_type:
+        if self.worker is not None:
+            return
+
+        # 仅当未保存 gateway_type 且当前网关未就绪时提醒配置 AI 服务
+        gateway_name: str | None = self.agent.gateway_name or None
+        if not get_setting("gateway_type") and not gateway_name and not self.engine.list_models():
             QtWidgets.QMessageBox.warning(
                 self,
                 "AI服务未配置",
@@ -758,11 +896,6 @@ class AgentWidget(QtWidgets.QWidget):
         self.clear_attachments()
         self.history_widget.start_stream()
 
-        self.send_button.setVisible(False)
-        self.stop_button.setVisible(True)
-        self.resend_button.setEnabled(False)
-        self.delete_button.setEnabled(False)
-
         worker: StreamWorker = StreamWorker(self.agent, text, attachments)
         worker.signals.content.connect(self.on_stream_content)
         worker.signals.thinking.connect(self.on_stream_thinking)
@@ -775,12 +908,21 @@ class AgentWidget(QtWidgets.QWidget):
         worker.signals.warning.connect(self.on_warning)
 
         self.worker = worker
-        QtCore.QThreadPool.globalInstance().start(worker)
+        self.send_button.setVisible(False)
+        self.stop_button.setVisible(True)
+        self.update_buttons()
+        self.thread_pool.start(worker)
 
     def stop_stream(self) -> None:
-        """停止当前流式请求"""
+        """先置位 Worker 与 Agent 的中止信号，再唤醒并关闭该会话挂起的交互提问弹窗。"""
         if self.worker:
             self.worker.stop()
+        if self._on_stop_ask is not None:
+            self._on_stop_ask(self.agent.id)
+
+    def cleanup(self) -> None:
+        """释放控件内定时器等非线程资源。"""
+        self.history_widget.cleanup()
 
     def delete_round(self) -> None:
         """删除最后一轮对话"""
@@ -799,9 +941,16 @@ class AgentWidget(QtWidgets.QWidget):
 
     def update_buttons(self) -> None:
         """更新功能按钮状态"""
-        enabled: bool = bool(self.agent.round_prompt or self.agent.round_attachments)
+        running: bool = self.worker is not None
+        enabled: bool = (not running) and bool(self.agent.round_prompt or self.agent.round_attachments)
         self.resend_button.setEnabled(enabled)
         self.delete_button.setEnabled(enabled)
+        self.fork_button.setEnabled(
+            (not running) and len(self.agent.messages) > 1
+        )
+        self.gateway_combo.setEnabled(not running and self.gateway_combo.count() > 1)
+        self.model_combo.setEnabled(not running)
+        self.effort_combo.setEnabled(not running)
 
     def select_attachments(self) -> None:
         """选择附件"""
@@ -890,25 +1039,22 @@ class AgentWidget(QtWidgets.QWidget):
         self.history_widget.update_usage(input_tokens, output_tokens)
 
     def on_stream_finished(self) -> None:
-        """处理数据流结束事件"""
+        """处理数据流结束事件（统一收口流式控件状态、可分叉前缀与延迟模型列表刷新）。"""
         self.worker = None
 
-        self.history_widget.finish_stream()
+        prefix_len: int = self._safe_fork_prefix_len(len(self.agent.messages))
+        self.history_widget.finish_stream(fork_prefix_len=prefix_len)
         self.update_buttons()
 
         self.send_button.setVisible(True)
         self.stop_button.setVisible(False)
+
+        if self._pending_reload_models:
+            self._pending_reload_models = False
+            self.load_favorite_models()
 
     def on_stream_error(self, error_msg: str) -> None:
-        """处理数据流错误事件"""
-        self.worker = None
-
-        self.history_widget.finish_stream()
-        self.update_buttons()
-
-        self.send_button.setVisible(True)
-        self.stop_button.setVisible(False)
-
+        """处理数据流错误事件（流收尾由随后的 finished 信号统一处理）。"""
         dialog = ErrorDialog("流式请求失败：", error_msg, self)
         dialog.exec()
 
@@ -931,28 +1077,110 @@ class AgentWidget(QtWidgets.QWidget):
         # 通知主窗口更新列表
         self.update_list()
 
+    def refresh_gateways(self) -> None:
+        """刷新可选 AI 服务网关下拉框并同步当前会话绑定网关。"""
+        gateways: list[str] = self.engine.list_gateways()
+        target: str = self.agent.gateway_name or self.engine.default_gateway_name
+
+        self.gateway_combo.blockSignals(True)
+        self.gateway_combo.clear()
+        self.gateway_combo.addItems(gateways)
+        if target in gateways:
+            self.gateway_combo.setCurrentText(target)
+        elif target:
+            self.gateway_combo.addItem(target)
+            self.gateway_combo.setCurrentText(target)
+        elif gateways:
+            self.gateway_combo.setCurrentIndex(0)
+        self.gateway_combo.setEnabled(self.worker is None and self.gateway_combo.count() > 1)
+        self.gateway_combo.blockSignals(False)
+
+    def on_gateway_changed(self, gateway_name: str) -> None:
+        """切换当前会话绑定的网关，并刷新该网关可用模型与推理强度选项。"""
+        if not gateway_name:
+            return
+        effective_target: str | None = (
+            None if gateway_name == self.engine.default_gateway_name else gateway_name
+        )
+        try:
+            self.agent.set_gateway(effective_target)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "切换网关失败", str(exc))
+            self.refresh_gateways()
+            return
+
+        self.load_favorite_models()
+
     def on_model_changed(self, model: str) -> None:
-        """处理模型变更"""
+        """处理模型变更并刷新推理强度档位。"""
         if model:
             self.agent.set_model(model)
+        self.refresh_reasoning_efforts()
+
+    def on_effort_changed(self, index: int) -> None:
+        """处理会话级推理强度切换并持久化。"""
+        if index < 0:
+            return
+        value: str | None = self.effort_combo.itemData(index, QtCore.Qt.ItemDataRole.UserRole)
+        self.agent.set_reasoning_effort(value)
+
+    def _resolve_model_efforts(self, model_id: str) -> list[str]:
+        """解析目标模型支持的推理强度档位列表。"""
+        gateway_name: str | None = self.agent.gateway_name or None
+        if model_id:
+            try:
+                for info in self.engine.list_models(gateway_name):
+                    if info.id == model_id and info.reasoning_efforts:
+                        return list(info.reasoning_efforts)
+            except Exception:
+                pass
+            static_info: ModelInfo | None = get_model_info(model_id)
+            if static_info is not None and static_info.reasoning_efforts:
+                return list(static_info.reasoning_efforts)
+        return list(_DEFAULT_EFFORT_CHOICES)
+
+    def refresh_reasoning_efforts(self) -> None:
+        """按当前模型能力刷新会话级推理强度下拉框。"""
+        efforts: list[str] = self._resolve_model_efforts(self.model_combo.currentText())
+        current_effort: str | None = self.agent.session.reasoning_effort
+        if current_effort and current_effort not in efforts:
+            efforts.append(current_effort)
+
+        self.effort_combo.blockSignals(True)
+        self.effort_combo.clear()
+        self.effort_combo.addItem("默认", None)
+        for level in efforts:
+            self.effort_combo.addItem(level, level)
+
+        selected_idx: int = 0
+        if current_effort:
+            found: int = self.effort_combo.findData(current_effort, QtCore.Qt.ItemDataRole.UserRole)
+            if found >= 0:
+                selected_idx = found
+        self.effort_combo.setCurrentIndex(selected_idx)
+        self.effort_combo.blockSignals(False)
 
     def load_favorite_models(self) -> None:
-        """加载常用模型"""
+        """按当前会话网关加载可用常用模型并同步推理档位（流式运行中延迟至结束后刷新）。"""
+        if self.worker is not None:
+            self._pending_reload_models = True
+            return
+
         current_text: str = self.model_combo.currentText()
+        gateway_name: str | None = self.agent.gateway_name or None
 
-        # 阻止信号重复触发on_model_changed
         self.model_combo.blockSignals(True)
-
         self.model_combo.clear()
         favorite_models: list[str] = load_favorite_models()
 
-        # 仅显示当前网关支持的模型
-        available_ids: set[str] = {m.id for m in self.engine.list_models()}
+        try:
+            available_ids: set[str] = {m.id for m in self.engine.list_models(gateway_name)}
+        except Exception:
+            available_ids = set()
         favorite_models = [m for m in favorite_models if m in available_ids]
 
         self.model_combo.addItems(favorite_models)
 
-        # 恢复之前的选项
         if current_text in favorite_models:
             self.model_combo.setCurrentText(current_text)
         elif self.agent.model in favorite_models:
@@ -962,9 +1190,10 @@ class AgentWidget(QtWidgets.QWidget):
 
         self.model_combo.blockSignals(False)
 
-        # 如果模型选择在刷新后发生了变化，则手动同步到Agent
         if self.model_combo.currentText() != self.agent.model:
             self.on_model_changed(self.model_combo.currentText())
+        else:
+            self.refresh_reasoning_efforts()
 
 
 class ErrorDialog(QtWidgets.QDialog):
@@ -1299,10 +1528,10 @@ class ProfileDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "错误", "默认智能体配置不能删除！")
             return
 
-        # 检查智能体依赖
-        agents: list[TaskAgent] = self.engine.get_all_agents()
-
-        dependent_agents: list[str] = [a.name for a in agents if a.profile.name == profile_name]
+        # 检查智能体依赖（通过轻量元数据索引，不触发全量历史会话解析）
+        dependent_agents: list[str] = [
+            meta.name for meta in self.engine.list_session_metas() if meta.profile == profile_name
+        ]
 
         if dependent_agents:
             msg: str = "无法删除，以下智能体正在使用该配置: \n" + "\n".join(dependent_agents)
@@ -1573,18 +1802,30 @@ class ModelDialog(QtWidgets.QDialog):
         buttons_hbox.addStretch()
         buttons_hbox.addWidget(self.save_button)
 
+        # 顶部网关切换栏（支持多 Gateway 注册表按网关浏览模型）
+        self.gateway_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        self.gateway_combo.addItems(self._engine.list_gateways())
+        self.gateway_combo.currentTextChanged.connect(self.populate_models)
+
+        gw_hbox: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        gw_hbox.addWidget(QtWidgets.QLabel("AI服务"))
+        gw_hbox.addWidget(self.gateway_combo)
+        gw_hbox.addStretch()
+
         # 主布局
         vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout(self)
+        vbox.addLayout(gw_hbox)
         vbox.addWidget(splitter)
         vbox.addLayout(buttons_hbox)
 
         self.populate_models()
         self.load_settings()
 
-    def populate_models(self) -> None:
-        """填充所有模型树"""
+    def populate_models(self, _gateway_name: str = "") -> None:
+        """按当前选中网关填充所有模型树"""
+        gateway_name: str | None = self.gateway_combo.currentText() or None
         by_provider: dict[str, list[ModelInfo]] = defaultdict(list)
-        for info in self._engine.list_models():
+        for info in self._engine.list_models(gateway_name):
             key: str = info.provider or "其他"
             by_provider[key].append(info)
 
@@ -1701,11 +1942,19 @@ class ModelDialog(QtWidgets.QDialog):
 class GatewayDialog(QtWidgets.QDialog):
     """AI服务配置对话框"""
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        engine: AgentEngine | None = None,
+    ) -> None:
         """构造函数"""
         super().__init__(parent)
 
+        self._engine: AgentEngine | None = engine
         self.setting_modified: bool = False
+        self.hot_registered_gateway: str = ""
+        self.hot_register_error: str = ""
 
         # 嵌套字典: {gateway_type: {key: QLineEdit | QComboBox}}
         self.setting_widgets: dict[str, dict[str, QtWidgets.QWidget]] = {}
@@ -1880,6 +2129,17 @@ class GatewayDialog(QtWidgets.QDialog):
         # 保存配置
         save_gateway_type(gateway_type)
         save_gateway_setting(gateway_type, setting)
+
+        # 若当前存在运行中引擎且该厂商尚未注册，严格校验 init() 后再即时热注册
+        if self._engine is not None and gateway_type not in self._engine.list_gateways():
+            try:
+                gw = create_gateway_by_type(gateway_type, setting, require_init=True)
+                self._engine.add_gateway(gateway_type, gw)
+                self.hot_registered_gateway = gateway_type
+                self.hot_register_error = ""
+            except Exception as exc:
+                self.hot_registered_gateway = ""
+                self.hot_register_error = sanitize_diagnostic(f"{type(exc).__name__}: {exc}")
 
         self.setting_modified = True
         self.accept()

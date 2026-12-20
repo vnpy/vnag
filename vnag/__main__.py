@@ -5,7 +5,7 @@ from vnag.engine import AgentEngine
 from vnag.tracer import setup_logging
 from vnag.ui.window import MainWindow
 from vnag.ui.widget import GatewayDialog
-from vnag.ui.factory import create_gateway
+from vnag.ui.factory import create_gateway, register_configured_gateways
 from vnag.ui.qt import create_qapp, QtWidgets
 from vnag.ui.tools import register_all
 
@@ -34,11 +34,13 @@ def main() -> None:
                 return
 
     engine: AgentEngine = AgentEngine(gateway)
+    register_configured_gateways(engine)
     engine.init()
 
     register_all(engine)
 
     window: MainWindow = MainWindow(engine)
+    qapp.aboutToQuit.connect(window.cleanup)
     window.showMaximized()
 
     qapp.exec()

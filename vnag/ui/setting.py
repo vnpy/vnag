@@ -1,8 +1,10 @@
+"""PySide6 GUI 用户界面偏好设置原子读写模块。"""
+
 import json
 from pathlib import Path
 from typing import Any, cast
 
-from ..utility import TEMP_DIR
+from ..utility import TEMP_DIR, get_file_path, write_json_atomic
 
 
 SETTING_FILENAME: str = "ui_setting.json"
@@ -11,11 +13,12 @@ SETTING_FILEPATH: Path = TEMP_DIR.joinpath(SETTING_FILENAME)
 
 def _load_settings() -> dict[str, Any]:
     """加载所有设置"""
-    if not SETTING_FILEPATH.exists():
+    filepath: Path = get_file_path(SETTING_FILENAME)
+    if not filepath.exists():
         return {}
 
     try:
-        with open(SETTING_FILEPATH, encoding="utf-8") as f:
+        with open(filepath, encoding="utf-8") as f:
             return cast(dict[str, Any], json.load(f))
     except (json.JSONDecodeError, OSError):
         return {}
@@ -23,9 +26,7 @@ def _load_settings() -> dict[str, Any]:
 
 def _save_settings(data: dict[str, Any]) -> None:
     """保存所有设置"""
-    SETTING_FILEPATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(SETTING_FILEPATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    write_json_atomic(get_file_path(SETTING_FILENAME), data)
 
 
 def get_setting(key: str, default: Any = None) -> Any:

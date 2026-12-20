@@ -15,7 +15,8 @@ _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 _ORIGINAL_CWD: str = os.getcwd()
 _ORIGINAL_HOME_ENV: dict[str, str | None] = {}
 _AGENT_TEMP: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(
-    prefix="vnag_pytest_"
+    prefix="vnag_pytest_",
+    ignore_cleanup_errors=True,
 )
 _ISOLATED: bool = False
 WORKING_TEMP_DIR: Path = Path(_AGENT_TEMP.name)

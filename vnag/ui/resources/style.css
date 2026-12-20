@@ -303,9 +303,29 @@ tr:nth-child(2n) {
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    gap: 8px;
     margin-top: 12px;
     padding-top: 8px;
     border-top: 1px solid #3d4450;
+}
+
+/* Fork from here link */
+.fork-button {
+    display: inline-block;
+    padding: 4px 10px;
+    border: 1px solid #4b5563;
+    background-color: transparent;
+    color: #9ca3af;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 13px;
+    text-decoration: none;
+    transition: background-color 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.fork-button:hover {
+    background-color: #3d4450;
+    color: #abb2bf;
 }
 
 /* Copy all button */

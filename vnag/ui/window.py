@@ -1,11 +1,15 @@
+"""PySide6 主窗口：管理惰性会话列表、多会话视图、非阻塞提问与有序退出清理。"""
+
 import re
 from typing import cast
 
 from ..engine import AgentEngine
-from ..interaction import AskPayload, set_ask_handler
+from ..gateway import sanitize_diagnostic
+from ..object import SessionMeta
 from ..utility import WORKING_DIR, write_text_file
 from ..agent import Profile, TaskAgent
 from .. import __version__
+from .ask import AskDialogManager
 from .widget import (
     AgentWidget,
     ToolDialog,
@@ -18,48 +22,8 @@ from .setting import get_setting, load_selected_profile, save_selected_profile
 from .qt import QtWidgets, QtGui, QtCore
 
 
-class AskInvoker(QtCore.QObject):
-    """在 GUI 主线程中执行 ask_user 弹窗。"""
-
-    def __init__(self, window: "MainWindow") -> None:
-        """构造函数。"""
-        super().__init__(window)
-
-        self.window: MainWindow = window
-        self.payload: AskPayload | None = None
-        self.answer: str = ""
-
-    @QtCore.Slot()
-    def ask(self) -> None:
-        """在主线程中弹出输入框。"""
-        payload: AskPayload | None = self.payload
-        if payload is None:
-            self.answer = ""
-            return
-
-        if not payload.choices:
-            text, ok = QtWidgets.QInputDialog.getText(
-                self.window,
-                "模型提问",
-                payload.question,
-            )
-            self.answer = text.strip() if ok else ""
-            return
-
-        editable: bool = payload.allow_other
-        text, ok = QtWidgets.QInputDialog.getItem(
-            self.window,
-            "模型提问",
-            payload.question,
-            payload.choices,
-            0,
-            editable,
-        )
-        self.answer = text.strip() if ok else ""
-
-
 class MainWindow(QtWidgets.QMainWindow):
-    """主窗口"""
+    """主窗口（支持惰性会话窗口、非阻塞会话级提问与有序资源退出清理）。"""
 
     def __init__(self, engine: AgentEngine) -> None:
         """构造函数"""
@@ -72,12 +36,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.current_id: str = ""
 
         self.first_show: bool = True
-        self.ask_invoker: AskInvoker = AskInvoker(self)
+        self._cleaned_up: bool = False
+        self._engine_closed: bool = False
+        # 不将专属线程池挂在 MainWindow 子对象树上，避免窗口销毁期被阻塞任务无限卡死
+        self.thread_pool: QtCore.QThreadPool = QtCore.QThreadPool()
+        self.ask_manager: AskDialogManager = AskDialogManager(self)
 
         self.init_ui()
         self.load_data()
-
-        self.init_ask_handler()
 
     def init_ui(self) -> None:
         """初始化UI"""
@@ -90,22 +56,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_label: QtWidgets.QLabel = QtWidgets.QLabel()
         self.status_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.statusBar().addWidget(self.status_label, 1)
-
-    def init_ask_handler(self) -> None:
-        """注册 GUI 环境下的 ask_user 处理函数。"""
-        set_ask_handler(self._ask)
-
-    def _ask(self, payload: AskPayload) -> str:
-        """在主线程中同步向用户提问。"""
-        self.ask_invoker.payload = payload
-        self.ask_invoker.answer = ""
-
-        QtCore.QMetaObject.invokeMethod(        # type: ignore
-            self.ask_invoker,
-            "ask",
-            QtCore.Qt.ConnectionType.BlockingQueuedConnection,
-        )
-        return self.ask_invoker.answer
 
     def init_widgets(self) -> None:
         """初始化中央控件"""
@@ -184,6 +134,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         session_menu: QtWidgets.QMenu = menu_bar.addMenu("会话")
         session_menu.addAction("新建会话", self.new_agent_widget)
+        session_menu.addAction("分叉会话", self.fork_current_widget)
         session_menu.addAction("重命名会话", self.rename_current_widget)
         session_menu.addAction("删除会话", self.delete_current_widget)
 
@@ -252,18 +203,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.profile_combo.blockSignals(False)
 
     def show_gateway_dialog(self) -> None:
-        """显示 Gateway 连接配置界面"""
-        dialog: GatewayDialog = GatewayDialog(self)
+        """显示 Gateway 连接配置界面（支持热注册新增次要网关）。"""
+        dialog: GatewayDialog = GatewayDialog(self, engine=self.engine)
         dialog.exec()
 
-        # 如果配置被修改，提示用户重启
-        if dialog.was_modified():
-            QtWidgets.QMessageBox.information(
-                self,
-                "配置已保存",
-                "AI服务配置已保存，需要重启应用程序才能生效。",
-                QtWidgets.QMessageBox.StandardButton.Ok
+        if dialog.hot_registered_gateway:
+            for agent_widget in self.agent_widgets.values():
+                agent_widget.refresh_gateways()
+
+        if not dialog.was_modified():
+            return
+
+        if dialog.hot_registered_gateway:
+            msg: str = (
+                f"AI服务 [{dialog.hot_registered_gateway}] 已保存并即时生效，"
+                "可在会话底部网关下拉框中直接切换；默认主服务变更将在下次重启后生效。"
             )
+        elif dialog.hot_register_error:
+            msg = (
+                f"AI服务配置已保存，但即时初始化未通过（{dialog.hot_register_error}），"
+                "请检查参数或重启后重试。"
+            )
+        else:
+            msg = "AI服务配置已保存，需要重启应用程序才能生效。"
+        QtWidgets.QMessageBox.information(
+            self,
+            "配置已保存",
+            msg,
+            QtWidgets.QMessageBox.StandardButton.Ok,
+        )
 
     def show_knowledge_dialog(self) -> None:
         """显示知识库管理界面"""
@@ -312,96 +280,136 @@ class MainWindow(QtWidgets.QMainWindow):
             self.profile_combo.setCurrentText(profile_name)
 
     def load_agent_widgets(self) -> None:
-        """加载所有会话"""
-        agents: list[TaskAgent] = self.engine.get_all_agents()
-        agents.sort(key=lambda a: a.id, reverse=True)
-
-        for agent in agents:
-            self.add_agent_widget(agent)
-
-        if not self.agent_widgets:
+        """仅加载会话列表元数据，并按需创建首个激活会话的控件（延迟加载其余历史会话）。"""
+        metas: list[SessionMeta] = self.engine.list_session_metas()
+        if not metas:
             self.new_agent_widget()
-        else:
-            self.current_id = agents[0].id
-            self.switch_agent_widget(self.current_id)
+            return
 
-        self.update_agent_list()
+        self.switch_agent_widget(metas[0].id)
 
     def update_agent_list(self) -> None:
-        """更新会话列表UI"""
-        # 阻塞信号，避免触发递归
+        """基于引擎轻量元数据列表刷新左侧会话列表（不触发未加载会话解析）。"""
         self.session_list.blockSignals(True)
-
-        # 清空列表
         self.session_list.clear()
 
-        # 排序会话（新会话在前）
-        sorted_widgets = sorted(
-            self.agent_widgets.values(),
-            key=lambda w: w.agent.id,
-            reverse=True
-        )
-
-        # 添加会话到列表
-        for widget in sorted_widgets:
-            agent: TaskAgent = widget.agent
-            item: QtWidgets.QListWidgetItem = QtWidgets.QListWidgetItem(agent.name)
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, agent.id)
+        metas: list[SessionMeta] = self.engine.list_session_metas()
+        for meta in metas:
+            item: QtWidgets.QListWidgetItem = QtWidgets.QListWidgetItem(meta.name)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, meta.id)
             self.session_list.addItem(item)
 
-            if agent.id == self.current_id:
+            if meta.id == self.current_id:
                 self.session_list.setCurrentItem(item)
 
-        # 恢复信号
         self.session_list.blockSignals(False)
+
+    def _ensure_agent_widget(self, session_id: str) -> AgentWidget | None:
+        """按需获取或懒创建指定会话对应的 AgentWidget（同步注入会话级 ask_handler）。"""
+        existing: AgentWidget | None = self.agent_widgets.get(session_id)
+        if existing is not None:
+            return existing
+
+        agent: TaskAgent | None = self.engine.get_agent(session_id)
+        if agent is None:
+            return None
+
+        return self.add_agent_widget(agent)
 
     def new_agent_widget(self) -> None:
         """创建新会话"""
-        # 获取当前选中的智能体配置名称
         name: str = self.profile_combo.currentText()
         if not name:
             QtWidgets.QMessageBox.warning(self, "错误", "请先选择一个智能体配置")
             return
 
-        # 获取智能体配置
         profile: Profile | None = self.engine.get_profile(name)
         if not profile:
             QtWidgets.QMessageBox.warning(self, "错误", f"找不到智能体配置：{name}")
             return
 
-        # 创建新智能体和窗口
         agent: TaskAgent = self.engine.create_agent(profile, save=True)
         self.add_agent_widget(agent)
-
-        # 更新列表并切换到新窗口
-        self.update_agent_list()
         self.switch_agent_widget(agent.id)
 
-    def add_agent_widget(self, agent: TaskAgent) -> None:
-        """添加会话窗口"""
+    def add_agent_widget(self, agent: TaskAgent) -> AgentWidget:
+        """为已物化智能体注入会话级非阻塞提问回调并创建会话窗口。"""
+        agent.ask_handler = self.ask_manager.make_handler(
+            agent.id,
+            is_cancelled=lambda: agent.aborted,
+        )
         widget: AgentWidget = AgentWidget(
             engine=self.engine,
             agent=agent,
-            update_list=self.update_agent_list
+            update_list=self.update_agent_list,
+            thread_pool=self.thread_pool,
+            on_stop_ask=self.ask_manager.cancel_session,
         )
+        widget.fork_requested.connect(self._on_widget_fork_requested)
         self.stacked_widget.addWidget(widget)
         self.agent_widgets[agent.id] = widget
+        return widget
 
     def switch_agent_widget(self, session_id: str) -> None:
-        """根据ID切换会话"""
-        self.current_id = session_id
+        """根据 ID 按需加载并切换到对应会话控件。"""
+        widget: AgentWidget | None = self._ensure_agent_widget(session_id)
+        if widget is None:
+            self.update_agent_list()
+            return
 
-        widget: AgentWidget = self.agent_widgets[session_id]
+        self.current_id = session_id
         self.stacked_widget.setCurrentWidget(widget)
         self.update_agent_list()
 
-    def rename_agent_widget(self, session_id: str) -> None:
-        """重命名会话"""
-        widget: AgentWidget | None = self.agent_widgets.get(session_id)
-        if not widget:
+    def _on_widget_fork_requested(self, session_id: str, prefix_len: int) -> None:
+        """响应会话控件或消息气泡发出的分叉请求（0 表示分叉完整历史）。"""
+        message_count: int | None = prefix_len if prefix_len > 0 else None
+        self.fork_agent_widget(session_id, message_count=message_count)
+
+    def fork_agent_widget(
+        self,
+        session_id: str,
+        *,
+        message_count: int | None = None,
+    ) -> None:
+        """从指定会话（或指定平衡前缀）分叉创建新会话并切换过去（流式期间禁止分叉）。"""
+        active_widget: AgentWidget | None = self.agent_widgets.get(session_id)
+        if active_widget is not None and active_widget.worker is not None:
+            QtWidgets.QMessageBox.information(
+                self,
+                "会话运行中",
+                "当前会话正在生成回复，请等待完成或停止后再创建分支。",
+                QtWidgets.QMessageBox.StandardButton.Ok,
+            )
             return
 
-        agent: TaskAgent = widget.agent
+        try:
+            child: TaskAgent = self.engine.fork_agent(
+                session_id,
+                message_count=message_count,
+                save=True,
+            )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "分叉失败", str(exc))
+            return
+
+        self.add_agent_widget(child)
+        self.switch_agent_widget(child.id)
+
+    def fork_current_widget(self) -> None:
+        """分叉当前选中的会话。"""
+        if not self.current_id:
+            QtWidgets.QMessageBox.warning(self, "警告", "没有选中的会话")
+            return
+
+        self.fork_agent_widget(self.current_id)
+
+    def rename_agent_widget(self, session_id: str) -> None:
+        """重命名会话（兼容尚未创建界面控件的历史会话）。"""
+        agent: TaskAgent | None = self.engine.get_agent(session_id)
+        if agent is None:
+            return
+
         text, ok = QtWidgets.QInputDialog.getText(
             self,
             "重命名会话",
@@ -410,11 +418,11 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         if ok and text:
-            widget.agent.rename(text)
+            agent.rename(text)
             self.update_agent_list()
 
     def delete_agent_widget(self, session_id: str) -> None:
-        """删除会话"""
+        """删除会话（先停止在途流再取消提问，支持直接删除未物化历史会话）。"""
         reply: QtWidgets.QMessageBox.StandardButton = QtWidgets.QMessageBox.question(
             self,
             "删除会话",
@@ -423,29 +431,45 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.StandardButton.Yes,
         )
 
-        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
-            # 移除对应的控件
-            widget: AgentWidget | None = self.agent_widgets.pop(session_id, None)
-            if widget:
-                # 从文件系统删除
-                self.engine.delete_agent(session_id)
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
 
-                self.stacked_widget.removeWidget(widget)
-                widget.deleteLater()
+        # 先置位在途流中止标志，再取消并关闭该会话挂起的交互提问弹窗
+        widget: AgentWidget | None = self.agent_widgets.get(session_id)
+        if widget is not None:
+            widget.stop_stream()
+        else:
+            self.ask_manager.cancel_session(session_id)
 
-            # 如果删除的是当前会话，则切换到另一个会话
-            if self.current_id == session_id:
-                if self.agent_widgets:
-                    self.current_id = next(iter(self.agent_widgets.keys()))
-                    self.switch_agent_widget(self.current_id)
-                else:
-                    self.new_agent_widget()
+        try:
+            deleted: bool = self.engine.delete_agent(session_id)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "删除失败", f"无法删除会话文件：{exc}")
+            return
 
+        if not deleted:
+            self.update_agent_list()
+            return
+
+        removed: AgentWidget | None = self.agent_widgets.pop(session_id, None)
+        if removed is not None:
+            removed.cleanup()
+            self.stacked_widget.removeWidget(removed)
+            removed.deleteLater()
+
+        if self.current_id == session_id:
+            remaining: list[SessionMeta] = self.engine.list_session_metas()
+            if remaining:
+                self.switch_agent_widget(remaining[0].id)
+            else:
+                self.current_id = ""
+                self.new_agent_widget()
+        else:
             self.update_agent_list()
 
     def export_session_markdown(self, session_id: str) -> None:
-        """将会话正文导出为 Markdown 文件"""
-        widget: AgentWidget | None = self.agent_widgets.get(session_id)
+        """将会话正文导出为 Markdown 文件（按需加载目标会话）。"""
+        widget: AgentWidget | None = self._ensure_agent_widget(session_id)
         if not widget:
             return
 
@@ -540,12 +564,53 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show()
         self.activateWindow()
 
-    def quit_application(self) -> None:
-        """退出应用程序"""
-        save_selected_profile(self.profile_combo.currentText())
-        set_ask_handler(None)
+    def cleanup(self, *, wait_ms: int = 3000) -> bool:
+        """
+        幂等有序释放资源，返回专属线程池是否已在超时内排空。
+
+        执行顺序：容错保存界面配置 -> 停止全部在途流并置位中止标志 -> 唤醒并关闭所有挂起提问 ->
+        有界等待专属线程池排空 -> 仅在排空后关闭引擎（超时则保留在途资源并允许后续补关）-> 隐藏托盘。
+        """
+        if self._cleaned_up and self._engine_closed:
+            return True
+
+        if not self._cleaned_up:
+            try:
+                save_selected_profile(self.profile_combo.currentText())
+            except OSError as exc:
+                self.engine.gateway.write_log(
+                    sanitize_diagnostic(f"退出保存配置失败: {type(exc).__name__}: {exc}")
+                )
+
+            # 1. 先统一置位全部在途 Worker 与 Agent 的中止信号，再唤醒挂起提问防继续推理竞态
+            widgets: list[AgentWidget] = list(self.agent_widgets.values())
+            for widget in widgets:
+                if widget.worker is not None:
+                    widget.worker.stop()
+                widget.cleanup()
+
+            # 2. 关闭管理器并唤醒/关闭所有挂起提问弹窗
+            self.ask_manager.cancel_all()
+            self._cleaned_up = True
+
+        # 3. 有界等待专属线程池排空（同步 HTTP 阻塞期不可瞬时强杀）
+        drained: bool = self.thread_pool.waitForDone(wait_ms)
+
+        # 4. 仅在线程池已排空时安全关闭引擎；超时时记录日志，避免强拆在途工具使用的 MCP/日志句柄
+        if drained and not self._engine_closed:
+            self.engine.close()
+            self._engine_closed = True
+        elif not drained:
+            self.engine.gateway.write_log(
+                f"退出等待后台任务超时（{wait_ms}ms），延迟关闭引擎资源"
+            )
 
         self.tray_icon.hide()
+        return drained
+
+    def quit_application(self) -> None:
+        """有序清理资源并退出应用程序。"""
+        self.cleanup()
         QtWidgets.QApplication.quit()
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
@@ -579,6 +644,9 @@ class MainWindow(QtWidgets.QMainWindow):
         session_id: str = item.data(QtCore.Qt.ItemDataRole.UserRole)
 
         menu: QtWidgets.QMenu = QtWidgets.QMenu(self)
+
+        fork_action: QtGui.QAction = menu.addAction("分叉")
+        fork_action.triggered.connect(lambda: self.fork_agent_widget(session_id))
 
         rename_action: QtGui.QAction = menu.addAction("重命名")
         rename_action.triggered.connect(lambda: self.rename_agent_widget(session_id))

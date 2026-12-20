@@ -13,7 +13,7 @@
     <script>
         window.onload = function() {
             const md = window.markdownit({
-                html: true,
+                html: false,
                 linkify: true,
                 typographer: true,
                 highlight: function (str, lang) {
@@ -29,8 +29,130 @@
                 }
             });
 
-            // 流式输出复制按钮的节流定时器
-            let copyButtonTimer = null;
+            // 活跃流式消息的增量状态表（msgId -> state）
+            const streamStates = new Map();
+
+            function createStreamChannel(committedEl, tailEl) {
+                return {
+                    committedEl,
+                    tailEl,
+                    raw: '',
+                    committed: 0,
+                    scanPos: 0,
+                    lineStart: 0,
+                    fenceChar: '',
+                    fenceLen: 0,
+                    lastSafeSplit: 0,
+                };
+            }
+
+            // O(delta) 扫描新增完整行，定位近似顶级 Markdown 块边界用于流式增量预览；
+            // 定稿时由 finishAssistantMessage 执行一次完整 md.render 保证跨块语法 100% 一致
+            function advanceChannelScan(ch, delta) {
+                if (!delta) return;
+                ch.raw += delta;
+                const text = ch.raw;
+                const len = text.length;
+
+                while (ch.scanPos < len) {
+                    const nlIdx = text.indexOf('\n', ch.scanPos);
+                    if (nlIdx === -1) {
+                        ch.scanPos = len;
+                        break;
+                    }
+                    const lineEnd = nlIdx + 1;
+                    let line = text.slice(ch.lineStart, nlIdx);
+                    if (line.endsWith('\r')) {
+                        line = line.slice(0, -1);
+                    }
+
+                    if (!ch.fenceChar) {
+                        const openMatch = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+                        if (openMatch && !(openMatch[1][0] === '`' && openMatch[2].includes('`'))) {
+                            ch.fenceChar = openMatch[1][0];
+                            ch.fenceLen = openMatch[1].length;
+                        } else if (line.trim() === '' && lineEnd > ch.committed) {
+                            ch.lastSafeSplit = lineEnd;
+                        }
+                    } else {
+                        const trimmed = line.replace(/^\s{0,3}/, '');
+                        let run = 0;
+                        while (run < trimmed.length && trimmed[run] === ch.fenceChar) {
+                            run++;
+                        }
+                        if (run >= ch.fenceLen && trimmed.slice(run).trim() === '') {
+                            ch.fenceChar = '';
+                            ch.fenceLen = 0;
+                            if (lineEnd > ch.committed) {
+                                ch.lastSafeSplit = lineEnd;
+                            }
+                        }
+                    }
+
+                    ch.lineStart = lineEnd;
+                    ch.scanPos = lineEnd;
+                }
+            }
+
+            function flushStreamChannel(ch, addButtons) {
+                if (ch.lastSafeSplit > ch.committed) {
+                    const stableText = ch.raw.slice(ch.committed, ch.lastSafeSplit);
+                    ch.committed = ch.lastSafeSplit;
+                    if (stableText.trim()) {
+                        const chunkDiv = document.createElement('div');
+                        chunkDiv.className = 'md-chunk';
+                        chunkDiv.innerHTML = md.render(stableText);
+                        if (addButtons) {
+                            addCopyButtons(chunkDiv);
+                        }
+                        ch.committedEl.appendChild(chunkDiv);
+                    }
+                }
+                const tailText = ch.raw.slice(ch.committed);
+                ch.tailEl.innerHTML = tailText ? md.render(tailText) : '';
+            }
+
+            function scheduleStreamFlush(state) {
+                if (state.rafId !== null) return;
+                state.rafId = requestAnimationFrame(() => {
+                    state.rafId = null;
+                    flushStreamState(state);
+                });
+            }
+
+            function flushStreamState(state) {
+                const el = document.documentElement;
+                const isScrolledToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
+
+                if (state.thinkingDirty) {
+                    state.thinkingDirty = false;
+                    if (state.thinking.raw.trim()) {
+                        state.thinkingContainer.style.display = 'block';
+                    }
+                    flushStreamChannel(state.thinking, false);
+                }
+
+                if (state.contentDirty) {
+                    state.contentDirty = false;
+                    flushStreamChannel(state.content, true);
+                }
+
+                if (isScrolledToBottom) {
+                    window.scrollTo(0, document.body.scrollHeight);
+                }
+            }
+
+            function bindForkButton(messageDiv, forkPrefixLen) {
+                const forkLink = messageDiv.querySelector('.fork-button');
+                if (!forkLink) return;
+                if (forkPrefixLen && forkPrefixLen > 0) {
+                    forkLink.setAttribute('href', `vnag://fork/${forkPrefixLen}`);
+                    forkLink.style.display = '';
+                } else {
+                    forkLink.removeAttribute('href');
+                    forkLink.style.display = 'none';
+                }
+            }
 
             function getCurrentTime() {
                 const now = new Date();
@@ -85,6 +207,16 @@
                 return parts.join('\n\n').trim();
             }
 
+            window.clearHistory = function() {
+                for (const state of streamStates.values()) {
+                    if (state.rafId !== null) {
+                        cancelAnimationFrame(state.rafId);
+                    }
+                }
+                streamStates.clear();
+                document.getElementById('history').innerHTML = '';
+            }
+
             window.appendUserMessage = function(content, attachments) {
                 const history = document.getElementById("history");
                 const messageDiv = document.createElement("div");
@@ -128,7 +260,7 @@
                 scrollToBottom();
             }
 
-            window.appendAssistantMessage = function(markdownContent, assistantName, thinkingContent, inputTokens, outputTokens) {
+            window.appendAssistantMessage = function(markdownContent, assistantName, thinkingContent, inputTokens, outputTokens, forkPrefixLen) {
                 const history = document.getElementById("history");
                 const messageDiv = document.createElement("div");
                 messageDiv.className = "message assistant";
@@ -137,7 +269,7 @@
                 messageDiv.dataset.rawContent = markdownContent;
                 
                 const htmlContent = md.render(markdownContent);
-                const roleName = assistantName || 'Assistant';
+                const roleName = md.utils.escapeHtml(assistantName || 'Assistant');
 
                 // 构建 thinking 部分的 HTML
                 let thinkingHtml = '';
@@ -171,9 +303,12 @@
                     <div class="message-content">${htmlContent}</div>
                     <div class="message-footer">
                         ${usageHtml}
+                        <a class="fork-button" title="从此处创建分支会话" aria-label="从此处分叉" style="display: none;">🌿 分叉</a>
                         <button class="copy-all-button" title="复制全文" aria-label="复制完整回复内容">📋 复制</button>
                     </div>
                 `;
+
+                bindForkButton(messageDiv, forkPrefixLen || 0);
 
                 // 添加全文复制按钮事件
                 addCopyAllButtonEvent(messageDiv);
@@ -193,9 +328,9 @@
                 const messageDiv = document.createElement("div");
                 messageDiv.id = msgId;
                 messageDiv.className = "message assistant";
-                messageDiv.dataset.rawContent = '';  // 初始化为空
+                messageDiv.dataset.rawContent = '';
 
-                const roleName = assistantName || 'Assistant';
+                const roleName = md.utils.escapeHtml(assistantName || 'Assistant');
 
                 messageDiv.innerHTML = `
                     <div class="message-header">
@@ -209,99 +344,146 @@
                             <span class="thinking-label">思考过程</span>
                             <span class="thinking-toggle">▼</span>
                         </div>
-                        <div class="thinking-content"></div>
+                        <div class="thinking-content">
+                            <div class="stream-committed"></div>
+                            <div class="stream-tail"></div>
+                        </div>
                     </div>
-                    <div class="message-content"></div>
+                    <div class="message-content">
+                        <div class="stream-committed"></div>
+                        <div class="stream-tail"></div>
+                    </div>
                     <div class="message-footer">
+                        <a class="fork-button" title="从此处创建分支会话" aria-label="从此处分叉" style="display: none;">🌿 分叉</a>
                         <button class="copy-all-button" title="复制全文" aria-label="复制完整回复内容" disabled>📋 复制</button>
                     </div>
                 `;
 
-                // 添加全文复制按钮事件
+                const thinkingContainer = messageDiv.querySelector('.thinking-container');
+                const thinkingCommitted = thinkingContainer.querySelector('.stream-committed');
+                const thinkingTail = thinkingContainer.querySelector('.stream-tail');
+                const contentDiv = messageDiv.querySelector('.message-content');
+                const contentCommitted = contentDiv.querySelector('.stream-committed');
+                const contentTail = contentDiv.querySelector('.stream-tail');
+
+                streamStates.set(msgId, {
+                    messageDiv,
+                    thinkingContainer,
+                    thinking: createStreamChannel(thinkingCommitted, thinkingTail),
+                    content: createStreamChannel(contentCommitted, contentTail),
+                    thinkingDirty: false,
+                    contentDirty: false,
+                    rafId: null,
+                });
+
                 addCopyAllButtonEvent(messageDiv);
-
-                // 添加折叠/展开功能
                 addThinkingToggle(messageDiv);
-
                 history.appendChild(messageDiv);
                 scrollToBottom();
             }
 
+            window.appendThinkingDelta = function(msgId, thinkingDelta) {
+                const state = streamStates.get(msgId);
+                if (!state || !thinkingDelta) return;
+                advanceChannelScan(state.thinking, thinkingDelta);
+                state.thinkingDirty = true;
+                scheduleStreamFlush(state);
+            }
+
+            window.appendAssistantDelta = function(msgId, contentDelta) {
+                const state = streamStates.get(msgId);
+                if (!state || !contentDelta) return;
+                advanceChannelScan(state.content, contentDelta);
+                state.contentDirty = true;
+                scheduleStreamFlush(state);
+            }
+
+            // 保留旧全量接口兼容；非前缀替换时清理流式通道避免悬空 DOM 引用
             window.updateThinking = function(msgId, thinkingContent) {
+                const state = streamStates.get(msgId);
+                if (state && thinkingContent.startsWith(state.thinking.raw)) {
+                    const delta = thinkingContent.slice(state.thinking.raw.length);
+                    if (delta) {
+                        window.appendThinkingDelta(msgId, delta);
+                    }
+                    return;
+                }
+                if (state) {
+                    if (state.rafId !== null) cancelAnimationFrame(state.rafId);
+                    streamStates.delete(msgId);
+                }
                 const messageDiv = document.getElementById(msgId);
                 if (messageDiv) {
                     const thinkingContainer = messageDiv.querySelector('.thinking-container');
                     const thinkingContentDiv = messageDiv.querySelector('.thinking-content');
-
-                    // 显示 thinking 容器
                     if (thinkingContent && thinkingContent.trim()) {
                         thinkingContainer.style.display = 'block';
                     }
-
-                    const el = document.documentElement;
-                    const isScrolledToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 1;
-
-                    // 渲染 thinking 内容（使用 markdown）
                     thinkingContentDiv.innerHTML = md.render(thinkingContent);
-
-                    if (isScrolledToBottom) {
-                        window.scrollTo(0, document.body.scrollHeight);
-                    }
                 }
             }
 
             window.updateAssistantMessage = function(msgId, markdownContent) {
+                const state = streamStates.get(msgId);
+                if (state && markdownContent.startsWith(state.content.raw)) {
+                    const delta = markdownContent.slice(state.content.raw.length);
+                    if (delta) {
+                        window.appendAssistantDelta(msgId, delta);
+                    }
+                    return;
+                }
+                if (state) {
+                    if (state.rafId !== null) cancelAnimationFrame(state.rafId);
+                    streamStates.delete(msgId);
+                }
                 const messageDiv = document.getElementById(msgId);
                 if (messageDiv) {
-                    // 更新原始内容
                     messageDiv.dataset.rawContent = markdownContent;
-
                     const contentDiv = messageDiv.querySelector('.message-content');
-
-                    const el = document.documentElement;
-                    const isScrolledToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 1;
-
                     contentDiv.innerHTML = md.render(markdownContent);
-
-                    // 节流添加代码块复制按钮（每 500ms 最多执行一次）
-                    if (!copyButtonTimer) {
-                        copyButtonTimer = setTimeout(() => {
-                            addCopyButtons(messageDiv);
-                            copyButtonTimer = null;
-                        }, 500);
-                    }
-
-                    if (isScrolledToBottom) {
-                        window.scrollTo(0, document.body.scrollHeight);
-                    }
                 }
             }
 
-            window.finishAssistantMessage = function(msgId, inputTokens, outputTokens) {
-                const messageDiv = document.getElementById(msgId);
-                if (messageDiv) {
-                    // 清除节流定时器，确保最终状态完整
-                    if (copyButtonTimer) {
-                        clearTimeout(copyButtonTimer);
-                        copyButtonTimer = null;
-                    }
+            window.finishAssistantMessage = function(msgId, inputTokens, outputTokens, forkPrefixLen) {
+                const state = streamStates.get(msgId);
+                const messageDiv = state ? state.messageDiv : document.getElementById(msgId);
+                if (!messageDiv) return;
 
-                    addCopyButtons(messageDiv);
-
-                    // 启用全文复制按钮
-                    const copyAllBtn = messageDiv.querySelector('.copy-all-button');
-                    if (copyAllBtn) {
-                        copyAllBtn.disabled = false;
+                if (state) {
+                    if (state.rafId !== null) {
+                        cancelAnimationFrame(state.rafId);
+                        state.rafId = null;
                     }
-
-                    // 添加 Token 使用量显示（分开显示 input/output）
-                    if (inputTokens > 0 || outputTokens > 0) {
-                        const footer = messageDiv.querySelector('.message-footer');
-                        const usageSpan = document.createElement('span');
-                        usageSpan.className = 'token-usage';
-                        usageSpan.innerText = `In ${inputTokens.toLocaleString()} / Out ${outputTokens.toLocaleString()}`;
-                        footer.insertBefore(usageSpan, footer.firstChild);
+                    // 定稿时按完整 Markdown 渲染一次，确保空行列表、后置引用链接、列表内代码块等与历史重开 100% 一致
+                    const thinkingContentDiv = state.thinkingContainer.querySelector('.thinking-content');
+                    if (state.thinking.raw.trim()) {
+                        state.thinkingContainer.style.display = 'block';
+                        thinkingContentDiv.innerHTML = md.render(state.thinking.raw);
+                    } else {
+                        thinkingContentDiv.innerHTML = '';
                     }
+                    const contentDiv = messageDiv.querySelector('.message-content');
+                    messageDiv.dataset.rawContent = state.content.raw;
+                    contentDiv.innerHTML = state.content.raw ? md.render(state.content.raw) : '';
+                    streamStates.delete(msgId);
+                }
+
+                addCopyButtons(messageDiv);
+
+                // 启用全文复制按钮与可选分叉链接
+                const copyAllBtn = messageDiv.querySelector('.copy-all-button');
+                if (copyAllBtn) {
+                    copyAllBtn.disabled = false;
+                }
+                bindForkButton(messageDiv, forkPrefixLen || 0);
+
+                // 添加 Token 使用量显示（防止重复插入）
+                if ((inputTokens > 0 || outputTokens > 0) && !messageDiv.querySelector('.token-usage')) {
+                    const footer = messageDiv.querySelector('.message-footer');
+                    const usageSpan = document.createElement('span');
+                    usageSpan.className = 'token-usage';
+                    usageSpan.innerText = `In ${inputTokens.toLocaleString()} / Out ${outputTokens.toLocaleString()}`;
+                    footer.insertBefore(usageSpan, footer.firstChild);
                 }
             }
 
