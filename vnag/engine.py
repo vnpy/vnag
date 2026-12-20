@@ -21,7 +21,7 @@ from .object import (
 )
 from .mcp import McpManager
 from .local import LocalManager, LocalTool
-from .agent import Profile, TaskAgent, AgentTool
+from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
 from .utility import resolve_home_dir, use_home_dir, write_json_atomic
@@ -319,8 +319,9 @@ class AgentEngine:
         save: bool = False,
         *,
         gateway_name: str | None = None,
+        approve: ToolApproveCallback | None = None,
     ) -> TaskAgent:
-        """新建智能体，可选通过 gateway_name 绑定引擎中已注册的指定网关。"""
+        """新建智能体，可选通过 gateway_name 指定路由网关，通过 approve 绑定同步审批回调。"""
         target_gateway: str = gateway_name or ""
         if target_gateway:
             self.get_gateway(target_gateway)
@@ -336,7 +337,13 @@ class AgentEngine:
         )
 
         # 创建智能体
-        agent: TaskAgent = TaskAgent(self, profile, session, save=save)
+        agent: TaskAgent = TaskAgent(
+            self,
+            profile,
+            session,
+            save=save,
+            approve=approve,
+        )
 
         # 保存会话
         self._agents[session.id] = agent
@@ -423,6 +430,13 @@ class AgentEngine:
         if models:
             self._models_by_gateway[resolved_name] = models
         return list(models)
+
+    def is_tool_concurrency_safe(self, tool_name: str) -> bool:
+        """判断工具是否支持并发只读执行（仅已注册且声明 concurrency_safe=True 的本地工具返回 True）。"""
+        if tool_name not in self._local_schemas:
+            return False
+        local_tool: LocalTool | None = self._local_manager.get_tool(tool_name)
+        return local_tool is not None and local_tool.concurrency_safe
 
     def _get_local_path_policy(self) -> PathPolicy:
         """确定本地工具执行期生效的 PathPolicy，始终确保本引擎 home_dir 受硬拒绝保护。"""

@@ -1,20 +1,29 @@
+from collections.abc import Callable, Generator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import contextvars
 from dataclasses import dataclass, field
+import inspect
 from pathlib import Path
-from uuid import uuid4
 from typing import TYPE_CHECKING, Any
-from collections.abc import Generator
+from uuid import uuid4
 
 from .object import (
     Session, Profile, Delta, Request, Response, Message,
-    Usage, ToolCall, ToolResult, ToolSchema, Attachment
+    Usage, ToolCall, ToolError, ToolResult, ToolSchema, Attachment
 )
 from .constant import Role, FinishReason, DeltaEvent
 from .gateway import sanitize_diagnostic
+from .local import is_async_callable
 from .utility import get_session_dir, write_json_atomic
 from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
+
+
+type ToolApproveCallback = Callable[[ToolCall], bool]
+
+MAX_TOOL_CONCURRENCY: int = 8
 
 
 @dataclass
@@ -37,8 +46,13 @@ class _PendingToolBatch:
     """已入历史、等待结算闭合的单轮工具调用批次。"""
 
     calls: list[ToolCall]
-    results: list[ToolResult] = field(default_factory=list)
-    in_flight_index: int | None = None
+    results: list[ToolResult | None] = field(init=False)
+    in_flight_indices: set[int] = field(default_factory=set, init=False)
+    traced_end_indices: set[int] = field(default_factory=set, init=False)
+
+    def __post_init__(self) -> None:
+        """按待执行工具数量初始化结果占位槽。"""
+        self.results = [None] * len(self.calls)
 
 
 # 构建总结请求的提示词
@@ -140,13 +154,24 @@ class TaskAgent:
         engine: "AgentEngine",
         profile: Profile,
         session: Session,
-        save: bool = False
+        save: bool = False,
+        *,
+        approve: ToolApproveCallback | None = None,
     ) -> None:
-        """构造函数"""
+        """构造函数，可选通过 approve 绑定工具调用前的同步审批单回调。"""
+        if approve is not None:
+            if not callable(approve):
+                raise TypeError(
+                    f"approve 必须为可调用对象或 None，实际为 {type(approve).__name__}"
+                )
+            if is_async_callable(approve):
+                raise TypeError("approve 仅支持同步可调用对象，不支持 async 协程或异步生成器")
+
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.session: Session = session
         self.save: bool = save
+        self.approve: ToolApproveCallback | None = approve
 
         log_dir: Path | None = getattr(engine, "log_dir", None)
         self.tracer: LogTracer = LogTracer(
@@ -540,7 +565,7 @@ class TaskAgent:
         if delta.reasoning:
             self._merge_reasoning(step.reasoning, delta.reasoning)
         if delta.tool_calls:
-            step.tool_calls.extend(delta.tool_calls)
+            step.tool_calls.extend(tc.model_copy(deep=True) for tc in delta.tool_calls)
         if delta.usage:
             _add_usage(step.usage, delta.usage)
         if delta.finish_reason:
@@ -579,13 +604,180 @@ class TaskAgent:
 
         return schemas
 
-    def _close_pending_tool_calls(self, batch: _PendingToolBatch) -> None:
-        """按原调用序为中止时未结算工具补齐闭合 ToolResult(is_error=True) 并入历史。"""
-        closed_results: list[ToolResult] = list(batch.results)
+    def _is_tool_concurrency_safe(self, tool_call: ToolCall) -> bool:
+        """判断单次工具调用是否允许进入只读并发波次（写/未知/MCP/AgentTool 与轻量引擎桩均串行）。"""
+        checker: Any = getattr(self.engine, "is_tool_concurrency_safe", None)
+        if not callable(checker):
+            return False
+        return bool(checker(tool_call.name))
 
-        for index in range(len(closed_results), len(batch.calls)):
-            tool_call: ToolCall = batch.calls[index]
-            if index == batch.in_flight_index:
+    def _partition_tool_waves(
+        self,
+        calls: list[ToolCall],
+    ) -> list[list[tuple[int, ToolCall]]]:
+        """将单轮工具调用切分为连续只读可并发波次与独占串行屏障波次。"""
+        waves: list[list[tuple[int, ToolCall]]] = []
+        last_concurrent: bool = False
+        for idx, call in enumerate(calls):
+            is_concurrent: bool = self._is_tool_concurrency_safe(call)
+            if is_concurrent and last_concurrent:
+                waves[-1].append((idx, call))
+            else:
+                waves.append([(idx, call)])
+            last_concurrent = is_concurrent
+        return waves
+
+    def _check_approval(self, tool_call: ToolCall) -> ToolResult | None:
+        """在工具执行前运行可选同步审批回调；放行返回 None，拒绝或异常按 fail-closed 返回错误结果。"""
+        if self.approve is None or tool_call.parse_error:
+            return None
+
+        default_deny: str = f"工具 [{tool_call.name}] 未通过审批，已拒绝执行"
+        error_content: str | None = None
+        try:
+            decision: Any = self.approve(tool_call.model_copy(deep=True))
+        except ToolError as exc:
+            error_content = sanitize_diagnostic(str(exc)) or default_deny
+        except Exception as exc:
+            error_content = sanitize_diagnostic(
+                f"工具 [{tool_call.name}] 审批回调异常，已拒绝执行: {type(exc).__name__}: {exc}"
+            )
+        else:
+            if inspect.iscoroutine(decision):
+                decision.close()
+            if not isinstance(decision, bool):
+                error_content = sanitize_diagnostic(
+                    f"工具 [{tool_call.name}] 审批回调返回值必须为 bool，"
+                    f"实际为 {type(decision).__name__}，已拒绝执行"
+                )
+            elif not decision:
+                error_content = default_deny
+
+        if error_content is None:
+            return None
+        return ToolResult(
+            id=tool_call.id,
+            name=tool_call.name,
+            content=error_content,
+            is_error=True,
+        )
+
+    def _record_tool_end(
+        self,
+        batch: _PendingToolBatch,
+        index: int,
+        result: ToolResult,
+    ) -> None:
+        """确保单个工具调用下标仅触发一次 LogTracer.on_tool_end()。"""
+        if index not in batch.traced_end_indices:
+            batch.traced_end_indices.add(index)
+            self.tracer.on_tool_end(result)
+
+    def _execute_wave_items(
+        self,
+        items: list[tuple[int, ToolCall]],
+        pending_tools: _PendingToolBatch,
+    ) -> None:
+        """执行本波次已放行的工具调用：单项直接串行执行，多项经有界线程池并发执行。"""
+        if not items:
+            return
+        if len(items) == 1:
+            idx, tool_call = items[0]
+            pending_tools.in_flight_indices.add(idx)
+            pending_tools.results[idx] = self._execute_tool(tool_call)
+            pending_tools.in_flight_indices.discard(idx)
+            return
+        self._run_concurrent_tools(items, pending_tools)
+
+    def _run_concurrent_tools(
+        self,
+        items: list[tuple[int, ToolCall]],
+        pending_tools: _PendingToolBatch,
+    ) -> None:
+        """在有界线程池内并发执行同波次只读工具，逐任务透传 ContextVar 并按中止状态收尾。"""
+        max_workers: int = min(len(items), MAX_TOOL_CONCURRENCY)
+        executor: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="vnag-tool",
+        )
+        future_to_idx: dict[Future[ToolResult | None], int] = {}
+        aborted_or_failed: bool = False
+
+        def _run_if_active(call: ToolCall) -> ToolResult | None:
+            if self.aborted:
+                return None
+            return self._execute_tool(call)
+
+        try:
+            for idx, tool_call in items:
+                if self.aborted:
+                    aborted_or_failed = True
+                    break
+
+                ctx: contextvars.Context = contextvars.copy_context()
+                pending_tools.in_flight_indices.add(idx)
+                future: Future[ToolResult | None] = executor.submit(
+                    ctx.run,
+                    _run_if_active,
+                    tool_call,
+                )
+                future_to_idx[future] = idx
+
+            pending: set[Future[ToolResult | None]] = set(future_to_idx.keys())
+            while pending and not aborted_or_failed:
+                if self.aborted:
+                    aborted_or_failed = True
+                    break
+
+                done, pending = wait(
+                    pending,
+                    timeout=0.05,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done:
+                    idx = future_to_idx[fut]
+                    result: ToolResult | None = fut.result()
+                    pending_tools.in_flight_indices.discard(idx)
+                    if result is not None:
+                        pending_tools.results[idx] = result
+        except BaseException:
+            aborted_or_failed = True
+            raise
+        finally:
+            if aborted_or_failed:
+                # 取消尚未开跑的排队任务、回收已完成结果或执行前跳过项；仍在运行中的保留为 in_flight
+                for fut, idx in future_to_idx.items():
+                    if idx not in pending_tools.in_flight_indices:
+                        continue
+                    if fut.cancel():
+                        pending_tools.in_flight_indices.discard(idx)
+                    elif (
+                        fut.done()
+                        and not fut.cancelled()
+                        and fut.exception() is None
+                    ):
+                        settled: ToolResult | None = fut.result()
+                        pending_tools.in_flight_indices.discard(idx)
+                        if settled is not None:
+                            pending_tools.results[idx] = settled
+
+            executor.shutdown(
+                wait=not aborted_or_failed,
+                cancel_futures=aborted_or_failed,
+            )
+
+    def _close_pending_tool_calls(self, batch: _PendingToolBatch) -> None:
+        """按原调用序为中止时未结算工具补齐闭合错误结果并写入追踪日志。"""
+        closed_results: list[ToolResult] = []
+
+        for index, tool_call in enumerate(batch.calls):
+            existing: ToolResult | None = batch.results[index]
+            if existing is not None:
+                self._record_tool_end(batch, index, existing)
+                closed_results.append(existing)
+                continue
+
+            if index in batch.in_flight_indices:
                 content: str = f"工具 [{tool_call.name}] 在执行过程中被中止，执行结果未知"
             else:
                 content = f"工具 [{tool_call.name}] 已中止，未执行"
@@ -597,7 +789,7 @@ class TaskAgent:
                 is_error=True,
             )
             closed_results.append(aborted_result)
-            self.tracer.on_tool_end(aborted_result)
+            self._record_tool_end(batch, index, aborted_result)
 
         self.session.messages.append(
             Message(role=Role.USER, tool_results=closed_results)
@@ -685,7 +877,8 @@ class TaskAgent:
 
         实现 ReAct（Reasoning + Acting）循环：
         1. Thought  — 调用 LLM，流式收集响应（content / thinking / tool_calls）
-        2. Action   — 若 LLM 请求工具调用，逐一执行并通过事件通知前端
+        2. Action   — 若 LLM 请求工具调用，按连续只读波次与串行屏障依次播报开始、
+                      审批、执行并按原请求序播报完成
         3. Observation — 将工具结果注入会话上下文，回到 step 1
 
         循环在以下任一条件满足时退出：
@@ -822,48 +1015,73 @@ class TaskAgent:
                 # 避免 OpenAI 兼容网关将工具调用轮误标为 "stop" 时 Agent 提前终止。
                 if step.tool_calls:
                     rid: str = response_id or str(uuid4())
-                    pending_tools = _PendingToolBatch(calls=list(step.tool_calls))
+                    # 冻结调用快照，确保分类、审批与执行面向同一份隔离副本
+                    pending_tools = _PendingToolBatch(
+                        calls=[tc.model_copy(deep=True) for tc in step.tool_calls]
+                    )
 
-                    for idx, tool_call in enumerate(pending_tools.calls):
+                    for wave_items in self._partition_tool_waves(pending_tools.calls):
                         if self.aborted:
                             break
 
-                        # 通知前端：工具开始执行
-                        yield Delta(
-                            id=rid,
-                            event=DeltaEvent.TOOL_START,
-                            payload={"name": tool_call.name}
-                        )
+                        # 在消费 stream() 的调用线程按原序播报 TOOL_START 并串行审批
+                        to_run: list[tuple[int, ToolCall]] = []
+                        for idx, tool_call in wave_items:
+                            if self.aborted:
+                                break
+
+                            yield Delta(
+                                id=rid,
+                                event=DeltaEvent.TOOL_START,
+                                payload={"name": tool_call.name},
+                            )
+                            if self.aborted:
+                                break
+
+                            self.tracer.on_tool_start(tool_call)
+
+                            denied: ToolResult | None = self._check_approval(tool_call)
+                            if denied is not None:
+                                pending_tools.results[idx] = denied
+                            elif not self.aborted:
+                                to_run.append((idx, tool_call))
+                            if self.aborted:
+                                break
+
                         if self.aborted:
                             break
 
-                        self.tracer.on_tool_start(tool_call)
+                        self._execute_wave_items(to_run, pending_tools)
+                        if self.aborted:
+                            break
 
-                        # 记录执行中下标，供中断路径区分「结果未知」与「未执行」
-                        pending_tools.in_flight_index = idx
-                        tool_result: ToolResult = self._execute_tool(tool_call)
-                        pending_tools.results.append(tool_result)
-                        pending_tools.in_flight_index = None
-
-                        self.tracer.on_tool_end(tool_result)
-
-                        # 通知前端：工具执行完成
-                        yield Delta(
-                            id=rid,
-                            event=DeltaEvent.TOOL_END,
-                            payload={
-                                "name": tool_call.name,
-                                "success": not tool_result.is_error,
-                            },
-                        )
+                        # 统一按原请求序写入 LogTracer 并向前端播报本波次 TOOL_END 事件
+                        for idx, tool_call in wave_items:
+                            settled_result: ToolResult | None = pending_tools.results[idx]
+                            if settled_result is None:
+                                continue
+                            self._record_tool_end(pending_tools, idx, settled_result)
+                            yield Delta(
+                                id=rid,
+                                event=DeltaEvent.TOOL_END,
+                                payload={
+                                    "name": tool_call.name,
+                                    "success": not settled_result.is_error,
+                                },
+                            )
+                            if self.aborted:
+                                break
 
                     # 中止时交由 finally 按原序补齐未结算工具的闭合结果
                     if self.aborted:
                         break
 
                     # Observation: 注入完整工具结果并推进回滚点
+                    completed_results: list[ToolResult] = [
+                        res for res in pending_tools.results if res is not None
+                    ]
                     self.session.messages.append(
-                        Message(role=Role.USER, tool_results=pending_tools.results)
+                        Message(role=Role.USER, tool_results=completed_results)
                     )
                     pending_tools = None
                     checkpoint = len(self.session.messages)
@@ -1068,6 +1286,7 @@ class TaskAgent:
             self.profile,
             new_session,
             save=effective_save,
+            approve=self.approve,
         )
 
         try:
