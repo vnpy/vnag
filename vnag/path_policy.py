@@ -181,7 +181,7 @@ class PathPolicy:
             )
 
         self.cwd: Final[Path] = _coerce_dir_input(cwd, "cwd")
-        self.spill_dir: Final[Path | None] = (
+        self._spill_dir: Path | None = (
             _coerce_dir_input(spill_dir, "spill_dir")
             if spill_dir is not None
             else None
@@ -205,17 +205,37 @@ class PathPolicy:
             denied_candidates.append(self.home_dir)
         self._denied_roots: tuple[Path, ...] = _deduplicate_roots(denied_candidates)
 
-        _assert_spill_not_enclosing(self.spill_dir, self._denied_roots)
+        _assert_spill_not_enclosing(self._spill_dir, self._denied_roots)
+
+    @property
+    def spill_dir(self) -> Path | None:
+        """返回当前会话允许只读访问的 spill 目录；未配置时返回 None。"""
+        return self._spill_dir
 
     @property
     def denied_roots(self) -> tuple[Path, ...]:
         """返回受保护且硬拒绝的运行目录根路径元组。"""
         return self._denied_roots
 
+    def with_spill_dir(self, spill_dir: str | Path | None) -> Self:
+        """返回绑定指定会话只读 spill_dir 的策略副本；与现值相同时直接复用。"""
+        resolved_spill: Path | None = (
+            _coerce_dir_input(spill_dir, "spill_dir")
+            if spill_dir is not None
+            else None
+        )
+        _assert_spill_not_enclosing(resolved_spill, self._denied_roots)
+        if resolved_spill == self._spill_dir:
+            return self
+
+        derived: Self = copy.copy(self)
+        derived._spill_dir = resolved_spill
+        return derived
+
     def with_denied_root(self, root: str | Path) -> Self:
         """返回额外硬拒绝指定运行目录的策略；已覆盖时直接复用当前实例。"""
         extra: Path = _coerce_dir_input(root, "denied_root")
-        _assert_spill_not_enclosing(self.spill_dir, (extra,))
+        _assert_spill_not_enclosing(self._spill_dir, (extra,))
         if any(_is_within(extra, existing) for existing in self._denied_roots):
             return self
 
@@ -259,7 +279,7 @@ class PathPolicy:
             raise PathAccessError(raw, "禁止写入 .git/hooks 目录")
 
         # 4. 当前会话 spill_dir 为运行目录内唯一允许只读访问的白名单，严禁写入
-        if self.spill_dir is not None and _is_within(resolved, self.spill_dir):
+        if self._spill_dir is not None and _is_within(resolved, self._spill_dir):
             if mode == "read":
                 return resolved
             raise PathAccessError(raw, "会话 spill 目录仅允许只读访问，禁止写入")

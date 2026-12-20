@@ -24,6 +24,7 @@ from .local import LocalManager, LocalTool
 from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
+from .tools.spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .utility import resolve_home_dir, use_home_dir, write_json_atomic
 
 
@@ -438,31 +439,58 @@ class AgentEngine:
         local_tool: LocalTool | None = self._local_manager.get_tool(tool_name)
         return local_tool is not None and local_tool.concurrency_safe
 
-    def _get_local_path_policy(self) -> PathPolicy:
-        """确定本地工具执行期生效的 PathPolicy，始终确保本引擎 home_dir 受硬拒绝保护。"""
+    def _get_local_path_policy(
+        self,
+        *,
+        spill_dir: Path | None = None,
+    ) -> PathPolicy:
+        """确定本地工具执行期生效的 PathPolicy，保护引擎 home_dir 并按需挂载会话 spill_dir。"""
         base: PathPolicy | None = (
             self.path_policy
             if self.path_policy is not None
             else get_active_path_policy()
         )
-        if base is None:
-            return PathPolicy(cwd=Path.cwd(), home_dir=self.home_dir)
-        return base.with_denied_root(self.home_dir)
+        policy: PathPolicy = (
+            PathPolicy(cwd=Path.cwd(), home_dir=self.home_dir)
+            if base is None
+            else base.with_denied_root(self.home_dir)
+        )
+        if spill_dir is not None and policy.spill_dir is None:
+            policy = policy.with_spill_dir(spill_dir)
+        return policy
 
-    def execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        """执行单个工具并返回结果，统一将参数解析失败与执行异常标为 is_error=True。"""
+    def execute_tool(
+        self,
+        tool_call: ToolCall,
+        *,
+        spill_dir: Path | None = None,
+    ) -> ToolResult:
+        """执行单个工具并返回结果，统一收口异常为 is_error=True 并按需溢写超长输出。"""
         error_message: str | None = tool_call.parse_error or None
         result_content: str = ""
+        requested_spill: Path | None = (
+            spill_dir if spill_dir is not None else get_active_spill_dir()
+        )
+        effective_spill: Path | None = requested_spill
 
         if error_message is None:
             try:
+                local_policy: PathPolicy = self._get_local_path_policy(
+                    spill_dir=requested_spill
+                )
+                effective_spill = local_policy.spill_dir
+
                 if tool_call.name in self._local_schemas:
                     home_context = (
                         use_home_dir(self.home_dir)
                         if self._explicit_home_dir
                         else nullcontext()
                     )
-                    with home_context, use_path_policy(self._get_local_path_policy()):
+                    with (
+                        home_context,
+                        use_path_policy(local_policy),
+                        use_spill_dir(effective_spill),
+                    ):
                         result_content = self._local_manager.execute_tool(
                             tool_call.name,
                             tool_call.arguments,
@@ -502,6 +530,13 @@ class AgentEngine:
                 name=tool_call.name,
                 content=sanitize_diagnostic(error_message),
                 is_error=True,
+            )
+
+        if effective_spill is not None:
+            result_content = spill_tool_output(
+                result_content,
+                spill_dir=effective_spill,
+                tool_name=tool_call.name,
             )
 
         return ToolResult(

@@ -14,6 +14,7 @@ from .object import (
 from .constant import Role, FinishReason, DeltaEvent
 from .gateway import sanitize_diagnostic
 from .local import is_async_callable
+from .tools.spill import resolve_session_spill_dir, use_spill_dir
 from .utility import get_session_dir, write_json_atomic
 from .tracer import LogTracer, remove_file_sink
 
@@ -571,10 +572,18 @@ class TaskAgent:
         if delta.finish_reason:
             step.finish_reason = delta.finish_reason
 
+    def _get_spill_dir(self) -> Path | None:
+        """返回当前会话私有的溢写目录路径（不创建目录，拒绝链接重定向与非法会话名）。"""
+        return resolve_session_spill_dir(
+            getattr(self.engine, "home_dir", None),
+            self.session.id,
+        )
+
     def _execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        """执行单个工具调用，兜底捕获非预期异常并脱敏诊断。"""
+        """执行单个工具调用，绑定当前会话 spill_dir 并兜底捕获非预期异常。"""
         try:
-            return self.engine.execute_tool(tool_call)
+            with use_spill_dir(self._get_spill_dir()):
+                return self.engine.execute_tool(tool_call)
         except Exception as e:
             return ToolResult(
                 id=tool_call.id,
