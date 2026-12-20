@@ -389,10 +389,10 @@ def test_task_agent_gateway_switch_epoch_projection_and_same_protocol_instances(
     assert session_file.read_bytes() == disk_bytes_before
 
     # 模拟写盘失败：异常向上传播，同时内存 gateway_name 与 history_epoch 完整回滚，与磁盘保持一致
-    def _fail_write_json_atomic(path: Path, data: Any) -> None:
+    def _fail_write_text_atomic(path: Path, content: str) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(agent_mod, "write_json_atomic", _fail_write_json_atomic)
+    monkeypatch.setattr(agent_mod, "write_text_atomic", _fail_write_text_atomic)
     with pytest.raises(OSError, match="disk full"):
         agent.set_gateway("anthropic-a")
     monkeypatch.undo()

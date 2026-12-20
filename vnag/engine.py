@@ -1,8 +1,6 @@
 """智能体引擎：协调网关、工具、技能、配置与会话生命周期。"""
 
 from contextlib import nullcontext
-import json
-import os
 from pathlib import Path
 from collections.abc import Generator
 from datetime import datetime
@@ -10,15 +8,25 @@ import threading
 from typing import Any
 
 from .gateway import BaseGateway, sanitize_diagnostic
-from .object import Delta, ModelInfo, Request, Session, ToolCall, ToolError, ToolResult, ToolSchema
+from .interaction import AskHandler
+from .object import (
+    Delta, ModelInfo, Request, Session, SessionMeta,
+    ToolCall, ToolError, ToolResult, ToolSchema,
+)
 from .mcp import McpManager
 from .local import LocalManager, LocalTool
 from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
+from .tools._storage import (
+    SESSION_INDEX_FILENAME as SESSION_INDEX_FILENAME,
+    SessionIndexStore,
+    session_to_meta,
+    validate_profile_name,
+)
 from .tools.spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .tracer import remove_file_sink
-from .utility import resolve_home_dir, use_home_dir, write_json_atomic
+from .utility import resolve_home_dir, use_home_dir, write_text_atomic
 
 
 # 默认智能体配置
@@ -27,26 +35,6 @@ default_profile: Profile = Profile(
     prompt="你是一个乐于助人的聊天助手，请根据用户的问题回答。",
     tools=[]
 )
-
-_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
-    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-)
-_ILLEGAL_NAME_CHARS: frozenset[str] = frozenset('<>:"/\\|?*')
-
-
-def _validate_profile_name(name: str) -> str:
-    """校验 Profile 名称为单一合法文件名，防路径穿越与 Windows 保留设备名。"""
-    if not name or not name.strip():
-        raise ValueError("Profile 名称不能为空")
-    if name != name.strip() or name.endswith(".") or name in (".", ".."):
-        raise ValueError(f"Profile 名称不合法: {name!r}")
-    if any(ord(ch) < 32 or ch in _ILLEGAL_NAME_CHARS for ch in name):
-        raise ValueError(f"Profile 名称包含非法路径字符: {name!r}")
-
-    stem: str = name.split(".", 1)[0].upper()
-    if os.path.isreserved(name) or stem in _WINDOWS_RESERVED_NAMES:
-        raise ValueError(f"Profile 名称不能使用系统保留设备名: {name!r}")
-    return name
 
 
 def _validate_gateway_instance(gateway: BaseGateway) -> BaseGateway:
@@ -132,6 +120,8 @@ class AgentEngine:
         self._agents: dict[str, TaskAgent] = {}
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
         self._session_id_lock: threading.Lock = threading.Lock()
+        self._session_lock: threading.RLock = threading.RLock()
+        self._session_store: SessionIndexStore = SessionIndexStore(self.session_dir, lock=self._session_lock)
         self._mcp_schema_lock: threading.Lock = threading.Lock()
         self._session_seq: int = 0
 
@@ -207,33 +197,30 @@ class AgentEngine:
 
         # 加载用户自定义配置
         for file_path in self.profile_dir.glob("*.json"):
-            with open(file_path, encoding="UTF-8") as f:
-                data: dict = json.load(f)
-                profile: Profile = Profile.model_validate(data)
-                self._profiles[profile.name] = profile
+            profile: Profile = Profile.model_validate_json(file_path.read_bytes())
+            self._profiles[profile.name] = profile
 
     def _profile_path(self, name: str) -> Path:
         """校验配置名称并返回对应的 JSON 持久化路径。"""
-        safe_name: str = _validate_profile_name(name)
-        return self.profile_dir.joinpath(f"{safe_name}.json")
+        return self.profile_dir.joinpath(f"{validate_profile_name(name)}.json")
 
     def _save_profile(self, profile: Profile) -> None:
         """原子保存智能体配置到 JSON 文件。"""
-        profile_path: Path = self._profile_path(profile.name)
-        write_json_atomic(profile_path, profile.model_dump())
+        write_text_atomic(self._profile_path(profile.name), profile.model_dump_json(indent=4))
+
+    def _save_agent_session(self, agent: TaskAgent, write_fn: Any) -> None:
+        """在引擎会话锁内保存单个智能体会话并增量同步索引。"""
+        self._session_store.save_agent_session(agent, write_fn=write_fn)
+
+    def _register_agent(self, agent: TaskAgent) -> None:
+        """持锁将智能体实例登记到引擎活跃会话表。"""
+        with self._session_lock:
+            self._session_store.clear_ephemeral(agent.session.id)
+            self._agents[agent.session.id] = agent
 
     def _load_agents(self) -> None:
-        """从JSON文件加载所有智能体"""
-        if not self.session_dir.is_dir():
-            return
-
-        for file_path in self.session_dir.glob("*.json"):
-            with open(file_path, encoding="UTF-8") as f:
-                data: dict = json.load(f)
-                session: Session = Session.model_validate(data)
-                profile: Profile = self._profiles[session.profile]
-                agent: TaskAgent = TaskAgent(self, profile, session, save=True)
-                self._agents[session.id] = agent
+        """校准会话元数据索引而不预解析全部历史正文，跳过孤儿或损坏会话。"""
+        self._session_store.sync(self._profiles, warn=self.gateway.write_log)
 
     def get_local_schemas(self) -> dict[str, ToolSchema]:
         """获取本地工具的Schema"""
@@ -262,7 +249,11 @@ class AgentEngine:
         return schemas
 
     def close(self) -> None:
-        """显式幂等释放引擎持有的外部 MCP 后台会话资源。"""
+        """显式幂等释放已加载会话的日志句柄与外部 MCP 后台会话资源。"""
+        with self._session_lock:
+            agents: list[TaskAgent] = list(self._agents.values())
+        for agent in agents:
+            agent.close()
         self._mcp_manager.close()
 
     def add_profile(self, profile: Profile) -> bool:
@@ -286,13 +277,14 @@ class AgentEngine:
         return True
 
     def delete_profile(self, name: str) -> bool:
-        """删除智能体配置"""
+        """删除智能体配置，并隐去依赖该配置的未物化索引会话。"""
         if name not in self._profiles:
             return False
 
         profile_path: Path = self._profile_path(name)
         self._profiles.pop(name)
         profile_path.unlink(missing_ok=True)
+        self._session_store.hide_profile(name)
 
         return True
 
@@ -304,6 +296,14 @@ class AgentEngine:
         """获取所有智能体配置"""
         return list(self._profiles.values())
 
+    def _session_id_exists(self, candidate: str) -> bool:
+        """检查候选会话编号是否已被活跃实例、索引或磁盘文件占用。"""
+        return (
+            candidate in self._agents
+            or self._session_store.contains(candidate)
+            or self.session_dir.joinpath(f"{candidate}.json").exists()
+        )
+
     def _generate_session_id(self, *, unique_suffix: bool = False) -> str:
         """线程安全生成进程内单调唯一且不与磁盘会话冲突的会话编号。"""
         with self._session_id_lock:
@@ -312,29 +312,38 @@ class AgentEngine:
                 while True:
                     self._session_seq += 1
                     candidate: str = f"{base}_sub{self._session_seq}"
-                    if candidate not in self._agents and not self.session_dir.joinpath(f"{candidate}.json").exists():
+                    if not self._session_id_exists(candidate):
                         return candidate
 
             candidate, suffix = base, 1
-            while candidate in self._agents or self.session_dir.joinpath(f"{candidate}.json").exists():
-                candidate = f"{base}_{suffix}"
-                suffix += 1
+            while self._session_id_exists(candidate):
+                candidate, suffix = f"{base}_{suffix}", suffix + 1
             return candidate
 
     def create_agent(
         self, profile: Profile, save: bool = False, *,
-        gateway_name: str | None = None, approve: ToolApproveCallback | None = None, register: bool = True,
+        gateway_name: str | None = None, approve: ToolApproveCallback | None = None,
+        ask_handler: AskHandler | None = None, register: bool = True,
     ) -> TaskAgent:
-        """新建智能体；可通过 gateway_name 路由、approve 审批、register=False 避免临时子代理常驻注册。"""
+        """新建智能体；可通过 gateway_name 路由、approve/ask_handler 绑定回调、register=False 免常驻注册。"""
         target_gateway: str = gateway_name or ""
         if target_gateway:
             self.get_gateway(target_gateway)
 
         session_id: str = self._generate_session_id(unique_suffix=not register)
+        if not register:
+            self._session_store.mark_ephemeral(session_id)
+
         session: Session = Session(id=session_id, profile=profile.name, name="默认会话", gateway_name=target_gateway)
-        agent: TaskAgent = TaskAgent(self, profile, session, save=save, approve=approve)
+        try:
+            agent: TaskAgent = TaskAgent(self, profile, session, save=save, approve=approve, ask_handler=ask_handler)
+        except BaseException:
+            if not register:
+                self._session_store.clear_ephemeral(session_id)
+            raise
+
         if register:
-            self._agents[session.id] = agent
+            self._register_agent(agent)
         return agent
 
     def fork_agent(
@@ -348,25 +357,67 @@ class AgentEngine:
         return parent.fork(message_count=message_count, name=name, save=save)
 
     def delete_agent(self, session_id: str) -> bool:
-        """删除智能体并释放其文件日志 sink 与持久化会话文件。"""
-        if session_id not in self._agents:
-            return False
+        """删除已知智能体（兼容未物化索引会话）：先删磁盘文件再清理内存与日志句柄。"""
+        with self._session_lock:
+            agent: TaskAgent | None = self._agents.get(session_id)
+            if not self._session_store.delete_known_session(session_id, registered_agent=agent):
+                return False
+            self._agents.pop(session_id, None)
 
-        self._agents.pop(session_id)
-        remove_file_sink(session_id, log_dir=self.log_dir)
-
-        session_path: Path = self.session_dir.joinpath(f"{session_id}.json")
-        session_path.unlink(missing_ok=True)
-
+        if agent is not None:
+            agent.close()
+        else:
+            remove_file_sink(session_id, log_dir=self.log_dir)
         return True
 
+    def get_session_meta(self, session_id: str) -> SessionMeta | None:
+        """返回指定会话的轻量元数据（不触发未加载会话的磁盘正文反序列化）。"""
+        with self._session_lock:
+            agent: TaskAgent | None = self._agents.get(session_id)
+            if agent is not None:
+                return session_to_meta(agent.session)
+        return self._session_store.get_meta(session_id)
+
+    def list_session_metas(self) -> list[SessionMeta]:
+        """按会话 ID 倒序返回全部会话的轻量元数据（合并活跃实例与惰性索引，零正文解析）。"""
+        merged: dict[str, SessionMeta] = self._session_store.snapshot_metas()
+        with self._session_lock:
+            for sid, agent in self._agents.items():
+                merged[sid] = session_to_meta(agent.session)
+        return sorted(merged.values(), key=lambda m: m.id, reverse=True)
+
     def get_agent(self, session_id: str) -> TaskAgent | None:
-        """获取智能体"""
-        return self._agents.get(session_id)
+        """获取智能体；未物化时在锁外按需反序列化单会话 JSON，失效条目自动隐去并告警。"""
+        with self._session_lock:
+            cached: TaskAgent | None = self._agents.get(session_id)
+            if cached is not None:
+                return cached
+
+        loaded: tuple[Session, Profile] | None = self._session_store.load_session(
+            session_id, profiles=self._profiles, warn=self.gateway.write_log
+        )
+        if loaded is None:
+            return None
+
+        session, profile = loaded
+        agent: TaskAgent = TaskAgent(self, profile, session, save=True)
+        with self._session_lock:
+            existing: TaskAgent | None = self._agents.get(session.id)
+            if existing is not None:
+                agent.close()
+                return existing
+            if not self._session_store.contains(session_id):
+                agent.close()
+                return None
+            self._agents[session.id] = agent
+            return agent
 
     def get_all_agents(self) -> list[TaskAgent]:
-        """获取所有智能体"""
-        return list(self._agents.values())
+        """获取所有智能体（按需物化全部未加载历史会话，保持向后兼容）。"""
+        for sid in self._session_store.session_ids():
+            self.get_agent(sid)
+        with self._session_lock:
+            return list(self._agents.values())
 
     def register_tool(self, tool: LocalTool | AgentTool) -> None:
         """注册工具"""

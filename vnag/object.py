@@ -139,6 +139,17 @@ class Profile(BaseModel):
     reasoning_effort: str | None = None
 
 
+class SessionMeta(BaseModel):
+    """轻量会话元数据（用于冷启动列表展示与按需加载索引）。"""
+
+    id: str
+    profile: str
+    name: str
+    gateway_name: str = ""
+    model: str = ""
+    parent_id: str | None = None
+
+
 class Session(BaseModel):
     """聊天交互会话历史"""
 

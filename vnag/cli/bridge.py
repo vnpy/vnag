@@ -10,7 +10,7 @@ from prompt_toolkit.formatted_text import HTML
 
 from ..agent import TaskAgent
 from ..constant import DeltaEvent
-from ..interaction import get_ask_handler, set_ask_handler
+from ..interaction import use_ask_handler
 from ..object import Attachment, Delta
 from .ask import AskCoordinator
 from .renderer import Renderer
@@ -39,13 +39,12 @@ class StreamBridge:
         event_queue: queue.Queue[Delta | None] = queue.Queue()
         answer_queue: queue.Queue[str] = queue.Queue()
         coordinator: AskCoordinator = AskCoordinator(event_queue, answer_queue)
-        old_handler = get_ask_handler()
-        set_ask_handler(coordinator)
 
         def worker() -> None:
             try:
-                for delta in self.agent.stream(prompt, attachments=attachments):
-                    event_queue.put(delta)
+                with use_ask_handler(coordinator):
+                    for delta in self.agent.stream(prompt, attachments=attachments):
+                        event_queue.put(delta)
             except Exception as e:
                 event_queue.put(Delta(
                     id=str(uuid4()),
@@ -80,7 +79,6 @@ class StreamBridge:
         except KeyboardInterrupt:
             self._abort_run(coordinator, event_queue)
         finally:
-            set_ask_handler(old_handler)
             self.renderer.finish_stream()
 
     def _abort_run(

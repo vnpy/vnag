@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 import contextvars
 from dataclasses import dataclass, field
 import inspect
@@ -16,15 +17,22 @@ from .object import (
 )
 from .constant import Role, FinishReason, DeltaEvent
 from .gateway import sanitize_diagnostic
+from .interaction import AskHandler, use_ask_handler
 from .local import is_async_callable
 from .tools._compaction import (
+    COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
+    COMPACTION_PROMPT as COMPACTION_PROMPT,
+    REPEAT_CALL_THRESHOLDS as REPEAT_CALL_THRESHOLDS,
+    SUMMARY_PREFIX as SUMMARY_PREFIX,
+    TITLE_PROMPT as TITLE_PROMPT,
     CompactionBudget,
     build_plaintext_messages,
-    canonical_json,
+    collect_tool_results_with_repeat_check,
     count_prunable_tool_results,
     estimate_request_tokens,
     has_user_input,
     is_context_overflow_error,
+    merge_reasoning,
     prune_message_tool_results,
     resolve_compaction_budget,
     resolve_summary_input_budget,
@@ -41,7 +49,7 @@ from .tools.subagent_tools import (
     use_subagent_context,
     validate_subagent_tool_call,
 )
-from .utility import get_session_dir, write_json_atomic
+from .utility import get_session_dir, write_text_atomic
 from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
@@ -51,8 +59,11 @@ if TYPE_CHECKING:
 type ToolApproveCallback = Callable[[ToolCall], bool]
 
 MAX_TOOL_CONCURRENCY: int = 8
-REPEAT_CALL_THRESHOLDS: tuple[int, ...] = (3, 5, 8)
-_REPEAT_PREVIEW_CHARS: int = 500
+
+
+def _warning_delta(response_id: str, message: str) -> Delta:
+    """构造统一的 WARNING 结构化事件 Delta。"""
+    return Delta(id=response_id or str(uuid4()), event=DeltaEvent.WARNING, payload={"message": message})
 
 
 @dataclass
@@ -84,33 +95,6 @@ class _PendingToolBatch:
         self.results = [None] * len(self.calls)
 
 
-# 构建总结请求的提示词
-TITLE_PROMPT: str = """
-请根据以上对话内容，生成一个简洁的标题来概括这次会话的主题。
-
-要求：
-1. 标题应该准确反映对话的核心内容和主要议题
-2. 标题长度不超过{max_length}个字
-3. 使用简洁、专业、易懂的语言
-4. 直接返回标题文本，不需要引号、标点或额外说明
-5. 如果对话涉及多个话题，提取最主要的主题
-"""
-
-COMPACTION_MAX_TOKENS: int = 1024
-COMPACTION_PROMPT: str = f"""
-请将以上对话压缩为一段供后续继续对话使用的上下文摘要。
-
-要求：
-1. 保留用户目标、已确认事实、重要结论、未完成事项和关键约束。
-2. 记录重要的文件名、工具结果结论、术语或实体名称。
-3. 忽略寒暄、重复表达和冗长工具输出细节。
-4. 使用简洁、连续的中文表述，直接返回摘要正文，不要附加说明。
-5. 必须在不超过{COMPACTION_MAX_TOKENS}个 token 的输出预算内完整写完摘要，不要输出半句或未完成列表。
-"""
-
-SUMMARY_PREFIX: str = "[vnag:session_summary]"
-
-
 def _add_usage(target: Usage, incoming: Usage) -> None:
     """将单次增量用量累加到聚合 Usage 对象。"""
     target.input_tokens += incoming.input_tokens
@@ -119,21 +103,14 @@ def _add_usage(target: Usage, incoming: Usage) -> None:
     target.cache_write_tokens += incoming.cache_write_tokens
 
 
-def _build_repeat_reminder(tool_name: str, count: int, canonical_args: str) -> str:
-    """在连续重复工具调用命中阈值时生成引导模型切换思路的系统提醒（参数预览先脱敏再截断）。"""
-    if count == REPEAT_CALL_THRESHOLDS[0]:
-        return (
-            "You are repeating the exact same tool call with identical arguments. "
-            "Carefully analyze the previous result before calling again: if the task is "
-            "not complete, try a different approach or different arguments instead of repeating the call."
-        )
-    preview: str = sanitize_diagnostic(canonical_args, max_len=_REPEAT_PREVIEW_CHARS)
-    return (
-        f"Repeated tool call detected:\n- tool: {tool_name}\n"
-        f"- consecutive_calls: {count}\n- arguments: {preview}\n"
-        "The repeated calls are not making progress. Do not call this tool with these exact arguments again. "
-        "Inspect the latest result and choose a different action, different arguments, or finish the task."
-    )
+def _validate_sync_callback(callback: object, name: str) -> None:
+    """校验可选同步回调为同步可调用对象，拒绝非可调用或 async 协程/异步生成器。"""
+    if callback is None:
+        return
+    if not callable(callback):
+        raise TypeError(f"{name} 必须为可调用对象或 None，实际为 {type(callback).__name__}")
+    if is_async_callable(callback):
+        raise TypeError(f"{name} 仅支持同步可调用对象，不支持 async 协程或异步生成器")
 
 
 class TaskAgent:
@@ -147,24 +124,19 @@ class TaskAgent:
         save: bool = False,
         *,
         approve: ToolApproveCallback | None = None,
+        ask_handler: AskHandler | None = None,
     ) -> None:
-        """构造函数，可选通过 approve 绑定工具调用前的同步审批单回调。"""
-        if approve is not None:
-            if not callable(approve):
-                raise TypeError(f"approve 必须为可调用对象或 None，实际为 {type(approve).__name__}")
-            if is_async_callable(approve):
-                raise TypeError("approve 仅支持同步可调用对象，不支持 async 协程或异步生成器")
+        """构造函数，可选通过 approve / ask_handler 绑定会话级同步审批与提问回调。"""
+        _validate_sync_callback(approve, "approve")
+        _validate_sync_callback(ask_handler, "ask_handler")
 
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.session: Session = session
         self.save: bool = save
         self.approve: ToolApproveCallback | None = approve
-        self.tracer: LogTracer = LogTracer(
-            session_id=self.session.id,
-            profile_name=self.profile.name,
-            log_dir=getattr(engine, "log_dir", None),
-        )
+        self.ask_handler: AskHandler | None = ask_handler
+        self._tracer: LogTracer | None = None
         self.current_step: StepResult | None = None
         self.aborted: bool = False
         self._cancel_event: threading.Event = threading.Event()
@@ -176,6 +148,22 @@ class TaskAgent:
         self._ensure_system_message()
         self._normalize_offset()
         self._init_round()
+
+    @property
+    def tracer(self) -> LogTracer:
+        """延迟初始化分会话日志追踪器，避免仅浏览历史会话时打开文件日志句柄。"""
+        if self._tracer is None:
+            self._tracer = LogTracer(
+                session_id=self.session.id,
+                profile_name=self.profile.name,
+                log_dir=getattr(self.engine, "log_dir", None),
+            )
+        return self._tracer
+
+    @tracer.setter
+    def tracer(self, value: LogTracer) -> None:
+        """允许外部测试或宿主替换当前会话的日志追踪器实例。"""
+        self._tracer = value
 
     def _has_user_input(self, msg: Message) -> bool:
         """判断消息是否构成有效的用户输入轮次。"""
@@ -246,32 +234,22 @@ class TaskAgent:
         return get_session_dir()
 
     def _save_session(self) -> None:
-        """原子保存会话状态到文件。"""
+        """以 Pydantic v2 Rust JSON 编码原子保存会话，并经引擎同步边界更新索引。"""
         if not self.save:
+            return
+
+        save_via_engine: Any = getattr(self.engine, "_save_agent_session", None)
+        if callable(save_via_engine):
+            save_via_engine(self, write_text_atomic)
             return
 
         session_dir: Path = self._get_session_dir()
         file_path: Path = session_dir.joinpath(f"{self.session.id}.json")
-        write_json_atomic(file_path, self.session.model_dump())
+        write_text_atomic(file_path, self.session.model_dump_json(indent=4))
 
     def _merge_reasoning(self, collected: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> None:
-        """将增量 reasoning 数据合并到已收集列表中（按 index 拼接字符串字段）"""
-        for new_item in incoming:
-            if "index" not in new_item:
-                collected.append(new_item)
-                continue
-
-            existing_item = next(
-                (item for item in collected if item.get("index") == new_item["index"]), None
-            )
-            if existing_item:
-                for key, value in new_item.items():
-                    if key in ("text", "data", "summary") and isinstance(value, str):
-                        existing_item[key] = existing_item.get(key, "") + value
-                    else:
-                        existing_item[key] = value
-            else:
-                collected.append(new_item)
+        """将增量 reasoning 数据合并到已收集列表中（按 index 拼接字符串字段）。"""
+        merge_reasoning(collected, incoming)
 
     def _get_last_input_tokens(self) -> int:
         """返回最近一次模型请求的总输入 token 数（含缓存读写）。"""
@@ -562,13 +540,10 @@ class TaskAgent:
             return turn_cancel.is_set() or (parent_aborted() if parent_aborted is not None else False)
 
         return SubagentContext(
-            engine=self.engine,
-            parent_profile=self.profile,
-            parent_gateway_name=self.session.gateway_name,
-            parent_model=self.session.model,
+            engine=self.engine, parent_profile=self.profile,
+            parent_gateway_name=self.session.gateway_name, parent_model=self.session.model,
             parent_reasoning_effort=self._resolve_reasoning_effort(),
-            parent_approve=self.approve,
-            parent_spill_dir=self._get_spill_dir(),
+            parent_approve=self.approve, parent_spill_dir=self._get_spill_dir(),
             depth=active.depth if active is not None else 0,
             max_depth=active.max_depth if active is not None else DEFAULT_MAX_SUBAGENT_DEPTH,
             force_read_only=active.force_read_only if active is not None else False,
@@ -593,17 +568,12 @@ class TaskAgent:
             with (
                 use_spill_dir(self._get_spill_dir()),
                 use_subagent_context(self._build_subagent_context()),
+                use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
             ):
                 return self.engine.execute_tool(tool_call)
         except Exception as e:
-            return ToolResult(
-                id=tool_call.id,
-                name=tool_call.name,
-                content=sanitize_diagnostic(
-                    f"工具 [{tool_call.name}] 执行失败: {type(e).__name__}: {e}"
-                ),
-                is_error=True,
-            )
+            msg: str = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(e).__name__}: {e}")
+            return ToolResult(id=tool_call.id, name=tool_call.name, content=msg, is_error=True)
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """查询当前 profile 声明的工具 Schema 列表（启用技能时追加 get_skill）。"""
@@ -672,12 +642,7 @@ class TaskAgent:
 
         if error_content is None:
             return None
-        return ToolResult(
-            id=tool_call.id,
-            name=tool_call.name,
-            content=error_content,
-            is_error=True,
-        )
+        return ToolResult(id=tool_call.id, name=tool_call.name, content=error_content, is_error=True)
 
     def _record_tool_end(
         self,
@@ -767,28 +732,9 @@ class TaskAgent:
         repeat_count: int,
     ) -> tuple[list[ToolResult], tuple[str, str] | None, int]:
         """按原请求序收集本轮工具结果，追踪连续重复调用并在命中阈值时附加系统提醒。"""
-        completed: list[ToolResult] = []
-        for tool_call, res in zip(batch.calls, batch.results, strict=True):
-            if res is None:
-                continue
-            if tool_call.parse_error:
-                repeat_key, repeat_count = None, 0
-                completed.append(res)
-                continue
-
-            canonical_args: str = canonical_json(tool_call.arguments, sort_keys=True)
-            call_key: tuple[str, str] = (tool_call.name, canonical_args)
-            repeat_count = repeat_count + 1 if call_key == repeat_key else 1
-            repeat_key = call_key
-
-            if repeat_count in REPEAT_CALL_THRESHOLDS:
-                reminder: str = _build_repeat_reminder(tool_call.name, repeat_count, canonical_args)
-                res = res.model_copy(
-                    update={"content": f"{res.content}\n\n<system-reminder>\n{reminder}\n</system-reminder>"},
-                    deep=True,
-                )
-            completed.append(res)
-        return completed, repeat_key, repeat_count
+        return collect_tool_results_with_repeat_check(
+            batch.calls, batch.results, repeat_key, repeat_count
+        )
 
     def _close_pending_tool_calls(self, batch: _PendingToolBatch) -> None:
         """按原调用序为中止时未结算工具补齐闭合错误结果并写入追踪日志。"""
@@ -935,11 +881,7 @@ class TaskAgent:
             # 仅在新用户轮次开始前按需执行主动两级压缩，避免工具调用续轮中途剥离活跃签名
             compaction_warning: str | None = self._maybe_compact_session(tool_schemas)
             if compaction_warning:
-                yield Delta(
-                    id=response_id or str(uuid4()),
-                    event=DeltaEvent.WARNING,
-                    payload={"message": compaction_warning},
-                )
+                yield _warning_delta(response_id, compaction_warning)
 
             while iteration < self.profile.max_iterations:
                 if self.aborted:
@@ -1008,11 +950,7 @@ class TaskAgent:
                         self.current_step = None
                         healed, overflow_warning = self._compact_for_overflow()
                         if overflow_warning:
-                            yield Delta(
-                                id=response_id or str(uuid4()),
-                                event=DeltaEvent.WARNING,
-                                payload={"message": overflow_warning},
-                            )
+                            yield _warning_delta(response_id, overflow_warning)
                         if not healed:
                             raise
                         overflow_retried = True
@@ -1054,11 +992,7 @@ class TaskAgent:
                             if self.aborted:
                                 break
 
-                            yield Delta(
-                                id=rid,
-                                event=DeltaEvent.TOOL_START,
-                                payload={"name": tool_call.name},
-                            )
+                            yield Delta(id=rid, event=DeltaEvent.TOOL_START, payload={"name": tool_call.name})
                             if self.aborted:
                                 break
 
@@ -1089,10 +1023,7 @@ class TaskAgent:
                             yield Delta(
                                 id=rid,
                                 event=DeltaEvent.TOOL_END,
-                                payload={
-                                    "name": tool_call.name,
-                                    "success": not settled_result.is_error,
-                                },
+                                payload={"name": tool_call.name, "success": not settled_result.is_error},
                             )
                             if self.aborted:
                                 break
@@ -1119,26 +1050,14 @@ class TaskAgent:
                     case FinishReason.STOP:
                         pass
                     case FinishReason.LENGTH:
-                        yield Delta(
-                            id=response_id or str(uuid4()),
-                            event=DeltaEvent.WARNING,
-                            payload={"message": "模型输出因长度限制被截断"},
-                        )
+                        yield _warning_delta(response_id, "模型输出因长度限制被截断")
                     case FinishReason.UNKNOWN | FinishReason.ERROR | None:
-                        yield Delta(
-                            id=response_id or str(uuid4()),
-                            event=DeltaEvent.WARNING,
-                            payload={"message": "模型以非预期结束原因结束"},
-                        )
+                        yield _warning_delta(response_id, "模型以非预期结束原因结束")
 
                 break
             else:
                 # 仅当循环自然耗尽迭代上限退出时才发出警告
-                yield Delta(
-                    id=response_id or str(uuid4()),
-                    event=DeltaEvent.WARNING,
-                    payload={"message": "达到最大迭代次数限制"},
-                )
+                yield _warning_delta(response_id, "达到最大迭代次数限制")
 
         except BaseException:
             # 异常、KeyboardInterrupt 或生成器被关闭引发 GeneratorExit 时统一标记中止并结算
@@ -1150,8 +1069,12 @@ class TaskAgent:
             self._finalize_stream(checkpoint, pending_tools)
 
     def close(self) -> None:
-        """显式幂等释放当前智能体关联的日志文件 sink 资源。"""
+        """显式幂等释放当前智能体关联的日志文件 sink 资源与免注册标记。"""
+        self._tracer = None
         remove_file_sink(self.session.id, log_dir=getattr(self.engine, "log_dir", None))
+        store: Any = getattr(self.engine, "_session_store", None)
+        if store is not None:
+            store.clear_ephemeral(self.session.id)
 
     def abort_stream(self) -> None:
         """中止当前轮次流式生成并永久置位本轮取消信号。"""
@@ -1267,29 +1190,28 @@ class TaskAgent:
             raise ValueError(f"Profile [{self.session.profile}] 未注册到引擎，无法持久化分叉会话")
 
         new_session: Session = Session(
-            id=self.engine._generate_session_id(),
-            profile=self.session.profile,
-            name=new_name,
-            gateway_name=self.session.gateway_name,
-            model=self.session.model,
+            id=self.engine._generate_session_id(), profile=self.session.profile,
+            name=new_name, gateway_name=self.session.gateway_name, model=self.session.model,
             messages=[msg.model_copy(deep=True) for msg in self.session.messages[:prefix_len]],
-            summary=new_summary,
-            offset=new_offset,
-            reasoning_effort=self.session.reasoning_effort,
-            history_epoch=self.session.history_epoch + 1,
-            parent_id=self.session.id,
+            summary=new_summary, offset=new_offset, reasoning_effort=self.session.reasoning_effort,
+            history_epoch=self.session.history_epoch + 1, parent_id=self.session.id,
         )
         child: TaskAgent = TaskAgent(
-            self.engine, self.profile, new_session, save=effective_save, approve=self.approve
+            self.engine, self.profile, new_session,
+            save=effective_save, approve=self.approve, ask_handler=self.ask_handler,
         )
 
         try:
             child._save_session()
         except BaseException:
-            remove_file_sink(new_session.id, log_dir=self.engine.log_dir)
+            child.close()
             raise
 
-        self.engine._agents[new_session.id] = child
+        register_fn: Any = getattr(self.engine, "_register_agent", None)
+        if callable(register_fn):
+            register_fn(child)
+        else:
+            self.engine._agents[new_session.id] = child
         return child
 
     def generate_title(self, max_length: int = 20) -> str:
@@ -1306,9 +1228,9 @@ class TaskAgent:
             reasoning_effort=self._resolve_reasoning_effort(),
         )
         title: str = self._request_text(request).strip()
-        for quote in ['"', "'", '"', '"', ''', ''']:
-            if title.startswith(quote) and title.endswith(quote):
-                title = title[1:-1]
+        for left, right in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")):
+            if len(title) >= 2 and title.startswith(left) and title.endswith(right):
+                title = title[1:-1].strip()
                 break
         return title
 

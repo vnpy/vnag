@@ -123,10 +123,12 @@ def test_create_agent_register_false_delete_agent_and_agent_tool_release_resourc
     engine = AgentEngine(gw, home_dir=home_dir)
     profile = Profile(name="基础", prompt="系统提示词", tools=[])
 
-    # 1. register=False 不污染 engine._agents，close() 幂等释放日志 sink
+    # 1. register=False 不污染 engine._agents；LogTracer 惰性创建，close() 幂等释放日志 sink
     temp_agent: TaskAgent = engine.create_agent(profile, save=False, register=False)
     assert engine.get_agent(temp_agent.id) is None
     assert len(engine.get_all_agents()) == 0
+    assert len(_sinks_under(engine.log_dir)) == 0
+    _ = temp_agent.tracer
     assert len(_sinks_under(engine.log_dir)) == 1
     temp_agent.close()
     temp_agent.close()
@@ -135,6 +137,7 @@ def test_create_agent_register_false_delete_agent_and_agent_tool_release_resourc
     # 2. delete_agent() 释放注册条目与日志文件 sink
     reg_agent: TaskAgent = engine.create_agent(profile, save=False)
     assert engine.get_agent(reg_agent.id) is reg_agent
+    _ = reg_agent.tracer
     assert len(_sinks_under(engine.log_dir)) == 1
     assert engine.delete_agent(reg_agent.id) is True
     assert engine.get_agent(reg_agent.id) is None

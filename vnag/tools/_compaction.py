@@ -8,11 +8,39 @@ import re
 from typing import TYPE_CHECKING, Any, Final
 
 from ..constant import Role
-from ..object import Message, ModelInfo, Profile, ToolResult, ToolSchema
+from ..gateway import sanitize_diagnostic
+from ..object import Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
 from .spill import estimate_tokens
 
 if TYPE_CHECKING:
     from ..engine import AgentEngine
+
+TITLE_PROMPT: Final[str] = """
+请根据以上对话内容，生成一个简洁的标题来概括这次会话的主题。
+
+要求：
+1. 标题应该准确反映对话的核心内容和主要议题
+2. 标题长度不超过{max_length}个字
+3. 使用简洁、专业、易懂的语言
+4. 直接返回标题文本，不需要引号、标点或额外说明
+5. 如果对话涉及多个话题，提取最主要的主题
+"""
+
+COMPACTION_MAX_TOKENS: Final[int] = 1024
+COMPACTION_PROMPT: Final[str] = f"""
+请将以上对话压缩为一段供后续继续对话使用的上下文摘要。
+
+要求：
+1. 保留用户目标、已确认事实、重要结论、未完成事项和关键约束。
+2. 记录重要的文件名、工具结果结论、术语或实体名称。
+3. 忽略寒暄、重复表达和冗长工具输出细节。
+4. 使用简洁、连续的中文表述，直接返回摘要正文，不要附加说明。
+5. 必须在不超过{COMPACTION_MAX_TOKENS}个 token 的输出预算内完整写完摘要，不要输出半句或未完成列表。
+"""
+
+SUMMARY_PREFIX: Final[str] = "[vnag:session_summary]"
+REPEAT_CALL_THRESHOLDS: Final[tuple[int, ...]] = (3, 5, 8)
+_REPEAT_PREVIEW_CHARS: Final[int] = 500
 
 PRUNE_THRESHOLD_CHARS: Final[int] = 8_192
 PRUNE_HEAD_CHARS: Final[int] = 4_096
@@ -74,6 +102,29 @@ class CompactionBudget:
     retain_tokens: int
 
 
+def merge_reasoning(
+    collected: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+) -> None:
+    """将增量 reasoning 数据合并到已收集列表中（按 index 拼接字符串字段）。"""
+    for new_item in incoming:
+        if "index" not in new_item:
+            collected.append(new_item)
+            continue
+
+        existing_item = next(
+            (item for item in collected if item.get("index") == new_item["index"]), None
+        )
+        if existing_item:
+            for key, value in new_item.items():
+                if key in ("text", "data", "summary") and isinstance(value, str):
+                    existing_item[key] = existing_item.get(key, "") + value
+                else:
+                    existing_item[key] = value
+        else:
+            collected.append(new_item)
+
+
 def canonical_json(value: Any, *, sort_keys: bool = False) -> str:
     """将载荷序列化为紧凑 UTF-8 JSON 字符串，供估算、签名与诊断提取复用。"""
     return json.dumps(
@@ -83,6 +134,54 @@ def canonical_json(value: Any, *, sort_keys: bool = False) -> str:
         separators=(",", ":"),
         default=str,
     )
+
+
+def build_repeat_reminder(tool_name: str, count: int, canonical_args: str) -> str:
+    """在连续重复工具调用命中阈值时生成引导模型切换思路的系统提醒（参数预览先脱敏再截断）。"""
+    if count == REPEAT_CALL_THRESHOLDS[0]:
+        return (
+            "You are repeating the exact same tool call with identical arguments. "
+            "Carefully analyze the previous result before calling again: if the task is "
+            "not complete, try a different approach or different arguments instead of repeating the call."
+        )
+    preview: str = sanitize_diagnostic(canonical_args, max_len=_REPEAT_PREVIEW_CHARS)
+    return (
+        f"Repeated tool call detected:\n- tool: {tool_name}\n"
+        f"- consecutive_calls: {count}\n- arguments: {preview}\n"
+        "The repeated calls are not making progress. Do not call this tool with these exact arguments again. "
+        "Inspect the latest result and choose a different action, different arguments, or finish the task."
+    )
+
+
+def collect_tool_results_with_repeat_check(
+    calls: Sequence[ToolCall],
+    results: Sequence[ToolResult | None],
+    repeat_key: tuple[str, str] | None,
+    repeat_count: int,
+) -> tuple[list[ToolResult], tuple[str, str] | None, int]:
+    """按原请求序收集本轮工具结果，追踪连续重复调用并在命中阈值时附加系统提醒。"""
+    completed: list[ToolResult] = []
+    for tool_call, res in zip(calls, results, strict=True):
+        if res is None:
+            continue
+        if tool_call.parse_error:
+            repeat_key, repeat_count = None, 0
+            completed.append(res)
+            continue
+
+        canonical_args: str = canonical_json(tool_call.arguments, sort_keys=True)
+        call_key: tuple[str, str] = (tool_call.name, canonical_args)
+        repeat_count = repeat_count + 1 if call_key == repeat_key else 1
+        repeat_key = call_key
+
+        if repeat_count in REPEAT_CALL_THRESHOLDS:
+            reminder: str = build_repeat_reminder(tool_call.name, repeat_count, canonical_args)
+            res = res.model_copy(
+                update={"content": f"{res.content}\n\n<system-reminder>\n{reminder}\n</system-reminder>"},
+                deep=True,
+            )
+        completed.append(res)
+    return completed, repeat_key, repeat_count
 
 
 def has_user_input(message: Message) -> bool:

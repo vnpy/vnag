@@ -132,14 +132,8 @@ def load_json(
     return data
 
 
-def write_json_atomic(
-    path: str | Path,
-    data: dict[str, Any] | list[Any],
-    *,
-    indent: int = 4,
-) -> None:
-    """以同目录临时文件 + flush/fsync + os.replace 原子写入 JSON 文件。"""
-    payload: str = json.dumps(data, indent=indent, ensure_ascii=False)
+def write_text_atomic(path: str | Path, content: str) -> None:
+    """以同目录临时文件 + flush/fsync + os.replace 原子写入 UTF-8 文本文件。"""
     filepath: Path = Path(path)
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
@@ -154,7 +148,7 @@ def write_json_atomic(
             delete=False,
         ) as f:
             tmp_path = Path(f.name)
-            f.write(payload)
+            f.write(content)
             f.flush()
             os.fsync(f.fileno())
 
@@ -164,6 +158,17 @@ def write_json_atomic(
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
         raise
+
+
+def write_json_atomic(
+    path: str | Path,
+    data: dict[str, Any] | list[Any],
+    *,
+    indent: int = 4,
+) -> None:
+    """以同目录临时文件 + flush/fsync + os.replace 原子写入 JSON 文件。"""
+    payload: str = json.dumps(data, indent=indent, ensure_ascii=False)
+    write_text_atomic(path, payload)
 
 
 def save_json(

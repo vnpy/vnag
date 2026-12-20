@@ -74,9 +74,9 @@ def handle_command(
             renderer.show_info("没有可重发的对话")
 
     elif cmd == "/sessions":
-        for a in engine.get_all_agents():
-            marker: str = "→" if a.id == agent.id else " "
-            renderer.console.print(f"  {marker} {a.id}  {a.name}")
+        for meta in engine.list_session_metas():
+            marker: str = "→" if meta.id == agent.id else " "
+            renderer.console.print(f"  {marker} {meta.id}  {meta.name}")
 
     elif cmd == "/title":
         try:
