@@ -1,0 +1,561 @@
+"""窗口安全两级上下文压缩、工具配对平衡边界与上下文溢出识别辅助。"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import json
+import math
+import re
+from typing import TYPE_CHECKING, Any, Final
+
+from ..constant import Role
+from ..object import Message, ModelInfo, Profile, ToolResult, ToolSchema
+from .spill import estimate_tokens
+
+if TYPE_CHECKING:
+    from ..engine import AgentEngine
+
+PRUNE_THRESHOLD_CHARS: Final[int] = 8_192
+PRUNE_HEAD_CHARS: Final[int] = 4_096
+PRUNE_TAIL_CHARS: Final[int] = 1_024
+PRUNE_MARKER: Final[str] = "\n\n[... tool result middle pruned ...]\n\n"
+
+DEFAULT_MAX_HEADROOM_TOKENS: Final[int] = 65_536
+DEFAULT_RETAIN_RATIO: Final[float] = 0.16
+
+_CONTEXT_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile(
+        r"(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-]"
+        r"(?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?"
+        r"too\s+(?:large|long)\s+for\s+(?:(?:this|the|requested)\s+)?"
+        r"(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:input|prompt|request|messages?)\b.{0,40}"
+        r"\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}"
+        r"\b(?:the\s+)?(?:model(?:'s)?\s+)?context(?:\s+(?:length|window))?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bprompt\s+is\s+too\s+long\b", re.IGNORECASE),
+    re.compile(
+        r"\binput\s+token\s+count\b.{0,40}\bexceeds?\s+the\s+maximum\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\btoo\s+many\s+tokens\b.{0,40}\b(?:context|window|model|maximum)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_RATE_LIMIT_EXCLUSION_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:rate[\s_-]?limit|too[\s_-]+many[\s_-]+requests|"
+    r"(?:tokens?|requests?)[\s_-]+per[\s_-]+(?:minute|second|hour|day)|"
+    r"quota[\s_-]+exceeded|\binsufficient_quota\b)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionBudget:
+    """按目标模型上下文窗口计算出的主动压缩阈值与尾部保留预算。"""
+
+    context_window: int
+    reserved_output: int
+    headroom: int
+    threshold: int
+    retain_tokens: int
+
+
+def canonical_json(value: Any, *, sort_keys: bool = False) -> str:
+    """将载荷序列化为紧凑 UTF-8 JSON 字符串，供估算、签名与诊断提取复用。"""
+    return json.dumps(
+        value,
+        sort_keys=sort_keys,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def has_user_input(message: Message) -> bool:
+    """判断消息是否构成真实用户输入轮次（区分纯 tool_results 的 USER 消息）。"""
+    return message.role == Role.USER and bool(message.content or message.attachments)
+
+
+def validate_fork_prefix(messages: Sequence[Message], message_count: int) -> None:
+    """校验分叉前缀边界与工具调用/结果配对完整性。"""
+    if not messages or messages[0].role != Role.SYSTEM:
+        raise ValueError("会话缺少首条系统消息，无法分叉")
+
+    if isinstance(message_count, bool) or message_count < 1 or message_count > len(messages):
+        raise ValueError(
+            f"分叉边界 message_count={message_count} 越界，有效范围为 [1, {len(messages)}]"
+        )
+
+    pending_call_ids: list[str] = []
+    for index, msg in enumerate(messages[:message_count]):
+        if msg.tool_calls and msg.role != Role.ASSISTANT:
+            raise ValueError(f"消息 #{index} 存在非助手角色的 tool_calls，无法分叉")
+        if msg.tool_results and msg.role != Role.USER:
+            raise ValueError(f"消息 #{index} 存在非用户角色的 tool_results，无法分叉")
+
+        if msg.tool_results:
+            if not pending_call_ids:
+                raise ValueError(f"消息 #{index} 存在未配对的工具结果，无法分叉")
+            for tool_result in msg.tool_results:
+                if tool_result.id not in pending_call_ids:
+                    raise ValueError(
+                        f"消息 #{index} 的工具结果 id={tool_result.id!r} 与待闭合调用不匹配"
+                    )
+                pending_call_ids.remove(tool_result.id)
+            if pending_call_ids and (msg.content or msg.attachments):
+                raise ValueError(
+                    f"消息 #{index} 未闭合工具调用 {pending_call_ids} 即混入用户输入"
+                )
+            continue
+
+        if pending_call_ids:
+            raise ValueError(f"消息 #{index} 之前存在未闭合的工具调用: {pending_call_ids}")
+        if msg.tool_calls:
+            pending_call_ids = [tc.id for tc in msg.tool_calls]
+
+    if pending_call_ids:
+        raise ValueError(
+            f"分叉边界 message_count={message_count} 落在未闭合的工具调用之后，缺失工具结果: {pending_call_ids}"
+        )
+
+
+def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
+    """构造仅含纯文本上下文的消息列表，供摘要与标题等派生请求使用。"""
+    plaintext_messages: list[Message] = []
+    for msg in messages:
+        plain_msg: Message = msg.model_copy(deep=True)
+        tool_result_lines: list[str] = [
+            f"[{'工具错误' if tr.is_error else '工具结果'}{f':{tr.name}' if tr.name else ''}] {tr.content}"
+            for tr in plain_msg.tool_results
+        ]
+        plain_msg.tool_calls = []
+        plain_msg.tool_results = []
+        plain_msg.thinking = ""
+        plain_msg.reasoning = []
+
+        if tool_result_lines:
+            extra_text: str = "\n".join(tool_result_lines)
+            plain_msg.content = "\n\n".join(
+                part for part in (plain_msg.content, extra_text) if part
+            )
+
+        if plain_msg.role != Role.SYSTEM and not plain_msg.content and not plain_msg.attachments:
+            continue
+        plaintext_messages.append(plain_msg)
+
+    return plaintext_messages
+
+
+def resolve_model_info(
+    engine: "AgentEngine | Any",
+    gateway_name: str,
+    model: str,
+) -> ModelInfo | None:
+    """查询目标模型能力元数据：优先零网络静态目录，缺失时回退引擎缓存 list_models()。"""
+    if not model:
+        return None
+
+    get_gateway = getattr(engine, "get_gateway", None)
+    if callable(get_gateway):
+        try:
+            gateway: Any = get_gateway(gateway_name or None)
+            get_info = getattr(gateway, "get_model_info", None) if gateway is not None else None
+            if callable(get_info):
+                info: ModelInfo | None = get_info(model)
+                if info is not None and info.context_window > 0:
+                    return info
+        except Exception:
+            pass
+
+    list_models = getattr(engine, "list_models", None)
+    if callable(list_models):
+        try:
+            models: list[ModelInfo] = (
+                list_models(gateway_name) if gateway_name else list_models()
+            )
+        except Exception:
+            return None
+        for item in models:
+            if item.id == model and item.context_window > 0:
+                return item
+
+    return None
+
+
+def _resolve_window_and_reserved(
+    engine: "AgentEngine | Any",
+    profile: Profile,
+    gateway_name: str,
+    model: str,
+) -> tuple[int, int] | None:
+    """解析目标模型的 `(context_window, reserved_output)`；窗口未知时返回 None。"""
+    model_info: ModelInfo | None = resolve_model_info(engine, gateway_name, model)
+    if model_info is None or model_info.context_window <= 0:
+        return None
+    reserved_output: int = (
+        profile.max_tokens
+        if profile.max_tokens is not None
+        else model_info.max_output_tokens
+    )
+    return model_info.context_window, reserved_output
+
+
+def resolve_compaction_budget(
+    engine: "AgentEngine | Any",
+    profile: Profile,
+    gateway_name: str,
+    model: str,
+) -> CompactionBudget | None:
+    """按 Profile.compaction_ratio 与目标模型上下文窗口计算安全压缩预算。"""
+    if profile.compaction_ratio is None:
+        return None
+    window_spec: tuple[int, int] | None = _resolve_window_and_reserved(
+        engine, profile, gateway_name, model
+    )
+    if window_spec is None:
+        return None
+    return compute_compaction_budget(
+        window_spec[0], window_spec[1], threshold_ratio=profile.compaction_ratio
+    )
+
+
+def resolve_summary_input_budget(
+    engine: "AgentEngine | Any",
+    profile: Profile,
+    gateway_name: str,
+    model: str,
+) -> int | None:
+    """返回目标模型单次摘要请求可安全承载的输入 Token 预算；未知窗口返回 None。"""
+    window_spec: tuple[int, int] | None = _resolve_window_and_reserved(
+        engine, profile, gateway_name, model
+    )
+    if window_spec is None:
+        return None
+    usable: int = window_spec[0] - max(0, window_spec[1])
+    return usable if usable > 0 else None
+
+
+def count_prunable_tool_results(
+    messages: Sequence[Message],
+    start: int,
+    end: int,
+) -> int:
+    """无拷贝统计切片 `[start:end]` 中满足 Stage 1 剪枝条件的超长工具结果条数。"""
+    if end <= start:
+        return 0
+    return sum(
+        1
+        for msg in messages[start:end]
+        for tr in msg.tool_results
+        if len(tr.content) > PRUNE_THRESHOLD_CHARS
+    )
+
+
+def estimate_message_tokens(message: Message) -> int:
+    """估算单条消息的 Token 占用（含轻量消息封包开销）。"""
+    total: int = 4
+    if message.content:
+        total += estimate_tokens(message.content)
+    if message.thinking:
+        total += estimate_tokens(message.thinking)
+    for item in message.reasoning:
+        text: Any = item.get("text") or item.get("summary") or ""
+        total += estimate_tokens(text) if isinstance(text, str) and text else 64
+    for tc in message.tool_calls:
+        raw_args: str = tc.raw_arguments or canonical_json(tc.arguments)
+        total += estimate_tokens(tc.name) + estimate_tokens(raw_args) + 8
+    for tr in message.tool_results:
+        total += estimate_tokens(tr.name) + estimate_tokens(tr.content) + 6
+    if message.attachments:
+        total += 256 * len(message.attachments)
+    return total
+
+
+def estimate_request_tokens(
+    messages: Sequence[Message],
+    tool_schemas: Sequence[ToolSchema] = (),
+) -> int:
+    """估算完整请求（消息列表与可见工具 Schema）的总 Token 占用。"""
+    total: int = sum(estimate_message_tokens(msg) for msg in messages)
+    for schema in tool_schemas:
+        total += (
+            estimate_tokens(schema.name)
+            + estimate_tokens(schema.description)
+            + estimate_tokens(canonical_json(schema.parameters))
+            + 8
+        )
+    return total
+
+
+def compute_compaction_budget(
+    context_window: int,
+    reserved_output: int,
+    *,
+    threshold_ratio: float,
+    max_headroom_tokens: int = DEFAULT_MAX_HEADROOM_TOKENS,
+    retain_ratio: float = DEFAULT_RETAIN_RATIO,
+) -> CompactionBudget | None:
+    """按窗口安全公式计算主动压缩预算；窗口未知或不满足 0 < T < W 护栏时返回 None。"""
+    if context_window <= 0:
+        return None
+    if not math.isfinite(threshold_ratio) or not 0.0 < threshold_ratio <= 1.0:
+        return None
+    if not math.isfinite(retain_ratio) or not 0.0 <= retain_ratio < 1.0:
+        return None
+
+    reserved: int = max(0, reserved_output)
+    message_budget: int = context_window - reserved
+    if message_budget <= 0:
+        return None
+
+    headroom: int = min(max(0, max_headroom_tokens), context_window // 4)
+    threshold: int = math.floor(
+        min(context_window * threshold_ratio, message_budget - headroom)
+    )
+    if not 0 < threshold < context_window:
+        return None
+
+    retain_tokens: int = min(
+        math.floor(message_budget * retain_ratio),
+        max(0, threshold - 1),
+    )
+    return CompactionBudget(
+        context_window=context_window,
+        reserved_output=reserved,
+        headroom=headroom,
+        threshold=threshold,
+        retain_tokens=retain_tokens,
+    )
+
+
+def _prune_tool_result_text(content: str) -> str | None:
+    """对单条超长工具结果执行头尾保留剪枝；未超阈值或剪枝无净缩减时返回 None。"""
+    if len(content) <= PRUNE_THRESHOLD_CHARS:
+        return None
+    pruned: str = f"{content[:PRUNE_HEAD_CHARS]}{PRUNE_MARKER}{content[-PRUNE_TAIL_CHARS:]}"
+    return pruned if len(pruned) < len(content) else None
+
+
+def prune_message_tool_results(message: Message) -> Message:
+    """对单条消息内的超长工具结果执行非破坏式剪枝拷贝，无变化时原样返回原对象。"""
+    if not message.tool_results:
+        return message
+
+    updated_results: list[ToolResult] | None = None
+    for idx, result in enumerate(message.tool_results):
+        pruned_text: str | None = _prune_tool_result_text(result.content)
+        if pruned_text is None:
+            if updated_results is not None:
+                updated_results.append(result.model_copy(deep=True))
+            continue
+
+        if updated_results is None:
+            updated_results = [item.model_copy(deep=True) for item in message.tool_results[:idx]]
+        updated_results.append(result.model_copy(update={"content": pruned_text}, deep=True))
+
+    if updated_results is None:
+        return message
+    return message.model_copy(update={"tool_results": updated_results}, deep=True)
+
+
+def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bool]:
+    """标记从 offset 起可安全切分的后边界：无未闭合 tool_calls 且下一条非孤立 tool_results。"""
+    pending: list[str] = []
+    total: int = len(messages)
+    cuttable: list[bool] = [False] * total
+
+    for idx in range(offset, total):
+        msg: Message = messages[idx]
+        if msg.role == Role.ASSISTANT and msg.tool_calls:
+            pending.extend(tc.id for tc in msg.tool_calls)
+        elif msg.role == Role.USER and msg.tool_results:
+            for tr in msg.tool_results:
+                if tr.id in pending:
+                    pending.remove(tr.id)
+        next_has_results: bool = idx + 1 < total and bool(messages[idx + 1].tool_results)
+        cuttable[idx] = not pending and not next_has_results
+
+    return cuttable
+
+
+def select_compaction_cutoff(
+    messages: Sequence[Message],
+    *,
+    offset: int,
+    keep_turns: int | None = None,
+    retain_tokens: int | None = None,
+    max_preserve_start: int | None = None,
+) -> tuple[list[Message], int] | None:
+    """
+    在活动历史 `[offset:]` 中选出工具配对完全平衡的最大可压缩边界。
+
+    支持按最近用户轮数（`keep_turns`）或按尾部保留估算 Token 数（`retain_tokens`）定位切点，
+    通过 `max_preserve_start` 硬性保护当前活跃轮次，并向前对齐至最近的安全切分边界。
+    返回 `(待压缩消息切片, 保留区间起点 preserve_start)`；无可合法压缩区间时返回 None。
+    """
+    total: int = len(messages)
+    upper_bound: int = total if max_preserve_start is None else min(total, max_preserve_start)
+    if offset < 1 or upper_bound <= offset:
+        return None
+
+    preserve_start: int | None = None
+    if retain_tokens is not None:
+        if retain_tokens > 0:
+            accumulated: int = 0
+            keep_from: int = total
+            for idx in range(total - 1, offset - 1, -1):
+                accumulated += estimate_message_tokens(messages[idx])
+                keep_from = idx
+                if accumulated >= retain_tokens:
+                    break
+            preserve_start = min(keep_from, upper_bound)
+        else:
+            preserve_start = (
+                total - 1
+                if max_preserve_start is None and has_user_input(messages[-1])
+                else upper_bound
+            )
+    else:
+        turns_to_keep: int = max(1, keep_turns or 1)
+        user_turns: int = 0
+        for idx in range(total - 1, 0, -1):
+            if has_user_input(messages[idx]):
+                user_turns += 1
+                if user_turns >= turns_to_keep:
+                    preserve_start = min(idx, upper_bound)
+                    break
+
+    if preserve_start is None or preserve_start <= offset:
+        return None
+
+    cuttable: list[bool] = _compute_cut_boundaries(messages, offset)
+    candidate_end: int = preserve_start - 1
+    while candidate_end >= offset and not cuttable[candidate_end]:
+        candidate_end -= 1
+
+    if candidate_end < offset:
+        return None
+
+    final_start: int = candidate_end + 1
+    return list(messages[offset:final_start]), final_start
+
+
+def split_messages_for_summary(
+    messages: Sequence[Message],
+    *,
+    max_chunk_tokens: int,
+) -> list[list[Message]]:
+    """按单次摘要输入预算与工具配对平衡边界将待压缩历史切分为一批或多批滚动摘要切片。"""
+    if not messages:
+        return []
+    if max_chunk_tokens <= 0:
+        return [list(messages)]
+
+    tokens: list[int] = [estimate_message_tokens(msg) for msg in messages]
+    if sum(tokens) <= max_chunk_tokens:
+        return [list(messages)]
+
+    cuttable: list[bool] = _compute_cut_boundaries(messages, 0)
+    chunks: list[list[Message]] = []
+    start: int = 0
+    total: int = len(messages)
+
+    while start < total:
+        # 优先取预算内最靠后的平衡切点；若最小平衡单元已超预算，则推进至首个平衡点保证收敛
+        accumulated: int = 0
+        fit_end: int | None = None
+        first_balanced: int | None = None
+
+        for idx in range(start, total):
+            accumulated += tokens[idx]
+            if cuttable[idx]:
+                if first_balanced is None:
+                    first_balanced = idx
+                if accumulated <= max_chunk_tokens:
+                    fit_end = idx
+            if accumulated > max_chunk_tokens and first_balanced is not None:
+                break
+
+        end: int = (
+            fit_end
+            if fit_end is not None
+            else (first_balanced if first_balanced is not None else total - 1)
+        )
+        chunks.append(list(messages[start : end + 1]))
+        start = end + 1
+
+    return chunks
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    """提取 SDK 异常或其 response 对象上的 HTTP 状态码。"""
+    response: Any = getattr(exc, "response", None)
+    meta: Any = response.get("ResponseMetadata") if isinstance(response, dict) else None
+    candidates: tuple[Any, ...] = (
+        getattr(exc, "status_code", None),
+        getattr(response, "status_code", None) if response is not None else None,
+        meta.get("HTTPStatusCode") if isinstance(meta, dict) else None,
+    )
+    for code in candidates:
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def _iter_exception_records(exc: BaseException) -> list[tuple[int | None, str]]:
+    """沿异常链收集每层异常的 HTTP 状态码、错误码、载荷与消息文本。"""
+    records: list[tuple[int | None, str]] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts: list[str] = [str(current)]
+        for attr in ("code", "error_code", "type", "message"):
+            value: Any = getattr(current, attr, None)
+            if isinstance(value, str) and value:
+                parts.append(value)
+
+        body: Any = getattr(current, "body", None)
+        if isinstance(body, dict):
+            parts.append(canonical_json(body))
+        elif isinstance(body, str) and body:
+            parts.append(body)
+
+        response: Any = getattr(current, "response", None)
+        if isinstance(response, dict):
+            parts.append(canonical_json(response))
+
+        records.append((_extract_status_code(current), " ".join(p for p in parts if p)))
+        current = current.__cause__ or current.__context__
+
+    return records
+
+
+def is_context_overflow_error(exc: BaseException) -> bool:
+    """判断异常是否为各厂商 API 可识别的上下文窗口溢出错误（优先排除 429 与速率限制）。"""
+    records: list[tuple[int | None, str]] = _iter_exception_records(exc)
+
+    # 优先全链排除 HTTP 429 与限流/配额错误，避免误将限流当作上下文溢出触发压缩与重试
+    for status_code, text in records:
+        if status_code == 429 or (text and _RATE_LIMIT_EXCLUSION_PATTERN.search(text)):
+            return False
+
+    return any(
+        text and any(pattern.search(text) for pattern in _CONTEXT_OVERFLOW_PATTERNS)
+        for _, text in records
+    )

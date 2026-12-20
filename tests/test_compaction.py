@@ -1,21 +1,38 @@
 from collections.abc import Generator
 from typing import Any
 
+from pydantic import ValidationError
+import pytest
+
 from vnag.agent import (
     COMPACTION_MAX_TOKENS,
+    REPEAT_CALL_THRESHOLDS,
     SUMMARY_PREFIX,
     TaskAgent,
 )
-from vnag.constant import FinishReason, Role
+from vnag.constant import DeltaEvent, FinishReason, Role
+from vnag.engine import AgentEngine
+from vnag.gateway import BaseGateway
+from vnag.local import LocalTool
 from vnag.object import (
     Delta,
     Message,
+    ModelInfo,
     Profile,
     Request,
+    Response,
     Session,
     ToolCall,
     ToolResult,
     Usage,
+)
+from vnag.tools._compaction import (
+    PRUNE_MARKER,
+    PRUNE_THRESHOLD_CHARS,
+    compute_compaction_budget,
+    estimate_request_tokens,
+    is_context_overflow_error,
+    select_compaction_cutoff,
 )
 
 
@@ -84,8 +101,35 @@ def test_profile_and_session_defaults_are_backward_compatible() -> None:
 
     assert profile.compaction_threshold == 0
     assert profile.compaction_turns == 3
+    assert profile.compaction_ratio is None
+    assert profile.max_iterations == 50
     assert session.summary == ""
     assert session.offset == 1
+
+
+def test_saved_legacy_profile_json_preserves_explicit_max_iterations() -> None:
+    legacy = Profile.model_validate({
+        "name": "旧配置",
+        "prompt": "旧系统提示",
+        "tools": [],
+        "max_iterations": 10,
+        "compaction_threshold": 0,
+    })
+
+    assert legacy.max_iterations == 10
+    assert legacy.compaction_threshold == 0
+    assert legacy.compaction_ratio is None
+
+
+@pytest.mark.parametrize("bad_ratio", [0.0, -0.2, 1.01, float("nan"), float("inf")])
+def test_profile_rejects_invalid_compaction_ratio(bad_ratio: float) -> None:
+    with pytest.raises(ValidationError):
+        Profile(
+            name="非法比例",
+            prompt="系统提示词",
+            tools=[],
+            compaction_ratio=bad_ratio,
+        )
 
 
 def test_agent_inserts_system_message_when_session_is_malformed() -> None:
@@ -380,11 +424,18 @@ def test_summary_failure_does_not_modify_session() -> None:
     )
     agent = TaskAgent(engine, profile, session, save=False)
 
-    list(agent.stream("新问题"))
+    deltas: list[Delta] = list(agent.stream("新问题"))
+    warnings: list[str] = [
+        str(d.payload.get("message", ""))
+        for d in deltas
+        if d.event == DeltaEvent.WARNING
+    ]
 
     assert agent.session.summary == ""
     assert agent.session.offset == 1
     assert len(engine.requests) == 2
+    assert len(warnings) == 1
+    assert "summary failed" in warnings[0]
     assert [message.content for message in agent.session.messages] == [
         "系统提示词",
         "旧问题",
@@ -558,3 +609,681 @@ def test_session_roundtrip_preserves_summary_and_offset() -> None:
     assert restored.summary == "历史摘要"
     assert restored.offset == 3
     assert len(restored.messages) == 4
+
+
+class _ScriptedGateway(BaseGateway):
+    default_name: str = "scripted"
+
+    def __init__(
+        self,
+        steps: list[list[Delta] | BaseException],
+        *,
+        models: list[ModelInfo] | None = None,
+        static_models: dict[str, ModelInfo] | None = None,
+    ) -> None:
+        self.steps: list[list[Delta] | BaseException] = list(steps)
+        self.models: list[ModelInfo] = list(models or [])
+        self.static_models: dict[str, ModelInfo] = dict(static_models or {})
+        self.requests: list[Request] = []
+        self.list_models_calls: int = 0
+
+    def init(self, setting: dict[str, Any]) -> bool:
+        return True
+
+    def invoke(self, request: Request) -> Response:
+        raise NotImplementedError
+
+    def stream(self, request: Request) -> Generator[Delta]:
+        self.requests.append(request.model_copy(deep=True))
+        if not self.steps:
+            raise AssertionError("没有更多测试剧本")
+        item: list[Delta] | BaseException = self.steps.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        yield from item
+
+    def list_models(self) -> list[ModelInfo]:
+        self.list_models_calls += 1
+        return list(self.models)
+
+    def get_model_info(self, model_id: str) -> ModelInfo | None:
+        if model_id in self.static_models:
+            return self.static_models[model_id].model_copy(deep=True)
+        return super().get_model_info(model_id)
+
+    def write_log(self, text: str) -> None:
+        return
+
+
+def _stop_deltas(text: str, *, input_tokens: int = 0) -> list[Delta]:
+    deltas: list[Delta] = [Delta(id="resp", content=text)]
+    if input_tokens > 0:
+        deltas.append(
+            Delta(id="resp", usage=Usage(input_tokens=input_tokens, output_tokens=5))
+        )
+    deltas.append(Delta(id="resp", finish_reason=FinishReason.STOP))
+    return deltas
+
+
+def test_compute_compaction_budget_guardrails() -> None:
+    assert compute_compaction_budget(0, 1000, threshold_ratio=0.8) is None
+    assert compute_compaction_budget(8_000, 8_000, threshold_ratio=0.8) is None
+    assert compute_compaction_budget(10_000, 8_000, threshold_ratio=0.8) is None
+    assert compute_compaction_budget(100_000, 4_000, threshold_ratio=0.0) is None
+
+    budget = compute_compaction_budget(200_000, 16_000, threshold_ratio=0.8)
+    assert budget is not None
+    assert budget.context_window == 200_000
+    assert budget.reserved_output == 16_000
+    assert budget.headroom == 50_000
+    assert budget.threshold == 134_000
+    assert 0 < budget.retain_tokens < budget.threshold
+
+    # 合法的低比例（<= 0.16）与 1.0 比例均应计算有效预算而非静默返回 None
+    for ratio in (0.10, 0.16, 1.0):
+        low_budget = compute_compaction_budget(8_000, 1_000, threshold_ratio=ratio)
+        assert low_budget is not None
+        assert 0 < low_budget.threshold < 8_000
+        assert 0 <= low_budget.retain_tokens < low_budget.threshold
+
+
+def test_select_compaction_cutoff_never_splits_tool_call_pair() -> None:
+    messages: list[Message] = [
+        Message(role=Role.SYSTEM, content="系统"),
+        Message(role=Role.USER, content="第一轮"),
+        Message(
+            role=Role.ASSISTANT,
+            content="查文件",
+            tool_calls=[ToolCall(id="c1", name="read", arguments={"path": "a.py"})],
+        ),
+        Message(
+            role=Role.USER,
+            tool_results=[ToolResult(id="c1", name="read", content="x" * 200)],
+        ),
+        Message(
+            role=Role.ASSISTANT,
+            content="再查文件",
+            tool_calls=[ToolCall(id="c2", name="read", arguments={"path": "b.py"})],
+        ),
+        Message(
+            role=Role.USER,
+            tool_results=[ToolResult(id="c2", name="read", content="y" * 200)],
+        ),
+        Message(role=Role.USER, content="当前新问题"),
+    ]
+
+    # retain_tokens 恰好落在第二组 tool_calls 与 tool_results 之间时，必须回退到第一组闭合后
+    cutoff = select_compaction_cutoff(messages, offset=1, retain_tokens=60)
+    assert cutoff is not None
+    compacted, preserve_start = cutoff
+    assert preserve_start == 4
+    assert compacted[-1].tool_results[0].id == "c1"
+    assert not messages[preserve_start].tool_results
+
+    # retain_tokens=0 时不得吞掉末尾未回答的用户输入，亦受 max_preserve_start 硬上界保护
+    overflow_cutoff = select_compaction_cutoff(
+        messages, offset=1, retain_tokens=0, max_preserve_start=6
+    )
+    assert overflow_cutoff is not None
+    _, overflow_start = overflow_cutoff
+    assert overflow_start == 6
+    assert messages[overflow_start].content == "当前新问题"
+
+
+def test_empty_summary_emits_warning_without_mutating_session() -> None:
+    engine: Any = FakeEngine(summary_text="   ")
+    profile = Profile(
+        name="空摘要告警",
+        prompt="系统提示词",
+        tools=[],
+        compaction_threshold=5,
+        compaction_turns=1,
+    )
+    session = Session(
+        id="session-empty-summary",
+        profile="空摘要告警",
+        name="默认会话",
+        messages=[
+            Message(role=Role.SYSTEM, content="系统提示词"),
+            Message(role=Role.USER, content="旧问题"),
+            Message(
+                role=Role.ASSISTANT,
+                content="旧回答",
+                usage=Usage(input_tokens=6, output_tokens=1),
+            ),
+        ],
+    )
+    agent = TaskAgent(engine, profile, session, save=False)
+
+    deltas: list[Delta] = list(agent.stream("新问题"))
+    warnings: list[str] = [
+        str(d.payload.get("message", ""))
+        for d in deltas
+        if d.event == DeltaEvent.WARNING
+    ]
+
+    assert len(warnings) == 1
+    assert "空内容" in warnings[0]
+    assert agent.session.summary == ""
+    assert agent.session.offset == 1
+    assert agent.session.history_epoch == 0
+
+
+def test_stage1_projection_pruning_avoids_stage2_and_preserves_session_history() -> None:
+    huge_output: str = "HEAD-" + ("A" * (PRUNE_THRESHOLD_CHARS + 10_000)) + "-TAIL"
+    gw = _ScriptedGateway(
+        steps=[_stop_deltas("收到剪枝后的请求")],
+        static_models={
+            "small-win": ModelInfo(
+                id="small-win",
+                provider="scripted",
+                context_window=8_000,
+                max_output_tokens=1_000,
+            )
+        },
+    )
+    engine = AgentEngine(gw)
+    profile = Profile(
+        name="两级压缩Stage1",
+        prompt="系统提示词",
+        tools=[],
+        compaction_ratio=0.75,
+        compaction_turns=1,
+    )
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("small-win")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="先读日志"),
+        Message(
+            role=Role.ASSISTANT,
+            content="调用工具",
+            tool_calls=[ToolCall(id="c1", name="dump", arguments={})],
+        ),
+        Message(
+            role=Role.USER,
+            tool_results=[ToolResult(id="c1", name="dump", content=huge_output)],
+        ),
+        Message(
+            role=Role.ASSISTANT,
+            content="日志已读取",
+            usage=Usage(input_tokens=5_500, output_tokens=20),
+        ),
+    ])
+
+    deltas: list[Delta] = list(agent.stream("继续分析"))
+
+    # Stage 1 剪枝足够降压，不调用 Stage 2 摘要模型，仅发出 1 次主推理请求
+    assert len(gw.requests) == 1
+    assert gw.list_models_calls == 0
+    assert agent.session.summary == ""
+    assert agent.session.offset == 1
+    assert agent.session.history_epoch == 0
+    assert not any(d.event == DeltaEvent.WARNING for d in deltas)
+
+    # 出站请求中的旧工具结果已被头尾剪枝，但持久化 session.messages 原文完整保留
+    outbound_result: str = gw.requests[0].messages[3].tool_results[0].content
+    assert PRUNE_MARKER in outbound_result
+    assert outbound_result.startswith("HEAD-")
+    assert outbound_result.endswith("-TAIL")
+    assert len(outbound_result) < len(huge_output)
+    assert agent.session.messages[3].tool_results[0].content == huge_output
+
+
+def test_compaction_ratio_falls_back_to_list_models_and_runs_stage2_within_budget() -> None:
+    window_limit: int = 3_000
+    gw = _ScriptedGateway(
+        steps=[
+            _stop_deltas("第一批滚动摘要"),
+            _stop_deltas("合并后的滚动摘要"),
+            _stop_deltas("最终回复"),
+        ],
+        models=[
+            ModelInfo(
+                id="custom-listed-model",
+                provider="scripted",
+                context_window=window_limit,
+                max_output_tokens=200,
+            )
+        ],
+    )
+    engine = AgentEngine(gw)
+    profile = Profile(
+        name="窗口比例Stage2",
+        prompt="系统提示词",
+        tools=[],
+        compaction_ratio=0.75,
+        compaction_turns=1,
+    )
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("custom-listed-model")
+    for idx in range(4):
+        agent.session.messages.append(
+            Message(role=Role.USER, content=f"历史问题-{idx} " + ("背景" * 220))
+        )
+        agent.session.messages.append(
+            Message(role=Role.ASSISTANT, content=f"历史回答-{idx} " + ("结论" * 220))
+        )
+
+    list(agent.stream("最新问题"))
+
+    assert gw.list_models_calls == 1
+    # 待压缩历史超出单次摘要输入预算，自动拆为 2 批滚动摘要，每批请求均严格不超窗
+    assert len(gw.requests) == 3
+    for summary_req in gw.requests[:2]:
+        assert estimate_request_tokens(summary_req.messages) < window_limit
+    assert agent.session.summary == "合并后的滚动摘要"
+    assert agent.session.offset > 1
+    assert agent.session.history_epoch == 1
+    assert gw.requests[-1].messages[1].content == f"{SUMMARY_PREFIX}\n合并后的滚动摘要"
+    assert gw.requests[-1].messages[-1].content == "最新问题"
+
+
+def test_compaction_ratio_safely_falls_back_when_model_info_missing() -> None:
+    gw = _ScriptedGateway(steps=[_stop_deltas("正常回答")], models=[])
+    engine = AgentEngine(gw)
+    profile = Profile(
+        name="无元数据安全回退",
+        prompt="系统提示词",
+        tools=[],
+        compaction_ratio=0.8,
+        compaction_threshold=0,
+    )
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("unknown-model-xyz")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="旧问题 " * 500),
+        Message(role=Role.ASSISTANT, content="旧回答 " * 500, usage=Usage(input_tokens=99_999, output_tokens=10)),
+    ])
+
+    list(agent.stream("新问题"))
+
+    assert len(gw.requests) == 1
+    assert agent.session.summary == ""
+    assert agent.session.offset == 1
+
+
+def test_is_context_overflow_error_recognition_and_rate_limit_exclusion() -> None:
+    class _FakeSdkError(RuntimeError):
+        def __init__(
+            self,
+            message: str,
+            *,
+            code: str = "",
+            status_code: int | None = None,
+            body: dict[str, Any] | None = None,
+        ) -> None:
+            super().__init__(message)
+            self.code = code
+            self.status_code = status_code
+            self.body = body
+
+    assert is_context_overflow_error(
+        _FakeSdkError("Error code: 400", code="context_length_exceeded", status_code=400)
+    )
+    assert is_context_overflow_error(
+        RuntimeError("This model's maximum context length is 128000 tokens.")
+    )
+    assert is_context_overflow_error(
+        RuntimeError("prompt is too long: 210000 tokens > 200000 maximum")
+    )
+    assert is_context_overflow_error(
+        RuntimeError("ValidationException: Input is too long for requested model.")
+    )
+    assert is_context_overflow_error(
+        RuntimeError("The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).")
+    )
+
+    # HTTP 429、rate_limit_exceeded、配额不足、鉴权与普通网络错误绝不能误判为上下文溢出
+    assert not is_context_overflow_error(
+        _FakeSdkError("too many tokens for model x", status_code=429)
+    )
+    assert not is_context_overflow_error(
+        RuntimeError("rate_limit_exceeded: too many tokens for model x")
+    )
+    assert not is_context_overflow_error(
+        RuntimeError("Rate limit exceeded: tokens per minute limit exceeded for model")
+    )
+    assert not is_context_overflow_error(
+        RuntimeError("insufficient_quota: prompt exceeds billing tier")
+    )
+    assert not is_context_overflow_error(RuntimeError("401 Invalid API key"))
+    assert not is_context_overflow_error(ConnectionError("connection reset by peer"))
+
+
+def test_overflow_during_tool_continuation_preserves_active_round_and_pop_round() -> None:
+    def _step_tool() -> str:
+        return "工具短输出"
+
+    step_tool = LocalTool(_step_tool, name="step-tool")
+
+    # 场景 1：有旧轮次，在当前轮工具续轮时溢出 -> 仅压缩旧轮次，完整保留当前用户要求与工具结果
+    gw = _ScriptedGateway(
+        steps=[
+            [
+                Delta(
+                    id="r1",
+                    tool_calls=[ToolCall(id="c1", name=step_tool.name, arguments={})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            RuntimeError("This model's maximum context length is 128000 tokens"),
+            _stop_deltas("仅含旧轮次的摘要"),
+            _stop_deltas("保留当前任务后完成回答"),
+        ]
+    )
+    engine = AgentEngine(gw)
+    engine.register_tool(step_tool)
+    profile = Profile(name="续轮保护", prompt="系统提示词", tools=[step_tool.name])
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("mock-model")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="历史旧任务"),
+        Message(role=Role.ASSISTANT, content="历史旧回复"),
+    ])
+
+    deltas: list[Delta] = list(agent.stream("当前必须保留的任务约束"))
+    assert "".join(d.content or "" for d in deltas) == "保留当前任务后完成回答"
+    assert agent.session.summary == "仅含旧轮次的摘要"
+    assert agent.session.offset == 3
+
+    retry_messages: list[Message] = gw.requests[-1].messages
+    assert retry_messages[1].content == f"{SUMMARY_PREFIX}\n仅含旧轮次的摘要"
+    assert retry_messages[2].content == "当前必须保留的任务约束"
+    assert retry_messages[4].tool_results[0].content == "工具短输出"
+
+    # pop_round() 删除当前轮后，旧摘要不包含被删除的当前任务
+    popped_prompt, _ = agent.pop_round()
+    assert popped_prompt == "当前必须保留的任务约束"
+    assert "当前必须保留的任务约束" not in agent.session.summary
+    assert len(agent.session.messages) == 3
+
+    # 场景 2：无旧轮次且无超长工具结果时，工具续轮溢出不吞当前轮，直接重抛异常
+    gw_single = _ScriptedGateway(
+        steps=[
+            [
+                Delta(
+                    id="s1",
+                    tool_calls=[ToolCall(id="c2", name=step_tool.name, arguments={})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            RuntimeError("prompt is too long: exceeds limit"),
+        ]
+    )
+    engine2 = AgentEngine(gw_single)
+    engine2.register_tool(step_tool)
+    agent2 = engine2.create_agent(profile, save=False)
+    agent2.set_model("mock-model")
+
+    with pytest.raises(RuntimeError, match="prompt is too long"):
+        list(agent2.stream("首轮任务"))
+
+    assert agent2.session.summary == ""
+    assert agent2.session.offset == 1
+
+
+def test_overflow_recovery_compacts_and_retries_once_preserving_last_user() -> None:
+    gw = _ScriptedGateway(
+        steps=[
+            RuntimeError("This model's maximum context length is 128000 tokens"),
+            _stop_deltas("溢出自愈摘要"),
+            _stop_deltas("自愈重试成功"),
+        ]
+    )
+    engine = AgentEngine(gw)
+    profile = Profile(name="溢出自愈", prompt="系统提示词", tools=[])
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("mock-model")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="旧问题一"),
+        Message(
+            role=Role.ASSISTANT,
+            content="旧工具调用",
+            tool_calls=[ToolCall(id="c1", name="echo", arguments={"x": 1})],
+        ),
+        Message(
+            role=Role.USER,
+            tool_results=[ToolResult(id="c1", name="echo", content="旧工具结果")],
+        ),
+        Message(role=Role.ASSISTANT, content="旧回答一"),
+    ])
+
+    deltas: list[Delta] = list(agent.stream("请总结当前进展"))
+    text: str = "".join(d.content or "" for d in deltas)
+
+    assert text == "自愈重试成功"
+    assert len(gw.requests) == 3
+    assert agent.session.summary == "溢出自愈摘要"
+    assert agent.session.offset == 5
+    assert agent.session.history_epoch == 1
+    assert gw.requests[2].messages[-1].content == "请总结当前进展"
+    assert agent.session.messages[-1].content == "自愈重试成功"
+
+
+def test_overflow_recovery_retries_at_most_once_and_reraises_on_second_overflow() -> None:
+    gw = _ScriptedGateway(
+        steps=[
+            RuntimeError("prompt is too long: 210000 tokens > 200000 maximum"),
+            _stop_deltas("压缩后摘要"),
+            RuntimeError("prompt is too long: still exceeds limit"),
+        ]
+    )
+    engine = AgentEngine(gw)
+    profile = Profile(name="最多重试一次", prompt="系统提示词", tools=[])
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("mock-model")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="旧问题"),
+        Message(role=Role.ASSISTANT, content="旧回答"),
+    ])
+
+    with pytest.raises(RuntimeError, match="still exceeds limit"):
+        list(agent.stream("新问题"))
+
+    assert len(gw.requests) == 3
+    assert agent.session.summary == "压缩后摘要"
+
+
+def test_overflow_after_stream_yielded_content_does_not_retry() -> None:
+    class _MidStreamOverflowGateway(_ScriptedGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            self.requests.append(request.model_copy(deep=True))
+            yield Delta(id="mid", content="已输出半句")
+            raise RuntimeError("context_length_exceeded mid stream")
+
+    gw = _MidStreamOverflowGateway(steps=[])
+    engine = AgentEngine(gw)
+    profile = Profile(name="流中溢出不重试", prompt="系统提示词", tools=[])
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("mock-model")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="旧问题"),
+        Message(role=Role.ASSISTANT, content="旧回答"),
+    ])
+
+    received: list[str] = []
+    with pytest.raises(RuntimeError, match="context_length_exceeded"):
+        for delta in agent.stream("新问题"):
+            if delta.content:
+                received.append(delta.content)
+
+    assert received == ["已输出半句"]
+    assert len(gw.requests) == 1
+    assert agent.session.summary == ""
+
+
+def test_repeat_tool_call_reminder_thresholds_canonical_args_redaction_and_reset() -> None:
+    def _echo_pair(a: int, api_key: str) -> str:
+        return f"ok:{a}"
+
+    secret_val: str = "sk-secret1234567890"
+    echo_tool = LocalTool(_echo_pair, name="echo-pair", concurrency_safe=True)
+    # 连续 8 次相同调用（不同键序）覆盖 3/5/8 三档 -> 换参数重置 -> 跨轮自动重置
+    steps: list[list[Delta] | BaseException] = [
+        [
+            Delta(
+                id="r1",
+                tool_calls=[
+                    ToolCall(id="c1", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                    ToolCall(id="c2", name=echo_tool.name, arguments={"api_key": secret_val, "a": 1}),
+                    ToolCall(id="c3", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [
+            Delta(
+                id="r2",
+                tool_calls=[
+                    ToolCall(id="c4", name=echo_tool.name, arguments={"api_key": secret_val, "a": 1}),
+                    ToolCall(id="c5", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                    ToolCall(id="c6", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                    ToolCall(id="c7", name=echo_tool.name, arguments={"api_key": secret_val, "a": 1}),
+                    ToolCall(id="c8", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [
+            Delta(
+                id="r3",
+                tool_calls=[
+                    ToolCall(id="c9", name=echo_tool.name, arguments={"a": 9, "api_key": secret_val}),
+                    ToolCall(id="c10", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        _stop_deltas("第一轮完成"),
+        # 第二次新用户轮次：连续 2 次相同调用应从 1 重新计数，不得沿用上一轮计数
+        [
+            Delta(
+                id="r4",
+                tool_calls=[
+                    ToolCall(id="c11", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                    ToolCall(id="c12", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        _stop_deltas("第二轮完成"),
+    ]
+    gw = _ScriptedGateway(steps=steps)
+    engine = AgentEngine(gw)
+    engine.register_tool(echo_tool)
+    profile = Profile(
+        name="重复调用提醒",
+        prompt="系统提示词",
+        tools=[echo_tool.name],
+        max_iterations=10,
+    )
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("mock-model")
+
+    list(agent.stream("执行工具"))
+    list(agent.stream("新一轮执行"))
+
+    assert REPEAT_CALL_THRESHOLDS == (3, 5, 8)
+    # 第一批：c1/c2 无提醒，c3 命中第 1 档（温和提醒）
+    batch1: list[ToolResult] = gw.requests[1].messages[-1].tool_results
+    assert "<system-reminder>" not in batch1[0].content
+    assert "<system-reminder>" not in batch1[1].content
+    assert "<system-reminder>" in batch1[2].content
+    assert "repeating the exact same tool call" in batch1[2].content
+
+    # 第二批：c5（第 5 次）与 c8（第 8 次）命中详细提醒，且凭据已被脱敏不得明文落入工具结果与明文摘要输入
+    batch2: list[ToolResult] = gw.requests[2].messages[-1].tool_results
+    assert "<system-reminder>" not in batch2[0].content
+    assert "consecutive_calls: 5" in batch2[1].content
+    assert "<system-reminder>" not in batch2[2].content
+    assert "<system-reminder>" not in batch2[3].content
+    assert "consecutive_calls: 8" in batch2[4].content
+    assert secret_val not in batch2[1].content
+    assert secret_val not in batch2[4].content
+    assert "***" in batch2[1].content
+
+    plaintext_for_summary: list[Message] = agent._build_plaintext_messages(agent.session.messages)
+    assert all(secret_val not in msg.content for msg in plaintext_for_summary)
+
+    # 第三批：c9 换参数重置，c10 计为 1，均无提醒
+    batch3: list[ToolResult] = gw.requests[3].messages[-1].tool_results
+    assert "<system-reminder>" not in batch3[0].content
+    assert "<system-reminder>" not in batch3[1].content
+
+    # 新用户轮次自动重置：c11/c12 分别为第 1、2 次，均无提醒
+    batch4: list[ToolResult] = gw.requests[5].messages[-1].tool_results
+    assert "<system-reminder>" not in batch4[0].content
+    assert "<system-reminder>" not in batch4[1].content
+
+
+def test_repeat_reminder_skipped_on_abort_and_parse_error_resets_chain() -> None:
+    def _ping_empty() -> str:
+        return "pong"
+
+    ping_tool = LocalTool(_ping_empty, name="ping-empty")
+    # 故意使用空字典 `{}` 合法参数与同样 `arguments={}` 的 parse_error 交替，确保只有显式 parse_error 断链逻辑生效时才重置
+    steps: list[list[Delta] | BaseException] = [
+        [
+            Delta(
+                id="r1",
+                tool_calls=[
+                    ToolCall(id="c1", name=ping_tool.name, arguments={}),
+                    ToolCall(id="c2", name=ping_tool.name, arguments={}),
+                    ToolCall(
+                        id="c-bad",
+                        name=ping_tool.name,
+                        arguments={},
+                        parse_error="参数 JSON 解析失败",
+                    ),
+                    ToolCall(id="c3", name=ping_tool.name, arguments={}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        _stop_deltas("结束"),
+    ]
+    gw = _ScriptedGateway(steps=steps)
+    engine = AgentEngine(gw)
+    engine.register_tool(ping_tool)
+    profile = Profile(name="坏JSON断链", prompt="系统", tools=[ping_tool.name])
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("mock-model")
+
+    list(agent.stream("测试断链"))
+    results: list[ToolResult] = gw.requests[1].messages[-1].tool_results
+    assert results[0].is_error is False
+    assert results[2].is_error is True
+    assert results[3].is_error is False
+    assert all("<system-reminder>" not in r.content for r in results)
+
+    # 中止路径进入 _close_pending_tool_calls()，不应注入重复提醒
+    abort_steps: list[list[Delta] | BaseException] = [
+        [
+            Delta(
+                id="r-abort",
+                tool_calls=[
+                    ToolCall(id="a1", name=ping_tool.name, arguments={}),
+                    ToolCall(id="a2", name=ping_tool.name, arguments={}),
+                    ToolCall(id="a3", name=ping_tool.name, arguments={}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ]
+    ]
+    gw2 = _ScriptedGateway(steps=abort_steps)
+    engine2 = AgentEngine(gw2)
+    engine2.register_tool(ping_tool)
+    agent2 = engine2.create_agent(profile, save=False)
+    agent2.set_model("mock-model")
+
+    end_count: int = 0
+    for delta in agent2.stream("测试中止"):
+        if delta.event == DeltaEvent.TOOL_END:
+            end_count += 1
+            if end_count == 2:
+                agent2.abort_stream()
+
+    closed_results: list[ToolResult] = agent2.session.messages[-1].tool_results
+    assert len(closed_results) == 3
+    assert closed_results[2].is_error is True
+    assert all("<system-reminder>" not in r.content for r in closed_results)

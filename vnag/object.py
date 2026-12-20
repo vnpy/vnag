@@ -127,9 +127,15 @@ class Profile(BaseModel):
     use_skills: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
-    max_iterations: int = 10
+    max_iterations: int = 50
     compaction_threshold: int = 0
     compaction_turns: int = 3
+    compaction_ratio: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+    )
     reasoning_effort: str | None = None
 
 
