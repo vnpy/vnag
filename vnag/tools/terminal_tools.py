@@ -177,8 +177,8 @@ def which_command(command: str) -> str:
 # 注册工具
 run_shell_tool: LocalTool = LocalTool(run_shell)
 
-get_system_info_tool: LocalTool = LocalTool(get_system_info)
+get_system_info_tool: LocalTool = LocalTool(get_system_info, concurrency_safe=True)
 
-get_env_variable_tool: LocalTool = LocalTool(get_env_variable)
+get_env_variable_tool: LocalTool = LocalTool(get_env_variable, concurrency_safe=True)
 
-which_command_tool: LocalTool = LocalTool(which_command)
+which_command_tool: LocalTool = LocalTool(which_command, concurrency_safe=True)

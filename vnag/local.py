@@ -1,23 +1,239 @@
-"""本地工具封装、Schema 推导与模块发现管理器。"""
+"""本地工具封装、@tool 装饰器、Schema 推导与参数校验及模块发现管理器。"""
 
 from collections.abc import Callable
-from typing import Any, Union, get_args, get_origin, get_type_hints
-from pathlib import Path
-from types import ModuleType, UnionType
+import copy
+from functools import reduce
 import hashlib
-import inspect
 import importlib
 import importlib.util
+import inspect
+import operator
+from pathlib import Path
+import re
 import sys
 import traceback
+from types import ModuleType, UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints, overload
+
+from pydantic import ConfigDict, Field, StrictBool, StrictFloat, StrictInt, TypeAdapter, ValidationError, create_model
+from pydantic.fields import FieldInfo
 
 from .gateway import sanitize_diagnostic
 from .object import ToolError, ToolSchema
 from .utility import get_working_dir
 
+_SENSITIVE_PARAM_PATTERN: re.Pattern[str] = re.compile(
+    r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE)",
+    re.IGNORECASE,
+)
+_STRICT_SCALAR_MAP: dict[type[Any], Any] = {
+    bool: StrictBool,
+    int: StrictInt,
+    float: StrictFloat,
+}
+_LIST_SCHEMA_KEYS: frozenset[str] = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
+_DICT_SCHEMA_KEYS: frozenset[str] = frozenset({"items", "additionalProperties"})
+
+
+def is_async_callable(obj: Any) -> bool:
+    """判断可调用对象是否为协程函数或异步生成器函数（含可调用实例的 __call__）。"""
+    if inspect.iscoroutinefunction(obj) or inspect.isasyncgenfunction(obj):
+        return True
+    if not callable(obj) or inspect.isroutine(obj) or isinstance(obj, type):
+        return False
+    call_method: Any = type(obj).__call__
+    return inspect.iscoroutinefunction(call_method) or inspect.isasyncgenfunction(call_method)
+
+
+def _harden_annotation(annotation: Any) -> Any:
+    """收紧 bool/int/float 隐式互转，同时保留 JSON 字符串到 Path/Enum/BaseModel 的合法转换。"""
+    if isinstance(annotation, type) and annotation in _STRICT_SCALAR_MAP:
+        return _STRICT_SCALAR_MAP[annotation]
+
+    origin: Any = get_origin(annotation)
+    if origin is None or origin is Literal:
+        return annotation
+
+    args: tuple[Any, ...] = get_args(annotation)
+    if origin is Annotated:
+        return Annotated[(_harden_annotation(args[0]), *args[1:])]
+    if origin in (Union, UnionType):
+        return reduce(operator.or_, (_harden_annotation(arg) for arg in args))
+    if origin in (list, set, frozenset, dict, tuple) and args:
+        return origin[tuple(arg if arg is Ellipsis else _harden_annotation(arg) for arg in args)]
+    return annotation
+
+
+def _clean_derived_schema(
+    schema: dict[str, Any],
+    *,
+    explicit_titles: frozenset[str],
+) -> dict[str, Any]:
+    """规整自动推导的 JSON Schema：展开非递归 $ref、const 转 enum、保留显式 title 并剥离敏感默认值。"""
+    defs: dict[str, Any] = schema["$defs"] if isinstance(schema.get("$defs"), dict) else {}
+    keep_defs: set[str] = set()
+
+    def _clean(
+        node: Any,
+        visiting: frozenset[str],
+        *,
+        preserve_title: bool = False,
+        is_root: bool = False,
+    ) -> Any:
+        if not isinstance(node, dict):
+            return node
+
+        ref: Any = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            ref_name: str = ref.removeprefix("#/$defs/")
+            if ref_name in defs and ref_name not in visiting:
+                target: Any = _clean(defs[ref_name], visiting | {ref_name})
+                merged: dict[str, Any] = dict(target) if isinstance(target, dict) else {}
+                for key, value in node.items():
+                    if key == "$ref" or (key == "title" and not preserve_title):
+                        continue
+                    merged[key] = _clean(value, visiting)
+                return merged
+            keep_defs.add(ref_name)
+
+        cleaned: dict[str, Any] = {}
+        for key, value in node.items():
+            if key == "$defs" or (key == "title" and not preserve_title):
+                continue
+            if key == "const" and "enum" not in node:
+                cleaned["enum"] = [value]
+            elif key == "properties" and isinstance(value, dict):
+                cleaned_props: dict[str, Any] = {}
+                for prop_name, prop_schema in value.items():
+                    entry: Any = _clean(
+                        prop_schema,
+                        visiting,
+                        preserve_title=is_root and prop_name in explicit_titles,
+                    )
+                    if isinstance(entry, dict) and _SENSITIVE_PARAM_PATTERN.search(prop_name):
+                        entry.pop("default", None)
+                    cleaned_props[prop_name] = entry
+                cleaned[key] = cleaned_props
+            elif key in _LIST_SCHEMA_KEYS and isinstance(value, list):
+                cleaned[key] = [_clean(item, visiting) for item in value]
+            elif key in _DICT_SCHEMA_KEYS and isinstance(value, dict):
+                cleaned[key] = _clean(value, visiting)
+            else:
+                cleaned[key] = value
+        return cleaned
+
+    result: dict[str, Any] = _clean(schema, frozenset(), is_root=True)
+    if keep_defs:
+        result["$defs"] = {
+            name: _clean(defs[name], frozenset({name}))
+            for name in sorted(keep_defs)
+            if name in defs
+        }
+    return result
+
+
+def _extract_param_spec(
+    param: inspect.Parameter,
+    annotation: Any,
+) -> tuple[Any, Any, bool]:
+    """保留 Annotated 中的 Pydantic 约束元数据，合入首个字符串描述，并标记是否声明显式 title。"""
+    default_val: Any = param.default if param.default is not inspect.Parameter.empty else ...
+    is_field_default: bool = isinstance(param.default, FieldInfo)
+    has_explicit_title: bool = is_field_default and param.default.title is not None
+    has_explicit_desc: bool = is_field_default and param.default.description is not None
+
+    hardened: Any = _harden_annotation(annotation)
+    if get_origin(hardened) is not Annotated:
+        return (hardened, default_val, has_explicit_title)
+
+    args: tuple[Any, ...] = get_args(hardened)
+    base_type: Any = args[0]
+    description: str | None = None
+    kept_meta: list[Any] = []
+
+    for meta in args[1:]:
+        if isinstance(meta, str):
+            if description is None:
+                description = meta
+            continue
+        if isinstance(meta, FieldInfo):
+            has_explicit_title = has_explicit_title or meta.title is not None
+            has_explicit_desc = has_explicit_desc or meta.description is not None
+        kept_meta.append(meta)
+
+    if description is not None and not has_explicit_desc:
+        kept_meta.append(Field(description=description))
+
+    if not kept_meta:
+        return (base_type, default_val, has_explicit_title)
+    return (Annotated[(base_type, *kept_meta)], default_val, has_explicit_title)
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """将 Pydantic 参数校验失败折叠为面向模型的简明修正提示。"""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in err.get('loc', ())) or 'arguments'}: {err.get('msg', 'invalid value')}"
+        for err in exc.errors()
+    )
+
+
+def _build_args_validator(
+    func: Callable[..., Any],
+) -> tuple[TypeAdapter[Any], tuple[str, ...], dict[str, Any]]:
+    """基于函数签名构造 Pydantic TypeAdapter 校验器、字段名元组与规整后的 JSON Schema。"""
+    func_name: str = getattr(func, "__name__", type(func).__name__)
+    sig: inspect.Signature = inspect.signature(func)
+    hint_target: Any = (
+        func if inspect.isroutine(func) or isinstance(func, type) else type(func).__call__
+    )
+    type_hints: dict[str, Any] = (
+        get_type_hints(hint_target, include_extras=True)
+        if getattr(hint_target, "__annotations__", None)
+        else {}
+    )
+
+    field_specs: dict[str, Any] = {}
+    explicit_titles: set[str] = set()
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            raise TypeError(f"工具函数 [{func_name}] 自动推导 Schema 时不支持参数 {param}")
+        if param_name.startswith("_"):
+            raise TypeError(
+                f"工具函数 [{func_name}] 自动推导 Schema 时不支持以下划线开头的参数 [{param_name}]"
+            )
+
+        spec_ann, spec_default, has_title = _extract_param_spec(param, type_hints.get(param_name, Any))
+        field_specs[param_name] = (spec_ann, spec_default)
+        if has_title:
+            explicit_titles.add(param_name)
+
+    args_model: Any = create_model(
+        f"_{func_name}_Args",
+        __config__=ConfigDict(extra="forbid", protected_namespaces=(), validate_default=True),
+        **field_specs,
+    )
+    validator: TypeAdapter[Any] = TypeAdapter(args_model)
+    derived_schema: dict[str, Any] = _clean_derived_schema(
+        validator.json_schema(),
+        explicit_titles=frozenset(explicit_titles),
+    )
+    return validator, tuple(field_specs.keys()), derived_schema
+
+
+def generate_function_schema(func: Callable[..., Any]) -> dict[str, Any]:
+    """基于 Pydantic TypeAdapter 从函数签名生成 JSON Schema。"""
+    _, _, derived_schema = _build_args_validator(func)
+    return derived_schema
+
 
 class LocalTool:
-    """本地工具模板"""
+    """本地同步工具封装：自动推导 JSON Schema、执行入参校验并承载并发安全标记。"""
 
     def __init__(
         self,
@@ -25,16 +241,31 @@ class LocalTool:
         name: str = "",
         description: str = "",
         parameters: dict[str, Any] | None = None,
+        *,
+        concurrency_safe: bool = False,
     ) -> None:
-        """构造函数"""
+        """初始化本地工具，保持 `{module-dashed}_{name-dashed}` 命名向后兼容。"""
+        if not callable(function):
+            raise TypeError(f"LocalTool 的 function 必须为可调用对象，实际为 {type(function).__name__}")
+        func_name: str = getattr(function, "__name__", type(function).__name__)
+        if is_async_callable(function):
+            raise TypeError(f"LocalTool 仅支持同步函数，不支持 async 协程或异步生成器 [{func_name}]")
+        if not isinstance(concurrency_safe, bool):
+            raise TypeError(f"concurrency_safe 必须为 bool，实际为 {type(concurrency_safe).__name__}")
+
         if name == "":
-            name = function.__name__
+            name = func_name
+        if description == "":
+            description = inspect.getdoc(function) or ""
 
-        if description == "" and function.__doc__:
-            description = function.__doc__
-
+        # 未提供显式 parameters 时自动构建 Pydantic Schema 与校验器；
+        # 显式提供 parameters 时由调用方全权定义参数结构，兼容可调用实例与 **kwargs 动态函数。
+        validator: TypeAdapter[Any] | None = None
+        field_names: tuple[str, ...] = ()
         if parameters is None:
-            parameters = generate_function_schema(function)
+            validator, field_names, parameters = _build_args_validator(function)
+        else:
+            parameters = copy.deepcopy(parameters)
 
         module: str = function.__module__.split(".")[-1]
 
@@ -46,14 +277,110 @@ class LocalTool:
         self.description: str = description
         self.parameters: dict[str, Any] = parameters
         self.function: Callable[..., Any] = function
+        self.concurrency_safe: bool = concurrency_safe
+        self._validator: TypeAdapter[Any] | None = validator
+        self._field_names: tuple[str, ...] = field_names
 
     def get_schema(self) -> ToolSchema:
-        """获取工具的 Schema"""
+        """获取工具的 Schema 深拷贝。"""
         return ToolSchema(
             name=self.name,
             description=self.description,
-            parameters=self.parameters
+            parameters=copy.deepcopy(self.parameters),
         )
+
+    def validate_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """调用前经 Pydantic TypeAdapter 校验并转换入参，失败时抛出脱敏 ToolError。"""
+        if not isinstance(arguments, dict):
+            raise ToolError(f"工具 [{self.name}] 参数必须为 JSON 对象，实际为 {type(arguments).__name__}")
+        if self._validator is None:
+            return dict(arguments)
+
+        try:
+            validated: Any = self._validator.validate_python(arguments)
+        except ValidationError as exc:
+            raise ToolError(
+                sanitize_diagnostic(f"工具 [{self.name}] 参数校验失败: {_format_validation_error(exc)}")
+            ) from exc
+        except Exception as exc:
+            raise ToolError(
+                sanitize_diagnostic(f"工具 [{self.name}] 参数校验异常: {type(exc).__name__}: {exc}")
+            ) from exc
+
+        return {field_name: getattr(validated, field_name) for field_name in self._field_names}
+
+    def execute(self, arguments: dict[str, Any]) -> str:
+        """校验入参并执行底层同步工具函数，异常与异步返回值均统一转为脱敏 ToolError。"""
+        call_kwargs: dict[str, Any] = self.validate_arguments(arguments)
+        try:
+            result: Any = self.function(**call_kwargs)
+        except ToolError as exc:
+            raise ToolError(sanitize_diagnostic(str(exc))) from exc
+        except Exception as exc:
+            raise ToolError(
+                sanitize_diagnostic(f"工具 [{self.name}] 执行失败: {type(exc).__name__}: {exc}")
+            ) from exc
+
+        if inspect.iscoroutine(result):
+            result.close()
+            raise ToolError(f"工具 [{self.name}] 仅支持同步返回，不支持返回协程对象")
+        if inspect.isawaitable(result) or inspect.isasyncgen(result):
+            raise ToolError(
+                f"工具 [{self.name}] 仅支持同步返回，不支持返回异步对象 ({type(result).__name__})"
+            )
+
+        return str(result)
+
+
+@overload
+def tool(
+    function: Callable[..., Any],
+    *,
+    name: str = "",
+    description: str = "",
+    parameters: dict[str, Any] | None = None,
+    concurrency_safe: bool = False,
+) -> LocalTool: ...
+
+
+@overload
+def tool(
+    function: None = None,
+    *,
+    name: str = "",
+    description: str = "",
+    parameters: dict[str, Any] | None = None,
+    concurrency_safe: bool = False,
+) -> Callable[[Callable[..., Any]], LocalTool]: ...
+
+
+def tool(
+    function: Callable[..., Any] | None = None,
+    *,
+    name: str = "",
+    description: str = "",
+    parameters: dict[str, Any] | None = None,
+    concurrency_safe: bool = False,
+) -> LocalTool | Callable[[Callable[..., Any]], LocalTool]:
+    """
+    将同步函数声明为 LocalTool 的装饰器。
+
+    支持无参 `@tool` 或带参 `@tool(concurrency_safe=True, name=..., description=...)`，
+    保持 `{module-dashed}_{name-dashed}` 命名兼容，并自动启用 Pydantic TypeAdapter
+    JSON Schema 推导与执行前入参校验。
+    """
+    def _decorator(fn: Callable[..., Any]) -> LocalTool:
+        return LocalTool(
+            fn,
+            name=name,
+            description=description,
+            parameters=parameters,
+            concurrency_safe=concurrency_safe,
+        )
+
+    if function is not None:
+        return _decorator(function)
+    return _decorator
 
 
 class LocalManager:
@@ -68,12 +395,16 @@ class LocalManager:
 
     def register_function(self, function: Callable[..., Any]) -> None:
         """注册函数"""
-        tool: LocalTool = LocalTool(function)
-        self.register_tool(tool)
+        local_tool: LocalTool = LocalTool(function)
+        self.register_tool(local_tool)
 
     def register_tool(self, tool: LocalTool) -> None:
         """注册工具"""
         self.tools[tool.name] = tool
+
+    def get_tool(self, tool_name: str) -> LocalTool | None:
+        """按名称获取已注册的本地工具，不存在时返回 None。"""
+        return self.tools.get(tool_name)
 
     def load_tools(self) -> None:
         """加载内置本地工具与用户目录自定义工具。"""
@@ -163,104 +494,12 @@ class LocalManager:
 
     def list_tools(self) -> list[ToolSchema]:
         """列出所有已注册的本地工具"""
-        return list([tool.get_schema() for tool in self.tools.values()])
+        return [local_tool.get_schema() for local_tool in self.tools.values()]
 
     def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
-        """执行本地工具；工具缺失或执行异常时抛出 ToolError。"""
-        tool: LocalTool | None = self.tools.get(tool_name)
-        if not tool:
+        """执行本地工具；工具缺失、入参校验失败或执行异常时抛出 ToolError。"""
+        local_tool: LocalTool | None = self.tools.get(tool_name)
+        if not local_tool:
             raise ToolError(f"工具 [{tool_name}] 未找到")
 
-        try:
-            result: Any = tool.function(**arguments)
-            return str(result)
-        except ToolError:
-            raise
-        except Exception as exc:
-            raise ToolError(
-                sanitize_diagnostic(
-                    f"工具 [{tool_name}] 执行失败: {type(exc).__name__}: {exc}"
-                )
-            ) from exc
-
-
-def convert_python_type(python_type: Any) -> dict[str, Any]:
-    """将 Python 类型转换为基础 JSON Schema 属性。"""
-    type_mapping: dict[type[Any], str] = {
-        str: "string",
-        int: "integer",
-        float: "number",
-        bool: "boolean",
-        list: "array",
-        dict: "object",
-    }
-
-    origin: Any = get_origin(python_type)
-    if origin is not None:
-        python_type = origin
-
-    json_type: str = type_mapping.get(python_type, "string")
-    return {"type": json_type}
-
-
-def _split_optional(annotation: Any) -> tuple[Any, bool]:
-    """拆分 Optional[T] 或 T | None。"""
-    origin: Any = get_origin(annotation)
-    if origin not in (Union, UnionType):
-        return annotation, False
-
-    args: tuple[Any, ...] = get_args(annotation)
-    non_none_args: list[Any] = [
-        arg for arg in args if arg is not type(None)
-    ]
-    is_nullable: bool = len(non_none_args) == 1 and len(non_none_args) != len(args)
-    if not is_nullable:
-        return annotation, False
-
-    return non_none_args[0], True
-
-
-def _get_param_schema(annotation: Any) -> dict[str, Any]:
-    """根据类型注解生成参数 schema。"""
-    base_type, nullable = _split_optional(annotation)
-
-    if base_type is Any:
-        schema: dict[str, Any] = {"type": "string"}
-    elif get_origin(base_type) in (Union, UnionType):
-        schema = {"type": "string"}
-    else:
-        schema = convert_python_type(base_type)
-
-    if nullable:
-        schema["nullable"] = True
-
-    return schema
-
-
-def generate_function_schema(func: Callable[..., Any]) -> dict[str, Any]:
-    """从函数签名生成参数schema"""
-    sig: inspect.Signature = inspect.signature(func)
-    type_hints: dict[str, Any] = get_type_hints(func) if func.__annotations__ else {}
-
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-
-    for param_name, param in sig.parameters.items():
-        if param_name in ("self", "cls"):
-            continue
-
-        # 获取类型
-        param_type: Any = type_hints.get(param_name, Any)
-        prop: dict[str, Any] = _get_param_schema(param_type)
-
-        # 从默认值判断是否必需
-        if param.default == inspect.Parameter.empty:
-            required.append(param_name)
-
-        properties[param_name] = prop
-
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": required
-    }
+        return local_tool.execute(arguments)

@@ -37,10 +37,10 @@ def day_of_week() -> str:
 
 
 # 注册工具
-current_date_tool: LocalTool = LocalTool(current_date)
+current_date_tool: LocalTool = LocalTool(current_date, concurrency_safe=True)
 
-current_time_tool: LocalTool = LocalTool(current_time)
+current_time_tool: LocalTool = LocalTool(current_time, concurrency_safe=True)
 
-current_datetime_tool: LocalTool = LocalTool(current_datetime)
+current_datetime_tool: LocalTool = LocalTool(current_datetime, concurrency_safe=True)
 
-day_of_week_tool: LocalTool = LocalTool(day_of_week)
+day_of_week_tool: LocalTool = LocalTool(day_of_week, concurrency_safe=True)

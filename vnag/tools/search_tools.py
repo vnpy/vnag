@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from pathlib import Path
+import threading
 from typing import Any
 from urllib.parse import quote
 
@@ -24,6 +25,7 @@ _DEFAULT_SETTING: dict[str, str] = {
 # 默认配置（首次执行搜索工具时按需只读加载，不在导入期写盘）
 setting: dict[str, str] = dict(_DEFAULT_SETTING)
 _setting_loaded: bool = False
+_setting_lock: threading.Lock = threading.Lock()
 
 
 def _get_setting() -> dict[str, str]:
@@ -37,18 +39,18 @@ def _get_setting() -> dict[str, str]:
         return isolated
 
     global _setting_loaded
-    if not _setting_loaded:
-        loaded = load_json(SETTING_NAME)
-        parsed: dict[str, str] = {
-            key: "" if value is None else str(value)
-            for key, value in loaded.items()
-        }
-        for key, value in parsed.items():
-            if not setting.get(key):
-                setting[key] = value
-        _setting_loaded = True
+    with _setting_lock:
+        if _setting_loaded:
+            return dict(setting)
 
-    return setting
+    loaded = load_json(SETTING_NAME)
+    with _setting_lock:
+        if not _setting_loaded:
+            for key, value in loaded.items():
+                if not setting.get(key):
+                    setting[key] = "" if value is None else str(value)
+            _setting_loaded = True
+        return dict(setting)
 
 
 def _get_requests_proxies() -> dict[str, str] | None:
@@ -644,14 +646,14 @@ def search_and_read(
 
 
 # 注册工具
-bocha_search_tool: LocalTool = LocalTool(bocha_search)
+bocha_search_tool: LocalTool = LocalTool(bocha_search, concurrency_safe=True)
 
-tavily_search_tool: LocalTool = LocalTool(tavily_search)
+tavily_search_tool: LocalTool = LocalTool(tavily_search, concurrency_safe=True)
 
-serper_search_tool: LocalTool = LocalTool(serper_search)
+serper_search_tool: LocalTool = LocalTool(serper_search, concurrency_safe=True)
 
-jina_search_tool: LocalTool = LocalTool(jina_search)
+jina_search_tool: LocalTool = LocalTool(jina_search, concurrency_safe=True)
 
-search_web_tool: LocalTool = LocalTool(search_web)
+search_web_tool: LocalTool = LocalTool(search_web, concurrency_safe=True)
 
-search_and_read_tool: LocalTool = LocalTool(search_and_read)
+search_and_read_tool: LocalTool = LocalTool(search_and_read, concurrency_safe=True)

@@ -89,10 +89,10 @@ def get_mac_address() -> str:
 # 注册工具
 ping_tool: LocalTool = LocalTool(ping)
 
-telnet_tool: LocalTool = LocalTool(telnet)
+telnet_tool: LocalTool = LocalTool(telnet, concurrency_safe=True)
 
-get_local_ip_tool: LocalTool = LocalTool(get_local_ip)
+get_local_ip_tool: LocalTool = LocalTool(get_local_ip, concurrency_safe=True)
 
 get_public_ip_tool: LocalTool = LocalTool(get_public_ip)
 
-get_mac_address_tool: LocalTool = LocalTool(get_mac_address)
+get_mac_address_tool: LocalTool = LocalTool(get_mac_address, concurrency_safe=True)

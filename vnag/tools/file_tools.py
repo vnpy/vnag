@@ -532,21 +532,21 @@ def replace_line_block(
 
 
 # 注册工具
-list_directory_tool: LocalTool = LocalTool(list_directory)
+list_directory_tool: LocalTool = LocalTool(list_directory, concurrency_safe=True)
 
-read_file_tool: LocalTool = LocalTool(read_file)
+read_file_tool: LocalTool = LocalTool(read_file, concurrency_safe=True)
 
-read_file_snippet_tool: LocalTool = LocalTool(read_file_snippet)
+read_file_snippet_tool: LocalTool = LocalTool(read_file_snippet, concurrency_safe=True)
 
 write_file_tool: LocalTool = LocalTool(write_file)
 
 delete_file_tool: LocalTool = LocalTool(delete_file)
 
-check_file_tool: LocalTool = LocalTool(check_file)
+check_file_tool: LocalTool = LocalTool(check_file, concurrency_safe=True)
 
-glob_files_tool: LocalTool = LocalTool(glob_files)
+glob_files_tool: LocalTool = LocalTool(glob_files, concurrency_safe=True)
 
-search_content_tool: LocalTool = LocalTool(search_content)
+search_content_tool: LocalTool = LocalTool(search_content, concurrency_safe=True)
 
 replace_content_tool: LocalTool = LocalTool(replace_content)
 

@@ -130,4 +130,4 @@ init_todos_tool: LocalTool = LocalTool(init_todos)
 
 update_todos_tool: LocalTool = LocalTool(update_todos)
 
-read_todos_tool: LocalTool = LocalTool(read_todos)
+read_todos_tool: LocalTool = LocalTool(read_todos, concurrency_safe=True)

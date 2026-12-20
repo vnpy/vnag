@@ -1,4 +1,5 @@
 from pathlib import Path
+import threading
 from typing import Any
 
 import requests
@@ -17,6 +18,7 @@ _DEFAULT_SETTING: dict[str, str] = {
 # 默认配置（首次执行网页抓取工具时按需只读加载，不在导入期写盘）
 setting: dict[str, str] = dict(_DEFAULT_SETTING)
 _setting_loaded: bool = False
+_setting_lock: threading.Lock = threading.Lock()
 
 
 def _get_setting() -> dict[str, str]:
@@ -30,18 +32,18 @@ def _get_setting() -> dict[str, str]:
         return isolated
 
     global _setting_loaded
-    if not _setting_loaded:
-        loaded = load_json(SETTING_NAME)
-        parsed: dict[str, str] = {
-            key: "" if value is None else str(value)
-            for key, value in loaded.items()
-        }
-        for key, value in parsed.items():
-            if not setting.get(key):
-                setting[key] = value
-        _setting_loaded = True
+    with _setting_lock:
+        if _setting_loaded:
+            return dict(setting)
 
-    return setting
+    loaded = load_json(SETTING_NAME)
+    with _setting_lock:
+        if not _setting_loaded:
+            for key, value in loaded.items():
+                if not setting.get(key):
+                    setting[key] = "" if value is None else str(value)
+            _setting_loaded = True
+        return dict(setting)
 
 
 def _get_requests_proxies() -> dict[str, str] | None:
@@ -148,10 +150,10 @@ def check_link(url: str) -> str:
 
 
 # 注册工具
-fetch_html_tool: LocalTool = LocalTool(fetch_html)
+fetch_html_tool: LocalTool = LocalTool(fetch_html, concurrency_safe=True)
 
-fetch_json_tool: LocalTool = LocalTool(fetch_json)
+fetch_json_tool: LocalTool = LocalTool(fetch_json, concurrency_safe=True)
 
-fetch_markdown_tool: LocalTool = LocalTool(fetch_markdown)
+fetch_markdown_tool: LocalTool = LocalTool(fetch_markdown, concurrency_safe=True)
 
-check_link_tool: LocalTool = LocalTool(check_link)
+check_link_tool: LocalTool = LocalTool(check_link, concurrency_safe=True)
