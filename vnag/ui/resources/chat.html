@@ -454,6 +454,12 @@
                         cancelAnimationFrame(state.rafId);
                         state.rafId = null;
                     }
+                    // 首帧前失败或停止时，仅移除本轮的空占位。
+                    if (!state.content.raw.trim() && !state.thinking.raw.trim()) {
+                        streamStates.delete(msgId);
+                        messageDiv.remove();
+                        return;
+                    }
                     // 定稿时按完整 Markdown 渲染一次，确保空行列表、后置引用链接、列表内代码块等与历史重开 100% 一致
                     const thinkingContentDiv = state.thinkingContainer.querySelector('.thinking-content');
                     if (state.thinking.raw.trim()) {

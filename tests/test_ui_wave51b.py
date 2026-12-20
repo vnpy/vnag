@@ -24,6 +24,8 @@ from vnag.object import (  # noqa: E402
     Request,
     Response,
     SessionMeta,
+    ToolCall,
+    ToolResult,
     Usage,
 )
 from vnag.ui.ask import AskDialogManager  # noqa: E402
@@ -277,6 +279,82 @@ def test_history_widget_real_dom_finalize_markdown_consistency_and_no_raw_html(
     assert result["forkHref"] == "vnag://fork/3"
 
     widget.cleanup()
+
+
+def _history_snapshot(qtbot: Any, history: HistoryWidget) -> dict[str, Any]:
+    results: list[str] = []
+    history.page().runJavaScript("""
+        JSON.stringify({
+            replies: document.querySelectorAll('#history .assistant').length,
+            forks: document.querySelectorAll('#history .fork-button[href]').length,
+            thoughts: [...document.querySelectorAll('.thinking-content')].map(el => el.textContent.trim()).filter(Boolean),
+            tools: [...document.querySelectorAll('.message-content code')].map(el => el.textContent),
+            text: document.querySelector('#history .assistant:last-child .message-content')?.textContent.trim()
+        })
+    """, results.append)
+    qtbot.waitUntil(lambda: bool(results))
+    return json.loads(results[0])
+
+
+def test_empty_stream_removes_placeholder_and_keeps_previous_reply(qtbot: Any) -> None:
+    history = HistoryWidget("测试")
+    qtbot.addWidget(history)
+    qtbot.waitUntil(lambda: history.page_loaded)
+    history.append_message(Role.ASSISTANT, "上次回答", fork_prefix_len=3)
+    history.append_message(Role.USER, "新问题")
+    before = _history_snapshot(qtbot, history)
+    history.start_stream()
+    history.finish_stream(fork_prefix_len=4)
+    assert _history_snapshot(qtbot, history) == before
+
+
+@pytest.mark.parametrize("scenario", ["thinking", "tools", "interrupted", "between_waves"])
+def test_live_and_reloaded_history_match(qtbot: Any, tmp_path: Path, scenario: str) -> None:
+    with use_home_dir(tmp_path):
+        engine = AgentEngine(_FakeUiGateway(), home_dir=tmp_path)
+        engine.init()
+        try:
+            profile = engine.get_profile("聊天助手")
+            assert profile is not None
+            agent = engine.create_agent(profile)
+            agent.messages.extend([Message(role=Role.SYSTEM), Message(role=Role.USER, content="查询")])
+            widget = AgentWidget(engine, agent, lambda: None)
+            qtbot.addWidget(widget)
+            history = widget.history_widget
+            qtbot.waitUntil(lambda: history.page_loaded)
+            history.start_stream()
+            if scenario == "thinking":
+                history.update_thinking("部分思考")
+                agent.messages.append(Message(role=Role.ASSISTANT, thinking="部分思考"))
+            else:
+                name = "--main--_ticket"
+                calls = [ToolCall(id=key, name=name, arguments={}) for key in ("a", "b")]
+                agent.messages.append(Message(role=Role.ASSISTANT, tool_calls=calls))
+                results = [ToolResult(id=c.id, name=name, content="私有输出", is_error=c.id == "b") for c in calls]
+                agent.messages.append(Message(role=Role.USER, tool_results=results))
+                widget.on_tool_start(name)
+                if scenario != "between_waves":
+                    widget.on_tool_start(name)
+                widget.on_tool_end(name, True)
+                assert widget.tool_label.isHidden() == (scenario == "between_waves")
+                if scenario == "tools":
+                    widget.on_tool_end(name, False)
+                    assert widget.tool_label.isHidden()
+                else:
+                    agent.abort_stream()
+            widget.on_stream_finished()
+            assert widget.tool_label.isHidden()
+            live = _history_snapshot(qtbot, history)
+            widget.display_history()
+            assert _history_snapshot(qtbot, history) == live
+            if scenario == "thinking":
+                assert live["thoughts"] == ["部分思考"]
+            else:
+                assert live["tools"] == [name, name]
+                assert "成功" in live["text"] and "失败" in live["text"]
+                assert "私有输出" not in live["text"]
+        finally:
+            engine.close()
 
 
 def test_stream_worker_title_order_error_isolation_and_queued_cancellation(

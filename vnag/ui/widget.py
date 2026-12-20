@@ -48,6 +48,12 @@ from .factory import (
 _DEFAULT_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium", "high", "max")
 
 
+def _tool_status(name: str, *, success: bool) -> str:
+    """用行内代码保留工具名，避免 Markdown 排版替换连字符。"""
+    status = "执行成功" if success else "执行失败"
+    return f"\n\n{status} `{name}`\n\n"
+
+
 class QueuedMessage(NamedTuple):
     """消息队列中的消息结构"""
     role: Role
@@ -617,6 +623,7 @@ class AgentWidget(QtWidgets.QWidget):
         )
         self._on_stop_ask: Callable[[str], None] | None = on_stop_ask
         self._pending_reload_models: bool = False
+        self._running_tools: list[str] = []
         self.pending_attachments: list[Attachment] = []
 
         self.init_ui()
@@ -648,6 +655,11 @@ class AgentWidget(QtWidgets.QWidget):
 
         self.history_widget: HistoryWidget = HistoryWidget(profile_name=self.agent.profile.name)
         self.history_widget.fork_requested.connect(self._on_history_fork_requested)
+
+        self.tool_label: QtWidgets.QLabel = QtWidgets.QLabel()
+        self.tool_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.tool_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.tool_label.hide()
 
         self.send_button: QtWidgets.QPushButton = QtWidgets.QPushButton("发送")
         self.send_button.clicked.connect(self.send_message)
@@ -711,6 +723,7 @@ class AgentWidget(QtWidgets.QWidget):
         composer_vbox = QtWidgets.QVBoxLayout()
         composer_vbox.setContentsMargins(0, 0, 0, 0)
         composer_vbox.setSpacing(8)
+        composer_vbox.addWidget(self.tool_label)
         composer_vbox.addWidget(self.attachment_preview_widget)
         composer_vbox.addWidget(self.input_widget)
         composer_vbox.addLayout(hbox)
@@ -756,7 +769,7 @@ class AgentWidget(QtWidgets.QWidget):
         def _flush_assistant(prefix_len: int) -> None:
             nonlocal assistant_content, assistant_thinking
             nonlocal assistant_input_tokens, assistant_output_tokens, last_type
-            if not assistant_content:
+            if not assistant_content and not assistant_thinking:
                 return
             fork_len: int = prefix_len if (balanced_so_far and not pending_tool_ids) else 0
             self.history_widget.append_message(
@@ -782,6 +795,7 @@ class AgentWidget(QtWidgets.QWidget):
             if message.role is Role.USER:
                 if message.tool_results:
                     for tr in message.tool_results:
+                        assistant_content += _tool_status(tr.name, success=not tr.is_error)
                         if tr.id in pending_tool_ids:
                             pending_tool_ids.remove(tr.id)
                         else:
@@ -816,8 +830,6 @@ class AgentWidget(QtWidgets.QWidget):
 
                 if message.tool_calls:
                     pending_tool_ids = [tc.id for tc in message.tool_calls]
-                    for tool_call in message.tool_calls:
-                        assistant_content += f"\n\n[执行工具: {tool_call.name}]\n\n"
                     last_type = "tool"
 
                 assistant_input_tokens += message.usage.total_input_tokens
@@ -1042,8 +1054,14 @@ class AgentWidget(QtWidgets.QWidget):
         """处理数据流结束事件（统一收口流式控件状态、可分叉前缀与延迟模型列表刷新）。"""
         self.worker = None
 
-        prefix_len: int = self._safe_fork_prefix_len(len(self.agent.messages))
-        self.history_widget.finish_stream(fork_prefix_len=prefix_len)
+        # 两批工具之间中止时，未开始的调用也会写入错误结果，但没有对应的界面信号。
+        if self._running_tools or (self.agent.aborted and self.agent.messages and self.agent.messages[-1].tool_results):
+            self._running_tools.clear()
+            self.tool_label.hide()
+            self.display_history()
+        else:
+            prefix_len: int = self._safe_fork_prefix_len(len(self.agent.messages))
+            self.history_widget.finish_stream(fork_prefix_len=prefix_len)
         self.update_buttons()
 
         self.send_button.setVisible(True)
@@ -1058,13 +1076,21 @@ class AgentWidget(QtWidgets.QWidget):
         dialog = ErrorDialog("流式请求失败：", error_msg, self)
         dialog.exec()
 
+    def _update_tool_label(self) -> None:
+        """并行调用可能同名，每次完成只移除其中一项。"""
+        self.tool_label.setText("正在执行 " + "、".join(self._running_tools))
+        self.tool_label.setVisible(bool(self._running_tools))
+
     def on_tool_start(self, tool_name: str) -> None:
-        """处理工具开始执行事件"""
-        self.history_widget.update_content(f"\n\n[执行工具: {tool_name}]\n\n")
+        """显示当前正在执行的工具。"""
+        self._running_tools.append(tool_name)
+        self._update_tool_label()
 
     def on_tool_end(self, tool_name: str, success: bool) -> None:
-        """处理工具执行完毕事件"""
-        pass
+        """只展示工具名称与执行状态，不展示工具结果正文。"""
+        self._running_tools.remove(tool_name)
+        self._update_tool_label()
+        self.history_widget.update_content(_tool_status(tool_name, success=success))
 
     def on_warning(self, message: str) -> None:
         """处理系统警告事件"""
