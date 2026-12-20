@@ -51,7 +51,7 @@ for delta in agent.stream("你好"):
     # delta.id - 响应 ID
     # delta.content - 文本内容
     # delta.thinking - 思考过程（如果有）
-    # delta.calls - 工具调用请求
+    # delta.tool_calls - 工具调用请求
     # delta.finish_reason - 结束原因
     # delta.usage - Token 使用量
     
@@ -259,8 +259,10 @@ profile = Profile(
     use_skills=False,         # 是否启用技能
     temperature=1.0,          # 生成温度
     max_tokens=4096,          # 最大输出
-    max_iterations=10,        # 最大工具调用轮次
-    compaction_threshold=0,   # 输入 token 阈值，0 表示关闭
+    max_iterations=50,        # 最大工具调用轮次
+    reasoning_effort=None,    # 可选推理强度（如 off/low/medium/high/max）
+    compaction_threshold=0,   # 固定输入 token 阈值，0 表示关闭固定阈值触发
+    compaction_ratio=None,    # 可选上下文窗口比例阈值，范围 (0, 1]
     compaction_turns=3        # 压缩后保留最近轮数
 )
 ```
@@ -275,8 +277,10 @@ profile = Profile(
 | `use_skills` | bool | False | 是否启用技能系统 |
 | `temperature` | float | None | 生成温度。部分模型支持 0-2 范围调节，部分模型会固定为 `1.0` 或忽略该参数 |
 | `max_tokens` | int | None | 最大输出 token |
-| `max_iterations` | int | 10 | 最大工具调用轮次 |
-| `compaction_threshold` | int | 0 | 输入 token 阈值，0 表示关闭 |
+| `max_iterations` | int | 50 | 最大工具调用轮次 |
+| `reasoning_effort` | str \| None | None | 可选推理强度档位（缺省继承网关配置） |
+| `compaction_threshold` | int | 0 | 固定输入 token 阈值（按含缓存读写的 `usage.total_input_tokens` 比较，0 表示关闭固定阈值主动触发） |
+| `compaction_ratio` | float \| None | None | 可选上下文窗口占比触发阈值，范围 `(0, 1]`（结合 `ModelInfo.context_window` 计算窗口安全预算） |
 | `compaction_turns` | int | 3 | 压缩后保留最近完整轮次参与后续请求 |
 
 ## Session 会话
@@ -295,9 +299,9 @@ session = Session(
 )
 ```
 
-Session 会自动保存到 `.vnag/session/` 目录。
+调用 `engine.create_agent(profile, save=True)`（默认 `save=False`）时，`Session` 会以原子方式保存到 `.vnag/session/` 目录，并同步维护轻量可重建元数据索引 `.vnag/session/_index.json`（有效索引命中时冷启动仅加载元数据，按需加载单个会话正文；索引缺失或变更时自动读盘重建）。
 
-启用会话压缩后，`Session` 仍会保留完整原始消息历史；压缩只影响后续请求时发送给模型的上下文窗口。内部会额外维护 `summary` 和 `offset`，用于记录已折叠进摘要的历史范围。压缩触发基于最近一次请求返回的 `usage.input_tokens`；摘要长度主要通过提示词约束控制，实际请求仍复用当前会话的 `max_tokens` 配置。
+支持会话级 `reasoning_effort`、多 Gateway 切换（`set_gateway()`）与一等分支 `fork()` / `engine.fork_agent()`（记录可选 `parent_id` 并在安全工具平衡边界复制前缀）。两级会话压缩既可由 `compaction_threshold` / `compaction_ratio` 主动触发，也可在请求遭遇上下文溢出时自动被动触发重试（均不删除 `Session` 原始消息历史，仅影响出站请求窗口）。
 
 ## 下一步
 

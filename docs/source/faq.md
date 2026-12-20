@@ -40,11 +40,11 @@ pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
 
 **解决方案**：
 
-1. 确保 Python 版本 >= 3.10
-2. 尝试单独安装：
+1. 确保 Python 版本 >= 3.13
+2. 推荐使用可选依赖组安装：
 
 ```bash
-pip install pyside6
+pip install -e ".[ui]"
 ```
 
 3. Windows 用户可能需要安装 Visual C++ Redistributable
@@ -129,22 +129,15 @@ npx --version
 
 ### 没有权限访问文件
 
-**问题描述**：文件系统工具提示没有权限。
+**问题描述**：文件系统或终端工具提示路径访问被拒绝（`PathAccessError`）。
 
 **解决方案**：
 
-在 `.vnag/tool_filesystem.json` 中配置允许访问的路径：
+VNAG 使用 `PathPolicy` 管理文件与搜索工具的安全边界（不再读取旧版 `.vnag/tool_filesystem.json`）：
 
-```json
-{
-    "read_allowed": [
-        "/path/to/allowed/read/dir"
-    ],
-    "write_allowed": [
-        "/path/to/allowed/write/dir"
-    ]
-}
-```
+1. 写入默认严格限定在当前工作目录（`cwd`），读取限定在当前工作目录及显式 `read_allowlist`；
+2. 用户主目录 `~/.vnag`、工作区 `.vnag`、任意位置的 `connect_*.json` 凭据文件、越界符号链接/Windows junction 及 `.git/hooks` 写入均会被硬拒绝；
+3. 如需在脚本中自定义工作区或只读白名单，请在构造 `AgentEngine` 时传入 `path_policy=PathPolicy(cwd=..., read_allowlist=[...])`。
 
 ## RAG 问题
 
@@ -192,13 +185,13 @@ pip install chromadb
 
 **解决方案**：
 
-1. 确保已安装 PySide6：
+1. 确保已安装 UI 可选依赖：
 
 ```bash
-pip install pyside6
+pip install -e ".[ui]"
 ```
 
-2. 检查 Python 版本是否 >= 3.10
+2. 检查 Python 版本是否 >= 3.13
 
 ### 工具调用失败
 
@@ -252,19 +245,17 @@ mkdir .vnag
 
 **解决方案**：
 
-1. 创建 Python 函数
-2. 使用 LocalTool 包装
-3. 注册到引擎
+1. 使用 `@tool` 装饰器（支持 Pydantic 参数校验与 `concurrency_safe=True` 只读并发标记）或 `LocalTool` 包装 Python 函数
+2. 注册到引擎
 
 ```python
-from vnag.local import LocalTool
+from vnag.local import tool
 
+@tool(name="my_tool", description="工具描述", concurrency_safe=True)
 def my_tool(param: str) -> str:
-    """工具描述"""
     return f"结果: {param}"
 
-tool = LocalTool(my_tool)
-engine.register_tool(tool)
+engine.register_tool(my_tool)
 ```
 
 或放置在 `tools/` 目录下自动加载。

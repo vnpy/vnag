@@ -840,9 +840,9 @@ class TaskAgent:
         流式生成（ReAct 编排器）
 
         实现 ReAct（Reasoning + Acting）循环：
-        1. Thought  — 调用 LLM，流式收集响应（content / thinking / tool_calls）
-        2. Action   — 若 LLM 请求工具调用，按连续只读波次与串行屏障依次播报开始、
-                      审批、执行并按原请求序播报完成
+
+        1. Thought — 调用 LLM，流式收集响应（content / thinking / tool_calls）
+        2. Action — 若 LLM 请求工具调用，按连续只读波次与串行屏障依次播报开始、审批、执行并按原请求序播报完成
         3. Observation — 将工具结果注入会话上下文，回到 step 1
 
         循环在以下任一条件满足时退出：

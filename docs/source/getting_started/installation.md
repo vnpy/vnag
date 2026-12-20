@@ -4,9 +4,9 @@
 
 ## 系统要求
 
-- **Python**: 3.10、3.11、3.12 或 3.13
+- **Python**: 3.13 及以上版本
 - **操作系统**: Windows、Linux 或 macOS
-- **Node.js**: 如需使用 MCP 工具，请安装 Node.js LTS 版本
+- **Node.js**: 如需使用基于 `npx` 的 MCP 工具，请安装 Node.js LTS 版本
 
 ## 安装步骤
 
@@ -48,8 +48,11 @@ source venv/bin/activate
 ### 3. 安装依赖
 
 ```bash
-# 从源码安装项目及其依赖
+# 仅安装核心框架与 OpenAI 兼容网关
 pip install -e .
+
+# 按需安装功能扩展（如 GUI + CLI + MCP）
+pip install -e ".[ui,tui,mcp]"
 ```
 
 ## 验证安装
@@ -60,11 +63,20 @@ pip install -e .
 python -c "import vnag; print(vnag.__version__)"
 ```
 
-如果输出版本号（如 `0.6.0`），则表示安装成功。
+如果输出当前版本号，则表示安装成功。
 
 ## 可选依赖
 
-根据您的使用场景，可能需要安装额外的依赖：
+VNAG 按功能拆分了可选依赖组（extras），您可以按需组合安装：
+
+| 依赖组 | 安装命令 | 包含能力 |
+|---|---|---|
+| `ui` | `pip install -e ".[ui]"` | PySide6 桌面图形界面（`PySide6`、`PySide6-Addons`、`QDarkStyle`） |
+| `tui` | `pip install -e ".[tui]"` | Prompt Toolkit + Rich 交互式命令行界面 |
+| `mcp` | `pip install -e ".[mcp]"` | 官方 `mcp>=1.24` SDK 远程工具支持 |
+| `gateways` | `pip install -e ".[gateways]"` | Anthropic、Bedrock、Gemini、Ollama 厂商 SDK（也可单独安装对应子项） |
+| `rag` | `pip install -e ".[rag]"` | Markdown/C++ 分段器、SentenceTransformers 与 ChromaDB/Qdrant/DuckDB |
+| `all` | `pip install -e ".[all]"` | 以上全部可选依赖 |
 
 ### RAG 相关
 

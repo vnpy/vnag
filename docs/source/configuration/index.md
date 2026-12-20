@@ -25,14 +25,15 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 ├── connect_bailian.json     # 百炼网关配置
 ├── connect_openrouter.json  # OpenRouter 网关配置
 ├── mcp_config.json          # MCP 工具配置
-├── tool_filesystem.json     # 文件系统工具权限
 ├── tool_search.json         # 联网搜索工具配置
 ├── profile/                 # Profile 配置目录
 │   ├── 助手.json
 │   └── 代码专家.json
-├── session/                 # 会话历史目录
+├── session/                 # 会话历史目录与轻量元数据索引
+│   ├── _index.json
 │   ├── 20240115_103000_123456.json
 │   └── ...
+├── spill/                   # 会话私有超长工具输出只读溢写目录
 ├── log/                     # 追踪日志（按会话分文件）
 │   ├── 20240115_103000_123456.log
 │   └── ...
@@ -185,40 +186,21 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 | Brave 搜索 | `@modelcontextprotocol/server-brave-search` | 网络搜索 |
 | SQLite | `@modelcontextprotocol/server-sqlite` | 数据库操作 |
 
-## 文件系统工具权限
+## 文件系统工具权限（`PathPolicy`）
 
-**文件**：`.vnag/tool_filesystem.json`
+文件系统、本地搜索与终端工作目录校验默认由 `PathPolicy` 自动锚定当前工作目录（不再需要也**不再读取**旧版 `.vnag/tool_filesystem.json`）：
 
-```json
-{
-    "read_allowed": [
-        "/home/user/documents",
-        "/home/user/projects",
-        "D:\\Projects"
-    ],
-    "write_allowed": [
-        "/home/user/projects/output",
-        "D:\\Projects\\output"
-    ]
-}
-```
-
-| 字段 | 说明 |
-|------|------|
-| `read_allowed` | 允许读取的目录列表 |
-| `write_allowed` | 允许写入的目录列表，这些路径也同时具备读取权限 |
-
-:::{warning}
-出于安全考虑，文件系统工具只能访问配置中明确允许的路径。
-:::
+- **写边界**：严格限定在当前工作目录（`cwd`），且硬拒绝写入 `.git/hooks` 及受保护运行目录（`~/.vnag`、工作区根下 `.vnag`、引擎 `home_dir`）；
+- **读边界**：允许当前工作目录、通过 `PathPolicy(cwd=..., read_allowlist=[...])` 显式授权的目录，以及当前会话私有 `spill/` 目录；
+- **凭据红线**：硬拒绝任何位置的 `connect_*.json` 凭据文件、越界符号链接/Windows junction、UNC/ADS 与保留设备名（注意：`run_shell` 仅校验命令执行工作目录 `cwd`，子进程自身命令访问不处于文件系统沙箱内）。
 
 常见的文件工具行为说明：
 
-- `file-tools_read-file`：读取整个文本文件
-- `file-tools_read-file-snippet`：按范围读取文本文件片段，返回 `1-based` 行号
-- `file-tools_replace-content`：按字符串替换内容，可校验匹配次数
-- `file-tools_replace-line-block`：按 `1-based` 行号闭区间替换内容块
-- `file-tools_glob-files`：要求传入目录路径
+- `file-tools_read`：带 `1-based` 行号窗口化读取（内置体积上限保护）
+- `file-tools_edit`：严格唯一匹配替换（0 命中或未预期多匹配显式报错）
+- `file-tools_apply-patch`：多文件补丁全量预检、逐文件原子写入与失败尽力回滚
+- `file-tools_glob` / `file-tools_grep`：`rg` 优先、受 `PathPolicy` 约束的快速文件与内容搜索
+- 兼容保留 `file-tools_read-file`、`file-tools_read-file-snippet`、`file-tools_replace-content`、`file-tools_replace-line-block`、`file-tools_glob-files` 等既有工具名
 
 ## 联网搜索工具配置
 
@@ -260,7 +242,7 @@ Profile 配置保存在 `.vnag/profile/` 目录下。
     ],
     "temperature": 1.0,
     "max_tokens": 4096,
-    "max_iterations": 10
+    "max_iterations": 50
 }
 ```
 
@@ -403,8 +385,7 @@ mkdir .vnag
 ```bash
 .vnag.template/
 ├── connect_openai.json.example
-├── mcp_config.json.example
-└── tool_filesystem.json.example
+└── mcp_config.json.example
 ```
 
 ## 下一步

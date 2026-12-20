@@ -3,7 +3,7 @@
 <p align="center">
     <img src ="https://img.shields.io/badge/version-0.9.1-blueviolet.svg"/>
     <img src ="https://img.shields.io/badge/platform-windows|linux|macos-yellow.svg"/>
-    <img src ="https://img.shields.io/badge/python-3.10|3.11|3.12|3.13-blue.svg" />
+    <img src ="https://img.shields.io/badge/python-3.13+-blue.svg" />
     <img src ="https://img.shields.io/github/license/vnpy/vnag.svg?color=orange"/>
 </p>
 
@@ -19,11 +19,11 @@ vnag是VeighNa团队推出的全新AI Agent开发框架，旨在降低AI Agent�
 
 ### 核心特点
 
-- **🤖 可定制智能体**: 轻松创建和管理多个智能体，每个都可拥有独立的角色（系统提示词）、能力（工具集）和行为模式（模型参数）。
-- **🔧 双核工具体系**: 同时支持简单易用的本地函数工具和功能强大的 MCP 远程工具。
-- **🧠 技能系统**: 两级加载机制，让智能体按需加载专业操作指南，避免上下文膨胀。
-- **🔌 统一API接口**：支持OpenAI兼容的各种大模型API
-- **🎨 现代化UI**：基于PySide6的图形化界面，不仅是聊天窗口，更是强大的智能体调试和管理工具。
+- **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()` 与并发只读 `subagent`（源码 `skills/` 目录提供 `ask-all` 与 `dev-flow` 多模型协同技能）。
+- **🔧 双核工具体系与路径安全**: 内置 10 类本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
+- **🧠 技能系统**: 两级加载机制与 `SkillManager.reload()` 热刷新，源码仓库内置 8 个标准运行时技能（位于 `skills/` 目录），按需加载避免上下文膨胀。
+- **🔌 统一 API 接口**：内置 13 家主流大模型网关（支持流式输出、思考/推理签名安全回传与两级上下文压缩自愈）。
+- **🎨 现代化 UI**：基于 PySide6 的图形化界面，支持会话惰性加载、增量 DOM 渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与「从此处分叉」。
 - **⌨️ 命令行界面**：基于Prompt Toolkit的CLI交互界面，适合终端环境下使用。
 - **📝 智能对话**：支持Markdown渲染的聊天界面
 - **💾 数据管控**：本地化的对话历史和配置管理
@@ -63,9 +63,16 @@ source venv/bin/activate
 
 ### 3. 安装依赖
 
+需要 **Python 3.13 及以上版本**。核心框架保持轻量，按需通过可选依赖组（extras）安装扩展模块：
+
 ```bash
-# 从源码安装项目及其依赖
+# 仅安装核心框架与 OpenAI 兼容网关
 pip install -e .
+
+# 按需叠加可选依赖组：
+# [ui] PySide6 桌面界面 | [tui] CLI 终端界面 | [mcp] 官方 MCP SDK
+# [gateways] Anthropic/Bedrock/Gemini/Ollama | [rag] 分段/嵌入/向量库 | [all] 全部功能
+pip install -e ".[ui,mcp,tui]"
 ```
 
 ## 快速开始
@@ -124,12 +131,12 @@ vnag 0.2.0 引入了 `TaskAgent` 和 `Profile` 的概念，让您可以轻松定
 
 | 功能模块 | 示例脚本 | 说明 |
 |---------|---------|------|
-| **Gateway<br/>网关** | `run_completion_gateway.py`<br/>`run_anthropic_gateway.py`<br/>`run_ollama_gateway.py` | 测试与不同大模型提供商的 API 连接 |
+| **Gateway<br/>网关** | `run_completion_gateway.py`<br/>`run_anthropic_gateway.py` | 测试与不同大模型提供商的 API 连接 |
 | **Segmenter<br/>分段器** | `run_simple_segmenter.py`<br/>`run_markdown_segmenter.py`<br/>`run_python_segmenter.py`<br/>`run_cpp_segmenter.py` | 将不同类型的文档切分为结构化数据段 |
 | **Vector<br/>向量库** | `run_chromadb_demo.py`<br/>`run_qdrant_demo.py`<br/>`run_duckdb_demo.py` | 文本向量化存储和相似度搜索 |
 | **RAG** | `run_ctp_rag.py` | 完整的 RAG 流程：分段、入库、检索生成 |
 | **Tool<br/>工具** | `run_local_tool.py`<br/>`run_mcp_tool.py` | 本地工具和 MCP 远程工具调用 |
-| **Agent<br/>智能体** | `run_task_agent.py`<br/>`run_agent_tool.py` | 通过代码创建和配置 TaskAgent |
+| **Agent<br/>智能体** | `run_task_agent.py`<br/>`run_agent_tool.py`<br/>`run_multi_model_subagent.py`<br/>`run_fork_and_effort.py` | 创建配置 `TaskAgent`、主从 `AgentTool`、多网关并发只读 `subagent` 与一等 `fork()` / `reasoning_effort` |
 | **UI<br/>界面** | `run_chat_ui.py` | 图形化智能体管理和调试界面 |
 
 运行示例：
@@ -203,7 +210,7 @@ vnag/
 │   ├── engine.py        # 智能体引擎
 │   ├── skill.py         # 技能系统
 │   ├── gateways/        # 大模型网关（13 种）
-│   ├── tools/           # 内置本地工具（9 类）
+│   ├── tools/           # 内置本地工具（10 类，含 subagent）
 │   ├── segmenters/      # RAG 分段器
 │   ├── embedders/       # RAG 嵌入器
 │   ├── vectors/         # RAG 向量库
@@ -218,18 +225,18 @@ vnag/
 
 ### 内置工具
 
-vnag 内置了日期时间、文件系统、网络、终端与系统、代码执行、Web、联网搜索、待办管理、交互提问等 9 类本地工具，开箱即用。其中文件系统工具支持全文读取、带行号分段读取、字符串替换与按行块替换，适合代码编辑与自动化修订场景；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。完整的工具列表和使用说明请参考 [Tool 文档](docs/source/components/tool.md)。
+vnag 内置了日期时间、文件系统、网络、终端与系统、代码执行、Web、联网搜索、待办管理、交互提问与异构子代理（`subagent`）等 10 类本地工具，开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与 `rg` 优先搜索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。完整的工具列表和使用说明请参考 [Tool 文档](docs/source/components/tool.md)。
 
 ## 功能概览
 
 | 模块 | 说明 |
 |------|------|
-| **Agent 引擎** | ReAct 循环编排、多轮对话、Profile 配置、技能系统、执行追踪 |
-| **LLM 网关** | OpenAI、Anthropic、Ollama、DeepSeek、智谱、火山引擎、Moonshot、MiniMax、百炼、OpenRouter、Bedrock、Gemini，支持流式输出和思维链 |
-| **工具系统** | 本地函数工具、MCP 远程工具、9 类内置工具，支持交互式提问工具 |
+| **Agent 引擎** | 纯同步 ReAct 循环、多 Gateway 注册表、两级上下文压缩自愈、一等 `fork()`、Rust JSON 持久化与惰性元数据索引、技能与 MCP 极简 L1 刷新 |
+| **LLM 网关** | 13 家网关（OpenAI、Anthropic、Ollama、DeepSeek、智谱、火山引擎、Moonshot、MiniMax、百炼、OpenRouter、Bedrock、Gemini 及通用 Completion），支持流式输出、动态 `reasoning_effort` 与思维链签名保护 |
+| **工具系统** | `@tool` 装饰器 + Pydantic 校验、只读工具线程池并行、Spill 输出溢写、官方 `mcp` SDK 远程工具、10 类内置工具与 `PathPolicy` 路径安全边界 |
 | **RAG** | 4 种分段器（Simple / Markdown / Python / C++）、3 种嵌入器（OpenAI / Dashscope / SentenceTransformers）、3 种向量库（ChromaDB / Qdrant / DuckDB） |
-| **图形界面** | 基于 PySide6 的聊天 UI，支持 Profile 管理、多智能体切换、Markdown 渲染、Thinking 显示和交互式工具提问 |
-| **命令行界面** | 基于 Prompt Toolkit 的 CLI，支持自动补全、Markdown 终端渲染和交互式工具提问 |
+| **图形界面** | 基于 PySide6 的聊天 UI，支持惰性会话加载、WebEngine 增量渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与从此处分叉 |
+| **命令行界面** | 基于 Prompt Toolkit 的 CLI，支持自动补全、Markdown 终端渲染与上下文隔离的交互式提问 |
 
 详细的功能更新记录请参考 [CHANGELOG](CHANGELOG.md)。
 

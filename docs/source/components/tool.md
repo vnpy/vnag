@@ -180,8 +180,8 @@ def replace_content(
 from vnag.object import ToolCall
 
 for delta in gateway.stream(request):
-    if delta.calls:
-        for call in delta.calls:
+    if delta.tool_calls:
+        for call in delta.tool_calls:
             print(f"ID: {call.id}")
             print(f"名称: {call.name}")
             print(f"参数: {call.arguments}")
@@ -350,29 +350,24 @@ VNAG 提供了多类内置工具：
 - 该工具依赖前端注册交互处理器，通常在 GUI 或交互式 CLI 中可用。
 - 在无人值守脚本或无交互终端环境中，不建议为 Profile 启用该工具。
 
-## 工具权限配置
+## 工具权限与路径安全（`PathPolicy`）
 
-文件系统工具需要权限配置：
+文件系统、本地搜索与终端工作目录统一由 `vnag.path_policy.PathPolicy` 保护（不再读取旧版 `.vnag/tool_filesystem.json`）：
 
-**文件**：`.vnag/tool_filesystem.json`
+```python
+from vnag.engine import AgentEngine
+from vnag.path_policy import PathPolicy
 
-```json
-{
-    "read_allowed": [
-        "/home/user/documents",
-        "/home/user/projects"
-    ],
-    "write_allowed": [
-        "/home/user/projects/output"
-    ]
-}
+policy = PathPolicy(cwd="/path/to/project", read_allowlist=["/path/to/docs"])
+engine = AgentEngine(gateway, path_policy=policy)
 ```
 
-说明：
+安全边界说明：
 
-- `write_allowed` 中的路径同时具备读写权限
-- `read-file-snippet` 会拒绝明显的二进制文件，并以 `1-based` 行号返回内容
-- `replace-line-block` 使用 `1-based` 闭区间行号，内部会按统一换行重组内容，写回后可能改变原文件的换行风格
+- 基于 `realpath` 校验归属，写入严格限定在 `cwd`，读取限定在 `cwd`、`read_allowlist` 及当前会话只读 `spill_dir`；
+- 硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎 `home_dir`、任意位置的 `connect_*.json` 凭据文件、越界符号链接/Windows junction、UNC/ADS/保留设备名及 `.git/hooks` 写入；
+- 内置文件工具同时提供窗口化读取 `file-tools_read`、严格唯一替换 `file-tools_edit`、全量预检与逐文件原子写入（失败尽力回滚）补丁 `file-tools_apply-patch` 及 `rg` 优先搜索 `file-tools_glob`/`file-tools_grep`，并兼容保留既有 `read-file`/`read-file-snippet`/`replace-content`/`replace-line-block` 工具名；
+- 超长工具输出会自动溢写（Spill）到会话私有目录并返回首尾预览与只读回看路径；工具执行失败或坏参数会以 `is_error=True` 明确回传模型自纠。
 
 ## 最佳实践
 

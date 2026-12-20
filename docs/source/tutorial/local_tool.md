@@ -29,8 +29,8 @@ VNAG 提供了多类内置工具：
 | `file-tools_replace-content` | 按字符串替换文件内容，支持匹配次数校验与仅首处替换 |
 | `file-tools_replace-line-block` | 按 1-based 行号闭区间替换文件块 |
 
-:::{warning}
-文件系统工具需要配置权限。请在 `.vnag/tool_filesystem.json` 中设置允许访问的路径。
+:::{note}
+文件系统工具默认通过 `PathPolicy` 锚定当前工作目录，无需再配置旧版 `.vnag/tool_filesystem.json`；`~/.vnag`、工作区根下 `.vnag`、引擎 `home_dir` 与任意位置的 `connect_*.json` 凭据路径均会被硬拒绝。
 :::
 
 :::{tip}
@@ -293,23 +293,9 @@ Agent: 需要查询日期 → 调用 datetime-tools_day-of-week
 Agent: "今天是星期三。"
 ```
 
-## 文件系统工具权限配置
+## 文件系统工具权限（`PathPolicy`）
 
-为了安全，文件系统工具需要配置允许访问的路径。
-
-**文件：`.vnag/tool_filesystem.json`**
-
-```json
-{
-    "read_allowed": [
-        "/home/user/documents",
-        "/home/user/projects"
-    ],
-    "write_allowed": [
-        "/home/user/projects/output"
-    ]
-}
-```
+文件系统工具默认自动以当前工作目录为读写边界，并硬拒绝 `~/.vnag`、工作区根下 `.vnag`、引擎 `home_dir`、`connect_*.json` 凭据文件与越界符号链接。如需在代码中扩展只读白名单，请在创建 `AgentEngine` 时显式传入 `path_policy=PathPolicy(cwd=..., read_allowlist=[...])`。
 
 ## 下一步
 

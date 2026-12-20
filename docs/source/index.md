@@ -3,7 +3,7 @@
 <p align="center">
     <img src="https://img.shields.io/badge/version-0.9.1-blueviolet.svg"/>
     <img src="https://img.shields.io/badge/platform-windows|linux|macos-yellow.svg"/>
-    <img src="https://img.shields.io/badge/python-3.10|3.11|3.12|3.13-blue.svg" />
+    <img src="https://img.shields.io/badge/python-3.13+-blue.svg" />
     <img src="https://img.shields.io/github/license/vnpy/vnag.svg?color=orange"/>
 </p>
 
@@ -32,10 +32,10 @@ VNAG (VeighNa Agent) 是一款专为 AI Agent 开发而设计的 Python 框架�
 git clone https://github.com/vnpy/vnag.git
 cd vnag
 
-# 安装依赖
-pip install -e .
+# 安装核心框架与桌面界面
+pip install -e ".[ui]"
 
-# 运行聊天 UI
+# 运行聊天 UI（或使用 python -m vnag）
 python examples/ui/run_chat_ui.py
 ```
 

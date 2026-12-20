@@ -14,7 +14,7 @@ profile = Profile(
     use_skills=True,                      # 可选：是否启用技能目录与 get_skill 工具
     temperature=1.0,                      # 可选：生成温度
     max_tokens=4096,                      # 可选：最大输出 token
-    max_iterations=10,                    # 可选：最大工具调用轮次（默认 10）
+    max_iterations=50,                    # 可选：最大工具调用轮次（默认 50）
     compaction_threshold=6000,            # 可选：输入 token 阈值，0 表示关闭
     compaction_turns=3                    # 可选：压缩后保留最近 3 轮
 )
@@ -179,8 +179,8 @@ profile = Profile(
 
 压缩只影响后续请求的上下文构造，不会删除会话原始历史。
 
-- `0`：关闭压缩
-- 正整数：当最近一次请求的 `usage.input_tokens` 超过该值时触发压缩
+- `0`：关闭固定阈值主动触发（若配置了 `compaction_ratio` 或遭遇上下文溢出，仍会按对应策略触发压缩）
+- 正整数：当最近一次请求的含缓存输入总用量 `usage.total_input_tokens` 超过该值时触发压缩
 
 纯 usage 方案会在请求完成后拿到真实输入 token，因此压缩判断会应用在下一次请求发送之前。
 
@@ -336,7 +336,7 @@ Profile 会自动保存到 `.vnag/profile/` 目录下，格式为 JSON 文件：
     "tools": ["code-tools_execute-code"],
     "temperature": 1.0,
     "max_tokens": 4096,
-    "max_iterations": 10,
+    "max_iterations": 50,
     "compaction_threshold": 6000,
     "compaction_turns": 3
 }

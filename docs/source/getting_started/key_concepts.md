@@ -66,7 +66,7 @@ profile = Profile(
     use_skills=False,                   # 是否启用技能系统
     temperature=1.0,                    # 生成温度
     max_tokens=4096,                    # 最大输出 token
-    max_iterations=10                   # 最大工具调用轮次
+    max_iterations=50                   # 最大工具调用轮次
 )
 ```
 
@@ -78,7 +78,7 @@ profile = Profile(
 | `use_skills` | bool | 否 | 是否启用技能系统（默认 False） |
 | `temperature` | float | 否 | 生成温度。部分模型支持 0-2 范围调节，部分模型会固定为 `1.0` 或忽略该参数 |
 | `max_tokens` | int | 否 | 单次回复的最大 token 数 |
-| `max_iterations` | int | 否 | 单次请求中最大的工具调用轮次（默认 10） |
+| `max_iterations` | int | 否 | 单次请求中最大的工具调用轮次（默认 50） |
 
 ## Session（会话）
 
