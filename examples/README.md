@@ -11,13 +11,13 @@
 
 运行示例前，请确保已安装 `vnag` 及其依赖：
 
-部分示例需要额外的可选依赖：
+部分示例需要额外的可选依赖（推荐通过 `pyproject.toml` 定义的 extras 按需安装）：
 
-- **UI 示例**：需要 `PySide6`（图形界面库）
-- **Vector 示例**：需要 `chromadb` 或 `qdrant-client`（向量数据库）、`sentence-transformers`（向量嵌入模型）
-- **Segmenter 示例**：需要 `libclang`（C++ 代码解析）
-- **RAG 示例**：需要 `chromadb`（向量数据库）、`sentence-transformers`（向量嵌入模型）
-- **MCP Tool 示例**：需要 `fastmcp`（MCP 协议支持）、Node.js 环境
+- **UI 示例**：`pip install -e ".[ui]"`（PySide6、PySide6-Addons、QDarkStyle）
+- **CLI 示例**：`pip install -e ".[tui]"`（prompt_toolkit、rich）
+- **MCP Tool 示例**：`pip install -e ".[mcp]"`（官方 `mcp` SDK）以及 Node.js 环境（用于 `npx` 类 MCP 服务）
+- **其他厂商网关示例**：`pip install -e ".[gateways]"`（或单独安装 `[anthropic]`/`[bedrock]`/`[gemini]`/`[ollama]`）
+- **Vector / Segmenter / RAG 示例**：`pip install -e ".[rag]"`（`markdown-it-py`、`libclang`、`sentence-transformers`、`chromadb`、`qdrant-client`、`duckdb`、`numpy`）
 
 如果遇到缺少依赖的错误，可以根据提示安装对应的包。
 
@@ -47,30 +47,17 @@
 
 ### Vector 示例
 
-- **run_chromadb_add**: 演示如何使用 `ChromadbVector` 将 Markdown 文件进行分段处理，并添加到 ChromaDB 向量数据库中。
+- **run_chromadb_demo**: 演示如何使用 `ChromadbVector` 将 Markdown 文件分段入库并检索（默认本地 `SentenceEmbedder`，可选 `DashscopeEmbedder`）。
 
-    - 默认使用本地 `SentenceEmbedder`（无需 API Key，首次运行会自动下载模型）
-    - 如需使用 DashScope API，可参考脚本中的注释修改
+- **run_duckdb_demo**: 演示如何使用基于 DuckDB 的 `DuckdbVector` 完成向量写入与检索。
 
-- **run_chromadb_search**: 演示如何根据查询文本从 ChromaDB 向量数据库中检索最相关的文本块。
-
-    - 使用时需要先确保已通过 `run_chromadb_add` 导入知识库
-    - 默认使用本地 `SentenceEmbedder`（需与写入时使用相同的 embedder 和 name）
-
-- **run_qdrant_add**: 演示如何使用 `QdrantVector` 将 Markdown 文件进行分段处理，并添加到 Qdrant 向量数据库中。
-
-    - 默认使用本地 `SentenceEmbedder`（无需 API Key，首次运行会自动下载模型）
-    - 如需使用 DashScope API，可参考脚本中的注释修改
-
-- **run_qdrant_search**: 演示如何根据查询文本从 Qdrant 向量数据库中检索最相关的文本块。
-
-    - 使用时需要先确保已通过 `run_qdrant_add` 导入知识库
-    - 默认使用本地 `SentenceEmbedder`（需与写入时使用相同的 embedder 和 name）
+- **run_qdrant_demo**: 演示如何使用 `QdrantVector` 完成向量写入与检索。
 
 ### RAG 示例
 
 - **run_ctp_rag**: 演示一个针对 CTP API 的 RAG 应用，解析 knowledge 目录下的 C++ 头文件，将其向量化后存储，并根据用户提问检索相关信息以生成回答。
 
+    - 请在 `examples/rag/` 目录下运行，以读取 `./knowledge/include/ctp` 头文件
     - 默认使用本地 `SentenceEmbedder`（无需 API Key，首次运行会自动下载模型）
     - 使用时需要将 `connect_openai.json` 文件放置在用户目录下的 `.vnag` 文件夹中（用于大模型回答）
 
@@ -94,12 +81,11 @@
 
 ### Tool 示例
 
-- **run_local_tool**: 演示如何使用 `LocalManager` 来列出和执行内置的本地工具（如获取当前时间、文件操作、网络检测等）。
+- **run_local_tool**: 演示如何使用 `LocalManager` 列出并执行内置本地工具（含 `datetime-tools_*`、`file-tools_*`、`network-tools_*`、`web-tools_*`、`code-tools_*`）及通过 `@tool` 装饰器注册自定义只读并发安全工具。
 
-    - 文件系统工具需要配置权限：在用户目录下的 `.vnag` 文件夹中创建 `tool_filesystem.json` 文件
-    - 配置格式示例：`{"read_allowed": ["D:/project"], "write_allowed": ["D:/project/output"]}`
+    - 文件与本地搜索工具默认受 `PathPolicy` 保护，读写边界自动锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接（不再使用旧版 `tool_filesystem.json`）；终端工具 `run_shell` 同样校验工作目录 `cwd`
 
-- **run_mcp_tool**: 演示如何使用 `McpManager` 来列出和执行通过 MCP（Module Communication Protocol）协议发现的外部工具。
+- **run_mcp_tool**: 演示如何使用 `with McpManager() as manager:` 通过官方 `mcp` SDK 发现和调用外部 MCP 工具，并在退出时显式关闭后台连接。
 
     - 使用时需要在用户目录下的 `.vnag` 文件夹中创建 `mcp_config.json` 文件
     - 配置格式示例：
@@ -117,19 +103,23 @@
       }
     }
     ```
-    - **server_name 说明**：`filesystem`、`sequential-thinking` 等是服务器的自定义名称，用于在配置中标识不同的 MCP 服务器。实际的工具名称由 MCP 服务器自身决定，例如 `@modelcontextprotocol/server-filesystem` 提供的工具名为 `file-tools_list-directory`
+    - **server_name 说明**：`filesystem`、`sequential-thinking` 等是服务器的自定义名称，用于在配置中标识不同的 MCP 服务器。实际暴露给引擎的工具名称由 `<server_name>_<tool_name>` 构成，例如 `filesystem` 服务器提供的目录列举工具名为 `filesystem_list_directory`（区别于 VNAG 内置本地工具 `file-tools_list-directory`）
     - **文件系统路径参数**：`filesystem` 服务器的 args 中最后一个参数 `"."` 指定了允许访问的根目录。`"."` 表示当前目录，也可以指定绝对路径如 `"D:/project"` 来限制访问范围
     - **重要提示（Windows）**：MCP filesystem 工具会严格比对路径大小写。在 Windows 上，请确保使用与实际文件夹名大小写一致的路径进入目录。例如，如果文件夹是 `D:\GitHub\vnag`，请使用 `cd D:\GitHub\vnag`（大写 GitHub）而不是 `cd D:\github\vnag`（小写 github），否则会导致 "Access denied" 错误。在 JSON 配置文件中，建议使用正斜杠如 `"D:/GitHub/vnag"`
     - 需要确保已安装 Node.js（MCP 工具通过 npx 命令执行）
 
 ### Agent 示例
 
-- **run_task_agent**: 演示如何初始化 `AgentEngine`，创建智能体配置（Profile），并通过调用本地工具和 MCP 工具来处理用户请求。脚本会在开始时打印所有可用的模型、配置和智能体列表，帮助用户选择合适的参数。
+- **run_task_agent**: 演示如何初始化 `AgentEngine`，创建智能体配置（Profile），并通过调用本地工具（`datetime-tools_day-of-week`）和 MCP 工具（`filesystem_list_directory`）处理用户请求。
 
-    - 使用时需要将 `connect_openai.json` 文件放置在用户目录下的 `.vnag` 文件夹中（用于大模型调用）
-    - 需要在 `.vnag` 文件夹中创建 `mcp_config.json` 文件（用于 MCP 工具调用，如文件系统工具）
-    - 脚本会自动打印可用模型、已有配置和智能体列表，方便用户参考
-    - 示例中使用了本地工具（`day_of_week`）和 MCP 工具（`filesystem_list_directory`）
+    - 使用时需要将 `connect_openai.json` 放置在 `.vnag/` 目录，并按需配置 `mcp_config.json`
+    - 脚本演示使用 `list_session_metas()` 读取轻量元数据列表，并在退出时调用 `engine.close()`
+
+- **run_agent_tool**: 演示如何将子智能体封装为 `AgentTool` 注册到主智能体，实现主从 Multi-Agent 协作。
+
+- **run_multi_model_subagent**: 演示单引擎多 Gateway 注册表与并发只读 `subagent` 编排（`--offline` 免密钥直接运行离线多网关并行演示；实网模式配合 `--model` 与运行目录 `skills/` 中的 `ask-all` / `dev-flow` 技能使用）。
+
+- **run_fork_and_effort**: 离线演示会话级 `reasoning_effort` 动态切换、一等分支 `fork_agent()`、跨网关切换与 `PathPolicy` 路径安全边界。
 
 ### UI 示例
 
