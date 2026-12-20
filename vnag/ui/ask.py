@@ -7,6 +7,7 @@ import threading
 from uuid import uuid4
 
 from ..interaction import AskHandler, AskPayload
+from ..object import SessionMeta
 from .qt import QtCore, QtWidgets
 
 
@@ -33,10 +34,16 @@ class AskDialogManager(QtCore.QObject):
 
     ask_requested: QtCore.Signal = QtCore.Signal(str)
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        get_session_meta: Callable[[str], SessionMeta | None] | None = None,
+    ) -> None:
         """初始化提问管理器并连接主线程队列槽函数。"""
         super().__init__(parent)
         self._parent_widget: QtWidgets.QWidget | None = parent
+        self._get_session_meta: Callable[[str], SessionMeta | None] | None = get_session_meta
         self._lock: threading.Lock = threading.Lock()
         self._pending: dict[str, _PendingAsk] = {}
         self._queue: deque[str] = deque()
@@ -74,7 +81,7 @@ class AskDialogManager(QtCore.QObject):
             with self._lock:
                 if self._closed or (is_cancelled is not None and is_cancelled()):
                     return ""
-            return self._ask_on_main_thread(payload)
+            return self._ask_on_main_thread(session_id, payload)
 
         request_id: str = uuid4().hex
         pending: _PendingAsk = _PendingAsk(
@@ -96,19 +103,24 @@ class AskDialogManager(QtCore.QObject):
         pending.event.wait()
         return "" if pending.cancelled else pending.answer
 
-    def _ask_on_main_thread(self, payload: AskPayload) -> str:
+    def _ask_on_main_thread(self, session_id: str, payload: AskPayload) -> str:
         """在主线程直接调用时的安全同步兜底（绕开 FIFO 队列并立即释放对话框）。"""
-        dialog: QtWidgets.QInputDialog = self._build_dialog(payload)
+        dialog: QtWidgets.QInputDialog = self._build_dialog(session_id, payload)
         try:
             accepted: bool = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
             return self._extract_dialog_answer(dialog) if accepted else ""
         finally:
             dialog.deleteLater()
 
-    def _build_dialog(self, payload: AskPayload) -> QtWidgets.QInputDialog:
-        """按 AskPayload 构造独立的 QInputDialog 实例。"""
+    def _build_dialog(self, session_id: str, payload: AskPayload) -> QtWidgets.QInputDialog:
+        """显示提问来源，避免切换会话后误答后台请求。"""
         dialog: QtWidgets.QInputDialog = QtWidgets.QInputDialog(self._parent_widget)
-        dialog.setWindowTitle("模型提问")
+        meta = self._get_session_meta(session_id) if self._get_session_meta else None
+        metrics = dialog.fontMetrics()
+        name = metrics.elidedText(meta.name, QtCore.Qt.TextElideMode.ElideRight, 200) if meta else ""
+        source = f"{name}（{session_id}）" if name else session_id
+        title = f"模型提问 · {source}"
+        dialog.setWindowTitle(title)
         dialog.setLabelText(payload.question)
         dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         if payload.choices:
@@ -116,6 +128,9 @@ class AskDialogManager(QtCore.QObject):
             dialog.setComboBoxEditable(payload.allow_other)
         else:
             dialog.setInputMode(QtWidgets.QInputDialog.InputMode.TextInput)
+        # 为系统标题栏按钮留出空间，避免同名会话的编号被截断。
+        size = dialog.sizeHint()
+        dialog.resize(max(size.width(), metrics.horizontalAdvance(title) + 100), size.height())
         return dialog
 
     @staticmethod
@@ -152,7 +167,7 @@ class AskDialogManager(QtCore.QObject):
             if pending is None:
                 return
 
-            dialog: QtWidgets.QInputDialog = self._build_dialog(pending.payload)
+            dialog: QtWidgets.QInputDialog = self._build_dialog(pending.session_id, pending.payload)
             with self._lock:
                 if self._closed or pending.cancelled:
                     if self._active_request_id == pending.request_id:

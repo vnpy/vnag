@@ -40,7 +40,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._engine_closed: bool = False
         # 不将专属线程池挂在 MainWindow 子对象树上，避免窗口销毁期被阻塞任务无限卡死
         self.thread_pool: QtCore.QThreadPool = QtCore.QThreadPool()
-        self.ask_manager: AskDialogManager = AskDialogManager(self)
+        self.ask_manager: AskDialogManager = AskDialogManager(self, get_session_meta=engine.get_session_meta)
 
         self.init_ui()
         self.load_data()

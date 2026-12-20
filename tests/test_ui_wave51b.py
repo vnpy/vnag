@@ -23,6 +23,7 @@ from vnag.object import (  # noqa: E402
     ModelInfo,
     Request,
     Response,
+    SessionMeta,
     Usage,
 )
 from vnag.ui.ask import AskDialogManager  # noqa: E402
@@ -96,7 +97,9 @@ def test_ask_dialog_manager_serializes_cancels_and_guards_late_requests(
 ) -> None:
     parent = QtWidgets.QWidget()
     qtbot.addWidget(parent)
-    manager = AskDialogManager(parent)
+    manager = AskDialogManager(
+        parent, get_session_meta=lambda sid: SessionMeta(id=sid, name="同名会话", profile="测试")
+    )
 
     cancelled_flag: list[bool] = [False]
     handler_a = manager.make_handler("sess-a", is_cancelled=lambda: cancelled_flag[0])
@@ -119,6 +122,8 @@ def test_ask_dialog_manager_serializes_cancels_and_guards_late_requests(
     first_dialog: QtWidgets.QInputDialog | None = manager._active_dialog
     assert first_dialog is not None
     first_q: str = first_dialog.labelText()
+    first_title = first_dialog.windowTitle()
+    first_fits = first_dialog.width() >= first_dialog.fontMetrics().horizontalAdvance(first_title)
     first_dialog.setTextValue("回答A" if first_q == "问题A" else "选项2")
     first_dialog.accept()
 
@@ -130,12 +135,18 @@ def test_ask_dialog_manager_serializes_cancels_and_guards_late_requests(
     second_dialog: QtWidgets.QInputDialog | None = manager._active_dialog
     assert second_dialog is not None
     second_q: str = second_dialog.labelText()
+    second_title = second_dialog.windowTitle()
+    second_fits = second_dialog.width() >= second_dialog.fontMetrics().horizontalAdvance(second_title)
     assert second_q != first_q
     second_dialog.setTextValue("回答A" if second_q == "问题A" else "选项2")
     second_dialog.accept()
 
     t_a.join(timeout=3.0)
     t_b.join(timeout=3.0)
+    assert first_fits and second_fits
+    assert "同名会话" in first_title and "同名会话" in second_title
+    assert "sess-a" in (first_title if first_q == "问题A" else second_title)
+    assert "sess-b" in (first_title if first_q == "问题B" else second_title)
     assert not t_a.is_alive()
     assert not t_b.is_alive()
     assert answers == {"a": "回答A", "b": "选项2"}
