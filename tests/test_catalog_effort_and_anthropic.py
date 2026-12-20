@@ -837,6 +837,52 @@ def test_anthropic_gateway_settings_47_temperature_and_deepseek_endpoint(
     assert ds_meta.provider == "deepseek"
 
 
+@pytest.mark.parametrize("content", ["", "部分正文"])
+def test_responses_incomplete_stream(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
+    gateway = OpenaiGateway()
+    response = SimpleNamespace(
+        id="resp-1", status="incomplete", output=[],
+        usage=SimpleNamespace(input_tokens=12, output_tokens=4),
+    )
+    events = [SimpleNamespace(type="response.created", response=response)]
+    if content:
+        events.append(SimpleNamespace(type="response.output_text.delta", delta=content))
+    events.append(SimpleNamespace(type="response.incomplete", response=response))
+    events.append(SimpleNamespace(type="response.completed", response=response))
+    stream = _TrackedStream(events)
+    monkeypatch.setattr(gateway, "client", SimpleNamespace(responses=SimpleNamespace(create=lambda **kw: stream)))
+
+    deltas = list(gateway.stream(Request(model="deepseek-flash", messages=[])))
+    assert "".join(d.content or "" for d in deltas) == content
+    assert [d.finish_reason for d in deltas if d.finish_reason] == [FinishReason.LENGTH]
+    assert [d.usage for d in deltas if d.usage] == [Usage(input_tokens=12, output_tokens=4)]
+    assert stream.closed
+
+
+def test_responses_reasoning_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway = OpenaiGateway()
+    item = SimpleNamespace(type="reasoning", summary=[], content=[SimpleNamespace(type="reasoning_text", text="推理")])
+    response = SimpleNamespace(id="resp-1", status="completed", output=[item], usage=None)
+    events = [
+        SimpleNamespace(type="response.reasoning_summary_text.delta", item_id="r1", delta=""),
+        SimpleNamespace(type="response.reasoning_text.delta", item_id="r1", delta="推"),
+        SimpleNamespace(type="response.reasoning_text.delta", item_id="r1", delta="理"),
+        SimpleNamespace(type="response.reasoning_summary_text.delta", item_id="r1", delta="摘要"),
+        SimpleNamespace(type="response.reasoning_summary_text.delta", item_id="r2", delta="后续"),
+        SimpleNamespace(type="response.completed", response=response),
+    ]
+
+    def create(**params: Any) -> Any:
+        return _TrackedStream(events) if params.get("stream") else response
+
+    monkeypatch.setattr(gateway, "client", SimpleNamespace(responses=SimpleNamespace(create=create)))
+    request = Request(model="deepseek-flash", messages=[])
+    assert gateway.invoke(request).thinking == "推理"
+    item.summary = [SimpleNamespace(text="摘要")]
+    assert gateway.invoke(request).thinking == "摘要"
+    assert "".join(d.thinking or "" for d in gateway.stream(request)) == "推理后续"
+
+
 def test_openai_completion_and_openrouter_effort_projection_and_cache_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -894,6 +940,10 @@ def test_openai_completion_and_openrouter_effort_projection_and_cache_usage(
     assert resp.usage.cache_read_tokens == 90
     assert resp.usage.total_input_tokens == 120
     assert oai.list_models()[0].context_window == 1_050_000
+
+    assert oai.init({"base_url": "https://api.deepseek.com/v1", "api_key": "k"})
+    oai.invoke(Request(model="deepseek-flash", messages=[], reasoning_effort="off"))
+    assert oai_calls[-1]["reasoning"] == {"effort": "none"}
 
     # Completion 派生子类 reasoning_effort="off" 与 OpenRouter 投影后不造空 thinking 块
     req_off = Request(model="m", messages=[], reasoning_effort="off")

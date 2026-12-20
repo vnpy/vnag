@@ -52,11 +52,11 @@ class OpenaiGateway(BaseGateway):
     OpenAI Responses API 网关
 
     调用 OpenAI /v1/responses 端点，支持纯文本、function calling、
-    流式输出及 reasoning summary 透传。
+    流式输出及思考文本透传。
 
     reasoning 策略：
-    - 请求时显式启用 reasoning，获取 summary 文本
-    - thinking 字段存放 summary 供 UI 展示
+    - 按推理档位请求 reasoning，兼容 DeepSeek 的显式关闭方式
+    - thinking 字段存放摘要或兼容端点返回的思考正文
     - 不回传 reasoning items（避免触发 OpenAI 对 item 邻接关系的严格校验）
     """
 
@@ -76,6 +76,7 @@ class OpenaiGateway(BaseGateway):
         self.gateway_name = gateway_name
 
         self.client: OpenAI | None = None
+        self._is_deepseek: bool = False
         self.reasoning_effort: str = "medium"
 
     def _resolve_attachment_source(self, attachment: Attachment) -> tuple[str, str]:
@@ -236,7 +237,7 @@ class OpenaiGateway(BaseGateway):
                 )
 
             elif item.type == "reasoning":
-                parts: list[str] = [s.text for s in item.summary if s.text]
+                parts: list[str] = [s.text for s in (item.summary or item.content or []) if s.text]
                 if parts:
                     thinking = "\n".join(parts)
 
@@ -283,6 +284,7 @@ class OpenaiGateway(BaseGateway):
             return False
 
         self.reasoning_effort = setting.get("reasoning_effort", "medium")
+        self._is_deepseek = httpx.URL(base_url).host == "api.deepseek.com"
 
         http_client: httpx.Client | None = httpx.Client(proxy=proxy) if proxy else None
 
@@ -310,7 +312,9 @@ class OpenaiGateway(BaseGateway):
             create_params["stream"] = True
 
         effort: str = (request.reasoning_effort or self.reasoning_effort or "").strip().lower()
-        if effort and effort != "off":
+        if effort == "off" and self._is_deepseek:
+            create_params["reasoning"] = {"effort": "none"}
+        elif effort and effort != "off":
             create_params["reasoning"] = {
                 "effort": effort,
                 "summary": "detailed",
@@ -349,6 +353,7 @@ class OpenaiGateway(BaseGateway):
 
         create_params: dict[str, Any] = self._build_create_params(request, stream=True)
         response_id: str = ""
+        thinking_sources: dict[str, str] = {}
 
         event: ResponseStreamEvent
         with self.client.responses.create(**create_params) as stream:
@@ -360,8 +365,11 @@ class OpenaiGateway(BaseGateway):
                 if event.type == "response.output_text.delta":
                     yield Delta(id=response_id, content=event.delta)
 
-                elif event.type == "response.reasoning_summary_text.delta":
-                    yield Delta(id=response_id, thinking=event.delta)
+                elif event.type == "response.reasoning_summary_text.delta" or event.type == "response.reasoning_text.delta":
+                    # 同一推理项只透传最先出现的文本流，避免重复展示摘要和正文。
+                    item_id: str = getattr(event, "item_id", "")
+                    if event.delta and thinking_sources.setdefault(item_id, event.type) == event.type:
+                        yield Delta(id=response_id, thinking=event.delta)
 
                 elif event.type == "response.output_item.done":
                     item = event.item
@@ -377,14 +385,14 @@ class OpenaiGateway(BaseGateway):
                             finish_reason=FinishReason.TOOL_CALLS,
                         )
 
-                elif event.type == "response.completed":
+                elif event.type == "response.completed" or event.type == "response.incomplete":
                     oai_resp: OAIResponse = event.response
                     status: str = oai_resp.status or ""
                     has_function_calls: bool = any(
                         item.type == "function_call" for item in oai_resp.output
                     )
 
-                    if status == "incomplete":
+                    if event.type == "response.incomplete" or status == "incomplete":
                         finish_reason: FinishReason = FinishReason.LENGTH
                     elif has_function_calls:
                         finish_reason = FinishReason.TOOL_CALLS
@@ -398,6 +406,7 @@ class OpenaiGateway(BaseGateway):
                         finish_reason=finish_reason,
                         usage=usage,
                     )
+                    return
 
     def list_models(self) -> list[ModelInfo]:
         """查询可用模型列表"""
