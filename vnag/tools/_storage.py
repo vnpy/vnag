@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import suppress
 import os
 from pathlib import Path
+import sys
 import threading
 from typing import TYPE_CHECKING
 
@@ -42,7 +43,7 @@ def validate_profile_name(name: str) -> str:
         raise ValueError(f"Profile 名称包含非法路径字符: {name!r}")
 
     stem: str = name.split(".", 1)[0].upper()
-    if os.path.isreserved(name) or stem in _WINDOWS_RESERVED_NAMES:
+    if (sys.platform == "win32" and os.path.isreserved(name)) or stem in _WINDOWS_RESERVED_NAMES:
         raise ValueError(f"Profile 名称不能使用系统保留设备名: {name!r}")
     return name
 

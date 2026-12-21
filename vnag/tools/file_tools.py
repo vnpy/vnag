@@ -1,6 +1,6 @@
 """常用的文件系统与本地检索函数工具，统一经 PathPolicy 强制路径安全边界。"""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 import os
 from pathlib import Path, PurePath
 import traceback
@@ -41,9 +41,9 @@ def _detect_encoding(raw: bytes) -> str:
     if not raw:
         return "utf-8"
 
-    result: chardet.ResultDict = chardet.detect(raw)
-    encoding: str | None = result.get("encoding")
-    return encoding if encoding else "utf-8"
+    result: Mapping[str, object] = chardet.detect(raw)
+    encoding: object = result.get("encoding")
+    return encoding if isinstance(encoding, str) and encoding else "utf-8"
 
 
 def _get_encoding(path: Path) -> str:
@@ -351,11 +351,10 @@ def read(
     limit: int = READ_DEFAULT_LIMIT,
 ) -> str:
     """
-    按 1-based 行号与 50 KiB 总输出上限流式读取 UTF-8 文本文件片段。
+    按 1-based 行号分页读取工作区内的 UTF-8 文本文件片段（默认第 1 行起最多 2000 行，输出上限 50 KiB）。
 
-    受 PathPolicy 只读边界约束（含当前会话只读 spill_dir）。单行超 2000 字符截断，
-    含头部路径、行号与续读页脚在内的整段输出不超过 50 KiB；抽样检查前 8 KiB 拒绝
-    含 NUL 字节的明显二进制文件，越界或失败抛出 ToolError。
+    适用于查看源码、配置、日志与大文件局部；输出带行号及续读 `offset` 提示，单行超 2000 字符会截断。
+    不支持读取二进制文件、目录或越界路径；查看超大文件请结合 `offset`/`limit` 或先用 `file-tools_grep` 定位。
     """
     if isinstance(offset, bool) or offset < 1:
         raise ToolError("offset 必须为大于等于 1 的整数。")
@@ -389,10 +388,10 @@ def edit(
     replace_all: bool = False,
 ) -> str:
     """
-    严格匹配替换 UTF-8 文本文件中的字面片段并原子写回。
+    精确替换工作区内单个 UTF-8 文本文件中的字面片段并原子写盘。
 
-    受 PathPolicy 写入边界约束。当 old_string 为空、与 new_string 相同、
-    0 命中或未设 replace_all=True 时出现多处匹配，一律抛出 ToolError 拒绝修改。
+    适用于已有文件的定向局部修改；`old_string` 必须与原内容完全一致（含缩进与换行）。
+    默认要求唯一匹配，匹配 0 处或未设 `replace_all=True` 出现多处匹配时均会报错；多文件改动请使用 `file-tools_apply-patch`。
     """
     if not old_string:
         raise ToolError("old_string 不能为空。")
@@ -440,10 +439,10 @@ def edit(
 
 def apply_patch(patch: str) -> str:
     """
-    按 `*** Begin Patch` ... `*** End Patch` 格式执行多文件新增、更新、移动或删除补丁。
+    按 `*** Begin Patch` ... `*** End Patch` 格式一次性完成多文件新增、修改、移动或删除。
 
-    全程受 PathPolicy 写入边界与末级符号链接拦截约束；先在内存中全量预检所有路径与 hunk，
-    全部通过后再逐项原子写盘，中途 I/O 失败时尽力逆序回滚已实际修改的文件。
+    适用于跨文件联动改造或多处集中补丁；全量预检通过后才落盘，任一文件或上下文不匹配则整批拒绝。
+    单文件局部改动请优先使用 `file-tools_edit`。
     """
     policy: PathPolicy = resolve_path_policy()
     return apply_patch_sync(patch, policy)
@@ -451,10 +450,10 @@ def apply_patch(patch: str) -> str:
 
 def glob(pattern: str, path: str = ".") -> str:
     """
-    按 glob 模式检索文件（优先 ripgrep，缺失时无感降级有界纯 Python 实现）。
+    按 glob 模式在工作区内查找匹配文件路径（仅返回普通文件，按修改时间排序，默认最多展示 100 条）。
 
-    仅返回普通文件并按修改时间排序，自动排除 VCS 目录、凭据文件、受保护运行目录、
-    越界符号链接与 Windows junction；结果超过 100 条时自动截断并在有会话 spill_dir 时落盘。
+    适用于按文件名、扩展名或目录结构定位文件（如 `**/*.py`、`src/*.json`）；
+    按文件内容搜索请使用 `file-tools_grep`。
     """
     policy: PathPolicy = resolve_path_policy()
     return run_glob_sync(pattern, path, policy)
@@ -462,10 +461,9 @@ def glob(pattern: str, path: str = ".") -> str:
 
 def grep(pattern: str, path: str = ".", include: str = "") -> str:
     """
-    使用正则表达式搜索文件内容（优先 ripgrep，缺失时无感降级有界纯 Python 实现）。
+    使用正则表达式搜索工作区文本文件内容，按文件分组返回行号与命中预览（默认最多展示 250 条）。
 
-    支持通过 include 指定单个正向 glob 文件过滤规则；全程受 PathPolicy 只读边界与
-    symlink/junction 过滤约束，按文件分组返回行号与命中行预览，超过 250 条时截断并按需溢写。
+    适用于定位符号定义、调用点或报错信息；可通过 `include` 指定单个相对 glob 过滤文件（如 `*.py`）。
     """
     policy: PathPolicy = resolve_path_policy()
     return run_grep_sync(pattern, path, include, policy)
@@ -475,25 +473,25 @@ def list_directory(path: str) -> str:
     """
     列出指定路径下的文件和目录。
 
-    受 PathPolicy 只读边界约束，自动过滤越界符号链接、受保护运行目录与凭据文件。
+    受 PathPolicy 只读边界约束，自动过滤越界符号链接、受保护运行目录与凭据文件；
+    目标不存在、非目录或读取失败时抛出 ToolError。
     """
+    abs_path, policy = _resolve_path(path, "read")
     try:
-        abs_path, policy = _resolve_path(path, "read")
+        if not abs_path.exists():
+            raise ToolError(f"目录不存在: '{path}'。")
         if not abs_path.is_dir():
-            return f"错误：路径 '{path}' 不是一个有效的目录。"
+            raise ToolError(f"路径 '{path}' 不是一个有效的目录。")
 
         items: list[str] = [
             item.name
             for item in abs_path.iterdir()
             if policy.is_allowed(item, "read")
         ]
-        return f"目录 '{path}' 下的内容:\n" + "\n".join(items)
-    except PathAccessError:
-        raise
-    except PermissionError as exc:
-        return f"错误：{exc}"
-    except Exception:
-        return f"列出目录时发生未知错误: {traceback.format_exc()}"
+    except OSError as exc:
+        raise ToolError(f"列出目录 '{path}' 失败: {exc}") from exc
+
+    return f"目录 '{path}' 下的内容:\n" + "\n".join(items)
 
 
 def read_file(
@@ -504,8 +502,9 @@ def read_file(
     """
     读取指定路径的文本文件内容（可选 1-based 行号与行数窗口读取）。
 
-    未传入 offset/limit 时保持旧版全文读取语义；传入任一参数时按 1-based 行号与
-    50 KiB 上限执行有界窗口读取。受 PathPolicy 只读边界约束。
+    未传入 offset/limit 时保持旧版全文读取与 chardet 编码探测兼容（不做 NUL 二进制预检）；
+    传入任一参数时按 1-based 行号与 50 KiB 上限执行有界 UTF-8 窗口读取。文件不存在、非普通文件
+    或读取/解码失败时抛出 ToolError。
     """
     if offset is not None or limit is not None:
         return read(
@@ -514,59 +513,52 @@ def read_file(
             limit=READ_DEFAULT_LIMIT if limit is None else limit,
         )
 
+    abs_path, _ = _resolve_path(path, "read")
+    ensure_regular_file(abs_path, path)
     try:
-        abs_path: Path = _resolve_file(path, "read")
         content, _ = _load_text_file(abs_path)
         return content
-    except PathAccessError:
-        raise
-    except (ValueError, PermissionError) as exc:
-        return f"错误：{exc}"
-    except Exception:
-        return f"读取文件时发生未知错误: {traceback.format_exc()}"
+    except (OSError, UnicodeError, LookupError) as exc:
+        raise ToolError(f"读取文件 '{path}' 失败: {exc}") from exc
 
 
 def read_file_snippet(path: str, offset: int = 0, limit: int = 200) -> str:
     """
     按 0-based 行索引读取文件片段，并返回带 1-based 行号的内容（旧版兼容入口）。
 
-    参数:
-        path: 目标文件路径（受 PathPolicy 只读边界约束）。
-        offset: 起始行索引，从 0 开始。
-        limit: 返回行数，最大为 2000。
+    采用 chardet 探测编码并容错解码，同时拒绝含空字节的二进制文件；参数非法、文件不存在、
+    目标为二进制或非普通文件、或读取/编码表查找失败时抛出 ToolError。
     """
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ToolError("offset 不能小于 0。")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ToolError("limit 必须大于 0。")
+
+    abs_path, _ = _resolve_path(path, "read")
+    ensure_regular_file(abs_path, path)
     try:
-        if offset < 0:
-            return "错误：offset 不能小于 0。"
-        if limit <= 0:
-            return "错误：limit 必须大于 0。"
-
-        abs_path: Path = _resolve_file(path, "read")
         text: str = _read_text_safe(abs_path)
-        lines: list[str] = text.splitlines()
-        snippet_limit: int = min(limit, 2000)
-        chunk: list[str] = lines[offset : offset + snippet_limit]
+    except (ValueError, OSError, LookupError) as exc:
+        raise ToolError(f"读取文件片段 '{path}' 失败: {exc}") from exc
 
-        if not chunk:
-            return f"选定范围内无内容（{path}）。"
+    lines: list[str] = text.splitlines()
+    snippet_limit: int = min(limit, 2000)
+    chunk: list[str] = lines[offset : offset + snippet_limit]
 
-        return "\n".join(
-            f"{offset + index + 1:>6}\t{line}"
-            for index, line in enumerate(chunk)
-        )
-    except PathAccessError:
-        raise
-    except (ValueError, PermissionError) as exc:
-        return f"错误：{exc}"
-    except Exception:
-        return f"读取文件片段时发生未知错误: {traceback.format_exc()}"
+    if not chunk:
+        return f"选定范围内无内容（{path}）。"
+
+    return "\n".join(
+        f"{offset + index + 1:>6}\t{line}"
+        for index, line in enumerate(chunk)
+    )
 
 
 def write_file(path: str, content: str) -> str:
     """
-    将文本内容原子写入到指定的文件。如果文件已存在，则会覆盖。
+    在工作区内新建文件或整文件覆盖写入文本内容（自动创建缺失父目录并原子落盘）。
 
-    受 PathPolicy 写入边界约束；权限拒绝抛出 PathAccessError，写盘 I/O 异常抛出 ToolError。
+    适用于创建新文件或整篇重写；对已有文件做局部修改请优先使用 `file-tools_edit` 或 `file-tools_apply-patch`。
     """
     abs_path, _ = _resolve_path(path, "write")
     try:

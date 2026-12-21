@@ -133,7 +133,9 @@ gateway_names = vnag.gateways.get_gateway_names()
 registry_keys = list(vnag.gateways.GATEWAY_CLASSES.keys())
 has_bedrock = "Bedrock" in vnag.gateways.GATEWAY_CLASSES
 
-# 导入带配置的内置工具也不得读写磁盘或自动落盘默认 JSON
+# 导入带配置的内置工具与预设也不得读写磁盘或自动落盘默认 JSON
+import vnag.tools
+import vnag.tools.presets
 import vnag.tools.file_tools
 import vnag.tools.search_tools
 import vnag.tools.web_tools
@@ -659,10 +661,15 @@ def test_tool_configs_load_lazily_without_writing_files(tmp_path: Path) -> None:
     # 1. 无配置文件时：导入和调用工具均不得落盘生成默认配置；file_tools 锚定工作目录
     probe_no_cfg: str = """
 import json
+from vnag.object import ToolError
 from vnag.path_policy import PathAccessError
 from vnag.tools import file_tools, search_tools, web_tools
 
-missing_result = file_tools.read_file("missing.txt")
+try:
+    file_tools.read_file("missing.txt")
+    missing_reported = False
+except ToolError as exc:
+    missing_reported = "文件不存在" in str(exc)
 try:
     file_tools.read_file("../outside.txt")
     outside_denied = False
@@ -672,7 +679,7 @@ search_providers = search_tools.get_auto_providers("")
 web_proxies = web_tools._get_requests_proxies()
 
 print(json.dumps({
-    "missing_reported": "不是一个有效的文件" in missing_result,
+    "missing_reported": missing_reported,
     "outside_denied": outside_denied,
     "search_providers": search_providers,
     "web_proxies": web_proxies,

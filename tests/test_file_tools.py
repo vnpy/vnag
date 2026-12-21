@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from vnag.object import ToolError
 from vnag.path_policy import PathAccessError, PathPolicy, use_path_policy
 from vnag.tools import file_tools
 
@@ -32,9 +33,8 @@ def test_read_file_snippet_rejects_binary_file(allowed_root: Path) -> None:
     path: Path = allowed_root / "data.bin"
     path.write_bytes(b"\x00\x01\x02")
 
-    result: str = file_tools.read_file_snippet(str(path))
-
-    assert result == "错误：二进制文件不可读（或包含空字节）。"
+    with pytest.raises(ToolError, match="二进制文件不可读"):
+        file_tools.read_file_snippet(str(path))
 
 
 def test_replace_content_rejects_mismatched_occurrences(allowed_root: Path) -> None:

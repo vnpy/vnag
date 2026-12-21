@@ -254,16 +254,12 @@ def run_shell(
     max_output: int = _MAX_OUTPUT_DEFAULT,
 ) -> str:
     """
-    通过平台显式 Shell argv 执行命令并返回尾部输出及退出码。
+    在工作区目录中执行 Shell 命令，返回尾部输出与末尾退出码 `[exit code: N]`。
 
-    Windows 优先使用 `pwsh` 并回退 `powershell`，POSIX 优先使用 `bash` 并回退 `sh`
-    （禁用 `shell=True`）。工作目录受 PathPolicy 写入边界校验；输出自行按 `max_output`
-    UTF-8 字节上限保留尾部截断与按需溢写（不触发引擎二次 Spill），并在末尾正交追加
-    `[exit code: N]`（非零退出码不视作工具异常）；超时会强杀整个进程树并附带已捕获
-    尾部输出。
-
-    安全警告:
-        此函数在宿主机直接执行命令，不提供操作系统内核沙箱，请仅对可信命令使用。
+    适用于构建、测试、运行脚本、环境检查与启动服务；文件读写、检索与编辑请优先使用专用文件工具。
+    以宿主权限直接执行，无系统沙箱，仅运行可信命令。非零退出码正常返回而非工具异常；超时会终止进程树并
+    返回已捕获输出。启动常驻后台服务时请重定向标准输入输出（如 `</dev/null >/tmp/out.log 2>&1 &`），
+    避免子进程占管道而在命令结束后被清理。
     """
     # 参数校验与 PathPolicy 工作目录写入边界检查
     if not command or not command.strip():
@@ -323,6 +319,7 @@ def run_shell(
         _terminate_process_tree(proc)
         raise
 
+    bg_pipe_notice: str = ""
     if timed_out:
         # 强杀后仅短暂等待读线程收敛，不向仍阻塞读取的 BufferedReader 同步调用 close()
         _join_readers_until(readers, time.monotonic() + 0.5)
@@ -331,7 +328,18 @@ def run_shell(
         drain_deadline: float = min(deadline, time.monotonic() + 1.0)
         if not _join_readers_until(readers, drain_deadline):
             _terminate_process_tree(proc)
-            _join_readers_until(readers, time.monotonic() + 0.5)
+            pipes_closed: bool = _join_readers_until(readers, time.monotonic() + 0.5)
+            if pipes_closed:
+                bg_pipe_notice = (
+                    "[terminated lingering background processes still holding stdout/stderr pipes; "
+                    "to keep a background service running, redirect stdio (e.g., </dev/null >/tmp/out.log 2>&1 &)]"
+                )
+            else:
+                bg_pipe_notice = (
+                    "[attempted to terminate lingering background processes holding stdout/stderr pipes, "
+                    "but pipes remained open; to keep a background service running, redirect stdio "
+                    "(e.g., </dev/null >/tmp/out.log 2>&1 &)]"
+                )
 
     # 读取尾部快照、按 max_output 截尾落盘并正交追加状态尾标
     stdout_raw, stdout_dropped = stdout_cap.snapshot()
@@ -351,6 +359,9 @@ def run_shell(
             body,
             f"[timed out after {timeout}s; process tree terminated]",
         )
+
+    if bg_pipe_notice:
+        body = _append_line(body, bg_pipe_notice)
 
     exit_code: int = 0 if proc.returncode is None else proc.returncode
     exit_marker: str = f"[exit code: {exit_code}]"
