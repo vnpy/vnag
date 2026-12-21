@@ -22,7 +22,14 @@ from vnag.object import (
     Request,
     Response,
     ToolCall,
+    ToolResult,
     Usage,
+)
+from vnag.tools._image import (
+    ToolImageSnapshot,
+    append_tool_image_notes,
+    format_unavailable_tool_image_note,
+    resolve_tool_image_bytes,
 )
 
 
@@ -59,6 +66,12 @@ _EFFORT_BUDGET_MAP: Final[dict[str, int]] = {
 
 _MIN_THINKING_BUDGET: Final[int] = 1024
 _EPHEMERAL_CACHE: Final[dict[str, str]] = {"type": "ephemeral"}
+_ANTHROPIC_IMAGE_MIMES: Final[frozenset[str]] = frozenset({
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+})
 
 
 @dataclass(slots=True)
@@ -273,36 +286,45 @@ class AnthropicGateway(BaseGateway):
 
         return file_path.read_bytes(), mime
 
-    def _build_user_content(self, msg: Message) -> str | list[dict[str, Any]]:
-        """构造 Anthropic user content。"""
-        if not msg.attachments:
-            return msg.content
-
+    def _build_attachment_blocks(
+        self,
+        attachments: list[Attachment],
+        *,
+        is_tool_result: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """将本地附件列表编码为 Anthropic image / document 内容块；历史工具图片失效时返回降级提示。"""
         content_blocks: list[dict[str, Any]] = []
-        if msg.content:
-            content_blocks.append({
-                "type": "text",
-                "text": msg.content,
-            })
-
-        for attachment in msg.attachments:
-            raw_bytes, mime = self._read_attachment_bytes(attachment)
-            data: str = base64.b64encode(raw_bytes).decode("ascii")
-
+        unavailable_notes: list[str] = []
+        for attachment in attachments:
             if attachment.kind == AttachmentKind.IMAGE:
-                if not mime.startswith("image/"):
+                if is_tool_result:
+                    if attachment.url:
+                        raise ValueError("Anthropic 网关当前仅支持本地 path 附件")
+                    if attachment.mime and attachment.mime.lower() not in _ANTHROPIC_IMAGE_MIMES:
+                        raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {attachment.mime}")
+                    snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(attachment)
+                    if snapshot is None:
+                        unavailable_notes.append(format_unavailable_tool_image_note(attachment))
+                        continue
+                    raw_bytes, mime = snapshot.data, snapshot.mime
+                else:
+                    raw_bytes, mime = self._read_attachment_bytes(attachment)
+
+                mime = mime.lower()
+                if mime not in _ANTHROPIC_IMAGE_MIMES:
                     raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {mime}")
                 content_blocks.append({
                     "type": "image",
                     "source": {
                         "type": "base64",
                         "media_type": mime,
-                        "data": data,
+                        "data": base64.b64encode(raw_bytes).decode("ascii"),
                     },
                 })
                 continue
 
             if attachment.kind == AttachmentKind.FILE:
+                raw_bytes, mime = self._read_attachment_bytes(attachment)
                 if mime != "application/pdf":
                     raise ValueError("Anthropic 网关当前仅支持 PDF 文件附件")
                 content_blocks.append({
@@ -310,14 +332,54 @@ class AnthropicGateway(BaseGateway):
                     "source": {
                         "type": "base64",
                         "media_type": mime,
-                        "data": data,
+                        "data": base64.b64encode(raw_bytes).decode("ascii"),
                     },
                 })
                 continue
 
             raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
+        return content_blocks, unavailable_notes
+
+    def _build_content(
+        self,
+        text: str,
+        attachments: list[Attachment],
+        *,
+        is_tool_result: bool = False,
+    ) -> str | list[dict[str, Any]]:
+        """构造 Anthropic 文本或文本+附件内容块列表（无有效附件时保持纯字符串）。"""
+        if not attachments:
+            return text
+
+        attachment_blocks, unavailable_notes = self._build_attachment_blocks(
+            attachments,
+            is_tool_result=is_tool_result,
+        )
+        combined_text: str = append_tool_image_notes(text, unavailable_notes)
+        if not attachment_blocks:
+            return combined_text
+
+        content_blocks: list[dict[str, Any]] = []
+        if combined_text:
+            content_blocks.append({"type": "text", "text": combined_text})
+        content_blocks.extend(attachment_blocks)
         return content_blocks
+
+    def _build_user_content(self, msg: Message) -> str | list[dict[str, Any]]:
+        """构造 Anthropic user content。"""
+        return self._build_content(msg.content, msg.attachments)
+
+    def _build_tool_result_content(
+        self,
+        tool_result: ToolResult,
+    ) -> str | list[dict[str, Any]]:
+        """构造 Anthropic tool_result content：无附件保持纯字符串，有附件投影为内容块列表。"""
+        return self._build_content(
+            tool_result.content,
+            tool_result.attachments,
+            is_tool_result=True,
+        )
 
     def _build_assistant_reasoning_blocks(
         self,
@@ -371,7 +433,7 @@ class AnthropicGateway(BaseGateway):
                     {
                         "type": "tool_result",
                         "tool_use_id": tr.id,
-                        "content": tr.content,
+                        "content": self._build_tool_result_content(tr),
                         "is_error": tr.is_error,
                     }
                     for tr in msg.tool_results

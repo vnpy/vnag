@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from pathlib import Path
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from datetime import datetime
 import threading
 from typing import Any
@@ -10,14 +10,15 @@ from typing import Any
 from .gateway import BaseGateway, sanitize_diagnostic
 from .interaction import AskHandler
 from .object import (
-    Delta, ModelInfo, Request, Session, SessionMeta,
-    ToolCall, ToolError, ToolResult, ToolSchema,
+    Attachment, Delta, ModelInfo, Request, Session, SessionMeta,
+    ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
 from .mcp import McpManager
 from .local import LocalManager, LocalTool
-from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
+from .agent import Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
+from .tools.agent_tool import AgentTool
 from .tools._storage import (
     SESSION_INDEX_FILENAME as SESSION_INDEX_FILENAME,
     SessionIndexStore,
@@ -476,9 +477,10 @@ class AgentEngine:
         return policy
 
     def execute_tool(self, tool_call: ToolCall, *, spill_dir: Path | None = None) -> ToolResult:
-        """执行单个工具并返回结果，统一收口异常为 is_error=True 并按需溢写超长输出。"""
+        """执行单个工具并返回结果，统一收口异常为 is_error=True 并按需仅对文本溢写。"""
         error_message: str | None = tool_call.parse_error or None
         result_content: str = ""
+        result_attachments: list[Attachment] = []
         requested_spill: Path | None = spill_dir if spill_dir is not None else get_active_spill_dir()
         effective_spill: Path | None = requested_spill
 
@@ -491,7 +493,11 @@ class AgentEngine:
                 if tool_call.name in self._local_schemas:
                     home_context = use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext()
                     with home_context, use_path_policy(local_policy), use_spill_dir(effective_spill):
-                        result_content = self._local_manager.execute_tool(tool_call.name, tool_call.arguments)
+                        raw_output: str | ToolOutput = self._local_manager.execute_tool(tool_call.name, tool_call.arguments)
+                    if isinstance(raw_output, ToolOutput):
+                        result_content, result_attachments = raw_output.content, list(raw_output.attachments)
+                    else:
+                        result_content = raw_output
                 elif tool_call.name in mcp_schemas:
                     result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
                 elif tool_call.name in self._agent_tools:
@@ -518,9 +524,28 @@ class AgentEngine:
         if effective_spill is not None:
             result_content = spill_tool_output(result_content, spill_dir=effective_spill, tool_name=tool_call.name)
 
-        return ToolResult(id=tool_call.id, name=tool_call.name, content=result_content, is_error=False)
+        return ToolResult(id=tool_call.id, name=tool_call.name, content=result_content, is_error=False, attachments=result_attachments)
 
     def stream(self, request: Request, *, gateway_name: str | None = None) -> Generator[Delta]:
-        """按指定网关或默认主网关发起流式对话，实时返回增量 Delta 生成器。"""
+        """按指定网关或默认主网关发起流式对话，仅在推进或关闭底层流时绑定引擎 PathPolicy。"""
         gateway: BaseGateway = self.get_gateway(gateway_name)
-        return gateway.stream(request)
+        policy: PathPolicy = self._get_local_path_policy()
+
+        def _iter() -> Generator[Delta]:
+            with use_path_policy(policy):
+                inner: Iterator[Delta] = iter(gateway.stream(request))
+            try:
+                while True:
+                    with use_path_policy(policy):
+                        try:
+                            delta: Delta = next(inner)
+                        except StopIteration:
+                            return
+                    yield delta
+            finally:
+                close_fn: Any = getattr(inner, "close", None)
+                if callable(close_fn):
+                    with use_path_policy(policy):
+                        close_fn()
+
+        return _iter()

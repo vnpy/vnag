@@ -1,6 +1,7 @@
 import os
 import json
 import base64
+import re
 from typing import Any, Final
 from pathlib import Path
 from collections.abc import Generator
@@ -12,7 +13,13 @@ from botocore.config import Config as BotoConfig
 from vnag.constant import FinishReason, Role, AttachmentKind
 from vnag.gateway import BaseGateway, non_neg_int
 from vnag.gateways.catalog import merge_model_infos
-from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Attachment, ModelInfo
+from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, ToolResult, Attachment, ModelInfo
+from vnag.tools._image import (
+    ToolImageSnapshot,
+    append_tool_image_notes,
+    format_unavailable_tool_image_note,
+    resolve_tool_image_bytes,
+)
 
 
 BEDROCK_FINISH_REASON_MAP: dict[str, FinishReason] = {
@@ -49,6 +56,16 @@ _BEDROCK_VALID_EFFORTS: Final[frozenset[str]] = frozenset({
     "xhigh",
     "max",
 })
+_BEDROCK_IMAGE_FORMATS: Final[frozenset[str]] = frozenset({
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+})
+_BEDROCK_IMAGE_MAX_BYTES: Final[int] = 3_932_160
+_BEDROCK_IMAGE_MAX_DIMENSION: Final[int] = 8000
+_BEDROCK_DOC_NAME_INVALID_RE: Final[re.Pattern[str]] = re.compile(r"[^0-9A-Za-z\s\-\(\)\[\]]+")
+_BEDROCK_MULTI_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
 
 
 def _extract_bedrock_usage(raw_usage: dict[str, Any] | None) -> Usage:
@@ -106,35 +123,57 @@ class BedrockGateway(BaseGateway):
         return file_path.read_bytes(), mime
 
     def _resolve_attachment_name(self, attachment: Attachment) -> str:
-        """推断 Bedrock 文档名称。"""
-        if attachment.name:
-            return attachment.name
-        if attachment.path:
-            return Path(attachment.path).stem or "attachment"
-        return "attachment"
+        """推断并清洗符合 Bedrock Converse 字符集与长度约束的文档名称。"""
+        raw: str = attachment.name or (Path(attachment.path).stem if attachment.path else "")
+        cleaned: str = _BEDROCK_DOC_NAME_INVALID_RE.sub("-", raw)
+        cleaned = _BEDROCK_MULTI_SPACE_RE.sub(" ", cleaned).strip(" -")[:200].strip(" -")
+        return cleaned or "attachment"
 
-    def _build_user_content(self, msg: Message) -> list[dict[str, Any]]:
-        """构造 Bedrock user content blocks。"""
+    def _build_attachment_blocks(
+        self,
+        attachments: list[Attachment],
+        *,
+        is_tool_result: bool = False,
+    ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+        """将本地附件列表编码为 Bedrock image / document 内容块，返回 `(blocks, has_document, unavailable_notes)`。"""
         content_blocks: list[dict[str, Any]] = []
-        if msg.content:
-            content_blocks.append({"text": msg.content})
-
         has_document: bool = False
-        for attachment in msg.attachments:
-            raw_bytes, mime = self._read_attachment_bytes(attachment)
+        unavailable_notes: list[str] = []
 
+        for attachment in attachments:
             if attachment.kind == AttachmentKind.IMAGE:
+                if is_tool_result:
+                    if attachment.url:
+                        raise ValueError("Bedrock 网关当前仅支持本地 path 附件")
+                    snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(
+                        attachment,
+                        max_bytes=_BEDROCK_IMAGE_MAX_BYTES,
+                        max_dimension=_BEDROCK_IMAGE_MAX_DIMENSION,
+                    )
+                    if snapshot is None:
+                        unavailable_notes.append(format_unavailable_tool_image_note(attachment))
+                        continue
+                    raw_bytes, mime = snapshot.data, snapshot.mime
+                else:
+                    raw_bytes, mime = self._read_attachment_bytes(attachment)
+
                 if not mime.startswith("image/"):
                     raise ValueError(f"Bedrock 不支持的图片 MIME 类型: {mime}")
+                image_format: str = mime.split("/", maxsplit=1)[1].lower()
+                if image_format == "jpg":
+                    image_format = "jpeg"
+                if image_format not in _BEDROCK_IMAGE_FORMATS:
+                    raise ValueError(f"Bedrock 不支持的图片格式: {mime}")
                 content_blocks.append({
                     "image": {
-                        "format": mime.split("/", maxsplit=1)[1],
+                        "format": image_format,
                         "source": {"bytes": raw_bytes},
                     }
                 })
                 continue
 
             if attachment.kind == AttachmentKind.FILE:
+                raw_bytes, mime = self._read_attachment_bytes(attachment)
                 if mime != "application/pdf":
                     raise ValueError("Bedrock 网关当前仅支持 PDF 文件附件")
                 has_document = True
@@ -149,10 +188,45 @@ class BedrockGateway(BaseGateway):
 
             raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
+        return content_blocks, has_document, unavailable_notes
+
+    def _build_content_blocks(
+        self,
+        text: str,
+        attachments: list[Attachment],
+        *,
+        is_tool_result: bool = False,
+    ) -> list[dict[str, Any]]:
+        """构造 Bedrock 文本+附件内容块列表，含失效历史图片时追加占位说明。"""
+        attachment_blocks, has_document, unavailable_notes = self._build_attachment_blocks(
+            attachments,
+            is_tool_result=is_tool_result,
+        )
+        combined_text: str = append_tool_image_notes(text, unavailable_notes)
+
+        content_blocks: list[dict[str, Any]] = []
+        if combined_text:
+            content_blocks.append({"text": combined_text})
+        content_blocks.extend(attachment_blocks)
+
         if has_document and not any("text" in block for block in content_blocks):
             content_blocks.insert(0, {"text": "请分析该文档。"})
 
         return content_blocks
+
+    def _build_user_content(self, msg: Message) -> list[dict[str, Any]]:
+        """构造 Bedrock user content blocks。"""
+        return self._build_content_blocks(msg.content, msg.attachments)
+
+    def _build_tool_result_content(self, tool_result: ToolResult) -> list[dict[str, Any]]:
+        """构造 Bedrock Converse toolResult content blocks。"""
+        if not tool_result.attachments:
+            return [{"text": tool_result.content}]
+        return self._build_content_blocks(
+            tool_result.content,
+            tool_result.attachments,
+            is_tool_result=True,
+        )
 
     def _convert_messages(
         self, messages: list[Message]
@@ -177,7 +251,7 @@ class BedrockGateway(BaseGateway):
                 for tr in msg.tool_results:
                     tool_result_block: dict[str, Any] = {
                         "toolUseId": tr.id,
-                        "content": [{"text": tr.content}],
+                        "content": self._build_tool_result_content(tr),
                     }
                     if tr.is_error:
                         tool_result_block["status"] = "error"

@@ -446,6 +446,7 @@ def test_builtin_tools_concurrency_safe_classification(tmp_path: Path) -> None:
     expected_safe: set[str] = {
         # file_tools 只读与本地检索工具
         "file-tools_read",
+        "file-tools_read-image",
         "file-tools_glob",
         "file-tools_grep",
         "file-tools_list-directory",

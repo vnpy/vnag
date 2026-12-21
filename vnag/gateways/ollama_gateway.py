@@ -138,6 +138,8 @@ class OllamaGateway(BaseGateway):
         for msg in messages:
             if msg.tool_results:
                 for tool_result in msg.tool_results:
+                    if tool_result.attachments:
+                        raise ValueError("Ollama 网关不支持在工具结果中回传附件")
                     ollama_messages.append({
                         "role": "tool",
                         "tool_name": tool_result.name,

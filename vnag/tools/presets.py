@@ -24,6 +24,8 @@ CODING_EXEC_TOOLS: Final[tuple[str, ...]] = (
     "code-tools_execute-code",
 )
 
+IMAGE_READ_TOOL: Final[str] = "file-tools_read-image"
+
 CODING_SYSTEM_PROMPT: Final[str] = (
     "你是一个高效、务实的工程任务执行助理，直接借助工具完成目标。\n\n"
     "工作原则：\n"
@@ -95,6 +97,7 @@ def build_coding_profile(
     *,
     name: str = "coding",
     include_code_exec: bool = False,
+    include_image_read: bool = False,
     max_iterations: int = 50,
     temperature: float | None = None,
     max_tokens: int | None = None,
@@ -104,7 +107,8 @@ def build_coding_profile(
     构造开箱即用的工程任务 Profile，不影响全局 default_profile 或既有用户配置。
 
     默认启用 7 个主力核心工具（`CODING_CORE_TOOLS`）；设置 `include_code_exec=True` 时切换为
-    包含 `code-tools_execute-code` 的 8 工具白名单（`CODING_EXEC_TOOLS`）。注意 `cwd` 仅用于生成
+    包含 `code-tools_execute-code` 的 8 工具白名单（`CODING_EXEC_TOOLS`）；设置
+    `include_image_read=True` 时追加并发只读图片工具 `file-tools_read-image`。注意 `cwd` 仅用于生成
     提示词中的静态运行环境上下文，工具实际访问边界需在 `AgentEngine` 的 `PathPolicy` 中保持一致配置。
     """
     if not name or not name.strip():
@@ -115,6 +119,8 @@ def build_coding_profile(
     tools: list[str] = list(
         CODING_EXEC_TOOLS if include_code_exec else CODING_CORE_TOOLS
     )
+    if include_image_read:
+        tools.append(IMAGE_READ_TOOL)
     return Profile(
         name=name,
         prompt=build_coding_prompt(cwd),

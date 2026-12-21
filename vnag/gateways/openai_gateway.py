@@ -24,6 +24,12 @@ from vnag.object import (
     ModelInfo,
 )
 from vnag.constant import Role, AttachmentKind
+from vnag.tools._image import (
+    ToolImageSnapshot,
+    append_tool_image_notes,
+    format_unavailable_tool_image_note,
+    resolve_tool_image_bytes,
+)
 
 
 def _extract_responses_usage(raw_usage: Any) -> Usage:
@@ -116,6 +122,70 @@ class OpenaiGateway(BaseGateway):
             return Path(attachment.url.split("?", maxsplit=1)[0]).name or "attachment"
         return "attachment"
 
+    def _build_content_parts(
+        self,
+        text: str,
+        attachments: list[Attachment],
+        *,
+        is_tool_result: bool = False,
+    ) -> str | list[dict[str, Any]]:
+        """构造 Responses API 多模态内容块列表；历史工具图片全部失效时降级为纯文本。"""
+        attachment_parts: list[dict[str, Any]] = []
+        unavailable_notes: list[str] = []
+
+        for attachment in attachments:
+            if attachment.kind == AttachmentKind.IMAGE:
+                if is_tool_result and attachment.path:
+                    if attachment.url:
+                        raise ValueError("附件 url 和 path 不能同时设置")
+                    snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(attachment)
+                    if snapshot is None:
+                        unavailable_notes.append(format_unavailable_tool_image_note(attachment))
+                        continue
+                    source: str = (
+                        f"data:{snapshot.mime};base64,"
+                        f"{base64.b64encode(snapshot.data).decode('ascii')}"
+                    )
+                else:
+                    source, mime = self._resolve_attachment_source(attachment)
+                    if mime and not mime.startswith("image/"):
+                        raise ValueError(f"不支持的图片 MIME 类型: {mime}")
+                attachment_parts.append({
+                    "type": "input_image",
+                    "image_url": source,
+                })
+                continue
+
+            if attachment.kind == AttachmentKind.FILE:
+                source, _ = self._resolve_attachment_source(attachment)
+                if attachment.url:
+                    attachment_parts.append({
+                        "type": "input_file",
+                        "file_url": source,
+                    })
+                else:
+                    attachment_parts.append({
+                        "type": "input_file",
+                        "filename": self._resolve_attachment_name(attachment),
+                        "file_data": source,
+                    })
+                continue
+
+            raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
+
+        combined_text: str = append_tool_image_notes(text, unavailable_notes)
+        if not attachment_parts:
+            return combined_text
+
+        content_parts: list[dict[str, Any]] = []
+        if combined_text:
+            content_parts.append({
+                "type": "input_text",
+                "text": combined_text,
+            })
+        content_parts.extend(attachment_parts)
+        return content_parts
+
     def _build_user_content(
         self, msg: Message
     ) -> str | list[dict[str, Any]]:
@@ -126,36 +196,7 @@ class OpenaiGateway(BaseGateway):
         if msg.role != Role.USER:
             raise ValueError("当前仅支持用户消息携带附件")
 
-        content_parts: list[dict[str, Any]] = []
-        if msg.content:
-            content_parts.append({
-                "type": "input_text",
-                "text": msg.content,
-            })
-
-        for attachment in msg.attachments:
-            source, mime = self._resolve_attachment_source(attachment)
-
-            if attachment.kind == AttachmentKind.IMAGE:
-                if mime and not mime.startswith("image/"):
-                    raise ValueError(f"不支持的图片 MIME 类型: {mime}")
-                content_parts.append({
-                    "type": "input_image",
-                    "image_url": source,
-                })
-                continue
-
-            if attachment.kind == AttachmentKind.FILE:
-                content_parts.append({
-                    "type": "input_file",
-                    "filename": self._resolve_attachment_name(attachment),
-                    "file_data": source,
-                })
-                continue
-
-            raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
-
-        return content_parts
+        return self._build_content_parts(msg.content, msg.attachments)
 
     def _convert_input(
         self, messages: list[Message]
@@ -175,10 +216,15 @@ class OpenaiGateway(BaseGateway):
 
             if msg.tool_results:
                 for tr in msg.tool_results:
+                    output: str | list[dict[str, Any]] = (
+                        self._build_content_parts(tr.content, tr.attachments, is_tool_result=True)
+                        if tr.attachments
+                        else tr.content
+                    )
                     input_items.append({
                         "type": "function_call_output",
                         "call_id": tr.id,
-                        "output": tr.content,
+                        "output": output,
                     })
                 continue
 

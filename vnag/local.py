@@ -19,7 +19,7 @@ from pydantic import ConfigDict, Field, StrictBool, StrictFloat, StrictInt, Type
 from pydantic.fields import FieldInfo
 
 from .gateway import sanitize_diagnostic
-from .object import ToolError, ToolSchema
+from .object import ToolError, ToolOutput, ToolSchema
 from .utility import get_working_dir
 
 _SENSITIVE_PARAM_PATTERN: re.Pattern[str] = re.compile(
@@ -309,8 +309,8 @@ class LocalTool:
 
         return {field_name: getattr(validated, field_name) for field_name in self._field_names}
 
-    def execute(self, arguments: dict[str, Any]) -> str:
-        """校验入参并执行底层同步工具函数，异常与异步返回值均统一转为脱敏 ToolError。"""
+    def execute(self, arguments: dict[str, Any]) -> str | ToolOutput:
+        """校验入参并执行底层同步工具函数，透传 ToolOutput，异常与异步返回值均统一转为脱敏 ToolError。"""
         call_kwargs: dict[str, Any] = self.validate_arguments(arguments)
         try:
             result: Any = self.function(**call_kwargs)
@@ -329,6 +329,13 @@ class LocalTool:
                 f"工具 [{self.name}] 仅支持同步返回，不支持返回异步对象 ({type(result).__name__})"
             )
 
+        if isinstance(result, ToolOutput):
+            for att in result.attachments:
+                if att.url.strip().lower().startswith("data:"):
+                    raise ToolError(f"工具 [{self.name}] 附件禁止内联 data: URL，请改用本地 path 引用")
+                if bool(att.path.strip()) == bool(att.url.strip()):
+                    raise ToolError(f"工具 [{self.name}] 附件必须且仅能设置 path 或 url 之一")
+            return result
         return str(result)
 
 
@@ -496,7 +503,7 @@ class LocalManager:
         """列出所有已注册的本地工具"""
         return [local_tool.get_schema() for local_tool in self.tools.values()]
 
-    def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> str | ToolOutput:
         """执行本地工具；工具缺失、入参校验失败或执行异常时抛出 ToolError。"""
         local_tool: LocalTool | None = self.tools.get(tool_name)
         if not local_tool:

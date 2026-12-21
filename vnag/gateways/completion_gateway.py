@@ -22,6 +22,7 @@ from vnag.object import (
     Usage,
     Message,
     ToolCall,
+    ToolResult,
     Attachment,
     ModelInfo,
 )
@@ -248,6 +249,18 @@ class CompletionGateway(BaseGateway):
 
         return content_parts
 
+    def _convert_tool_result_message(self, tool_result: ToolResult) -> dict[str, Any]:
+        """将单条工具结果转换为 Chat Completions tool 消息；显式拒绝不支持的工具附件。"""
+        if tool_result.attachments:
+            raise ValueError(
+                f"{self.gateway_name} 网关不支持在工具结果中回传附件"
+            )
+        return {
+            "role": "tool",
+            "tool_call_id": tool_result.id,
+            "content": tool_result.content,
+        }
+
     def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         """
         将内部 Message 格式转换为 OpenAI API 格式
@@ -260,11 +273,9 @@ class CompletionGateway(BaseGateway):
             # 处理工具结果：拆分为多条 tool 消息
             if msg.tool_results:
                 for tool_result in msg.tool_results:
-                    openai_messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_result.id,
-                        "content": tool_result.content
-                    })
+                    openai_messages.append(
+                        self._convert_tool_result_message(tool_result)
+                    )
 
             # 处理普通消息或带 tool_calls 的消息
             else:

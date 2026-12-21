@@ -106,11 +106,9 @@ class OpenrouterGateway(CompletionGateway):
             # 处理工具结果：拆分为多条 tool 消息
             if msg.tool_results:
                 for tool_result in msg.tool_results:
-                    openai_messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_result.id,
-                        "content": tool_result.content
-                    })
+                    openai_messages.append(
+                        self._convert_tool_result_message(tool_result)
+                    )
                 continue
 
             message_dict: dict[str, Any] = {"role": msg.role.value}

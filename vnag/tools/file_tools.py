@@ -9,13 +9,14 @@ from typing import Final
 import chardet
 
 from vnag.local import LocalTool
-from vnag.object import ToolError
+from vnag.object import ToolError, ToolOutput
 from vnag.path_policy import (
     PathAccessError,
     PathMode,
     PathPolicy,
     resolve_path_policy,
 )
+from vnag.tools._image import IMAGE_MAX_BYTES, read_image_sync
 from vnag.tools._local_search import (
     run_glob_sync,
     run_grep_sync,
@@ -469,6 +470,17 @@ def grep(pattern: str, path: str = ".", include: str = "") -> str:
     return run_grep_sync(pattern, path, include, policy)
 
 
+def read_image(path: str) -> ToolOutput:
+    """
+    读取工作区内的本地图片文件（支持 PNG、JPEG、GIF、WebP，单图上限 5 MiB），并以图像附件回传模型。
+
+    适用于查看截图、图表、扫描件、渲染后的 PDF 页面等视觉内容；按文件真实魔数校验格式与尺寸，
+    拒绝目录、越界路径、超大文件与非图片文件。读取文本或代码请使用 `file-tools_read`。
+    """
+    policy: PathPolicy = resolve_path_policy()
+    return read_image_sync(path, policy, max_bytes=IMAGE_MAX_BYTES)
+
+
 def list_directory(path: str) -> str:
     """
     列出指定路径下的文件和目录。
@@ -822,6 +834,8 @@ apply_patch_tool: LocalTool = LocalTool(apply_patch)
 glob_tool: LocalTool = LocalTool(glob, concurrency_safe=True)
 
 grep_tool: LocalTool = LocalTool(grep, concurrency_safe=True)
+
+read_image_tool: LocalTool = LocalTool(read_image, concurrency_safe=True)
 
 # 注册工具（既有兼容工具）
 list_directory_tool: LocalTool = LocalTool(list_directory, concurrency_safe=True)

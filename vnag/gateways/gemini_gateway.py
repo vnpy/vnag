@@ -162,6 +162,8 @@ class GeminiGateway(BaseGateway):
             if msg.tool_results:
                 parts: list[types.Part] = []
                 for tr in msg.tool_results:
+                    if tr.attachments:
+                        raise ValueError("Gemini 网关当前不支持在工具结果中回传附件")
                     response_data: dict[str, Any] = (
                         {"error": tr.content}
                         if tr.is_error

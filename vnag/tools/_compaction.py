@@ -4,12 +4,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Final
 
 from ..constant import Role
 from ..gateway import sanitize_diagnostic
-from ..object import Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
+from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
 from .spill import estimate_tokens
 
 if TYPE_CHECKING:
@@ -46,6 +47,9 @@ PRUNE_THRESHOLD_CHARS: Final[int] = 8_192
 PRUNE_HEAD_CHARS: Final[int] = 4_096
 PRUNE_TAIL_CHARS: Final[int] = 1_024
 PRUNE_MARKER: Final[str] = "\n\n[... tool result middle pruned ...]\n\n"
+PRUNE_ATTACHMENT_MARKER: Final[str] = "[... historical tool attachments omitted"
+TOOL_ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024
+DEFAULT_KEEP_RECENT_IMAGE_MESSAGES: Final[int] = 2
 
 DEFAULT_MAX_HEADROOM_TOKENS: Final[int] = 65_536
 DEFAULT_RETAIN_RATIO: Final[float] = 0.16
@@ -238,7 +242,8 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
     for msg in messages:
         plain_msg: Message = msg.model_copy(deep=True)
         tool_result_lines: list[str] = [
-            f"[{'工具错误' if tr.is_error else '工具结果'}{f':{tr.name}' if tr.name else ''}] {tr.content}"
+            f"[{'工具错误' if tr.is_error else '工具结果'}{f':{tr.name}' if tr.name else ''}] "
+            f"{tr.content or (_format_pruned_attachments_note(tr.attachments) if tr.attachments else '')}"
             for tr in plain_msg.tool_results
         ]
         plain_msg.tool_calls = []
@@ -353,19 +358,118 @@ def count_prunable_tool_results(
     start: int,
     end: int,
 ) -> int:
-    """无拷贝统计切片 `[start:end]` 中满足 Stage 1 剪枝条件的超长工具结果条数。"""
-    if end <= start:
+    """无拷贝统计区间 `[start, end)` 中满足 Stage 1 剪枝条件的超长工具结果条数。"""
+    upper: int = min(end, len(messages))
+    if upper <= start:
         return 0
     return sum(
         1
-        for msg in messages[start:end]
-        for tr in msg.tool_results
+        for idx in range(max(0, start), upper)
+        for tr in messages[idx].tool_results
         if len(tr.content) > PRUNE_THRESHOLD_CHARS
     )
 
 
+def count_prunable_tool_attachments(
+    messages: Sequence[Message],
+    start: int,
+    end: int,
+) -> int:
+    """无拷贝统计区间 `[start, end)` 中携带工具附件的 ToolResult 条数。"""
+    upper: int = min(end, len(messages))
+    if upper <= start:
+        return 0
+    return sum(
+        1
+        for idx in range(max(0, start), upper)
+        for tr in messages[idx].tool_results
+        if tr.attachments
+    )
+
+
+def select_attachment_prune_cutoff(
+    messages: Sequence[Message],
+    *,
+    offset: int = 1,
+    end: int | None = None,
+    keep_turns: int = 1,
+    keep_recent_image_messages: int = DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
+) -> int:
+    """单次逆扫计算 Stage 1 历史工具附件剥离水位：保留近期用户轮次与最近 N 条含附件工具消息。"""
+    upper: int = len(messages) if end is None else min(end, len(messages))
+    if offset < 1 or upper <= offset:
+        return max(0, offset)
+
+    turns_to_keep: int = max(1, keep_turns)
+    turn_cutoff: int = offset
+    turn_found: bool = False
+    user_turns: int = 0
+
+    if keep_recent_image_messages <= 0:
+        image_cutoff: int = upper
+        image_found: bool = True
+    else:
+        image_cutoff = offset
+        image_found = False
+    image_count: int = 0
+
+    for idx in range(upper - 1, offset - 1, -1):
+        msg: Message = messages[idx]
+        if not turn_found and has_user_input(msg):
+            user_turns += 1
+            if user_turns >= turns_to_keep:
+                turn_cutoff = idx
+                turn_found = True
+        if not image_found and msg.tool_results and any(tr.attachments for tr in msg.tool_results):
+            image_count += 1
+            if image_count == keep_recent_image_messages:
+                image_cutoff = idx
+            elif image_count > keep_recent_image_messages:
+                image_found = True
+        if turn_found and image_found:
+            break
+
+    # 仅当含附件工具消息总数超过保留上限时，image_cutoff 才启用，否则退回 offset
+    if keep_recent_image_messages > 0 and image_count <= keep_recent_image_messages:
+        image_cutoff = offset
+
+    return max(turn_cutoff, image_cutoff)
+
+
+def advance_stage1_watermarks(
+    messages: Sequence[Message],
+    *,
+    offset: int,
+    prune_until: int,
+    text_watermark: int,
+    attachment_watermark: int,
+    keep_turns: int,
+    keep_recent_image_messages: int = DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
+) -> tuple[int, int, int]:
+    """推进 Stage 1 文本剪枝与历史工具附件剥离水位，返回 `(新文本水位, 新附件水位, 新增处理条数)`。"""
+    end: int = min(prune_until, len(messages))
+    next_text: int = text_watermark
+    text_pruned: int = count_prunable_tool_results(messages, max(offset, text_watermark), end)
+    if text_pruned > 0:
+        next_text = end
+
+    att_cutoff: int = select_attachment_prune_cutoff(
+        messages,
+        offset=offset,
+        end=end,
+        keep_turns=max(1, keep_turns),
+        keep_recent_image_messages=keep_recent_image_messages,
+    )
+    next_att: int = attachment_watermark
+    att_pruned: int = count_prunable_tool_attachments(messages, max(offset, attachment_watermark), att_cutoff)
+    if att_pruned > 0:
+        next_att = att_cutoff
+
+    return next_text, next_att, text_pruned + att_pruned
+
+
 def estimate_message_tokens(message: Message) -> int:
-    """估算单条消息的 Token 占用（含轻量消息封包开销）。"""
+    """估算单条消息的 Token 占用（含轻量消息封包与工具附件开销）。"""
     total: int = 4
     if message.content:
         total += estimate_tokens(message.content)
@@ -379,6 +483,8 @@ def estimate_message_tokens(message: Message) -> int:
         total += estimate_tokens(tc.name) + estimate_tokens(raw_args) + 8
     for tr in message.tool_results:
         total += estimate_tokens(tr.name) + estimate_tokens(tr.content) + 6
+        if tr.attachments:
+            total += TOOL_ATTACHMENT_ESTIMATE_TOKENS * len(tr.attachments)
     if message.attachments:
         total += 256 * len(message.attachments)
     return total
@@ -449,22 +555,48 @@ def _prune_tool_result_text(content: str) -> str | None:
     return pruned if len(pruned) < len(content) else None
 
 
-def prune_message_tool_results(message: Message) -> Message:
-    """对单条消息内的超长工具结果执行非破坏式剪枝拷贝，无变化时原样返回原对象。"""
+def _format_pruned_attachments_note(attachments: Sequence[Attachment]) -> str:
+    """生成 Stage 1 剥离历史工具附件后的简短占位说明。"""
+    names: list[str] = [
+        att.name or (Path(att.path).name if att.path else "") or att.kind.value
+        for att in attachments
+    ]
+    return f"{PRUNE_ATTACHMENT_MARKER}: {len(attachments)} ({', '.join(names)}) ...]"
+
+
+def prune_message_tool_results(
+    message: Message,
+    *,
+    prune_text: bool = True,
+    strip_attachments: bool = False,
+) -> Message:
+    """对单条消息内的超长工具输出或历史工具附件执行非破坏式剪枝拷贝，无变化时返回原对象。"""
     if not message.tool_results:
         return message
 
     updated_results: list[ToolResult] | None = None
     for idx, result in enumerate(message.tool_results):
-        pruned_text: str | None = _prune_tool_result_text(result.content)
-        if pruned_text is None:
+        pruned_text: str | None = (
+            _prune_tool_result_text(result.content) if prune_text else None
+        )
+        drop_attachments: bool = strip_attachments and bool(result.attachments)
+        if pruned_text is None and not drop_attachments:
             if updated_results is not None:
                 updated_results.append(result.model_copy(deep=True))
             continue
 
         if updated_results is None:
             updated_results = [item.model_copy(deep=True) for item in message.tool_results[:idx]]
-        updated_results.append(result.model_copy(update={"content": pruned_text}, deep=True))
+
+        new_content: str = result.content if pruned_text is None else pruned_text
+        updates: dict[str, Any] = {}
+        if drop_attachments:
+            note: str = _format_pruned_attachments_note(result.attachments)
+            new_content = f"{new_content}\n\n{note}" if new_content else note
+            updates["attachments"] = []
+        if new_content != result.content:
+            updates["content"] = new_content
+        updated_results.append(result.model_copy(update=updates, deep=True))
 
     if updated_results is None:
         return message

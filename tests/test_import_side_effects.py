@@ -135,6 +135,8 @@ has_bedrock = "Bedrock" in vnag.gateways.GATEWAY_CLASSES
 
 # 导入带配置的内置工具与预设也不得读写磁盘或自动落盘默认 JSON
 import vnag.tools
+import vnag.tools.agent_tool
+import vnag.tools._image
 import vnag.tools.presets
 import vnag.tools.file_tools
 import vnag.tools.search_tools

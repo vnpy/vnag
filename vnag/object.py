@@ -111,11 +111,20 @@ class ToolCall(BaseModel):
 
 
 class ToolResult(BaseModel):
-    """工具执行结果（通用格式）"""
+    """工具执行结果（通用格式）。"""
+
     id: str  # 工具调用ID，用于关联原始的工具调用
     name: str  # 工具名称，某些API（如Gemini）需要
     content: str  # 工具执行结果内容
     is_error: bool = False  # 标识是否为错误结果（Anthropic支持）
+    attachments: list["Attachment"] = Field(default_factory=list)
+
+
+class ToolOutput(BaseModel):
+    """本地工具结构化输出载体（同时携带文本说明与附件列表）。"""
+
+    content: str = ""
+    attachments: list["Attachment"] = Field(default_factory=list)
 
 
 class Profile(BaseModel):
@@ -168,11 +177,13 @@ class Session(BaseModel):
 
 class Attachment(BaseModel):
     """标准化的附件对象"""
+
     kind: AttachmentKind
     name: str = ""
     mime: str = ""
     url: str = ""
     path: str = ""
+    sha256: str = ""
 
 
 class ModelInfo(BaseModel):
