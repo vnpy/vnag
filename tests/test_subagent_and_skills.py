@@ -622,6 +622,14 @@ def test_subagent_max_depth_route_validation_and_error_propagation(
                 Delta(id="e2", finish_reason=FinishReason.LENGTH),
             ],
             [
+                Delta(id="e2-c1", content="续写一段"),
+                Delta(id="e2-c1", finish_reason=FinishReason.LENGTH),
+            ],
+            [
+                Delta(id="e2-c2", content="仍被截断"),
+                Delta(id="e2-c2", finish_reason=FinishReason.LENGTH),
+            ],
+            [
                 Delta(id="e3", event=DeltaEvent.ERROR, payload={"message": "上游流式故障"}),
             ],
         ]),

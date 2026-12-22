@@ -40,6 +40,18 @@ COMPACTION_PROMPT: Final[str] = f"""
 """
 
 SUMMARY_PREFIX: Final[str] = "[vnag:session_summary]"
+LENGTH_CONTINUATION_PREFIX: Final[str] = "[vnag:continue]"
+LENGTH_CONTINUATION_PROMPT: Final[str] = (
+    f"{LENGTH_CONTINUATION_PREFIX}\n"
+    "上一条回复因输出长度限制被截断。请直接从中断处继续完成未尽的回复或工具调用，"
+    "不要重复已输出内容，也不要展开冗长推理。"
+)
+LENGTH_TRUNCATED_ASSISTANT_PLACEHOLDER: Final[str] = (
+    "[... output truncated before text response ...]"
+)
+MAX_LENGTH_CONTINUATIONS: Final[int] = 2
+ITERATION_REMINDER_MIN_LIMIT: Final[int] = 10
+ITERATION_REMINDER_REMAINING: Final[int] = 5
 REPEAT_CALL_THRESHOLDS: Final[tuple[int, ...]] = (3, 5, 8)
 _REPEAT_PREVIEW_CHARS: Final[int] = 500
 
@@ -49,6 +61,7 @@ PRUNE_TAIL_CHARS: Final[int] = 1_024
 PRUNE_MARKER: Final[str] = "\n\n[... tool result middle pruned ...]\n\n"
 PRUNE_ATTACHMENT_MARKER: Final[str] = "[... historical tool attachments omitted"
 TOOL_ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024
+DEFAULT_KEEP_RECENT_TOOL_MESSAGES: Final[int] = 2
 DEFAULT_KEEP_RECENT_IMAGE_MESSAGES: Final[int] = 2
 
 DEFAULT_MAX_HEADROOM_TOKENS: Final[int] = 65_536
@@ -188,9 +201,30 @@ def collect_tool_results_with_repeat_check(
     return completed, repeat_key, repeat_count
 
 
+def build_iteration_wrap_up_reminder(remaining: int) -> str:
+    """生成临近迭代上限的一次性温和收尾系统提醒。"""
+    return (
+        f"Only {remaining} iterations remain before the iteration limit. "
+        "Prioritize completing core changes, running targeted verification, "
+        "and delivering a concise final summary."
+    )
+
+
+def is_length_continuation_message(message: Message) -> bool:
+    """判断消息是否为单轮长度截断自动续写注入的内部 USER 消息（精确匹配防撞车）。"""
+    return (
+        message.role == Role.USER
+        and not message.attachments
+        and not message.tool_results
+        and message.content == LENGTH_CONTINUATION_PROMPT
+    )
+
+
 def has_user_input(message: Message) -> bool:
-    """判断消息是否构成真实用户输入轮次（区分纯 tool_results 的 USER 消息）。"""
-    return message.role == Role.USER and bool(message.content or message.attachments)
+    """判断消息是否构成真实用户输入轮次（区分纯 tool_results 与内部续写 USER 消息）。"""
+    if message.role != Role.USER or is_length_continuation_message(message):
+        return False
+    return bool(message.content or message.attachments)
 
 
 def validate_fork_prefix(messages: Sequence[Message], message_count: int) -> None:
@@ -234,12 +268,18 @@ def validate_fork_prefix(messages: Sequence[Message], message_count: int) -> Non
         raise ValueError(
             f"分叉边界 message_count={message_count} 落在未闭合的工具调用之后，缺失工具结果: {pending_call_ids}"
         )
+    if is_length_continuation_message(messages[message_count - 1]):
+        raise ValueError(
+            f"分叉边界 message_count={message_count} 不能落在内部自动续写提示消息上"
+        )
 
 
 def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
     """构造仅含纯文本上下文的消息列表，供摘要与标题等派生请求使用。"""
     plaintext_messages: list[Message] = []
     for msg in messages:
+        if is_length_continuation_message(msg):
+            continue
         plain_msg: Message = msg.model_copy(deep=True)
         tool_result_lines: list[str] = [
             f"[{'工具错误' if tr.is_error else '工具结果'}{f':{tr.name}' if tr.name else ''}] "
@@ -258,6 +298,16 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
             )
 
         if plain_msg.role != Role.SYSTEM and not plain_msg.content and not plain_msg.attachments:
+            continue
+        # 跳过内部续写提示后若出现相邻纯文本助手消息，合并为单条保持派生请求角色交替清晰
+        if (
+            plain_msg.role == Role.ASSISTANT
+            and plaintext_messages
+            and plaintext_messages[-1].role == Role.ASSISTANT
+            and not plaintext_messages[-1].attachments
+            and not plain_msg.attachments
+        ):
+            plaintext_messages[-1].content = f"{plaintext_messages[-1].content}{plain_msg.content}"
             continue
         plaintext_messages.append(plain_msg)
 
@@ -436,6 +486,29 @@ def select_attachment_prune_cutoff(
     return max(turn_cutoff, image_cutoff)
 
 
+def select_tool_text_prune_cutoff(
+    messages: Sequence[Message],
+    *,
+    offset: int = 1,
+    end: int | None = None,
+    keep_recent_tool_messages: int = 0,
+) -> int:
+    """计算 Stage 1 超长工具文本剪枝水位，按需保护最近 N 条工具结果消息不被立即剪枝。"""
+    upper: int = len(messages) if end is None else min(end, len(messages))
+    if offset < 1 or upper <= offset:
+        return max(0, offset)
+    if keep_recent_tool_messages <= 0:
+        return upper
+
+    seen: int = 0
+    for idx in range(upper - 1, offset - 1, -1):
+        if messages[idx].tool_results:
+            seen += 1
+            if seen == keep_recent_tool_messages:
+                return idx
+    return offset
+
+
 def advance_stage1_watermarks(
     messages: Sequence[Message],
     *,
@@ -444,14 +517,23 @@ def advance_stage1_watermarks(
     text_watermark: int,
     attachment_watermark: int,
     keep_turns: int,
+    keep_recent_tool_messages: int = 0,
     keep_recent_image_messages: int = DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
 ) -> tuple[int, int, int]:
     """推进 Stage 1 文本剪枝与历史工具附件剥离水位，返回 `(新文本水位, 新附件水位, 新增处理条数)`。"""
     end: int = min(prune_until, len(messages))
+    text_cutoff: int = select_tool_text_prune_cutoff(
+        messages,
+        offset=offset,
+        end=end,
+        keep_recent_tool_messages=keep_recent_tool_messages,
+    )
     next_text: int = text_watermark
-    text_pruned: int = count_prunable_tool_results(messages, max(offset, text_watermark), end)
+    text_pruned: int = count_prunable_tool_results(
+        messages, max(offset, text_watermark), text_cutoff
+    )
     if text_pruned > 0:
-        next_text = end
+        next_text = max(text_watermark, text_cutoff)
 
     att_cutoff: int = select_attachment_prune_cutoff(
         messages,
@@ -461,9 +543,11 @@ def advance_stage1_watermarks(
         keep_recent_image_messages=keep_recent_image_messages,
     )
     next_att: int = attachment_watermark
-    att_pruned: int = count_prunable_tool_attachments(messages, max(offset, attachment_watermark), att_cutoff)
+    att_pruned: int = count_prunable_tool_attachments(
+        messages, max(offset, attachment_watermark), att_cutoff
+    )
     if att_pruned > 0:
-        next_att = att_cutoff
+        next_att = max(attachment_watermark, att_cutoff)
 
     return next_text, next_att, text_pruned + att_pruned
 
@@ -604,7 +688,7 @@ def prune_message_tool_results(
 
 
 def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bool]:
-    """标记从 offset 起可安全切分的后边界：无未闭合 tool_calls 且下一条非孤立 tool_results。"""
+    """标记从 offset 起可安全切分的后边界：无未闭合 tool_calls，且下一条非 tool_results 或内部续写提示。"""
     pending: list[str] = []
     total: int = len(messages)
     cuttable: list[bool] = [False] * total
@@ -618,9 +702,65 @@ def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bo
                 if tr.id in pending:
                     pending.remove(tr.id)
         next_has_results: bool = idx + 1 < total and bool(messages[idx + 1].tool_results)
-        cuttable[idx] = not pending and not next_has_results
+        next_is_continuation: bool = (
+            idx + 1 < total and is_length_continuation_message(messages[idx + 1])
+        )
+        cuttable[idx] = (
+            not pending and not next_has_results and not next_is_continuation
+        )
 
     return cuttable
+
+
+def find_active_round_tail_start(
+    messages: Sequence[Message],
+    *,
+    offset: int,
+    keep_steps: int = 1,
+) -> int:
+    """逆向定位活动窗口内末尾最近 `keep_steps` 个助手步的起始下标，保护当前最新步。"""
+    if offset < 1 or offset >= len(messages):
+        return len(messages)
+
+    steps_to_keep: int = max(1, keep_steps)
+    assistant_seen: int = 0
+    for idx in range(len(messages) - 1, offset - 1, -1):
+        if messages[idx].role == Role.ASSISTANT:
+            assistant_seen += 1
+            if assistant_seen >= steps_to_keep:
+                return idx
+    return offset
+
+
+def select_active_round_compaction_cutoff(
+    messages: Sequence[Message],
+    *,
+    offset: int,
+    retain_tokens: int,
+) -> tuple[list[Message], int] | None:
+    """
+    在当前活跃轮内部选取工具配对平衡的早期步压缩切点。
+
+    按 `retain_tokens` 保留近期尾部并始终保护当前最新未响应步（至少最后 1 个助手步），
+    且仅当待压缩切片包含至少一条已完成助手步时返回 `(messages_to_compact, preserve_start)`，
+    避免空压单条用户输入。
+    """
+    tail_upper: int = find_active_round_tail_start(messages, offset=offset, keep_steps=1)
+    if tail_upper <= offset:
+        return None
+
+    cutoff = select_compaction_cutoff(
+        messages,
+        offset=offset,
+        retain_tokens=retain_tokens,
+        max_preserve_start=tail_upper,
+    )
+    if cutoff is None:
+        return None
+    compacted, preserve_start = cutoff
+    if not any(msg.role == Role.ASSISTANT for msg in compacted):
+        return None
+    return compacted, preserve_start
 
 
 def select_compaction_cutoff(

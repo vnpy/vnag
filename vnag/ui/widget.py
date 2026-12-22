@@ -15,7 +15,7 @@ from ..engine import AgentEngine, default_profile
 from ..gateway import sanitize_diagnostic
 from ..object import ToolSchema, Segment, Attachment, ModelInfo
 from ..agent import Profile, TaskAgent
-from ..tools._compaction import validate_fork_prefix
+from ..tools._compaction import is_length_continuation_message, validate_fork_prefix
 from ..utility import get_folder_path, read_text_file
 from ..gateways import GATEWAY_CLASSES, get_gateway_class
 from ..gateways.catalog import get_model_info
@@ -807,6 +807,9 @@ class AgentWidget(QtWidgets.QWidget):
                 elif pending_tool_ids:
                     balanced_so_far = False
 
+                if is_length_continuation_message(message):
+                    continue
+
                 if message.content or message.attachments:
                     _flush_assistant(idx)
                     self.history_widget.append_message(
@@ -847,6 +850,8 @@ class AgentWidget(QtWidgets.QWidget):
             if message.role is Role.SYSTEM:
                 continue
             elif message.role is Role.USER:
+                if is_length_continuation_message(message):
+                    continue
                 if message.content or message.attachments:
                     if assistant_content:
                         parts.append(f"## 助手\n\n{assistant_content}\n\n")
@@ -1312,9 +1317,9 @@ class ProfileDialog(QtWidgets.QDialog):
         self.tokens_line.setPlaceholderText("可选，限制单次回复的最大 Token 数量，请输入正整数")
 
         self.iterations_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
-        self.iterations_spin.setRange(1, 200)
+        self.iterations_spin.setRange(1, 1000)
         self.iterations_spin.setSingleStep(1)
-        self.iterations_spin.setValue(20)
+        self.iterations_spin.setValue(200)
         self.iterations_spin.setToolTip("智能体连续调用工具的最大轮数，建议保持默认值")
 
         self.compaction_threshold_line: QtWidgets.QLineEdit = QtWidgets.QLineEdit()
@@ -1456,7 +1461,7 @@ class ProfileDialog(QtWidgets.QDialog):
 
         self.temperature_line.clear()
         self.tokens_line.clear()
-        self.iterations_spin.setValue(10)
+        self.iterations_spin.setValue(200)
         self.compaction_threshold_line.clear()
         self.compaction_turns_spin.setValue(3)
         self.skills_check.setChecked(False)

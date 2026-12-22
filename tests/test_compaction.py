@@ -102,7 +102,7 @@ def test_profile_and_session_defaults_are_backward_compatible() -> None:
     assert profile.compaction_threshold == 0
     assert profile.compaction_turns == 3
     assert profile.compaction_ratio is None
-    assert profile.max_iterations == 50
+    assert profile.max_iterations == 200
     assert session.summary == ""
     assert session.offset == 1
 

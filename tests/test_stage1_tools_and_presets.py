@@ -660,7 +660,8 @@ def test_coding_presets_runtime_context_and_profile_builders(
     core_profile = build_coding_profile(ws)
     assert core_profile.name == "coding"
     assert core_profile.tools == list(expected_core7)
-    assert core_profile.max_iterations == 50
+    assert core_profile.max_iterations == 200
+    assert core_profile.compaction_ratio == 0.8
     assert core_profile.temperature is None
     assert core_profile.max_tokens is None
     assert core_profile.reasoning_effort is None
@@ -673,11 +674,13 @@ def test_coding_presets_runtime_context_and_profile_builders(
         max_iterations=80,
         temperature=0.2,
         max_tokens=8192,
+        compaction_ratio=None,
         reasoning_effort="high",
     )
     assert exec_profile.name == "coding-exec"
     assert exec_profile.tools == list(expected_core8)
     assert exec_profile.max_iterations == 80
+    assert exec_profile.compaction_ratio is None
     assert exec_profile.temperature == 0.2
     assert exec_profile.max_tokens == 8192
     assert exec_profile.reasoning_effort == "high"

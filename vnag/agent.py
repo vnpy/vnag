@@ -23,20 +23,29 @@ from .tools._compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
     DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
+    DEFAULT_KEEP_RECENT_TOOL_MESSAGES,
+    ITERATION_REMINDER_MIN_LIMIT,
+    ITERATION_REMINDER_REMAINING,
+    LENGTH_CONTINUATION_PROMPT,
+    LENGTH_TRUNCATED_ASSISTANT_PLACEHOLDER,
+    MAX_LENGTH_CONTINUATIONS as MAX_LENGTH_CONTINUATIONS,
     REPEAT_CALL_THRESHOLDS as REPEAT_CALL_THRESHOLDS,
     SUMMARY_PREFIX as SUMMARY_PREFIX,
     TITLE_PROMPT as TITLE_PROMPT,
     CompactionBudget,
     advance_stage1_watermarks,
+    build_iteration_wrap_up_reminder,
     build_plaintext_messages,
     collect_tool_results_with_repeat_check,
     estimate_request_tokens,
     has_user_input,
     is_context_overflow_error,
+    is_length_continuation_message,
     merge_reasoning,
     prune_message_tool_results,
     resolve_compaction_budget,
     resolve_summary_input_budget,
+    select_active_round_compaction_cutoff,
     select_compaction_cutoff,
     split_messages_for_summary,
     validate_fork_prefix,
@@ -298,14 +307,33 @@ class TaskAgent:
     def _project_messages_for_request(
         self, messages: list[Message], *, start_index: int = 0
     ) -> list[Message]:
-        """对出站消息执行跨模型/跨 epoch 推理降级与 Stage 1 剪枝投影（不改写持久化历史）。"""
+        """对出站消息执行跨模型/跨 epoch 推理降级、空截断占位与 Stage 1 剪枝投影（不改写持久化历史）。"""
         current_gateway, current_model = self._current_gateway_id(), self.session.model
         text_limit, att_limit = self._pruned_until_index, self._pruned_attachments_until_index
         projected: list[Message] = []
+        total: int = len(messages)
 
-        for session_idx, msg in enumerate(messages, start=start_index):
+        for local_idx, msg in enumerate(messages):
+            session_idx: int = start_index + local_idx
             candidate: Message = msg
             if (
+                candidate.role == Role.ASSISTANT
+                and not candidate.content.strip()
+                and not candidate.tool_calls
+                and local_idx + 1 < total
+                and messages[local_idx + 1].role == Role.USER
+            ):
+                # 助手无有效正文且无工具调用（如纯思考截断/空异常响应）但后继存在 USER 时补占位，
+                # 避免各网关跳过空助手消息导致连续 USER 或发送非法空白文本，且不回放未完成思考块
+                candidate = candidate.model_copy(
+                    update={
+                        "content": LENGTH_TRUNCATED_ASSISTANT_PLACEHOLDER,
+                        "thinking": "",
+                        "reasoning": [],
+                    },
+                    deep=True,
+                )
+            elif (
                 candidate.role == Role.ASSISTANT
                 and (candidate.reasoning or candidate.thinking)
                 and not self._can_replay_reasoning(candidate, current_gateway, current_model)
@@ -328,7 +356,17 @@ class TaskAgent:
             return self._project_messages_for_request(messages)
 
         self._normalize_offset()
-        summary_msg: Message = Message(role=Role.USER, content=f"{SUMMARY_PREFIX}\n{self.session.summary}")
+        summary_content: str = f"{SUMMARY_PREFIX}\n{self.session.summary}"
+        if self.round_start < self.session.offset < len(messages) and self.round_prompt:
+            # 活跃轮原始用户输入已被移出偏移窗口且尾部仍有本轮在途消息时，显式保留原始目标防漂移
+            goal_text: str = self.round_prompt
+            if len(goal_text) > 4_000:
+                goal_text = f"{goal_text[:3_000]}\n...[已省略]...\n{goal_text[-1_000:]}"
+            summary_content = (
+                f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}\n\n"
+                f"[历史进展摘要]\n{self.session.summary}"
+            )
+        summary_msg: Message = Message(role=Role.USER, content=summary_content)
         projected_tail: list[Message] = self._project_messages_for_request(
             messages[self.session.offset:], start_index=self.session.offset
         )
@@ -355,7 +393,11 @@ class TaskAgent:
         )
 
     def _apply_stage1_prune(
-        self, prune_until: int, *, keep_turns: int | None = None,
+        self,
+        prune_until: int,
+        *,
+        keep_turns: int | None = None,
+        keep_recent_tool_messages: int = 0,
         keep_recent_image_messages: int = DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
     ) -> int:
         """推进 Stage 1 出站剪枝水位（长文本截断与旧图剥离，不改写历史），返回新增处理条数。"""
@@ -364,6 +406,7 @@ class TaskAgent:
             self.session.messages, offset=self.session.offset, prune_until=prune_until,
             text_watermark=self._pruned_until_index, attachment_watermark=self._pruned_attachments_until_index,
             keep_turns=self.profile.compaction_turns if keep_turns is None else keep_turns,
+            keep_recent_tool_messages=keep_recent_tool_messages,
             keep_recent_image_messages=keep_recent_image_messages,
         )
         return count
@@ -377,13 +420,13 @@ class TaskAgent:
         ]
         return "".join(parts).strip()
 
-    def _generate_summary(
+    def _build_summary_request(
         self,
         messages_to_compact: list[Message],
         *,
         previous_summary: str | None = None,
-    ) -> str:
-        """为待压缩的旧消息生成滚动摘要"""
+    ) -> Request:
+        """构造单批滚动摘要的纯文本 Request。"""
         summary_messages: list[Message] = [self.session.messages[0]]
         prior: str = self.session.summary if previous_summary is None else previous_summary
         if prior:
@@ -393,13 +436,65 @@ class TaskAgent:
         summary_messages.extend(messages_to_compact)
         summary_messages.append(Message(role=Role.USER, content=COMPACTION_PROMPT))
 
-        request: Request = Request(
+        return Request(
             model=self.session.model,
             messages=self._build_plaintext_messages(summary_messages),
             tool_schemas=[],
             temperature=1.0,
             max_tokens=self.profile.max_tokens,
             reasoning_effort=self._resolve_reasoning_effort(),
+        )
+
+    def _stream_summary_text(self, request: Request) -> tuple[str | None, str | None]:
+        """流式聚合摘要正文，校验中止标志、LENGTH 截断、ERROR 终态与错误事件，返回 `(正文, 告警)`。"""
+        if self.aborted:
+            return None, None
+
+        parts: list[str] = []
+        last_finish_reason: FinishReason | None = None
+        error_message: str | None = None
+        delta_stream: Generator[Delta] = self._stream_request(request, self.session.gateway_name)
+        try:
+            for delta in delta_stream:
+                if self.aborted:
+                    return None, None
+                if delta.event == DeltaEvent.ERROR:
+                    raw_msg: Any = delta.payload.get("message")
+                    error_message = str(raw_msg) if raw_msg else "摘要流式请求报错"
+                if delta.content:
+                    parts.append(delta.content)
+                if delta.finish_reason is not None:
+                    last_finish_reason = delta.finish_reason
+                if self.aborted:
+                    return None, None
+        finally:
+            if hasattr(delta_stream, "close"):
+                delta_stream.close()
+
+        if self.aborted:
+            return None, None
+        if error_message:
+            return None, sanitize_diagnostic(f"上下文压缩摘要生成失败: {error_message}")
+        if last_finish_reason == FinishReason.LENGTH:
+            return None, "上下文压缩摘要因长度限制被截断，已跳过压缩"
+        if last_finish_reason == FinishReason.ERROR:
+            return None, "上下文压缩摘要生成异常结束，已跳过压缩"
+
+        text: str = "".join(parts).strip()
+        if not text:
+            return None, "上下文压缩摘要返回空内容，已跳过压缩"
+        return text, None
+
+    def _generate_summary(
+        self,
+        messages_to_compact: list[Message],
+        *,
+        previous_summary: str | None = None,
+    ) -> str:
+        """为待压缩的旧消息生成滚动摘要。"""
+        request: Request = self._build_summary_request(
+            messages_to_compact,
+            previous_summary=previous_summary,
         )
         return self._request_text(request)
 
@@ -409,6 +504,9 @@ class TaskAgent:
         preserve_start: int,
     ) -> tuple[bool, str | None]:
         """执行 Stage 2 纯文本滚动摘要（已知窗口超限时按平衡边界分批）并写回会话；失败返回告警。"""
+        if self.aborted:
+            return False, None
+
         summary_input: list[Message] = [prune_message_tool_results(m, strip_attachments=True) for m in messages_to_compact]
         input_budget: int | None = resolve_summary_input_budget(
             self.engine, self.profile, self.session.gateway_name, self.session.model
@@ -432,16 +530,25 @@ class TaskAgent:
 
         try:
             for chunk in chunks:
-                rolling_summary = self._generate_summary(chunk, previous_summary=rolling_summary)
-                if not rolling_summary:
-                    return False, "上下文压缩摘要返回空内容，已跳过压缩"
+                if self.aborted:
+                    return False, None
+                req: Request = self._build_summary_request(chunk, previous_summary=rolling_summary)
+                chunk_summary, summary_warning = self._stream_summary_text(req)
+                if self.aborted:
+                    return False, None
+                if chunk_summary is None:
+                    return False, summary_warning
+                rolling_summary = chunk_summary
         except Exception as exc:
             return False, sanitize_diagnostic(f"上下文压缩摘要生成失败: {type(exc).__name__}: {exc}")
+
+        if self.aborted:
+            return False, None
 
         self.session.summary = rolling_summary
         self.session.offset = preserve_start
         next_epoch: int = self.session.history_epoch + 1
-        # 溢出自愈期间若当前活跃工具轮已被保护在保留区间内，结转同模型/同网关有效签名避免续轮丢签名
+        # 步间主动压缩与溢出自愈期间，仅对保留区间内原代际仍有效的同模型/同网关助手消息结转签名
         cur_gw, cur_model = self._current_gateway_id(), self.session.model
         for msg in self.session.messages[max(preserve_start, self.round_start):]:
             if msg.role == Role.ASSISTANT and (msg.reasoning or msg.thinking) and self._can_replay_reasoning(msg, cur_gw, cur_model):
@@ -455,14 +562,42 @@ class TaskAgent:
         return True, None
 
     def _active_round_upper_bound(self) -> int | None:
-        """返回当前活跃轮次的保护上界，防止压缩吞掉本轮用户输入与在途工具链。"""
+        """返回历史轮优先压缩的上界（当前活跃轮起点）；无可压缩历史轮时由活跃轮切点回退推进至本轮内部。"""
         return self.round_start if 1 <= self.round_start < len(self.session.messages) else None
 
-    def _maybe_compact_session(self, tool_schemas: list[ToolSchema] | None = None) -> str | None:
-        """在新用户轮次开始前按窗口预算或固定阈值执行两级压缩，摘要失败返回告警文本。"""
-        budget: CompactionBudget | None = resolve_compaction_budget(
-            self.engine, self.profile, self.session.gateway_name, self.session.model
+    def _resolve_budget_cached(
+        self,
+        budget_cache: dict[tuple[str, str, float | None, int | None], CompactionBudget | None] | None,
+    ) -> CompactionBudget | None:
+        """按当前网关、模型与 Profile 压缩配置解析窗口预算，并在单次 stream() 内缓存（含未知窗口 None）。"""
+        if budget_cache is None:
+            return resolve_compaction_budget(
+                self.engine, self.profile, self.session.gateway_name, self.session.model
+            )
+        cache_key: tuple[str, str, float | None, int | None] = (
+            self._current_gateway_id(),
+            self.session.model,
+            self.profile.compaction_ratio,
+            self.profile.max_tokens,
         )
+        if cache_key not in budget_cache:
+            budget_cache[cache_key] = resolve_compaction_budget(
+                self.engine, self.profile, self.session.gateway_name, self.session.model
+            )
+        return budget_cache[cache_key]
+
+    def _maybe_compact_session(
+        self,
+        tool_schemas: list[ToolSchema] | None = None,
+        *,
+        in_active_round: bool = False,
+        budget_cache: dict[tuple[str, str, float | None, int | None], CompactionBudget | None] | None = None,
+    ) -> str | None:
+        """按窗口预算或固定阈值执行两级压缩（支持轮前与单轮步间），摘要失败返回告警文本。"""
+        budget: CompactionBudget | None = self._resolve_budget_cached(budget_cache)
+        # 步间主动压缩仅在配置了窗口比例且模型窗口已知时触发，保持纯 fixed_threshold 轮次边界语义
+        if in_active_round and budget is None:
+            return None
         fixed_threshold: int = self.profile.compaction_threshold
         if budget is None and fixed_threshold <= 0:
             return None
@@ -479,8 +614,15 @@ class TaskAgent:
         if budget is not None and max(last_input_tokens, estimated_before) < effective_threshold:
             return None
 
-        # Stage 1：在出站投影层剪枝超长旧工具输出，降压后达标则跳过 LLM 摘要
-        if self._apply_stage1_prune(len(self.session.messages)) > 0:
+        # Stage 1：在出站投影层剪枝超长旧工具输出（步间保护近期工具结果），降压达标则跳过 LLM 摘要
+        keep_recent_tools: int = DEFAULT_KEEP_RECENT_TOOL_MESSAGES if in_active_round else 0
+        if (
+            self._apply_stage1_prune(
+                len(self.session.messages),
+                keep_recent_tool_messages=keep_recent_tools,
+            )
+            > 0
+        ):
             estimated_after: int = estimate_request_tokens(self._get_request_messages(), schemas)
             adjusted_last: int = max(0, last_input_tokens - max(0, estimated_before - estimated_after))
             relieved: bool = (
@@ -491,11 +633,18 @@ class TaskAgent:
             if relieved:
                 return None
 
-        # Stage 2：在工具配对平衡边界生成纯文本滚动摘要（保护当前活跃轮次）
+        # Stage 2：优先在历史用户轮平衡边界生成滚动摘要；单轮长任务步间无更早轮次时回退至本轮早期工具步
+        retain_tokens: int | None = budget.retain_tokens if budget is not None else None
         target = self._get_compaction_target(
-            retain_tokens=budget.retain_tokens if budget is not None else None,
+            retain_tokens=retain_tokens,
             max_preserve_start=self._active_round_upper_bound(),
         )
+        if not target and in_active_round and retain_tokens is not None:
+            target = select_active_round_compaction_cutoff(
+                self.session.messages,
+                offset=self.session.offset,
+                retain_tokens=retain_tokens,
+            )
         if not target:
             return None
 
@@ -503,17 +652,48 @@ class TaskAgent:
         return warning
 
     def _compact_for_overflow(self) -> tuple[bool, str | None]:
-        """遭遇上下文溢出时执行被动两级压缩（不越过当前活跃轮次），产生有效缩减返回 True。"""
-        pruned_count: int = self._apply_stage1_prune(len(self.session.messages), keep_turns=1, keep_recent_image_messages=1)
+        """遭遇上下文溢出时执行被动两级压缩（优先压历史轮，否则按需压本轮早期步与最新超长输出），产生有效缩减返回 True。"""
+        estimated_before: int = estimate_request_tokens(self._get_request_messages())
+        pruned_count: int = self._apply_stage1_prune(
+            len(self.session.messages),
+            keep_turns=1,
+            keep_recent_tool_messages=1,
+            keep_recent_image_messages=1,
+        )
         target = self._get_compaction_target(
             retain_tokens=0,
             max_preserve_start=self._active_round_upper_bound(),
         )
-        if not target:
-            return pruned_count > 0, None
+        if not target and pruned_count == 0:
+            target = select_active_round_compaction_cutoff(
+                self.session.messages,
+                offset=self.session.offset,
+                retain_tokens=0,
+            )
 
-        compacted, warning = self._run_stage2_summary(*target)
-        return (True, None) if compacted else (pruned_count > 0, warning)
+        compacted: bool = False
+        warning: str | None = None
+        if target:
+            compacted, warning = self._run_stage2_summary(*target)
+            if self.aborted:
+                return False, None
+
+        # 若前期剪枝或旧轮摘要未实现实质降压（如极短旧历史 + 本轮单步超大输出），允许追加剪枝最新超长输出
+        estimated_after: int = estimate_request_tokens(self._get_request_messages())
+        if (not compacted and pruned_count == 0) or (
+            estimated_before > 0 and estimated_after >= int(estimated_before * 0.85)
+        ):
+            extra_pruned: int = self._apply_stage1_prune(
+                len(self.session.messages),
+                keep_turns=1,
+                keep_recent_tool_messages=0,
+                keep_recent_image_messages=1,
+            )
+            pruned_count += extra_pruned
+
+        if compacted:
+            return True, None
+        return pruned_count > 0, warning
 
     def _apply_delta(self, step: StepResult, delta: Delta) -> None:
         """将单个流式 Delta 增量归并到当前步的聚合结果中。"""
@@ -801,6 +981,9 @@ class TaskAgent:
                         history_epoch=step.history_epoch,
                     )
                     self.session.messages.append(partial_msg)
+                elif self.session.messages and is_length_continuation_message(self.session.messages[-1]):
+                    # 续写步尚未产生任何内容即中止/出错时清理末尾悬挂内部续写提示
+                    self.session.messages.pop()
 
         self.current_step = None
         self._save_session()
@@ -856,16 +1039,26 @@ class TaskAgent:
 
         循环在以下任一条件满足时退出：
         - LLM 返回 finish_reason=STOP（正常结束）
+        - 无工具调用返回 finish_reason=LENGTH 且有界自动续写（默认最多 2 次）耗尽或已达迭代上限（发出 WARNING 事件）
         - 达到 max_iterations 上限（发出 WARNING 事件）
         - 外部调用 abort_stream()（中止）
         - 发生异常（标记中止后重新抛出）
 
+        配置了 `compaction_ratio` 且模型窗口已知时，会在轮前与 ReAct 步间按需执行两级主动压缩。
         所有 Delta 均通过 yield 向上层（UI / Worker）传递，
         stream() 是唯一的 yield 源，不使用子生成器。
         """
         # 若会话显式绑定了网关，先确认该网关已注册，避免失败时向历史残留未发送的用户消息
         if self.session.gateway_name:
             self.engine.get_gateway(self.session.gateway_name)
+
+        # 清理异常崩溃重载后可能残留于末尾的未响应内部续写提示，保证新轮角色交替合法
+        if self.session.messages and is_length_continuation_message(self.session.messages[-1]):
+            self.session.messages.pop()
+            msg_len: int = len(self.session.messages)
+            self._pruned_until_index = min(self._pruned_until_index, msg_len)
+            self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, msg_len)
+            self._normalize_offset()
 
         self.aborted = False
         self._cancel_event = threading.Event()
@@ -883,12 +1076,20 @@ class TaskAgent:
         pending_tools: _PendingToolBatch | None = None
         repeat_key: tuple[str, str] | None = None
         repeat_count: int = 0
+        wrap_up_reminded: bool = False
+        length_continuations: int = 0
+        budget_cache: dict[tuple[str, str, float | None, int | None], CompactionBudget | None] = {}
 
         tool_schemas: list[ToolSchema] = self._get_tool_schemas()
 
         try:
-            # 仅在新用户轮次开始前按需执行主动两级压缩，避免工具调用续轮中途剥离活跃签名
-            compaction_warning: str | None = self._maybe_compact_session(tool_schemas)
+            # 新用户轮次开始前按需执行主动两级压缩
+            compaction_warning: str | None = self._maybe_compact_session(
+                tool_schemas,
+                budget_cache=budget_cache,
+            )
+            if self.aborted:
+                return
             if compaction_warning:
                 yield _warning_delta(response_id, compaction_warning)
 
@@ -897,6 +1098,19 @@ class TaskAgent:
                     break
 
                 iteration += 1
+                if iteration > 1:
+                    step_compaction_warning: str | None = self._maybe_compact_session(
+                        tool_schemas,
+                        in_active_round=True,
+                        budget_cache=budget_cache,
+                    )
+                    if self.aborted:
+                        break
+                    if step_compaction_warning:
+                        yield _warning_delta(response_id, step_compaction_warning)
+                        if self.aborted:
+                            break
+
                 checkpoint = len(self.session.messages)
 
                 # Thought：执行单步模型流式推理，首帧前遇上下文溢出则被动自愈重试至多 1 次
@@ -958,8 +1172,12 @@ class TaskAgent:
 
                         self.current_step = None
                         healed, overflow_warning = self._compact_for_overflow()
+                        if self.aborted:
+                            break
                         if overflow_warning:
                             yield _warning_delta(response_id, overflow_warning)
+                            if self.aborted:
+                                break
                         if not healed:
                             raise
                         overflow_retried = True
@@ -1040,10 +1258,30 @@ class TaskAgent:
                     if self.aborted:
                         break
 
-                    # Observation：按原请求序收集结果、追踪连续重复调用并注入上下文
+                    # Observation：按原请求序收集结果、追踪连续重复调用并按需附加一次性收尾提醒
+                    length_continuations = 0
                     completed_results, repeat_key, repeat_count = self._collect_tool_results(
                         pending_tools, repeat_key, repeat_count
                     )
+                    remaining_iterations: int = self.profile.max_iterations - iteration
+                    if (
+                        not wrap_up_reminded
+                        and self.profile.max_iterations >= ITERATION_REMINDER_MIN_LIMIT
+                        and remaining_iterations == ITERATION_REMINDER_REMAINING
+                        and completed_results
+                    ):
+                        wrap_up_reminded = True
+                        last_result: ToolResult = completed_results[-1]
+                        wrap_up_note: str = build_iteration_wrap_up_reminder(remaining_iterations)
+                        completed_results[-1] = last_result.model_copy(
+                            update={
+                                "content": (
+                                    f"{last_result.content}\n\n"
+                                    f"<system-reminder>\n{wrap_up_note}\n</system-reminder>"
+                                )
+                            },
+                            deep=True,
+                        )
                     self.session.messages.append(
                         Message(role=Role.USER, tool_results=completed_results)
                     )
@@ -1054,11 +1292,22 @@ class TaskAgent:
                 # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
                 checkpoint = len(self.session.messages)
 
-                # 无工具调用时按结束原因收尾，均通过 break 退出以避免误入上限 else 分支
+                # 无工具调用时按结束原因收尾；LENGTH 在有界续写预算与剩余迭代内自动续写
                 match step.finish_reason:
                     case FinishReason.STOP:
                         pass
                     case FinishReason.LENGTH:
+                        if (
+                            length_continuations < MAX_LENGTH_CONTINUATIONS
+                            and iteration < self.profile.max_iterations
+                            and not self.aborted
+                        ):
+                            length_continuations += 1
+                            self.session.messages.append(
+                                Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT)
+                            )
+                            checkpoint = len(self.session.messages)
+                            continue
                         yield _warning_delta(response_id, "模型输出因长度限制被截断")
                     case FinishReason.UNKNOWN | FinishReason.ERROR | None:
                         yield _warning_delta(response_id, "模型以非预期结束原因结束")
@@ -1123,8 +1372,15 @@ class TaskAgent:
 
         del self.session.messages[self.round_start:]
         msg_len: int = len(self.session.messages)
-        self._pruned_until_index = min(self._pruned_until_index, msg_len)
-        self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, msg_len)
+        if self.session.summary and self.round_start < self.session.offset:
+            # 摘要已吸收本轮或后续被删消息时清空旧摘要并重置水位，避免已删内容残留
+            self.session.summary = ""
+            self.session.offset = 1
+            self._pruned_until_index = 0
+            self._pruned_attachments_until_index = 0
+        else:
+            self._pruned_until_index = min(self._pruned_until_index, msg_len)
+            self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, msg_len)
         self.session.history_epoch += 1
         self._normalize_offset()
         self._init_round()

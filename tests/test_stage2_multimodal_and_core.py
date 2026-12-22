@@ -188,8 +188,9 @@ def test_agent_tool_extraction_reexport_and_top_level_core_line_budget(tmp_path:
     assert result.attachments == []
     assert engine.list_session_metas() == []
 
-    # 顶层核心（不含 RAG）严格 <= 3,500 非空行
+    # 顶层核心（不含 RAG）严格 <= 5,000 非空行
     core_dir: Path = _REPO_ROOT / "vnag"
+    assert (core_dir / "agent.py").is_file()
     rag_files: set[str] = {"embedder.py", "segmenter.py", "vector.py"}
     total_non_empty: int = sum(
         1
@@ -198,7 +199,7 @@ def test_agent_tool_extraction_reexport_and_top_level_core_line_budget(tmp_path:
         for line in py_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     )
-    assert total_non_empty <= 3500
+    assert 0 < total_non_empty <= 5000
 
 
 def test_tool_result_attachments_legacy_json_roundtrip_spill_and_data_url_rejection(

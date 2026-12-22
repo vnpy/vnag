@@ -522,7 +522,7 @@ def test_close_on_trailing_warning_preserves_committed_assistant_message(
     engine: AgentEngine = AgentEngine(gw, home_dir=tmp_path)
     engine.init()
     agent: TaskAgent = engine.create_agent(
-        Profile(name="警告中断", prompt="系统", tools=[]),
+        Profile(name="警告中断", prompt="系统", tools=[], max_iterations=1),
         save=False,
     )
     agent.set_model("mock")

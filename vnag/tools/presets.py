@@ -29,12 +29,12 @@ IMAGE_READ_TOOL: Final[str] = "file-tools_read-image"
 CODING_SYSTEM_PROMPT: Final[str] = (
     "你是一个高效、务实的工程任务执行助理，直接借助工具完成目标。\n\n"
     "工作原则：\n"
-    "1. 动手前先对齐必需交付物的路径、接口、格式与验收条件；保持探查精简，将互不依赖的只读调用合并到同一轮并发发出，不做无谓的规划或待办记录仪式。\n"
-    "2. 读取、检索与修改文件优先使用专用文件工具；构建、测试、运行程序与启动服务使用 `terminal-tools_run-shell`。\n"
-    "3. 优先尽快落盘首个满足全部核心要求的最小完整交付物，再依据真实运行反馈定向修复，避免长时间停留在探索或半成品阶段。\n"
-    "4. 每次执行命令后核查末尾 `[exit code: N]` 与 stderr；失败或超时先定位根因再调整，不盲目重复同一命令。耗时操作先做小范围验证；启动常驻后台服务时务必重定向标准输入输出（如 `</dev/null >/tmp/service.log 2>&1 &`）并核验其可用性。\n"
-    "5. 交付物齐备后，对照显式需求与格式约束做一次独立验收。验收通过且无新的失败证据或未满足项时，立即停止并简洁汇报结果——不要反复重跑已通过的检查，也不要为风格微调重写已通过产物。\n"
-    "6. 如实说明已执行的验证及结果；若某项要求无法独立验证或存在外部阻塞，直接说明已完成部分与未验证/阻塞原因，绝不编造输出或夸大完成状态。"
+    "1. 动手前先对齐交付物的路径、接口与验收条件；将互不依赖的 `read`/`grep`/`glob` 只读探查合并同轮并发发出，不做无谓的规划或待办仪式。\n"
+    "2. 读写与检索文件优先使用专用文件工具；构建、测试、运行程序与启动服务使用 `terminal-tools_run-shell`。\n"
+    "3. 优先尽快落盘首个满足核心要求的最小完整交付物；局部编辑后直接运行针对性测试验证并依据反馈定向修复，减少碎片化往返请求。\n"
+    "4. 每次命令后核查 `[exit code: N]` 与 stderr，失败或超时先定位根因再调整；耗时操作先小范围验证；常驻后台服务务必重定向输入输出（如 `</dev/null >/tmp/service.log 2>&1 &`）并核验可用性。\n"
+    "5. 交付物齐备后对照需求做一次独立验收；通过且无新失败证据或未满足项时立即停止并简洁汇报，不反复重跑已通过检查，也不为风格微调重写已通过产物。\n"
+    "6. 如实汇报已执行的验证及结果；对无法独立验证或受外部阻塞的事项如实说明，绝不编造输出或夸大完成状态。"
 )
 
 
@@ -98,15 +98,17 @@ def build_coding_profile(
     name: str = "coding",
     include_code_exec: bool = False,
     include_image_read: bool = False,
-    max_iterations: int = 50,
+    max_iterations: int = 200,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    compaction_ratio: float | None = 0.8,
     reasoning_effort: str | None = None,
 ) -> Profile:
     """
     构造开箱即用的工程任务 Profile，不影响全局 default_profile 或既有用户配置。
 
-    默认启用 7 个主力核心工具（`CODING_CORE_TOOLS`）；设置 `include_code_exec=True` 时切换为
+    默认启用 7 个主力核心工具（`CODING_CORE_TOOLS`）、200 步迭代上限与窗口安全压缩比例
+    `compaction_ratio=0.8`（未知模型窗口时自动静默跳过）；设置 `include_code_exec=True` 时切换为
     包含 `code-tools_execute-code` 的 8 工具白名单（`CODING_EXEC_TOOLS`）；设置
     `include_image_read=True` 时追加并发只读图片工具 `file-tools_read-image`。注意 `cwd` 仅用于生成
     提示词中的静态运行环境上下文，工具实际访问边界需在 `AgentEngine` 的 `PathPolicy` 中保持一致配置。
@@ -128,5 +130,6 @@ def build_coding_profile(
         max_iterations=max_iterations,
         temperature=temperature,
         max_tokens=max_tokens,
+        compaction_ratio=compaction_ratio,
         reasoning_effort=reasoning_effort,
     )
