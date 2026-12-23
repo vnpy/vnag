@@ -7,7 +7,6 @@ from vnag.ui.window import MainWindow
 from vnag.ui.widget import GatewayDialog
 from vnag.ui.factory import create_gateway, register_configured_gateways
 from vnag.ui.qt import create_qapp, QtWidgets
-from vnag.ui.tools import register_all
 
 
 def main() -> None:
@@ -36,8 +35,6 @@ def main() -> None:
     engine: AgentEngine = AgentEngine(gateway)
     register_configured_gateways(engine)
     engine.init()
-
-    register_all(engine)
 
     window: MainWindow = MainWindow(engine)
     qapp.aboutToQuit.connect(window.cleanup)

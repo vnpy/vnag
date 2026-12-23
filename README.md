@@ -71,7 +71,7 @@ pip install -e .
 
 # 按需叠加可选依赖组：
 # [ui] PySide6 桌面界面 | [tui] CLI 终端界面 | [mcp] 官方 MCP SDK
-# [gateways] Anthropic/Bedrock/Gemini/Ollama | [rag] 分段/嵌入/向量库 | [all] 全部功能
+# [gateways] Anthropic/Bedrock/Gemini/Ollama | [all] 全部功能
 pip install -e ".[ui,mcp,tui]"
 ```
 
@@ -132,9 +132,6 @@ vnag 0.2.0 引入了 `TaskAgent` 和 `Profile` 的概念，让您可以轻松定
 | 功能模块 | 示例脚本 | 说明 |
 |---------|---------|------|
 | **Gateway<br/>网关** | `run_completion_gateway.py`<br/>`run_anthropic_gateway.py` | 测试与不同大模型提供商的 API 连接 |
-| **Segmenter<br/>分段器** | `run_simple_segmenter.py`<br/>`run_markdown_segmenter.py`<br/>`run_python_segmenter.py`<br/>`run_cpp_segmenter.py` | 将不同类型的文档切分为结构化数据段 |
-| **Vector<br/>向量库** | `run_chromadb_demo.py`<br/>`run_qdrant_demo.py`<br/>`run_duckdb_demo.py` | 文本向量化存储和相似度搜索 |
-| **RAG** | `run_ctp_rag.py` | 完整的 RAG 流程：分段、入库、检索生成 |
 | **Tool<br/>工具** | `run_local_tool.py`<br/>`run_mcp_tool.py` | 本地工具和 MCP 远程工具调用 |
 | **Agent<br/>智能体** | `run_task_agent.py`<br/>`run_agent_tool.py`<br/>`run_multi_model_subagent.py`<br/>`run_fork_and_effort.py` | 创建配置 `TaskAgent`、主从 `AgentTool`、多网关并发只读 `subagent` 与一等 `fork()` / `reasoning_effort` |
 | **UI<br/>界面** | `run_chat_ui.py` | 图形化智能体管理和调试界面 |
@@ -211,9 +208,6 @@ vnag/
 │   ├── skill.py         # 技能系统
 │   ├── gateways/        # 大模型网关（13 种）
 │   ├── tools/           # 内置本地工具（10 类，含 subagent）
-│   ├── segmenters/      # RAG 分段器
-│   ├── embedders/       # RAG 嵌入器
-│   ├── vectors/         # RAG 向量库
 │   ├── ui/              # GUI 图形界面
 │   └── cli/             # CLI 命令行界面
 ├── examples/            # 功能示例脚本
@@ -234,7 +228,6 @@ vnag 内置了日期时间、文件系统、网络、终端与系统、代码执
 | **Agent 引擎** | 纯同步 ReAct 循环、多 Gateway 注册表、两级上下文压缩自愈、一等 `fork()`、Rust JSON 持久化与惰性元数据索引、技能与 MCP 极简 L1 刷新 |
 | **LLM 网关** | 13 家网关（OpenAI、Anthropic、Ollama、DeepSeek、智谱、火山引擎、Moonshot、MiniMax、百炼、OpenRouter、Bedrock、Gemini 及通用 Completion），支持流式输出、动态 `reasoning_effort` 与思维链签名保护 |
 | **工具系统** | `@tool` 装饰器 + Pydantic 校验、只读工具线程池并行、Spill 输出溢写、官方 `mcp` SDK 远程工具、10 类内置工具与 `PathPolicy` 路径安全边界 |
-| **RAG** | 4 种分段器（Simple / Markdown / Python / C++）、3 种嵌入器（OpenAI / Dashscope / SentenceTransformers）、3 种向量库（ChromaDB / Qdrant / DuckDB） |
 | **图形界面** | 基于 PySide6 的聊天 UI，支持惰性会话加载、WebEngine 增量渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与从此处分叉 |
 | **命令行界面** | 基于 Prompt Toolkit 的 CLI，支持自动补全、Markdown 终端渲染与上下文隔离的交互式提问 |
 

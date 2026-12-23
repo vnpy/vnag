@@ -17,7 +17,6 @@
 - **CLI 示例**：`pip install -e ".[tui]"`（prompt_toolkit、rich）
 - **MCP Tool 示例**：`pip install -e ".[mcp]"`（官方 `mcp` SDK）以及 Node.js 环境（用于 `npx` 类 MCP 服务）
 - **其他厂商网关示例**：`pip install -e ".[gateways]"`（或单独安装 `[anthropic]`/`[bedrock]`/`[gemini]`/`[ollama]`）
-- **Vector / Segmenter / RAG 示例**：`pip install -e ".[rag]"`（`markdown-it-py`、`libclang`、`sentence-transformers`、`chromadb`、`qdrant-client`、`duckdb`、`numpy`）
 
 如果遇到缺少依赖的错误，可以根据提示安装对应的包。
 
@@ -26,11 +25,8 @@
 
 - **agent**: 演示如何使用 `AgentEngine` 驱动大模型，并结合工具调用来完成复杂任务。
 - **gateway**: 演示如何通过各类 `Gateway` 接口与不同的大模型服务（如 OpenAI、Anthropic、阿里云百炼）进行交互。
-- **rag**: 演示如何构建一个完整的 RAG（Retrieval-Augmented Generation）应用，包括知识库的解析、向量化、检索和生成。
-- **segmenter**: 演示 `vnag` 中提供的多种文本及代码分段器的使用方法，用于将非结构化数据处理成结构化的知识片段。
 - **tool**: 演示如何使用 `LocalManager` 和 `McpManager` 来管理和执行本地或外部的工具。
 - **ui**: 演示如何启动一个基于 `vnag` 的图形化聊天界面，用于与大模型进行交互。
-- **vector**: 演示如何与向量数据库（ChromaDB 和 Qdrant）进行交互，包括数据的新增和检索。
 
 
 ## 示例说明
@@ -44,40 +40,6 @@
 - **run_anthropic_gateway**: 演示如何使用 `AnthropicGateway` 调用 Anthropic 风格的 API 接口，例如 Anthropic 官方服务、Kimi-K2 服务等。
 
     - 使用时需要将 `connect_anthropic.json` 文件放置在用户目录下的 `.vnag` 文件夹中
-
-### Vector 示例
-
-- **run_chromadb_demo**: 演示如何使用 `ChromadbVector` 将 Markdown 文件分段入库并检索（默认本地 `SentenceEmbedder`，可选 `DashscopeEmbedder`）。
-
-- **run_duckdb_demo**: 演示如何使用基于 DuckDB 的 `DuckdbVector` 完成向量写入与检索。
-
-- **run_qdrant_demo**: 演示如何使用 `QdrantVector` 完成向量写入与检索。
-
-### RAG 示例
-
-- **run_ctp_rag**: 演示一个针对 CTP API 的 RAG 应用，解析 knowledge 目录下的 C++ 头文件，将其向量化后存储，并根据用户提问检索相关信息以生成回答。
-
-    - 请在 `examples/rag/` 目录下运行，以读取 `./knowledge/include/ctp` 头文件
-    - 默认使用本地 `SentenceEmbedder`（无需 API Key，首次运行会自动下载模型）
-    - 使用时需要将 `connect_openai.json` 文件放置在用户目录下的 `.vnag` 文件夹中（用于大模型回答）
-
-### Segmenter 示例
-
-- **run_cpp_segmenter**: 演示如何使用 `CppSegmenter` 解析 C++ 头文件。
-
-    - 无需额外配置，脚本会自动解析示例头文件
-
-- **run_markdown_segmenter**: 演示如何使用 `MarkdownSegmenter` 解析 Markdown 文件。
-
-    - 无需额外配置，脚本会自动解析示例 Markdown 文件
-
-- **run_python_segmenter**: 演示如何使用 `PythonSegmenter` 解析 Python 代码文件。
-
-    - 无需额外配置，脚本会自动解析示例 Python 文件
-
-- **run_simple_segmenter**: 演示如何使用 `SimpleSegmenter` 按固定长度对文本进行切分。
-
-    - 无需额外配置，脚本会自动对示例文本进行分段
 
 ### Tool 示例
 

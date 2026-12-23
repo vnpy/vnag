@@ -158,11 +158,6 @@ heavy_modules = [
     "ollama",
     "prompt_toolkit",
     "rich",
-    "duckdb",
-    "numpy",
-    "chromadb",
-    "qdrant_client",
-    "sentence_transformers",
 ]
 loaded_heavy = [name for name in heavy_modules if name in sys.modules]
 
@@ -794,15 +789,6 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "ollama": ["ollama"],
         "gateways": ["vnag[anthropic,bedrock,gemini,ollama]"],
         "tui": ["prompt_toolkit", "rich"],
-        "rag": [
-            "markdown-it-py",
-            "libclang",
-            "sentence-transformers",
-            "chromadb",
-            "qdrant-client",
-            "duckdb",
-            "numpy",
-        ],
-        "all": ["vnag[ui,mcp,tui,rag,gateways]"],
+        "all": ["vnag[ui,mcp,tui,gateways]"],
     }
     assert extras == expected_extras

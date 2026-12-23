@@ -58,20 +58,8 @@ tui = [
     "prompt_toolkit",
     "rich",
 ]
-rag = [
-    # 分段器
-    "markdown-it-py",
-    "libclang",
-    # 嵌入模型
-    "sentence-transformers",
-    # 向量数据库
-    "chromadb",
-    "qdrant-client",
-    "duckdb",
-    "numpy",
-]
 all = [
-    "vnag[ui,mcp,tui,rag,gateways]",
+    "vnag[ui,mcp,tui,gateways]",
 ]
 
 [build-system]
