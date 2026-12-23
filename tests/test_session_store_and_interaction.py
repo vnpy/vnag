@@ -280,7 +280,7 @@ def test_task_agent_ask_handler_validation_fork_and_concurrent_isolation(
                 tool_calls=[
                     ToolCall(
                         id="call_ask",
-                        name="interaction-tools_ask-user",
+                        name="ask_user",
                         arguments={"question": f"问题:{last_msg.content}"},
                     )
                 ],
@@ -294,7 +294,7 @@ def test_task_agent_ask_handler_validation_fork_and_concurrent_isolation(
     profile = Profile(
         name="交互助手",
         prompt="提问测试",
-        tools=["interaction-tools_ask-user"],
+        tools=["ask_user"],
     )
     engine.add_profile(profile)
 
@@ -365,7 +365,7 @@ def test_cli_stream_bridge_uses_context_without_mutating_global_handler(
             tool_calls=[
                 ToolCall(
                     id="ask1",
-                    name="interaction-tools_ask-user",
+                    name="ask_user",
                     arguments={"question": "继续执行吗"},
                 )
             ],
@@ -374,7 +374,7 @@ def test_cli_stream_bridge_uses_context_without_mutating_global_handler(
 
     engine = AgentEngine(_ScriptGateway(_handler), home_dir=tmp_path / "cli_home")
     engine.init()
-    profile = Profile(name="CLI助手", prompt="sys", tools=["interaction-tools_ask-user"])
+    profile = Profile(name="CLI助手", prompt="sys", tools=["ask_user"])
     agent = engine.create_agent(profile, save=False)
 
     sentinel_handler = lambda payload: "sentinel"  # noqa: E731

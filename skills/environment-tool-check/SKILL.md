@@ -17,22 +17,17 @@ description: 检查本地环境、命令可用性、网络与服务连通性，�
 
 ## 推荐工具
 
-- `terminal-tools_get-system-info`
-- `terminal-tools_which-command`
-- `terminal-tools_get-env-variable`
-- `network-tools_ping`
-- `network-tools_telnet`
-- `network-tools_get-local-ip`
-- `network-tools_get-public-ip`
+- `run_shell`：执行只读诊断命令（如操作系统与 Python 版本、可执行文件路径、依赖状态、端口监听与连通性探测）
+- `read`（可选）：查看项目配置文件、锁文件或日志片段
 
-如果当前 Profile 没有启用这些环境诊断工具，应先说明当前无法直接完成环境检查，并提示用户启用对应工具或切换到具备这些工具的 Profile。
+如果当前 Profile 没有启用 `run_shell`，应先说明当前无法直接执行环境检查，并提示用户启用该工具或切换到具备终端能力的 Profile。
 
 ## 工作流
 
 1. 先明确问题属于哪一类：命令问题、环境变量问题、网络问题还是服务连通性问题。
-2. 如果是命令问题，先确认命令是否存在，再看 PATH 或相关环境变量。
-3. 如果是网络问题，先检查基本连通性，再看端口是否可达。
-4. 如果是环境问题，先收集系统信息和关键变量，再判断是否缺少依赖或配置。
+2. 如果是命令或依赖问题，通过 `run_shell` 检查可执行路径（如 `command -v` / `which` / `Get-Command`）、运行时版本及关键依赖包。
+3. 如果是网络或端口问题，通过 `run_shell` 使用非破坏性探测命令（如 `curl -I`、Python `socket` 连接或端口监听检查）核验连通性。
+4. 如果是环境配置问题，检查关键环境状态与本地配置（绝不打印或泄露 `API_KEY`、`SECRET`、`TOKEN`、`PASSWORD` 等敏感变量值）。
 5. 最后把问题归因收敛成几个最可能的原因，并给出下一步建议。
 
 ## 输出要求
@@ -46,3 +41,4 @@ description: 检查本地环境、命令可用性、网络与服务连通性，�
 - 不要在问题类型都没搞清楚前胡乱尝试多个方向。
 - 不要只贴原始命令输出而不做解释。
 - 不要把暂未验证的猜测说成已确认原因。
+- 不要在诊断输出中暴露任何密钥、凭据或 Token。

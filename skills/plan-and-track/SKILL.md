@@ -17,20 +17,17 @@ description: 把多步骤任务拆成简短计划并持续更新进度。适用�
 ## 工作流
 
 1. 先把任务拆成 3 到 10 个清晰步骤。
-2. 如果任务足够复杂，调用 `todo-tools_init-todos` 初始化待办列表。
-3. 每完成一个关键步骤，就调用 `todo-tools_update-todos` 更新状态。
-4. 在进入下一阶段前，用 `todo-tools_read-todos` 检查是否有遗漏。
-5. 最终总结时，说明哪些已完成，哪些仍待确认。
+2. 如果任务足够复杂，调用 `write_todos` 写入完整待办列表，将当前推进项标为 `in_progress`，其余标为 `pending`。
+3. 每完成一个关键阶段，再次调用 `write_todos` 传入最新完整列表（已完成项标为 `completed`，下一项标为 `in_progress`）。
+4. 全部步骤完成后，通过 `write_todos` 收尾确认无遗漏，并向用户总结实际产出与仍待确认项。
 
 ## 前置工具
 
 优先工具：
 
-- `todo-tools_init-todos`
-- `todo-tools_update-todos`
-- `todo-tools_read-todos`
+- `write_todos`
 
-如果当前 Profile 没有启用待办工具，本技能仍可退化为“先给简短计划，再在自然语言中同步进度”的方式，但不要伪造待办 ID 或假装已经调用了待办工具。
+如果当前 Profile 没有启用 `write_todos`，本技能仍可退化为“先给简短计划，再在自然语言中同步进度”的方式，但不要假装已经调用了待办工具。
 
 ## 拆解原则
 

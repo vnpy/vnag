@@ -6,7 +6,6 @@ from contextvars import ContextVar, Token
 import logging
 import os
 from pathlib import Path
-import re
 import secrets
 import sys
 from typing import Final
@@ -14,19 +13,9 @@ from typing import Final
 DEFAULT_MAX_INLINE_TOKENS: Final[int] = 12_500
 DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "file-tools_read",
-        "file-tools_read-file-snippet",
-        "terminal-tools_run-shell",
+        "read",
+        "run_shell",
     }
-)
-_EXIT_MARKER_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "code-tools_execute-code",
-        "code-tools_execute-file",
-    }
-)
-_TRAILING_EXIT_MARKER_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\r?\n)?(\[exit code: -?\d+\])\Z"
 )
 _SPILL_GAP: Final[str] = "\n\n[...]\n\n"
 _MAX_SEGMENT_LEN: Final[int] = 64
@@ -184,7 +173,7 @@ def _format_spill_notice(omitted_bytes: int, saved_path: Path) -> str:
     """生成面向模型的溢写省略提示与只读回看指引。"""
     return (
         f"(Omitted {omitted_bytes} bytes. Full output stored at: "
-        f"{saved_path}. Use file-tools_read or file-tools_grep to inspect it.)"
+        f"{saved_path}. Use read or grep to inspect it.)"
     )
 
 
@@ -228,36 +217,20 @@ def spill_tool_output(
         )
         return content
 
-    # 对携带正交退出码尾标的执行工具，溢写预览保留末行 [exit code: N] 位于提示之后
-    exit_marker: str = ""
-    preview_source: str = content
-    if tool_name in _EXIT_MARKER_TOOLS:
-        match: re.Match[str] | None = _TRAILING_EXIT_MARKER_RE.search(content)
-        if match is not None:
-            exit_marker = match.group(1)
-            preview_source = content[: match.start()]
-
-    # 预留分隔符、提示文本与可选退出码尾标的 Token 预算，剩余预算按首尾均分截取预览
-    source_bytes: int = (
-        len(preview_source.encode("utf-8")) if exit_marker else total_bytes
-    )
-    worst_notice: str = _format_spill_notice(source_bytes, saved_path)
+    # 预留分隔符与提示文本的 Token 预算，剩余预算按首尾均分截取预览
+    worst_notice: str = _format_spill_notice(total_bytes, saved_path)
     reserved_tokens: int = (
         estimate_tokens(_SPILL_GAP)
         + estimate_tokens(f"\n\n{worst_notice}")
-        + (estimate_tokens(f"\n{exit_marker}") if exit_marker else 0)
     )
     content_budget: int = max(0, max_inline_tokens - reserved_tokens)
 
-    head: str = slice_utf8_head(preview_source, ((content_budget + 1) // 2) * 4)
-    remainder: str = preview_source[len(head) :]
+    head: str = slice_utf8_head(content, ((content_budget + 1) // 2) * 4)
+    remainder: str = content[len(head) :]
     tail, _ = slice_utf8_tail(remainder, (content_budget // 2) * 4)
 
     kept_bytes: int = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
-    omitted_bytes: int = max(0, source_bytes - kept_bytes)
+    omitted_bytes: int = max(0, total_bytes - kept_bytes)
     notice: str = _format_spill_notice(omitted_bytes, saved_path)
 
-    preview: str = f"{head}{_SPILL_GAP}{tail}\n\n{notice}" if (head or tail) else notice
-    if exit_marker:
-        return f"{preview}\n{exit_marker}"
-    return preview
+    return f"{head}{_SPILL_GAP}{tail}\n\n{notice}" if (head or tail) else notice

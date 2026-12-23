@@ -372,11 +372,11 @@ def test_concurrent_wave_propagates_home_dir_and_path_policy_contextvars(
                 Delta(
                     id="ctx-1",
                     tool_calls=[
-                        ToolCall(id="f1", name="file-tools_read-file", arguments={"path": "a.txt"}),
-                        ToolCall(id="f2", name="file-tools_read-file", arguments={"path": "b.txt"}),
+                        ToolCall(id="f1", name="read", arguments={"path": "a.txt"}),
+                        ToolCall(id="f2", name="read", arguments={"path": "b.txt"}),
                         ToolCall(
                             id="f3",
-                            name="file-tools_read-file",
+                            name="read",
                             arguments={"path": str(outside / "secret.txt")},
                         ),
                     ],
@@ -389,7 +389,7 @@ def test_concurrent_wave_propagates_home_dir_and_path_policy_contextvars(
     engine1: AgentEngine = AgentEngine(gw1, home_dir=engine_home, path_policy=policy)
     engine1.init()
     agent1: TaskAgent = engine1.create_agent(
-        Profile(name="ctx1", prompt="系统", tools=["file-tools_read-file"]),
+        Profile(name="ctx1", prompt="系统", tools=["read"]),
         save=False,
     )
     agent1.set_model("mock")
@@ -399,7 +399,8 @@ def test_concurrent_wave_propagates_home_dir_and_path_policy_contextvars(
         remove_file_sink(agent1.id, log_dir=engine1.log_dir)
 
     res1: list[ToolResult] = gw1.requests[1].messages[-1].tool_results
-    assert [(r.content, r.is_error) for r in res1[:2]] == [("alpha", False), ("beta", False)]
+    assert res1[0].is_error is False and "1: alpha" in res1[0].content
+    assert res1[1].is_error is False and "1: beta" in res1[1].content
     assert res1[2].is_error is True
     assert "路径访问被拒绝" in res1[2].content
 

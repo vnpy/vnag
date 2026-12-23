@@ -26,9 +26,8 @@ description: 基于当前对话、文件、工具结果或网页正文给出带�
 本技能本身不强绑定某一个工具，但通常依赖以下信息来源之一：
 
 - 当前对话与已有工具结果
-- 本地文件读取工具
-- 网页搜索与正文阅读工具，例如 `search-tools_search-web`、
-  `search-tools_search-and-read`、`web-tools_fetch-markdown`
+- 本地文件读取工具，例如 `read`
+- 网页搜索与正文阅读工具，例如 `web_search`、`web_fetch`
 
 如果当前 Profile 既没有可读材料，也没有可用的补充证据工具，应先向用户说明当前证据来源不足，必要时建议启用相关工具或切换到更合适的 Profile。
 

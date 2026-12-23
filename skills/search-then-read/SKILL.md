@@ -20,37 +20,29 @@ description: 针对需要外部或最新信息的问题，先搜索候选来源�
 
 推荐启用以下工具：
 
-- 主路径：
-  - `search-tools_search-web`
-  - `search-tools_search-and-read`
-- `web-tools_fetch-markdown`
+- `web_search`
+- `web_fetch`
 
-- 可选的高级 / 调试搜索工具：
-  - `search-tools_serper-search`
-  - `search-tools_tavily-search`
-  - `search-tools_jina-search`
-  - `search-tools_bocha-search`
-
-如果当前 Profile 没有启用上述工具，应先明确告知用户缺少哪些工具，并建议切换到已启用搜索与网页阅读工具的 Profile，或修改当前 Profile 配置后再继续。
+如果当前 Profile 没有启用上述工具，应先明确告知用户缺少哪些工具，并建议切换到已启用联网搜索与网页抓取工具的 Profile，或修改当前 Profile 配置后再继续。
 
 ## 工作流
 
-1. 默认优先调用 `search-tools_search-web`，不要直接凭记忆作答。
-2. 如果任务明显需要“先搜再直接读正文”，优先考虑 `search-tools_search-and-read` 以减少多步编排失败。
-3. 浏览搜索结果或组合工具返回的正文，挑选 5 到 10 个高相关且看起来可信的来源。
-4. 对关键链接继续调用 `web-tools_fetch-markdown` 深读，不要只看 snippet 或一次性抓取的摘要正文。
-5. 结论优先基于正文内容，而不是搜索结果摘要。
-6. 重要事实尽量交叉验证多个来源。
-7. 如果来源冲突，明确写出冲突点，并说明你更相信哪一个来源以及理由。
-8. 如果结果不充分或明显跑题，调整关键词后重新搜索。
+1. 默认优先调用 `web_search` 发现候选来源，不要直接凭记忆作答。
+2. 浏览搜索结果，挑选 5 到 10 个高相关且看起来可信的来源。
+3. 对高相关关键链接并发调用 `web_fetch` 阅读原文正文，不要只看 snippet 下结论。
+4. 结论优先基于正文内容，而不是搜索结果摘要。
+5. 重要事实尽量交叉验证多个来源。
+6. 如果来源冲突，明确写出冲突点，并说明你更相信哪一个来源以及理由。
+7. 如果结果不充分或明显跑题，调整关键词后重新搜索。
 
 ## provider 选择建议
 
-- `search-tools_search-web` 的 `provider` 通常无需显式指定；在 `auto` 模式下会优先尝试当前可用的搜索 provider，并在必要时回退到其他可用 provider。
-- 只有在以下情况时，才建议显式指定 provider 或退回使用 raw provider：
-  - 需要特定 provider 参数，例如地域、时效性或搜索深度
+- `web_search` 的 `provider` 通常无需显式指定；在 `auto` 模式下会优先尝试 `.vnag/tool_search.json` 中已配置的可用搜索 provider（`serper`、`bocha`、`tavily`、`jina`），并在必要时自动回退；即使未配置任何搜索 API 密钥，也会尝试通过 `jina` 兜底搜索。
+- `web_fetch` 通过 Jina Reader（`https://r.jina.ai/`）转发抓取目标网页正文并转换为 Markdown，适合阅读公开网页，勿将内网地址或含敏感凭据的链接传入 `web_fetch`。
+- 只有在以下情况时，才建议显式指定 `provider` 或 `freshness`：
+  - 需要时效性过滤：`freshness` 参数仅对 `bocha` 生效（传入后在 `auto` 模式下会优先尝试已配置的 `bocha`）
   - 想比较不同 provider 的结果差异
-  - 统一入口结果明显不足，且需要手动兜底
+  - 默认自动路由结果明显不足，需要显式切换提供方兜底
 
 ## 输出要求
 

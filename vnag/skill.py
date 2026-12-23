@@ -115,11 +115,11 @@ class SkillManager:
 
         def replace_doc_path(m: re.Match[str]) -> str:
             abs_path: Path = skill_dir / m.group(2)
-            return f"{m.group(1)}`{abs_path}` (use read_file to access){m.group(3)}" if abs_path.exists() else m.group(0)
+            return f"{m.group(1)}`{abs_path}` (use read to access){m.group(3)}" if abs_path.exists() else m.group(0)
 
         def replace_markdown_link(m: re.Match[str]) -> str:
             abs_path: Path = skill_dir / m.group(3).removeprefix("./")
-            return f"{m.group(1) or ''}[{m.group(2)}](`{abs_path}`) (use read_file to access)" if abs_path.exists() else m.group(0)
+            return f"{m.group(1) or ''}[{m.group(2)}](`{abs_path}`) (use read to access)" if abs_path.exists() else m.group(0)
 
         content = _PATTERN_DIRS.sub(replace_dir_path, content)
         content = _PATTERN_DOCS.sub(replace_doc_path, content)

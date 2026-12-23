@@ -117,10 +117,6 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
     assert "3: line3\n4: line4" in page2
     assert "End of file - total 4 lines" in page2
 
-    # read_file 传 offset/limit 平滑切入 1-based 窗口读取，不传保持全文兼容
-    assert file_tools.read_file("sample.txt") == "line1\nline2\nline3\nline4\n"
-    assert "2: line2" in file_tools.read_file("sample.txt", offset=2, limit=1)
-
     # 空文件在 offset=1 时允许返回 EOF 页脚；越界或非法参数抛出 ToolError
     (workspace / "empty.txt").write_text("", encoding="utf-8")
     assert "End of file - total 0 lines" in file_tools.read("empty.txt")
@@ -197,23 +193,15 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     assert "全部 2 处" in ok_all
     assert target.read_bytes() == b"alpha = 9\r\nbeta = 20\r\nalpha = 9\r\n"
 
-    # 旧 replace_content 保留原文件 CRLF，且未指定 expected_occurrences 的 0 命中抛 ToolError
-    file_tools.replace_content("code.py", "beta = 20", "beta = 30")
-    assert target.read_bytes() == b"alpha = 9\r\nbeta = 30\r\nalpha = 9\r\n"
-    with pytest.raises(ToolError, match="匹配 0 处"):
-        file_tools.replace_content("code.py", "not-found", "zzz")
-
     # 写盘 OSError 经 ToolError 显式失败，不被吞成普通文本
     def _boom_write(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(file_tools, "atomic_write_text", _boom_write)
     with pytest.raises(ToolError, match="disk full"):
-        file_tools.write_file("code.py", "x")
+        file_tools.write("code.py", "x")
     with pytest.raises(ToolError, match="disk full"):
-        file_tools.replace_content("code.py", "beta = 30", "beta = 40")
-    with pytest.raises(ToolError, match="disk full"):
-        file_tools.replace_line_block("code.py", 1, 1, "alpha = 0")
+        file_tools.edit("code.py", "beta = 20", "beta = 30")
 
 
 def test_apply_patch_edge_cases_preflight_and_rollback(
@@ -655,7 +643,7 @@ def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
     res = engine.execute_tool(
         ToolCall(
             id="sh-1",
-            name="terminal-tools_run-shell",
+            name="run_shell",
             arguments={"command": cmd_big, "cwd": "sub"},
         ),
         spill_dir=engine_spill,
@@ -813,6 +801,7 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
     assert "_TAIL_SIG" in preview
     assert "[...]" in preview
     assert "Full output stored at:" in preview
+    assert "Use read or grep to inspect it." in preview
 
     tiny_budget_preview: str = spill.spill_tool_output(
         large,
@@ -826,7 +815,7 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
         spill.spill_tool_output(
             large,
             spill_dir=spill_a,
-            tool_name="file-tools_read",
+            tool_name="read",
             max_inline_tokens=160,
         )
         == large
@@ -835,7 +824,7 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
         spill.spill_tool_output(
             large,
             spill_dir=spill_a,
-            tool_name="terminal-tools_run-shell",
+            tool_name="run_shell",
             max_inline_tokens=160,
         )
         == large
@@ -867,19 +856,19 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
     saved_file.write_text("from-spill-a\n", encoding="utf-8")
 
     ok_read = engine.execute_tool(
-        ToolCall(id="1", name="file-tools_read", arguments={"path": str(saved_file)}),
+        ToolCall(id="1", name="read", arguments={"path": str(saved_file)}),
         spill_dir=spill_a,
     )
     deny_write = engine.execute_tool(
         ToolCall(
             id="2",
-            name="file-tools_write-file",
+            name="write",
             arguments={"path": str(saved_file), "content": "mut"},
         ),
         spill_dir=spill_a,
     )
     deny_cross = engine.execute_tool(
-        ToolCall(id="3", name="file-tools_read", arguments={"path": str(saved_file)}),
+        ToolCall(id="3", name="read", arguments={"path": str(saved_file)}),
         spill_dir=spill_b,
     )
     assert ok_read.is_error is False and "from-spill-a" in ok_read.content

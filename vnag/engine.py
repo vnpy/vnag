@@ -14,7 +14,7 @@ from .object import (
     ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
 from .mcp import McpManager
-from .local import LocalManager, LocalTool
+from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
 from .agent import Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from .skill import SkillManager
@@ -178,15 +178,49 @@ class AgentEngine:
         self._load_profiles()
         self._load_agents()
 
+    def _check_tool_name_conflict(self, name: str, *, source: str) -> None:
+        """校验工具名未与保留工具名或其他工具来源重名。"""
+        if name in RESERVED_TOOL_NAMES:
+            raise ValueError(
+                f"工具名称冲突: [{name}] 为引擎内置保留工具名，不允许由 {source} 占用"
+            )
+        if source != "local" and (
+            name in self._local_schemas or self._local_manager.get_tool(name) is not None
+        ):
+            raise ValueError(
+                f"工具名称冲突: [{name}] 已被本地工具占用，不允许由 {source} 重复注册"
+            )
+        if source != "mcp" and name in self._mcp_schemas:
+            raise ValueError(
+                f"工具名称冲突: [{name}] 已被 MCP 工具占用，不允许由 {source} 重复注册"
+            )
+        if source != "agent" and name in self._agent_tools:
+            raise ValueError(
+                f"工具名称冲突: [{name}] 已被智能体工具占用，不允许由 {source} 重复注册"
+            )
+
     def _load_local_schemas(self) -> None:
-        """加载本地工具"""
-        for schema in self._local_manager.list_tools():
-            self._local_schemas[schema.name] = schema
+        """加载本地工具并校验不与保留名或其他来源重名。"""
+        with self._mcp_schema_lock:
+            loaded: dict[str, ToolSchema] = {}
+            for schema in self._local_manager.list_tools():
+                self._check_tool_name_conflict(schema.name, source="local")
+                loaded[schema.name] = schema
+            self._local_schemas = loaded
 
     def _load_mcp_schemas(self) -> None:
-        """原子加载并替换 MCP 工具 Schema 目录。"""
+        """原子加载并替换 MCP 工具 Schema 目录，发现跨来源或保留名冲突时显式拒载。"""
+        raw_schemas: list[ToolSchema] = self._mcp_manager.list_tools()
         with self._mcp_schema_lock:
-            self._mcp_schemas = {s.name: s for s in self._mcp_manager.list_tools()}
+            loaded: dict[str, ToolSchema] = {}
+            for schema in raw_schemas:
+                self._check_tool_name_conflict(schema.name, source="mcp")
+                if schema.name in loaded:
+                    raise ValueError(
+                        f"工具名称冲突: MCP 工具 [{schema.name}] 存在重复定义"
+                    )
+                loaded[schema.name] = schema
+            self._mcp_schemas = loaded
 
     def _load_profiles(self) -> None:
         """加载智能体配置"""
@@ -229,7 +263,8 @@ class AgentEngine:
 
     def get_mcp_schemas(self) -> dict[str, ToolSchema]:
         """获取 MCP 工具的 Schema 浅拷贝快照。"""
-        return dict(self._mcp_schemas)
+        with self._mcp_schema_lock:
+            return dict(self._mcp_schemas)
 
     def get_skill_catalog(self) -> str:
         """获取技能目录文本（Level 1 元数据）"""
@@ -421,20 +456,29 @@ class AgentEngine:
             return list(self._agents.values())
 
     def register_tool(self, tool: LocalTool | AgentTool) -> None:
-        """注册工具"""
-        if isinstance(tool, LocalTool):
-            self._local_manager.register_tool(tool)
-            self._local_schemas[tool.name] = tool.get_schema()
-        elif isinstance(tool, AgentTool):
-            self._agent_tools[tool.name] = tool
+        """注册本地工具或智能体工具，阻止与保留名或其他工具来源重名。"""
+        with self._mcp_schema_lock:
+            if isinstance(tool, LocalTool):
+                self._check_tool_name_conflict(tool.name, source="local")
+                self._local_manager.register_tool(tool)
+                self._local_schemas[tool.name] = tool.get_schema()
+            elif isinstance(tool, AgentTool):
+                self._check_tool_name_conflict(tool.name, source="agent")
+                existing_agent: AgentTool | None = self._agent_tools.get(tool.name)
+                if existing_agent is not None and existing_agent is not tool:
+                    raise ValueError(
+                        f"智能体工具名称冲突: [{tool.name}] 已注册，不允许重复注册同名工具"
+                    )
+                self._agent_tools[tool.name] = tool
 
     def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
         """获取所有工具的Schema"""
-        all_schemas: list[ToolSchema] = [
-            *self._local_schemas.values(),
-            *self._mcp_schemas.values(),
-            *(t.get_schema() for t in self._agent_tools.values()),
-        ]
+        with self._mcp_schema_lock:
+            all_schemas: list[ToolSchema] = [
+                *self._local_schemas.values(),
+                *self._mcp_schemas.values(),
+                *(t.get_schema() for t in self._agent_tools.values()),
+            ]
         if tools is not None:
             return [s for s in all_schemas if s.name in tools]
         return all_schemas

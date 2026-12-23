@@ -7,9 +7,21 @@ import warnings
 from pydantic import BaseModel, BeforeValidator, Field
 import pytest
 
-from vnag.local import LocalManager, LocalTool, generate_function_schema, tool
-from vnag.object import ToolError
+from vnag.local import (
+    RESERVED_TOOL_NAMES,
+    LocalManager,
+    LocalTool,
+    generate_function_schema,
+    tool,
+)
+from vnag.object import ToolError, ToolSchema
+from vnag.skill import SkillManager
 from vnag.tools import file_tools
+from vnag.ui._tool_tree import (
+    group_mcp_tool_schemas,
+    sort_local_tool_schemas,
+    split_mcp_tool_name,
+)
 
 
 class _ColorMode(StrEnum):
@@ -149,7 +161,7 @@ def test_generated_schema_compatible_with_gemini_sdk() -> None:
     assert decl.name == "sample_tool"
 
 
-def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) -> None:
+def test_tool_decorator_flat_naming_and_conflict_guard(tmp_path: Path) -> None:
     @tool
     def plain_echo(text: str) -> str:
         """回显文本。"""
@@ -166,13 +178,13 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
     legacy_safe_tool: LocalTool = LocalTool(legacy_fn, name="add_safe", concurrency_safe=True)
 
     assert isinstance(plain_echo, LocalTool)
-    assert plain_echo.name == "test-local_plain-echo"
+    assert plain_echo.name == "plain_echo"
     assert plain_echo.description == "回显文本。"
     assert plain_echo.concurrency_safe is False
     assert plain_echo.execute({"text": "hi"}) == "hi"
 
     assert isinstance(_impl, LocalTool)
-    assert _impl.name == "test-local_read-items"
+    assert _impl.name == "read_items"
     assert _impl.description == "读取条目"
     assert _impl.concurrency_safe is True
     assert _impl.parameters["properties"]["items"] == {
@@ -181,10 +193,10 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
     }
     assert _impl.execute({"items": [1, 2, 3]}) == "demo:6"
 
-    assert legacy_tool.name == "test-local_legacy-fn"
+    assert legacy_tool.name == "legacy_fn"
     assert legacy_tool.description == ""
     assert legacy_tool.concurrency_safe is False
-    assert legacy_safe_tool.name == "test-local_add-safe"
+    assert legacy_safe_tool.name == "add_safe"
     assert legacy_safe_tool.concurrency_safe is True
 
     # get_schema 返回深拷贝，篡改副本不得污染工具定义
@@ -215,10 +227,11 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
         name="runner",
         parameters={"type": "object", "properties": {"value": {"type": "string"}}},
     )
-    assert callable_named.name == "test-local_runner"
+    assert callable_named.name == "runner"
     assert callable_named.execute({"value": "ok"}) == "called:ok"
 
     callable_auto: LocalTool = LocalTool(_CallableRunner(), name="runner-auto")
+    assert callable_auto.name == "runner-auto"
     assert callable_auto.parameters["properties"]["value"] == {"type": "string"}
     assert callable_auto.execute({"value": "auto"}) == "called:auto"
 
@@ -240,7 +253,7 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
             return f"+{step}"
 
     bound_tool: LocalTool = LocalTool(_Counter().inc)
-    assert bound_tool.name == "test-local_inc"
+    assert bound_tool.name == "inc"
     assert bound_tool.execute({}) == "+1"
 
     def untyped_fn(a, b=10):  # type: ignore[no-untyped-def]  # 专门验证无类型注解旧函数的向后兼容
@@ -249,7 +262,16 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
     untyped_tool: LocalTool = LocalTool(untyped_fn)
     assert untyped_tool.execute({"a": "ok"}) == "ok-10"
 
-    # 非法构造入参及异步可调用对象应立即 Fail-Loud
+    # 非法名称、匿名 lambda（未显式命名）、非法构造入参及异步可调用对象应立即 Fail-Loud
+    for bad_name in ("   ", "bad name", "a/b", "pkg.tool", "中文工具"):
+        with pytest.raises(ValueError, match="工具名称不合法"):
+            LocalTool(legacy_fn, name=bad_name)
+    with pytest.raises(ValueError, match="工具名称不合法"):
+        LocalTool(lambda x: str(x))
+    bad_name_type: Any = 123
+    with pytest.raises(TypeError, match="name 必须为 str"):
+        LocalTool(legacy_fn, name=bad_name_type)
+
     async def _async_tool(x: str) -> str:
         return x
 
@@ -305,9 +327,16 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
         with pytest.raises(TypeError, match="不支持"):
             LocalTool(unsupported)
 
-    # LocalManager 自动发现独立目录中通过 @tool 声明的工具
+    # LocalManager 自动发现独立目录中通过 @tool 声明的扁平工具，且拦截重名冲突
     tools_dir: Path = tmp_path / "user_tools"
     tools_dir.mkdir()
+    (tools_dir / "_helper.py").write_text(
+        "from vnag.local import tool\n\n"
+        "@tool\n"
+        "def hidden_helper() -> str:\n"
+        "    return 'ignored'\n",
+        encoding="utf-8",
+    )
     (tools_dir / "custom_queries.py").write_text(
         "from vnag.local import tool\n\n"
         "@tool(concurrency_safe=True)\n"
@@ -319,14 +348,36 @@ def test_tool_decorator_and_local_tool_backward_compatibility(tmp_path: Path) ->
     before_modules: set[str] = set(sys.modules.keys())
     try:
         mgr: LocalManager = LocalManager(tools_dir=tools_dir)
-        loaded: LocalTool | None = mgr.get_tool("custom-queries_query-tags")
+        loaded: LocalTool | None = mgr.get_tool("query_tags")
         assert loaded is not None
+        assert mgr.get_tool("hidden_helper") is None
         assert loaded.concurrency_safe is True
         assert loaded.parameters["properties"]["tags"] == {
             "type": "array",
             "items": {"type": "string"},
         }
-        assert mgr.execute_tool("custom-queries_query-tags", {"tags": ["a", "b"]}) == "a,b"
+        assert mgr.execute_tool("query_tags", {"tags": ["a", "b"]}) == "a,b"
+
+        # 重复注册同一实例幂等放行；不同实例同名默认抛出 ValueError，显式 overwrite=True 可覆盖
+        mgr.register_tool(loaded)
+        other_query: LocalTool = LocalTool(lambda tags: "override", name="query_tags")
+        with pytest.raises(ValueError, match="名称冲突"):
+            mgr.register_tool(other_query)
+        mgr.register_tool(other_query, overwrite=True)
+        assert mgr.execute_tool("query_tags", {"tags": ["a"]}) == "override"
+
+        # 自动扫描发现与内置工具重名时显式抛出 ValueError
+        conflict_dir: Path = tmp_path / "conflict_tools"
+        conflict_dir.mkdir()
+        (conflict_dir / "shadow.py").write_text(
+            "from vnag.local import tool\n\n"
+            "@tool(name='read')\n"
+            "def shadow_read() -> str:\n"
+            "    return 'shadow'\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="名称冲突"):
+            LocalManager(tools_dir=conflict_dir)
     finally:
         for mod_name in list(sys.modules.keys()):
             if mod_name not in before_modules and mod_name.startswith("_vnag_tools_"):
@@ -395,18 +446,14 @@ def test_local_tool_pre_call_validation_coerces_valid_and_rejects_invalid() -> N
 
     assert invoked == []
 
-    # 写文件工具同样拦截 bool/int 隐式转换
-    with pytest.raises(ToolError, match="start_line"):
-        file_tools.replace_line_block_tool.execute(
-            {"path": "a.txt", "start_line": True, "end_line": True, "new_content": "x"}
-        )
+    # 内置文件工具同样拦截 bool/int 隐式转换
+    with pytest.raises(ToolError, match="offset"):
+        file_tools.read_tool.execute({"path": "a.txt", "offset": True})
+    with pytest.raises(ToolError, match="limit"):
+        file_tools.read_tool.execute({"path": "a.txt", "limit": False})
     with pytest.raises(ToolError, match="replace_all"):
-        file_tools.replace_content_tool.execute(
-            {"path": "a.txt", "old_content": "a", "new_content": "b", "replace_all": 1}
-        )
-    with pytest.raises(ToolError, match="expected_occurrences"):
-        file_tools.replace_content_tool.execute(
-            {"path": "a.txt", "old_content": "a", "new_content": "b", "expected_occurrences": True}
+        file_tools.edit_tool.execute(
+            {"path": "a.txt", "old_string": "a", "new_string": "b", "replace_all": 1}
         )
 
     # validate_default=True 拦截违背 Field 约束的默认值
@@ -440,71 +487,33 @@ def test_local_tool_pre_call_validation_coerces_valid_and_rejects_invalid() -> N
     assert "api_key=***" in str(biz_exc.value)
 
 
-def test_builtin_tools_concurrency_safe_classification(tmp_path: Path) -> None:
+def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_path: Path) -> None:
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
 
     expected_safe: set[str] = {
-        # file_tools 只读与本地检索工具
-        "file-tools_read",
-        "file-tools_read-image",
-        "file-tools_glob",
-        "file-tools_grep",
-        "file-tools_list-directory",
-        "file-tools_read-file",
-        "file-tools_read-file-snippet",
-        "file-tools_check-file",
-        "file-tools_glob-files",
-        "file-tools_search-content",
-        # search_tools 联网搜索
-        "search-tools_bocha-search",
-        "search-tools_tavily-search",
-        "search-tools_serper-search",
-        "search-tools_jina-search",
-        "search-tools_search-web",
-        "search-tools_search-and-read",
-        # web_tools 网页抓取
-        "web-tools_fetch-html",
-        "web-tools_fetch-json",
-        "web-tools_fetch-markdown",
-        "web-tools_check-link",
-        # datetime_tools 时间查询
-        "datetime-tools_current-date",
-        "datetime-tools_current-time",
-        "datetime-tools_current-datetime",
-        "datetime-tools_day-of-week",
-        # terminal_tools 只读环境查询
-        "terminal-tools_get-system-info",
-        "terminal-tools_get-env-variable",
-        "terminal-tools_which-command",
-        # network_tools 有界只读查询（get-public-ip 无超时、ping 用 shell=True 保持串行）
-        "network-tools_telnet",
-        "network-tools_get-local-ip",
-        "network-tools_get-mac-address",
-        # todo_tools 只读查看
-        "todo-tools_read-todos",
-        # subagent_tools 按需模型发现与只读子代理（可写模式在 TaskAgent 降级为串行屏障）
-        "subagent-tools_list-subagent-models",
-        "subagent-tools_subagent",
+        # 文件与代码检索只读工具
+        "read",
+        "glob",
+        "grep",
+        "read_image",
+        # 联网检索与抓取
+        "web_search",
+        "web_fetch",
+        # 多模型子代理（可写模式在 TaskAgent 降级为串行屏障）
+        "list_subagent_models",
+        "subagent",
     }
 
     expected_unsafe: set[str] = {
-        # file_tools 写/删/改/补丁
-        "file-tools_edit",
-        "file-tools_apply-patch",
-        "file-tools_write-file",
-        "file-tools_delete-file",
-        "file-tools_replace-content",
-        "file-tools_replace-line-block",
-        # 执行、子进程与无超时外部请求
-        "terminal-tools_run-shell",
-        "network-tools_ping",
-        "network-tools_get-public-ip",
-        "code-tools_execute-file",
-        "code-tools_execute-code",
+        # 文件写入与编辑
+        "write",
+        "edit",
+        "apply_patch",
+        # 终端执行
+        "run_shell",
         # 状态写入与用户交互
-        "todo-tools_init-todos",
-        "todo-tools_update-todos",
-        "interaction-tools_ask-user",
+        "write_todos",
+        "ask_user",
     }
 
     actual_safe: set[str] = {
@@ -514,5 +523,201 @@ def test_builtin_tools_concurrency_safe_classification(tmp_path: Path) -> None:
         name for name, item in mgr.tools.items() if not item.concurrency_safe
     }
 
+    assert len(mgr.tools) == 14
     assert actual_safe == expected_safe
     assert actual_unsafe == expected_unsafe
+    assert set(mgr.tools.keys()) == expected_safe | expected_unsafe
+
+
+def test_local_manager_reserved_names_and_isolated_package_reexport(tmp_path: Path) -> None:
+    assert SkillManager.TOOL_NAME in RESERVED_TOOL_NAMES
+
+    empty_mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
+    reserved_tool: LocalTool = LocalTool(lambda: "nope", name="get_skill")
+    with pytest.raises(ValueError, match="保留工具名"):
+        empty_mgr.register_tool(reserved_tool)
+    with pytest.raises(ValueError, match="保留工具名"):
+        empty_mgr.register_tool(reserved_tool, overwrite=True)
+
+    # 1. 隔离目录尝试定义 get_skill 必须显式报错
+    reserved_dir: Path = tmp_path / "reserved_tools"
+    reserved_dir.mkdir()
+    (reserved_dir / "bad.py").write_text(
+        "from vnag.local import tool\n\n"
+        "@tool(name='get_skill')\n"
+        "def fake_skill() -> str:\n"
+        "    return 'bad'\n",
+        encoding="utf-8",
+    )
+
+    # 2. 隔离目录 __init__.py 相对导入重导出子模块工具，不应重复实例化误报冲突
+    pkg_dir: Path = tmp_path / "pkg_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "_helper.py").write_text(
+        "def fmt(items: list[str]) -> str:\n"
+        "    return '|'.join(items)\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "queries.py").write_text(
+        "from vnag.local import tool\n"
+        "from ._helper import fmt\n\n"
+        "@tool(concurrency_safe=True)\n"
+        "def query_tags(tags: list[str]) -> str:\n"
+        "    return fmt(tags)\n\n"
+        "@tool\n"
+        "def extra_query(name: str) -> str:\n"
+        "    return f'extra:{name}'\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "__init__.py").write_text(
+        "from .queries import query_tags\n"
+        "__all__ = ['query_tags']\n",
+        encoding="utf-8",
+    )
+
+    # 3. 隔离目录不同文件定义真实同名工具仍须抛 ValueError
+    dup_dir: Path = tmp_path / "dup_tools"
+    dup_dir.mkdir()
+    (dup_dir / "a.py").write_text(
+        "from vnag.local import tool\n\n"
+        "@tool(name='dup_tool')\n"
+        "def f1() -> str:\n"
+        "    return '1'\n",
+        encoding="utf-8",
+    )
+    (dup_dir / "b.py").write_text(
+        "from vnag.local import tool\n\n"
+        "@tool(name='dup_tool')\n"
+        "def f2() -> str:\n"
+        "    return '2'\n",
+        encoding="utf-8",
+    )
+
+    before_modules: set[str] = set(sys.modules.keys())
+    try:
+        with pytest.raises(ValueError, match="保留工具名"):
+            LocalManager(tools_dir=reserved_dir)
+
+        pkg_mgr: LocalManager = LocalManager(tools_dir=pkg_dir)
+        assert pkg_mgr.get_tool("query_tags") is not None
+        assert pkg_mgr.get_tool("extra_query") is not None
+        assert pkg_mgr.execute_tool("query_tags", {"tags": ["a", "b"]}) == "a|b"
+        assert pkg_mgr.execute_tool("extra_query", {"name": "ok"}) == "extra:ok"
+
+        with pytest.raises(ValueError, match="名称冲突"):
+            LocalManager(tools_dir=dup_dir)
+    finally:
+        for mod_name in list(sys.modules.keys()):
+            if mod_name not in before_modules and mod_name.startswith("_vnag_tools_"):
+                sys.modules.pop(mod_name, None)
+
+
+def test_ui_tool_tree_helpers_support_flat_local_and_grouped_mcp_tools(tmp_path: Path) -> None:
+    mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
+    local_map: dict[str, ToolSchema] = {s.name: s for s in mgr.list_tools()}
+
+    sorted_local: list[ToolSchema] = sort_local_tool_schemas(local_map)
+    names: list[str] = [s.name for s in sorted_local]
+    assert len(names) == 14
+    assert names == sorted(names)
+    assert "read" in names
+    assert "run_shell" in names
+    assert "apply_patch" in names
+    assert "list_subagent_models" in names
+
+    mcp_map: dict[str, ToolSchema] = {
+        "github_search_code": ToolSchema(name="github_search_code", description="search"),
+        "github_list_issues": ToolSchema(name="github_list_issues", description="issues"),
+        "db_query": ToolSchema(name="db_query", description="sql"),
+        "solo": ToolSchema(name="solo", description="single"),
+        "_leading": ToolSchema(name="_leading", description="edge"),
+    }
+    assert split_mcp_tool_name("github_search_code") == ("github", "search_code")
+    assert split_mcp_tool_name("solo") == ("未分组", "solo")
+    assert split_mcp_tool_name("_leading") == ("未分组", "_leading")
+
+    grouped = group_mcp_tool_schemas(mcp_map)
+    assert [server for server, _ in grouped] == ["db", "github", "未分组"]
+    grouped_dict = {server: [(disp, s.name) for disp, s in items] for server, items in grouped}
+    assert grouped_dict["db"] == [("query", "db_query")]
+    assert grouped_dict["github"] == [
+        ("list_issues", "github_list_issues"),
+        ("search_code", "github_search_code"),
+    ]
+    assert grouped_dict["未分组"] == [
+        ("_leading", "_leading"),
+        ("solo", "solo"),
+    ]
+
+
+def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
+    pytest.importorskip("PySide6")
+    from vnag.engine import AgentEngine
+    from vnag.gateway import BaseGateway
+    from vnag.object import Delta, ModelInfo, Profile, Request, Response, Usage
+    from vnag.ui.qt import QtCore, QtWidgets
+    from vnag.ui.widget import ProfileDialog, ToolDialog
+
+    class _DummyGateway(BaseGateway):
+        default_name: str = "Dummy"
+
+        def init(self, setting: dict[str, Any]) -> bool:
+            return True
+
+        def invoke(self, request: Request) -> Response:
+            return Response(id="", content="", usage=Usage())
+
+        def stream(self, request: Request) -> Any:
+            yield Delta(id="1", content="ok")
+
+        def list_models(self) -> list[ModelInfo]:
+            return []
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    engine = AgentEngine(_DummyGateway(), home_dir=tmp_path)
+    engine.init()
+    engine._mcp_schemas["srv_ping"] = ToolSchema(name="srv_ping", description="ping")
+
+    profile_dialog = ProfileDialog(engine)
+    local_root = profile_dialog.tool_tree.topLevelItem(0)
+    assert local_root is not None
+    assert local_root.text(0) == "本地工具"
+    local_labels = [local_root.child(i).text(0) for i in range(local_root.childCount())]
+    assert "read" in local_labels
+    assert "run_shell" in local_labels
+    assert len(local_labels) == 14
+
+    engine.add_profile(Profile(name="开发", prompt="提示", tools=["read", "run_shell", "srv_ping"]))
+    profile_dialog.load_profiles()
+    for i in range(profile_dialog.profile_list.count()):
+        item = profile_dialog.profile_list.item(i)
+        if item.data(QtCore.Qt.ItemDataRole.UserRole) == "开发":
+            profile_dialog.on_profile_selected(item)
+            break
+
+    checked_tools: list[str] = []
+    iterator = QtWidgets.QTreeWidgetItemIterator(profile_dialog.tool_tree)
+    while iterator.value():
+        node = iterator.value()
+        if node.checkState(0) == QtCore.Qt.CheckState.Checked:
+            name_data = node.data(0, QtCore.Qt.ItemDataRole.UserRole)
+            if name_data:
+                checked_tools.append(name_data)
+        iterator += 1
+    assert set(checked_tools) == {"read", "run_shell", "srv_ping"}
+
+    tool_dialog = ToolDialog(engine)
+    browser_local_root = tool_dialog.tree_widget.topLevelItem(0)
+    assert browser_local_root is not None
+    browser_names = [
+        browser_local_root.child(i).text(2) for i in range(browser_local_root.childCount())
+    ]
+    assert "read" in browser_names
+    assert "run_shell" in browser_names
+    assert len(browser_names) == 14
+
+    profile_dialog.close()
+    tool_dialog.close()
+    engine.close()

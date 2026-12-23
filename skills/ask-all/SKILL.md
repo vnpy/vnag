@@ -19,22 +19,22 @@ description: 多模型并行只读圆桌调研、交叉核验与结构化裁决�
 
 本技能依赖以下内置工具：
 
-- `subagent-tools_list-subagent-models`：按需发现当前引擎已注册的网关、模型与推理档位
-- `subagent-tools_subagent`：以 `read_only=True` 并发派发异构只读子代理
-- 只读证据工具（按当前 Profile 可用范围选用）：`file-tools_read`、`file-tools_glob`、`file-tools_grep`、`search-tools_search-web`、`web-tools_fetch-markdown`
+- `list_subagent_models`：按需发现当前引擎已注册的网关、模型与推理档位
+- `subagent`：以 `read_only=True` 并发派发异构只读子代理
+- 只读证据工具（按当前 Profile 可用范围选用）：`read`、`glob`、`grep`、`web_search`、`web_fetch`
 
-如果当前 Profile 未启用 `subagent-tools_subagent`，或引擎仅配置了单一网关且无其他可选模型，应明确告知用户当前可用模型受限，再在现有能力范围内执行，禁止伪造未实际调用的模型观点。
+如果当前 Profile 未启用 `subagent`，或引擎仅配置了单一网关且无其他可选模型，应明确告知用户当前可用模型受限，再在现有能力范围内执行，禁止伪造未实际调用的模型观点。
 
 ## 工作流
 
 1. **发现可用路由（零猜测）**：
-   - 先无参调用 `subagent-tools_list-subagent-models`，确认当前已注册的网关列表与默认主路由；
-   - 按需对候选网关调用 `subagent-tools_list-subagent-models(gateway="...")` 获取模型列表与推理档位；若某网关在线列表为空，返回内容可能包含内置静态目录候选，账号真实可用性与权限以实际调用结果为准，禁止凭记忆编造模型 ID。
+   - 先无参调用 `list_subagent_models`，确认当前已注册的网关列表与默认主路由；
+   - 按需对候选网关调用 `list_subagent_models(gateway="...")` 获取模型列表与推理档位；若某网关在线列表为空，返回内容可能包含内置静态目录候选，账号真实可用性与权限以实际调用结果为准，禁止凭记忆编造模型 ID。
 2. **准备统一、自包含问题简报**：
    - 子代理从干净上下文启动，看不到主会话历史；
    - 简报必须自包含：核心问题、约束边界、待比较选项、关键文件路径或已知事实，以及要求子代理以只读方式独立核查并给出明确立场、风险与依据。
 3. **单轮并发扇出只读子代理**：
-   - 在**同一轮响应中并发发出** 2 到 5 个 `subagent-tools_subagent(..., read_only=True)` 工具调用，尽量覆盖不同的已配置网关与主力模型；
+   - 在**同一轮响应中并发发出** 2 到 5 个 `subagent(..., read_only=True)` 工具调用，尽量覆盖不同的已配置网关与主力模型；
    - 所有圆桌参与子代理一律保持 `read_only=True`，确保通过线程池并行执行且不修改工作区业务文件或外部业务状态（框架自身仍可能按配置记录会话日志或溢写超长工具输出）；
    - 若某一路模型调用失败或报错，如实记录失败原因，不虚构其结论。
 4. **独立核验分歧与结构化裁决**：

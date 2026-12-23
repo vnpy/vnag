@@ -19,12 +19,12 @@ description: 四步多模型研发闭环：主模型调研规划、编码实现�
 
 本技能协作使用以下内置工具（按当前 Profile 启用范围自适应）：
 
-- 只读调研：`file-tools_glob`、`file-tools_grep`、`file-tools_read`
-- 编码与验证：`file-tools_edit`、`file-tools_apply-patch`、`terminal-tools_run-shell`
-- 异构评审：`subagent-tools_list-subagent-models`、`subagent-tools_subagent`（固定 `read_only=True`）
-- 可选辅助：`todo-tools_*`（进度追踪）、`interaction-tools_ask-user`（方案确认）
+- 只读调研：`glob`、`grep`、`read`
+- 编码与验证：`write`、`edit`、`apply_patch`、`run_shell`
+- 异构评审：`list_subagent_models`、`subagent`（固定 `read_only=True`）
+- 可选辅助：`write_todos`（进度追踪）、`ask_user`（方案确认）
 
-若当前 Profile 未启用 `subagent-tools_subagent`，Step 3 退化为主模型独立自审并明确告知用户未执行外部子代理评审，不假装已完成异构评审。
+若当前 Profile 未启用 `subagent`，Step 3 退化为主模型独立自审并明确告知用户未执行外部子代理评审，不假装已完成异构评审。
 
 ## 四步工作流
 
@@ -45,8 +45,8 @@ description: 四步多模型研发闭环：主模型调研规划、编码实现�
 
 ### Step 3：异构只读代码质量评审（只读子代理）
 
-1. 先无参调用 `subagent-tools_list-subagent-models` 获取已注册网关列表，再对候选异构网关调用 `subagent-tools_list-subagent-models(gateway="...")` 确认模型与支持的 `reasoning_effort`，优先选择**与主模型不同的异构网关/模型**执行质检；若仅配置单网关或当前 Profile 未启用发现工具，则使用同网关独立新上下文子代理（或已知可用模型）执行评审。
-2. 调用 `subagent-tools_subagent(..., read_only=True)` 发起严格只读评审。在 `task` 中明确给出：
+1. 先无参调用 `list_subagent_models` 获取已注册网关列表，再对候选异构网关调用 `list_subagent_models(gateway="...")` 确认模型与支持的 `reasoning_effort`，优先选择**与主模型不同的异构网关/模型**执行质检；若仅配置单网关或当前 Profile 未启用发现工具，则使用同网关独立新上下文子代理（或已知可用模型）执行评审。
+2. 调用 `subagent(..., read_only=True)` 发起严格只读评审。在 `task` 中明确给出：
    - 本次修改/新增的文件清单与冻结边界
    - 要求评审代理自行使用只读工具审阅源码与测试，**禁止修改任何文件**
    - 按三类分级输出，每条附精确文件路径、行号、真实触发路径与最小修改建议：

@@ -44,7 +44,6 @@ from vnag.object import (
 from vnag.path_policy import PathAccessError, PathPolicy, get_active_path_policy, use_path_policy
 from vnag.tools import (
     CODING_CORE_TOOLS,
-    CODING_EXEC_TOOLS,
     CODING_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
     _image,
@@ -167,8 +166,8 @@ def test_agent_tool_extraction_reexport_and_top_level_core_line_budget(tmp_path:
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
     assert all(not name.startswith("agent_") for name in mgr.tools)
-    assert "file-tools_read-image" in mgr.tools
-    assert mgr.tools["file-tools_read-image"].concurrency_safe is True
+    assert "read_image" in mgr.tools
+    assert mgr.tools["read_image"].concurrency_safe is True
 
     # 核实 AgentTool 执行与临时会话清理保持 100% 兼容
     gw: _ScriptedGateway = _ScriptedGateway(
@@ -968,14 +967,14 @@ def test_anthropic_gateway_tool_result_image_projection_and_thinking_coexistence
                 {"index": 1, "type": "redacted_thinking", "data": "enc-xyz"},
             ],
             tool_calls=[
-                ToolCall(id="tu-plain", name="file-tools_read", arguments={"path": "a.txt"}),
+                ToolCall(id="tu-plain", name="read", arguments={"path": "a.txt"}),
                 ToolCall(id="tu-img", name=IMAGE_READ_TOOL, arguments={"path": str(img_path)}),
             ],
         ),
         Message(
             role=Role.USER,
             tool_results=[
-                ToolResult(id="tu-plain", name="file-tools_read", content="hello", is_error=False),
+                ToolResult(id="tu-plain", name="read", content="hello", is_error=False),
                 ToolResult(
                     id="tu-img",
                     name=IMAGE_READ_TOOL,
@@ -1459,21 +1458,18 @@ def test_coding_profile_include_image_read_option_preserves_default_core7(
     default_before: dict[str, Any] = default_profile.model_dump()
     core7: Profile = build_coding_profile(ws)
     core7_img: Profile = build_coding_profile(ws, include_image_read=True)
-    core8_img: Profile = build_coding_profile(ws, include_code_exec=True, include_image_read=True)
 
     assert len(CODING_CORE_TOOLS) == 7
-    assert IMAGE_READ_TOOL == "file-tools_read-image"
+    assert IMAGE_READ_TOOL == "read_image"
     assert IMAGE_READ_TOOL not in CODING_CORE_TOOLS
-    assert IMAGE_READ_TOOL not in CODING_EXEC_TOOLS
 
     assert core7.tools == list(CODING_CORE_TOOLS)
     assert core7_img.tools == [*CODING_CORE_TOOLS, IMAGE_READ_TOOL]
-    assert core8_img.tools == [*CODING_EXEC_TOOLS, IMAGE_READ_TOOL]
     assert CODING_SYSTEM_PROMPT in core7_img.prompt
     assert default_profile.model_dump() == default_before
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
-    for tool_name in core8_img.tools:
+    for tool_name in core7_img.tools:
         assert tool_name in mgr.tools
 
 

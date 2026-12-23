@@ -71,7 +71,9 @@ def main() -> None:
             name=profile_name,
             prompt="你是一个智能的任务型助理，能够根据用户需求调用本地工具和MCP工具来完成任务。",
             tools=[
-                "datetime-tools_day-of-week",
+                "glob",
+                "read",
+                "run_shell",
                 "filesystem_list_directory",
             ],
             temperature=0,
@@ -91,7 +93,7 @@ def main() -> None:
         print(f"\n当前配置: {agent.profile.name} | 模型: {agent.model} | ID: {agent.id}")
 
         print("\n--- 测试调用本地工具 ---\n")
-        _stream_print(agent, "今天星期几？")
+        _stream_print(agent, "查找当前目录下的 Python 文件并查看 Python 版本。")
 
         print("\n--- 测试调用 MCP 工具 ---\n")
         _stream_print(agent, "列出当前目录下的所有文件和文件夹。")

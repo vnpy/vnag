@@ -1,11 +1,10 @@
-"""终端与系统级工具函数，支持显式 argv、PathPolicy 工作目录校验与进程树超时强杀。"""
+"""终端执行工具函数，支持显式 argv、PathPolicy 工作目录校验与进程树超时强杀。"""
 
 from contextlib import suppress
 import locale
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import signal
 import subprocess
@@ -18,11 +17,6 @@ from vnag.local import LocalTool
 from vnag.object import ToolError
 from vnag.path_policy import PathPolicy, resolve_path_policy
 from vnag.tools.spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
-
-_SENSITIVE_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE)",
-    re.IGNORECASE,
-)
 
 _MAX_OUTPUT_DEFAULT: Final[int] = 50_000
 _MIN_CHANNEL_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024
@@ -67,13 +61,6 @@ def _decode_shell_bytes(raw: bytes) -> str:
     except UnicodeDecodeError:
         text = raw.decode(_get_shell_encoding(), errors="replace")
     return text.replace("\r\n", "\n")
-
-
-def _mask_value(value: str) -> str:
-    """对敏感变量值脱敏：保留前 4 后 4 字符，中间用 **** 替代。"""
-    if len(value) <= 8:
-        return "****"
-    return f"{value[:4]}****{value[-4:]}"
 
 
 def _resolve_shell_argv(command: str) -> list[str]:
@@ -368,57 +355,5 @@ def run_shell(
     return _append_line(body or "(no output)", exit_marker)
 
 
-def get_system_info() -> str:
-    """
-    获取当前操作系统的基础信息。
-
-    返回 OS 类型及版本、CPU 架构、Python 版本和当前工作目录。
-    Agent 可据此判断应使用 Windows 还是 Linux/macOS 风格的命令。
-    """
-    info_lines: list[str] = [
-        f"OS: {platform.system()} {platform.release()} ({platform.version()})",
-        f"Architecture: {platform.machine()}",
-        f"Python: {sys.version}",
-        f"Python executable: {sys.executable}",
-        f"Current working directory: {os.getcwd()}",
-    ]
-    return "\n".join(info_lines)
-
-
-def get_env_variable(name: str) -> str:
-    """
-    读取指定的系统环境变量的值。
-
-    比 run_shell 更可靠，无跨平台差异。对名称中包含 KEY、SECRET、TOKEN、PASSWORD
-    等敏感词的变量自动脱敏显示（仅保留前 4 和后 4 字符）。
-    """
-    value: str | None = os.environ.get(name)
-    if value is None:
-        return f"环境变量 '{name}' 未设置。"
-
-    if _SENSITIVE_PATTERN.search(name):
-        return f"{name}={_mask_value(value)}"
-
-    return f"{name}={value}"
-
-
-def which_command(command: str) -> str:
-    """
-    查找可执行程序的完整路径。
-
-    跨平台兼容，无需区分 where (Windows) 和 which (Linux/macOS)。
-    """
-    path: str | None = shutil.which(command)
-    if path is None:
-        return f"未找到可执行程序: '{command}'"
-    return f"{command}: {path}"
-
-
 # 注册工具
 run_shell_tool: LocalTool = LocalTool(run_shell)
-
-get_system_info_tool: LocalTool = LocalTool(get_system_info, concurrency_safe=True)
-
-get_env_variable_tool: LocalTool = LocalTool(get_env_variable, concurrency_safe=True)
-
-which_command_tool: LocalTool = LocalTool(which_command, concurrency_safe=True)

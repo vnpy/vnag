@@ -13,6 +13,7 @@ import pytest
 from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
+from vnag.local import LocalTool
 import vnag.mcp as mcp_mod
 from vnag.mcp import McpManager
 from vnag.object import (
@@ -27,6 +28,7 @@ from vnag.object import (
 )
 from vnag.skill import SkillManager
 from vnag.tools import _mcp
+from vnag.tools.agent_tool import AgentTool
 
 _DUMMY_SDK: _mcp.McpSdk = _mcp.McpSdk(None, None, None, None, None)
 
@@ -857,3 +859,118 @@ def test_engine_l1_refresh_drains_inflight_call_and_syncs_next_turn(
         engine.close()
 
     assert close_order.index("v1_call_finished") < close_order.index("v1_closed")
+
+
+def test_engine_rejects_cross_source_tool_name_collisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_stub_sdk(monkeypatch)
+
+    class _DynamicSession:
+        def __init__(self, tools: list[str]) -> None:
+            self._tools: list[str] = list(tools)
+
+        async def list_tools(self, cursor: str | None = None) -> Any:
+            return SimpleNamespace(
+                tools=[_make_tool_obj(name) for name in self._tools],
+                nextCursor=None,
+            )
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            read_timeout_seconds: Any = None,
+        ) -> Any:
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text=f"mcp:{name}")])
+
+    # 1. 正常注册非冲突本地工具与 MCP 工具，并拒绝 LocalTool/AgentTool 与 MCP/本地/保留名冲突
+    home_ok: Path = tmp_path / "ok"
+    _write_mcp_config(home_ok, {"srv": {"command": "fake-srv"}})
+    monkeypatch.setattr(
+        mcp_mod,
+        "_open_mcp_session",
+        lambda stack, cfg, sdk: asyncio.sleep(0, result=_DynamicSession(["ping"])),
+    )
+
+    engine_ok = AgentEngine(_ScriptedGateway([]), home_dir=home_ok)
+    try:
+        engine_ok.init()
+        custom_local = LocalTool(lambda text: text, name="custom_local")
+        engine_ok.register_tool(custom_local)
+        schema_names = [s.name for s in engine_ok.get_tool_schemas()]
+        assert len(schema_names) == len(set(schema_names))
+        assert "custom_local" in schema_names
+        assert "srv_ping" in schema_names
+
+        with pytest.raises(ValueError, match="保留工具名"):
+            engine_ok.register_tool(LocalTool(lambda: "bad", name="get_skill"))
+
+        with pytest.raises(ValueError, match="MCP 工具占用"):
+            engine_ok.register_tool(LocalTool(lambda: "shadow", name="srv_ping"))
+        assert engine_ok._local_manager.get_tool("srv_ping") is None
+        assert "srv_ping" not in engine_ok.get_local_schemas()
+
+        child_profile = Profile(name="子代理", prompt="提示", tools=[])
+        engine_ok.register_tool(LocalTool(lambda: "local-agent", name="agent_helper"))
+        with pytest.raises(ValueError, match="本地工具占用"):
+            engine_ok.register_tool(
+                AgentTool(engine_ok, child_profile, "scripted-1", name="helper", description="dup")
+            )
+
+        for colliding in ("get_skill", "read", "srv_ping"):
+            bad_agent_tool = AgentTool(
+                engine_ok, child_profile, "scripted-1", name="tmp", description="dup"
+            )
+            bad_agent_tool.name = colliding
+            with pytest.raises(ValueError, match="工具名称冲突"):
+                engine_ok.register_tool(bad_agent_tool)
+    finally:
+        engine_ok.close()
+
+    # 2. 启动期 MCP 工具与内置本地工具 (web_search) 或保留工具 (get_skill) 重名时显式拒载
+    for server_name, raw_tool in (("web", "search"), ("get", "skill")):
+        home_col: Path = tmp_path / f"col_{server_name}"
+        _write_mcp_config(home_col, {server_name: {"command": f"fake-{server_name}"}})
+
+        async def _open_col(
+            stack: AsyncExitStack,
+            cfg: _mcp.McpServerConfig,
+            sdk: Any,
+            tool_name: str = raw_tool,
+        ) -> Any:
+            return _DynamicSession([tool_name])
+
+        monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_col)
+        engine_col = AgentEngine(_ScriptedGateway([]), home_dir=home_col)
+        try:
+            with pytest.raises(ValueError, match="工具名称冲突"):
+                engine_col.init()
+            assert engine_col.get_mcp_schemas() == {}
+        finally:
+            engine_col.close()
+
+    # 3. reconnect_mcp_server 引入与本地工具 (web_search) 重名的 MCP 工具时拒绝污染目录
+    home_reconn: Path = tmp_path / "reconn_col"
+    _write_mcp_config(home_reconn, {"web": {"command": "fake-web"}})
+    tools_box: dict[str, list[str]] = {"tools": ["ping"]}
+
+    async def _open_reconn(stack: AsyncExitStack, cfg: _mcp.McpServerConfig, sdk: Any) -> Any:
+        return _DynamicSession(tools_box["tools"])
+
+    monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_reconn)
+    engine_reconn = AgentEngine(_ScriptedGateway([]), home_dir=home_reconn)
+    try:
+        engine_reconn.init()
+        assert set(engine_reconn.get_mcp_schemas().keys()) == {"web_ping"}
+
+        tools_box["tools"] = ["search"]
+        with pytest.raises(ValueError, match="本地工具占用"):
+            engine_reconn.reconnect_mcp_server("web")
+
+        assert "web_search" not in engine_reconn.get_mcp_schemas()
+        all_names = [s.name for s in engine_reconn.get_tool_schemas()]
+        assert all_names.count("web_search") == 1
+    finally:
+        engine_reconn.close()

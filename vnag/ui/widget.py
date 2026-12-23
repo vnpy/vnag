@@ -41,6 +41,7 @@ from .factory import (
     load_gateway_setting,
     save_gateway_setting,
 )
+from ._tool_tree import group_mcp_tool_schemas, sort_local_tool_schemas
 
 
 _DEFAULT_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium", "high", "max")
@@ -1397,42 +1398,29 @@ class ProfileDialog(QtWidgets.QDialog):
         """填充工具树"""
         self.tool_tree.clear()
 
-        # 添加本地工具
+        # 添加本地工具（扁平展示完整注册名，保留分类节点全选/三态能力）
         local_tools: dict[str, ToolSchema] = self.engine.get_local_schemas()
         if local_tools:
             local_root = QtWidgets.QTreeWidgetItem(self.tool_tree, ["本地工具"])
+            local_root.setFlags(
+                local_root.flags()
+                | QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                | QtCore.Qt.ItemFlag.ItemIsAutoTristate
+            )
+            local_root.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
-            module_tools: dict[str, list[ToolSchema]] = defaultdict(list)
-            for schema in local_tools.values():
-                module, _ = schema.name.split("_", 1)
-                module_tools[module].append(schema)
+            for schema in sort_local_tool_schemas(local_tools):
+                tool_item = QtWidgets.QTreeWidgetItem(local_root, [schema.name])
+                tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+                tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+                tool_item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema.name)
 
-            for module, schemas in sorted(module_tools.items()):
-                module_item = QtWidgets.QTreeWidgetItem(local_root, [module])
-                module_item.setFlags(
-                    module_item.flags()
-                    | QtCore.Qt.ItemFlag.ItemIsUserCheckable
-                    | QtCore.Qt.ItemFlag.ItemIsAutoTristate
-                )
-                module_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-
-                for schema in sorted(schemas, key=lambda s: s.name):
-                    tool_item = QtWidgets.QTreeWidgetItem(module_item, [schema.name])
-                    tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                    tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-                    tool_item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema.name)
-
-        # 添加MCP工具
+        # 添加MCP工具（按服务分组）
         mcp_tools: dict[str, ToolSchema] = self.engine.get_mcp_schemas()
         if mcp_tools:
             mcp_root = QtWidgets.QTreeWidgetItem(self.tool_tree, ["MCP工具"])
 
-            server_tools: dict[str, list[ToolSchema]] = defaultdict(list)
-            for schema in mcp_tools.values():
-                server, _ = schema.name.split("_", 1)
-                server_tools[server].append(schema)
-
-            for server, schemas in sorted(server_tools.items()):
+            for server, server_entries in group_mcp_tool_schemas(mcp_tools):
                 server_item = QtWidgets.QTreeWidgetItem(mcp_root, [server])
                 server_item.setFlags(
                     server_item.flags()
@@ -1441,7 +1429,7 @@ class ProfileDialog(QtWidgets.QDialog):
                 )
                 server_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
-                for schema in sorted(schemas, key=lambda s: s.name):
+                for _, schema in server_entries:
                     tool_item = QtWidgets.QTreeWidgetItem(server_item, [schema.name])
                     tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
                     tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
@@ -1638,7 +1626,7 @@ class ToolDialog(QtWidgets.QDialog):
         self.setMinimumSize(800, 600)
 
         # 左侧树
-        headers: list[str] = ["分类", "模块", "工具"]
+        headers: list[str] = ["分类", "服务", "工具"]
         self.tree_widget: QtWidgets.QTreeWidget = QtWidgets.QTreeWidget()
         self.tree_widget.setColumnCount(len(headers))
         self.tree_widget.setHeaderLabels(headers)
@@ -1668,7 +1656,7 @@ class ToolDialog(QtWidgets.QDialog):
         """填充树"""
         self.tree_widget.clear()
 
-        # 添加本地工具
+        # 添加本地工具（直接展示完整扁平工具名）
         local_tools: dict[str, ToolSchema] = self._engine.get_local_schemas()
         if local_tools:
             local_root: QtWidgets.QTreeWidgetItem = QtWidgets.QTreeWidgetItem(
@@ -1676,27 +1664,16 @@ class ToolDialog(QtWidgets.QDialog):
                 ["本地工具", "", ""]
             )
 
-            module_tools: dict[str, list[ToolSchema]] = defaultdict(list)
-            for schema in local_tools.values():
-                module, _ = schema.name.split("_", 1)
-                module_tools[module].append(schema)
-
-            for module, schemas in sorted(module_tools.items()):
-                module_item: QtWidgets.QTreeWidgetItem = QtWidgets.QTreeWidgetItem(
+            for schema in sort_local_tool_schemas(local_tools):
+                item: QtWidgets.QTreeWidgetItem = QtWidgets.QTreeWidgetItem(
                     local_root,
-                    ["", module, ""]
+                    ["", "", schema.name]
                 )
-                for schema in sorted(schemas, key=lambda s: s.name):
-                    _, name = schema.name.split("_", 1)
-                    item: QtWidgets.QTreeWidgetItem = QtWidgets.QTreeWidgetItem(
-                        module_item,
-                        ["", "", name]
-                    )
-                    item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema)
+                item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema)
 
             self.tree_widget.expandItem(local_root)
 
-        # 添加MCP工具
+        # 添加MCP工具（按服务分组）
         mcp_tools: dict[str, ToolSchema] = self._engine.get_mcp_schemas()
         if mcp_tools:
             mcp_root: QtWidgets.QTreeWidgetItem = QtWidgets.QTreeWidgetItem(
@@ -1704,21 +1681,15 @@ class ToolDialog(QtWidgets.QDialog):
                 ["MCP工具", "", ""]
             )
 
-            server_tools: dict[str, list[ToolSchema]] = defaultdict(list)
-            for schema in mcp_tools.values():
-                server, _ = schema.name.split("_", 1)
-                server_tools[server].append(schema)
-
-            for server, schemas in sorted(server_tools.items()):
+            for server, server_entries in group_mcp_tool_schemas(mcp_tools):
                 server_item: QtWidgets.QTreeWidgetItem = QtWidgets.QTreeWidgetItem(
                     mcp_root,
                     ["", server, ""]
                 )
-                for schema in sorted(schemas, key=lambda s: s.name):
-                    _, name = schema.name.split("_", 1)
+                for display_name, schema in server_entries:
                     item = QtWidgets.QTreeWidgetItem(
                         server_item,
-                        ["", "", name]
+                        ["", "", display_name]
                     )
                     item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema)
 

@@ -84,7 +84,7 @@ class _OfflineDemoGateway(BaseGateway):
                 tool_calls=[
                     ToolCall(
                         id="sub-1",
-                        name="subagent-tools_subagent",
+                        name="subagent",
                         arguments={
                             "task": "从风险控制角度评估 ATR 跟踪止损的利弊",
                             "gateway": "risk_model",
@@ -94,7 +94,7 @@ class _OfflineDemoGateway(BaseGateway):
                     ),
                     ToolCall(
                         id="sub-2",
-                        name="subagent-tools_subagent",
+                        name="subagent",
                         arguments={
                             "task": "从实盘滑点与执行角度评估 ATR 跟踪止损的利弊",
                             "gateway": "exec_model",
@@ -156,8 +156,8 @@ def run_offline_demo() -> None:
                     name="多模型圆桌主控",
                     prompt="你是多模型协作主控，善用 subagent 并行收集多视角意见后做独立裁决。",
                     tools=[
-                        "subagent-tools_list-subagent-models",
-                        "subagent-tools_subagent",
+                        "list_subagent_models",
+                        "subagent",
                     ],
                     use_skills=False,
                     max_iterations=10,
@@ -213,11 +213,11 @@ def run_live_demo(model_name: str) -> None:
             name="多模型研发与圆桌助手",
             prompt="你是技术架构助手，可使用 ask-all 或 dev-flow 技能编排多模型只读子代理。",
             tools=[
-                "subagent-tools_list-subagent-models",
-                "subagent-tools_subagent",
-                "file-tools_read",
-                "file-tools_glob",
-                "file-tools_grep",
+                "list_subagent_models",
+                "subagent",
+                "read",
+                "glob",
+                "grep",
             ],
             use_skills=True,
             reasoning_effort="medium",

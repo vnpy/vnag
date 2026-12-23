@@ -2,7 +2,6 @@
 
 from .presets import (
     CODING_CORE_TOOLS,
-    CODING_EXEC_TOOLS,
     CODING_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
     build_coding_profile,
@@ -12,7 +11,6 @@ from .presets import (
 
 __all__ = [
     "CODING_CORE_TOOLS",
-    "CODING_EXEC_TOOLS",
     "CODING_SYSTEM_PROMPT",
     "IMAGE_READ_TOOL",
     "build_coding_profile",

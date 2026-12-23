@@ -789,6 +789,9 @@ def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
 
 
 def test_builtin_ask_all_and_dev_flow_skills_load_cleanly() -> None:
+    assert SUBAGENT_TOOL_NAME == "subagent"
+    assert LIST_SUBAGENT_MODELS_TOOL_NAME == "list_subagent_models"
+
     skills_dir: Path = Path(__file__).resolve().parent.parent / "skills"
     manager = SkillManager(skills_dir=skills_dir)
     manager.load_skills()
@@ -798,11 +801,13 @@ def test_builtin_ask_all_and_dev_flow_skills_load_cleanly() -> None:
     assert len(loaded) == 8
 
     ask_all_prompt: str = manager.execute_tool("ask-all")
-    assert SUBAGENT_TOOL_NAME in ask_all_prompt
-    assert LIST_SUBAGENT_MODELS_TOOL_NAME in ask_all_prompt
+    assert "`subagent`" in ask_all_prompt
+    assert "`list_subagent_models`" in ask_all_prompt
     assert "read_only=True" in ask_all_prompt
 
     dev_flow_prompt: str = manager.execute_tool("dev-flow")
-    assert SUBAGENT_TOOL_NAME in dev_flow_prompt
-    assert LIST_SUBAGENT_MODELS_TOOL_NAME in dev_flow_prompt
+    assert "`subagent`" in dev_flow_prompt
+    assert "`list_subagent_models`" in dev_flow_prompt
+    assert "`write_todos`" in dev_flow_prompt
+    assert "`ask_user`" in dev_flow_prompt
     assert "Step 1" in dev_flow_prompt and "Step 4" in dev_flow_prompt

@@ -10,27 +10,22 @@ from typing import Final
 from vnag.object import Profile
 
 CODING_CORE_TOOLS: Final[tuple[str, ...]] = (
-    "terminal-tools_run-shell",
-    "file-tools_read",
-    "file-tools_write-file",
-    "file-tools_edit",
-    "file-tools_apply-patch",
-    "file-tools_glob",
-    "file-tools_grep",
+    "run_shell",
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "glob",
+    "grep",
 )
 
-CODING_EXEC_TOOLS: Final[tuple[str, ...]] = (
-    *CODING_CORE_TOOLS,
-    "code-tools_execute-code",
-)
-
-IMAGE_READ_TOOL: Final[str] = "file-tools_read-image"
+IMAGE_READ_TOOL: Final[str] = "read_image"
 
 CODING_SYSTEM_PROMPT: Final[str] = (
     "你是一个高效、务实的工程任务执行助理，直接借助工具完成目标。\n\n"
     "工作原则：\n"
     "1. 动手前先对齐交付物的路径、接口与验收条件；将互不依赖的 `read`/`grep`/`glob` 只读探查合并同轮并发发出，不做无谓的规划或待办仪式。\n"
-    "2. 读写与检索文件优先使用专用文件工具；构建、测试、运行程序与启动服务使用 `terminal-tools_run-shell`。\n"
+    "2. 读写与检索文件优先使用专用文件工具；构建、测试、运行程序与启动服务使用 `run_shell`。\n"
     "3. 优先尽快落盘首个满足核心要求的最小完整交付物；局部编辑后直接运行针对性测试验证并依据反馈定向修复，减少碎片化往返请求。\n"
     "4. 每次命令后核查 `[exit code: N]` 与 stderr，失败或超时先定位根因再调整；耗时操作先小范围验证；常驻后台服务务必重定向输入输出（如 `</dev/null >/tmp/service.log 2>&1 &`）并核验可用性。\n"
     "5. 交付物齐备后对照需求做一次独立验收；通过且无新失败证据或未满足项时立即停止并简洁汇报，不反复重跑已通过检查，也不为风格微调重写已通过产物。\n"
@@ -96,7 +91,6 @@ def build_coding_profile(
     cwd: str | Path | None = None,
     *,
     name: str = "coding",
-    include_code_exec: bool = False,
     include_image_read: bool = False,
     max_iterations: int = 200,
     temperature: float | None = None,
@@ -108,19 +102,16 @@ def build_coding_profile(
     构造开箱即用的工程任务 Profile，不影响全局 default_profile 或既有用户配置。
 
     默认启用 7 个主力核心工具（`CODING_CORE_TOOLS`）、200 步迭代上限与窗口安全压缩比例
-    `compaction_ratio=0.8`（未知模型窗口时自动静默跳过）；设置 `include_code_exec=True` 时切换为
-    包含 `code-tools_execute-code` 的 8 工具白名单（`CODING_EXEC_TOOLS`）；设置
-    `include_image_read=True` 时追加并发只读图片工具 `file-tools_read-image`。注意 `cwd` 仅用于生成
-    提示词中的静态运行环境上下文，工具实际访问边界需在 `AgentEngine` 的 `PathPolicy` 中保持一致配置。
+    `compaction_ratio=0.8`（未知模型窗口时自动静默跳过）；设置 `include_image_read=True` 时
+    追加并发只读图片工具 `read_image`。注意 `cwd` 仅用于生成提示词中的静态运行环境上下文，
+    工具实际访问边界需在 `AgentEngine` 的 `PathPolicy` 中保持一致配置。
     """
     if not name or not name.strip():
         raise ValueError("name 不能为空。")
     if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations <= 0:
         raise ValueError("max_iterations 必须为大于 0 的整数。")
 
-    tools: list[str] = list(
-        CODING_EXEC_TOOLS if include_code_exec else CODING_CORE_TOOLS
-    )
+    tools: list[str] = list(CODING_CORE_TOOLS)
     if include_image_read:
         tools.append(IMAGE_READ_TOOL)
     return Profile(

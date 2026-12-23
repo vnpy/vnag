@@ -612,7 +612,7 @@ def _spill_search_overflow(
             saved_path, _ = save_spill_text(spill_dir, filename, full_text)
             return (
                 f"{stored_label} stored at: {saved_path}. "
-                "Use file-tools_read or file-tools_grep to inspect it."
+                "Use read or grep to inspect it."
             )
     return fallback_hint
 

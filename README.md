@@ -20,7 +20,7 @@ vnag是VeighNa团队推出的全新AI Agent开发框架，旨在降低AI Agent�
 ### 核心特点
 
 - **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()` 与并发只读 `subagent`（源码 `skills/` 目录提供 `ask-all` 与 `dev-flow` 多模型协同技能）。
-- **🔧 双核工具体系与路径安全**: 内置 10 类本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
+- **🔧 双核工具体系与路径安全**: 内置 14 个简洁扁平核心本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
 - **🧠 技能系统**: 两级加载机制与 `SkillManager.reload()` 热刷新，源码仓库内置 8 个标准运行时技能（位于 `skills/` 目录），按需加载避免上下文膨胀。
 - **🔌 统一 API 接口**：内置 13 家主流大模型网关（支持流式输出、思考/推理签名安全回传与两级上下文压缩自愈）。
 - **🎨 现代化 UI**：基于 PySide6 的图形化界面，支持会话惰性加载、增量 DOM 渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与「从此处分叉」。
@@ -207,7 +207,7 @@ vnag/
 │   ├── engine.py        # 智能体引擎
 │   ├── skill.py         # 技能系统
 │   ├── gateways/        # 大模型网关（13 种）
-│   ├── tools/           # 内置本地工具（10 类，含 subagent）
+│   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 subagent）
 │   ├── ui/              # GUI 图形界面
 │   └── cli/             # CLI 命令行界面
 ├── examples/            # 功能示例脚本
@@ -219,7 +219,7 @@ vnag/
 
 ### 内置工具
 
-vnag 内置了日期时间、文件系统、网络、终端与系统、代码执行、Web、联网搜索、待办管理、交互提问与异构子代理（`subagent`）等 10 类本地工具，开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与 `rg` 优先搜索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。完整的工具列表和使用说明请参考 [Tool 文档](docs/source/components/tool.md)。
+vnag 内置了 14 个简洁扁平核心本地工具，覆盖文件与代码检索（`read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`）、终端执行（`run_shell`）、联网检索与抓取（`web_search`/`web_fetch`）、待办与交互（`write_todos`/`ask_user`）以及异构多模型子代理（`subagent`/`list_subagent_models`），开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与 `rg` 优先搜索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。工具定义与使用示例见 `vnag/tools/` 与 `examples/tool/run_local_tool.py`。
 
 ## 功能概览
 
@@ -227,7 +227,7 @@ vnag 内置了日期时间、文件系统、网络、终端与系统、代码执
 |------|------|
 | **Agent 引擎** | 纯同步 ReAct 循环、多 Gateway 注册表、两级上下文压缩自愈、一等 `fork()`、Rust JSON 持久化与惰性元数据索引、技能与 MCP 极简 L1 刷新 |
 | **LLM 网关** | 13 家网关（OpenAI、Anthropic、Ollama、DeepSeek、智谱、火山引擎、Moonshot、MiniMax、百炼、OpenRouter、Bedrock、Gemini 及通用 Completion），支持流式输出、动态 `reasoning_effort` 与思维链签名保护 |
-| **工具系统** | `@tool` 装饰器 + Pydantic 校验、只读工具线程池并行、Spill 输出溢写、官方 `mcp` SDK 远程工具、10 类内置工具与 `PathPolicy` 路径安全边界 |
+| **工具系统** | `@tool` 装饰器 + Pydantic 校验、只读工具线程池并行、Spill 输出溢写、官方 `mcp` SDK 远程工具、14 个内置扁平核心工具与 `PathPolicy` 路径安全边界 |
 | **图形界面** | 基于 PySide6 的聊天 UI，支持惰性会话加载、WebEngine 增量渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与从此处分叉 |
 | **命令行界面** | 基于 Prompt Toolkit 的 CLI，支持自动补全、Markdown 终端渲染与上下文隔离的交互式提问 |
 

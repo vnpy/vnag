@@ -21,7 +21,7 @@ from vnag.object import (
     Usage,
 )
 from vnag.path_policy import PathPolicy
-from vnag.tools import search_tools, web_tools
+from vnag.tools import _search, web_tools
 from vnag.tracer import LogTracer, remove_file_sink
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -137,10 +137,11 @@ has_bedrock = "Bedrock" in vnag.gateways.GATEWAY_CLASSES
 import vnag.tools
 import vnag.tools.agent_tool
 import vnag.tools._image
+import vnag.tools._search
 import vnag.tools.presets
 import vnag.tools.file_tools
-import vnag.tools.search_tools
 import vnag.tools.web_tools
+import vnag.tools.todo_tools
 
 after_path = list(sys.path)
 
@@ -233,7 +234,7 @@ def test_agent_engine_home_dir_isolates_all_state(tmp_path: Path) -> None:
         engine.init()
 
         assert list(sys.path) == before_sys_path
-        assert "custom-ping_ping-isolated" in engine.get_local_schemas()
+        assert "ping_isolated" in engine.get_local_schemas()
         assert "isolated-demo" in engine.get_skill_catalog()
         assert not (custom_home / "profile").exists()
         assert not (custom_home / "session").exists()
@@ -242,7 +243,7 @@ def test_agent_engine_home_dir_isolates_all_state(tmp_path: Path) -> None:
         profile = Profile(
             name="隔离助手",
             prompt="你运行在隔离目录。",
-            tools=["custom-ping_ping-isolated"],
+            tools=["ping_isolated"],
         )
         assert engine.add_profile(profile) is True
         agent = engine.create_agent(profile, save=True)
@@ -331,31 +332,31 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
 
     # 交替执行内置文件工具，两个引擎按各自 PathPolicy 鉴权并硬拒绝运行目录
     res_a_ok = engine_a.execute_tool(
-        ToolCall(id="1", name="file-tools_read-file", arguments={"path": str(file_a)})
+        ToolCall(id="1", name="read", arguments={"path": str(file_a)})
     )
     res_a_deny = engine_a.execute_tool(
-        ToolCall(id="2", name="file-tools_read-file", arguments={"path": str(file_b)})
+        ToolCall(id="2", name="read", arguments={"path": str(file_b)})
     )
     res_b_ok = engine_b.execute_tool(
-        ToolCall(id="3", name="file-tools_read-file", arguments={"path": str(file_b)})
+        ToolCall(id="3", name="read", arguments={"path": str(file_b)})
     )
     res_b_deny = engine_b.execute_tool(
-        ToolCall(id="4", name="file-tools_read-file", arguments={"path": str(file_a)})
+        ToolCall(id="4", name="read", arguments={"path": str(file_a)})
     )
     res_a_home = engine_a.execute_tool(
         ToolCall(
             id="5",
-            name="file-tools_read-file",
+            name="read",
             arguments={"path": str(home_a / "tool_search.json")},
         )
     )
 
     assert res_a_ok.is_error is False
-    assert res_a_ok.content == "alpha-content"
+    assert "1: alpha-content" in res_a_ok.content
     assert res_a_deny.is_error is True
     assert "路径访问被拒绝" in res_a_deny.content
     assert res_b_ok.is_error is False
-    assert res_b_ok.content == "beta-content"
+    assert "1: beta-content" in res_b_ok.content
     assert res_b_deny.is_error is True
     assert "路径访问被拒绝" in res_b_deny.content
     assert res_a_home.is_error is True
@@ -364,12 +365,16 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
     # 搜索/网页工具与兼容路径常量在上下文内同步对齐各自 home_dir，且 null 不退化为 "None"
     with utility.use_home_dir(home_a):
         assert utility.TEMP_DIR == home_a.resolve()
-        assert search_tools.get_auto_providers("") == ["serper", "jina"]
-        assert search_tools._get_requests_proxies() is None
+        assert _search.get_auto_providers("") == ["serper", "jina"]
+        assert _search._get_requests_proxies() is None
         assert web_tools._get_requests_proxies() is None
     with utility.use_home_dir(home_b):
         assert utility.TEMP_DIR == home_b.resolve()
-        assert search_tools.get_auto_providers("") == ["bocha", "jina"]
+        assert _search.get_auto_providers("") == ["bocha", "jina"]
+        assert _search._get_requests_proxies() == {
+            "http": "http://127.0.0.1:10002",
+            "https": "http://127.0.0.1:10002",
+        }
         assert web_tools._get_requests_proxies() == {
             "http": "http://127.0.0.1:20002",
             "https": "http://127.0.0.1:20002",
@@ -467,7 +472,7 @@ print(json.dumps({
 """
     payload_empty: dict[str, Any] = _run_probe(work_dir, fake_home, probe_empty)
     assert payload_empty["path_unchanged"] is True
-    assert payload_empty["tool_count"] > 0
+    assert payload_empty["tool_count"] == 14
     assert list(work_dir.iterdir()) == []
     assert list(fake_home.iterdir()) == []
 
@@ -492,9 +497,9 @@ import json
 from vnag.local import LocalManager
 
 manager = LocalManager()
-output = manager.execute_tool("tools_init-hello", {"name": "ok"})
+output = manager.execute_tool("init_hello", {"name": "ok"})
 print(json.dumps({
-    "loaded": "tools_init-hello" in manager.tools,
+    "loaded": "init_hello" in manager.tools,
     "output": output,
 }))
 """
@@ -522,9 +527,9 @@ import sys
 from vnag.local import LocalManager
 
 manager = LocalManager()
-output = manager.execute_tool("demo-user_echo-user", {"msg": "ok"})
+output = manager.execute_tool("echo_user", {"msg": "ok"})
 print(json.dumps({
-    "loaded": "demo-user_echo-user" in manager.tools,
+    "loaded": "echo_user" in manager.tools,
     "output": output,
     "cwd_in_sys_path": any(p.endswith("work") for p in sys.path),
 }))
@@ -660,19 +665,19 @@ def test_tool_configs_load_lazily_without_writing_files(tmp_path: Path) -> None:
 import json
 from vnag.object import ToolError
 from vnag.path_policy import PathAccessError
-from vnag.tools import file_tools, search_tools, web_tools
+from vnag.tools import _search, file_tools, web_tools
 
 try:
-    file_tools.read_file("missing.txt")
+    file_tools.read("missing.txt")
     missing_reported = False
 except ToolError as exc:
     missing_reported = "文件不存在" in str(exc)
 try:
-    file_tools.read_file("../outside.txt")
+    file_tools.read("../outside.txt")
     outside_denied = False
 except PathAccessError:
     outside_denied = True
-search_providers = search_tools.get_auto_providers("")
+search_providers = _search.get_auto_providers("")
 web_proxies = web_tools._get_requests_proxies()
 
 print(json.dumps({
@@ -691,7 +696,7 @@ print(json.dumps({
     assert list(fake_home.iterdir()) == []
 
     # 2. 导入前预置损坏 JSON：导入必须成功（真正未读取磁盘）；file_tools 不读取旧 tool_filesystem.json，
-    #    search_tools / web_tools 首次调用报错并在修复后可自动恢复
+    #    _search / web_tools 首次调用报错并在修复后可自动恢复
     allowed_dir: Path = work_dir / "allowed"
     allowed_dir.mkdir()
     note_file: Path = allowed_dir / "note.txt"
@@ -710,14 +715,14 @@ import json
 from pathlib import Path
 
 # 即使配置文件已损坏，导入阶段也绝不触发磁盘读取
-from vnag.tools import file_tools, search_tools, web_tools
+from vnag.tools import _search, file_tools, web_tools
 
 # file_tools 不再依赖 tool_filesystem.json，损坏旧文件不影响工作区内读取
-file_content_before_fix = file_tools.read_file({str(note_file)!r})
+file_content_before_fix = file_tools.read({str(note_file)!r})
 
 errors_on_first_call = []
 for fn in (
-    lambda: search_tools.get_auto_providers(""),
+    lambda: _search.get_auto_providers(""),
     lambda: web_tools._get_requests_proxies(),
 ):
     try:
@@ -737,7 +742,7 @@ Path({str(web_cfg)!r}).write_text(
     encoding="utf-8",
 )
 
-providers = search_tools.get_auto_providers("")
+providers = _search.get_auto_providers("")
 web_proxies = web_tools._get_requests_proxies()
 
 print(json.dumps({{
@@ -752,7 +757,7 @@ print(json.dumps({{
         fake_home,
         probe_corrupt_then_recover,
     )
-    assert recover_payload["file_content_before_fix"] == "lazy-ok"
+    assert "1: lazy-ok" in recover_payload["file_content_before_fix"]
     assert recover_payload["errors_on_first_call"] == [True, True]
     assert recover_payload["providers"] == ["serper", "jina"]
     assert recover_payload["web_proxies"] == {
@@ -775,7 +780,6 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "openai",
         "httpx",
         "requests",
-        "chardet",
     }
     assert set(project["dependencies"]) == expected_core
 

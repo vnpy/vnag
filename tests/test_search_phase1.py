@@ -1,32 +1,102 @@
 from pathlib import Path
+import re
+import traceback
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
+import pytest
+import requests
+
+from vnag.object import ToolError
 from vnag.skill import SkillManager
-from vnag.tools import search_tools, web_tools
+from vnag.tools import _search, todo_tools, web_tools
+from vnag.utility import use_home_dir
+
+_LEGACY_TOOL_PREFIX_RE: re.Pattern[str] = re.compile(
+    r"\b(?:file|terminal|code|todo|interaction|subagent|search|web|network|datetime)-tools_"
+)
 
 
-def test_skill_manager_loads_repo_skills_from_working_dir(tmp_path: Path) -> None:
+@pytest.fixture(autouse=True)
+def _block_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _deny(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("离线单测禁止触发真实网络请求")
+
+    monkeypatch.setattr(requests, "get", _deny)
+    monkeypatch.setattr(requests, "post", _deny)
+    monkeypatch.setattr(requests, "request", _deny)
+
+
+def _fake_response(
+    *,
+    json_data: Any = None,
+    text: str = "",
+    status_code: int = 200,
+    http_error: Exception | None = None,
+    json_error: Exception | None = None,
+) -> Any:
+    def _raise_for_status() -> None:
+        if http_error is not None:
+            raise http_error
+
+    def _json() -> Any:
+        if json_error is not None:
+            raise json_error
+        return json_data
+
+    return SimpleNamespace(
+        status_code=status_code,
+        text=text,
+        raise_for_status=_raise_for_status,
+        json=_json,
+    )
+
+
+def test_skill_manager_loads_repo_skills_with_flat_tool_names(tmp_path: Path) -> None:
     repo_root: Path = Path(__file__).resolve().parents[1]
-    expected_skills = {
+    expected_skills: set[str] = {
         "search-then-read",
         "answer-with-sources",
         "clarify-before-action",
         "plan-and-track",
         "environment-tool-check",
         "mcp-tool-routing",
+        "ask-all",
+        "dev-flow",
     }
 
     manager = SkillManager(skills_dir=repo_root / "skills")
     manager.load_skills()
 
-    assert expected_skills.issubset(set(manager.list_skills()))
+    assert set(manager.list_skills()) == expected_skills
+
+    # 全部内置技能均不得残留旧模块前缀长名工具
+    for skill_name in expected_skills:
+        loaded_skill = manager.get_skill(skill_name)
+        assert loaded_skill is not None
+        assert _LEGACY_TOOL_PREFIX_RE.search(loaded_skill.content) is None
 
     skill = manager.get_skill("search-then-read")
     assert skill is not None
-    assert "search-tools_search-web" in skill.content
-    assert "search-tools_search-and-read" in skill.content
-    assert "web-tools_fetch-markdown" in skill.content
+    assert "`web_search`" in skill.content
+    assert "`web_fetch`" in skill.content
+    assert "r.jina.ai" in skill.content
+    assert "jina" in skill.content
+    assert "bocha" in skill.content
     assert "挑选 5 到 10 个高相关" in skill.content
+
+    plan_skill = manager.get_skill("plan-and-track")
+    assert plan_skill is not None
+    assert "`write_todos`" in plan_skill.content
+
+    env_skill = manager.get_skill("environment-tool-check")
+    assert env_skill is not None
+    assert "`run_shell`" in env_skill.content
+
+    clarify_skill = manager.get_skill("clarify-before-action")
+    assert clarify_skill is not None
+    assert "`ask_user`" in clarify_skill.content
 
     catalog: str = manager.get_skill_catalog()
     for skill_name in expected_skills:
@@ -36,382 +106,496 @@ def test_skill_manager_loads_repo_skills_from_working_dir(tmp_path: Path) -> Non
 
     manager_without_skills = SkillManager(skills_dir=tmp_path / "skills")
     manager_without_skills.load_skills()
-
     assert manager_without_skills.list_skills() == []
 
 
-def test_search_tool_descriptions_encourage_reading_full_sources() -> None:
-    search_description: str = search_tools.serper_search_tool.get_schema().description
-    assert "候选来源" in search_description
-    assert "snippet" in search_description
+def test_web_tool_descriptions_and_surface() -> None:
+    assert web_tools.web_search_tool.name == "web_search"
+    assert web_tools.web_fetch_tool.name == "web_fetch"
+    assert web_tools.web_search_tool.concurrency_safe is True
+    assert web_tools.web_fetch_tool.concurrency_safe is True
 
-    jina_description: str = search_tools.jina_search_tool.get_schema().description
-    assert "web-tools_fetch-markdown" in jina_description
-    assert "交叉验证" in jina_description
+    for removed in ("fetch_html", "fetch_json", "fetch_markdown", "check_link"):
+        assert not hasattr(web_tools, removed)
 
-    unified_description: str = search_tools.search_web_tool.get_schema().description
-    assert "结构化" in unified_description
-    assert "候选来源" in unified_description
-    assert "默认搜索入口" in unified_description
+    search_desc: str = web_tools.web_search_tool.get_schema().description
+    assert "候选来源" in search_desc
+    assert "web_fetch" in search_desc
+    assert "jina" in search_desc
+    assert "bocha" in search_desc
 
-
-def test_web_tool_descriptions_encourage_search_then_read_workflow() -> None:
-    markdown_description: str = web_tools.fetch_markdown_tool.get_schema().description
-    assert "先用搜索工具发现候选来源" in markdown_description
-    assert "交叉验证多个来源" in markdown_description
-
-    check_link_description: str = web_tools.check_link_tool.get_schema().description
-    assert "不能替代正文阅读" in check_link_description
+    fetch_desc: str = web_tools.web_fetch_tool.get_schema().description
+    assert "web_search" in fetch_desc
+    assert "r.jina.ai" in fetch_desc
+    assert "Markdown" in fetch_desc
 
 
-def test_search_web_uses_serper_for_auto_provider() -> None:
-    raw_result = {
-        "organic": [
+@pytest.mark.parametrize(
+    ("provider", "method", "expected_url", "expected_timeout", "raw_json"),
+    [
+        (
+            "serper",
+            "post",
+            "https://google.serper.dev/search",
+            30,
             {
-                "title": "Cursor Docs",
-                "link": "https://cursor.com/docs",
-                "snippet": "Official documentation.",
-                "date": "2026-04-25",
+                "organic": [
+                    {
+                        "title": "Serper Doc",
+                        "link": "https://example.com/serper",
+                        "snippet": "Serper snippet.",
+                    }
+                ]
             },
+        ),
+        (
+            "bocha",
+            "post",
+            "https://api.bochaai.com/v1/web-search",
+            30,
             {
-                "title": "Cursor Blog",
-                "link": "https://cursor.com/blog",
-                "snippet": "Product updates.",
+                "code": 200,
+                "data": {
+                    "webPages": {
+                        "value": [
+                            {
+                                "name": "Bocha Doc",
+                                "url": "https://example.com/bocha",
+                                "summary": "Bocha summary.",
+                            }
+                        ]
+                    }
+                },
             },
-        ]
-    }
+        ),
+        (
+            "tavily",
+            "post",
+            "https://api.tavily.com/search",
+            30,
+            {
+                "results": [
+                    {
+                        "title": "Tavily Doc",
+                        "url": "https://example.com/tavily",
+                        "content": "Tavily content.",
+                    }
+                ]
+            },
+        ),
+        (
+            "jina",
+            "get",
+            "https://s.jina.ai/vnag%20docs",
+            60,
+            {
+                "code": 200,
+                "data": [
+                    {
+                        "title": "Jina Doc",
+                        "url": "https://example.com/jina",
+                        "description": "Jina description.",
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_web_search_http_wire_contract_for_all_four_providers(
+    tmp_path: Path,
+    provider: str,
+    method: str,
+    expected_url: str,
+    expected_timeout: int,
+    raw_json: dict[str, Any],
+) -> None:
+    proxy_url: str = "http://127.0.0.1:7890"
+    (tmp_path / "tool_search.json").write_text(
+        '{"serper_key": "k-serper", "bocha_key": "k-bocha", '
+        '"tavily_key": "k-tavily", "jina_key": "k-jina", '
+        f'"proxy": "{proxy_url}"}}',
+        encoding="utf-8",
+    )
+    resp = _fake_response(json_data=raw_json)
 
     with (
-        patch.dict(
-            search_tools.setting,
-            {"serper_key": "enabled", "bocha_key": "", "tavily_key": "", "jina_key": ""},
-        ),
-        patch.object(search_tools, "serper_search", return_value=raw_result) as mocked,
+        use_home_dir(tmp_path),
+        patch.object(requests, method, return_value=resp) as mocked_call,
     ):
-        result = search_tools.search_web("cursor docs", count=2)
+        result = web_tools.web_search(
+            "vnag docs",
+            count=3,
+            provider=provider,
+            freshness=" oneWeek ",
+        )
 
-    mocked.assert_called_once_with(query="cursor docs", num=2)
-    assert result["query"] == "cursor docs"
-    assert result["provider"] == "serper"
-    assert result["attempted_providers"] == ["serper"]
-    assert result["results"] == [
-        {
-            "title": "Cursor Docs",
-            "url": "https://cursor.com/docs",
-            "snippet": "Official documentation.",
-            "source": "serper",
-            "rank": 1,
-        },
-        {
-            "title": "Cursor Blog",
-            "url": "https://cursor.com/blog",
-            "snippet": "Product updates.",
-            "source": "serper",
-            "rank": 2,
-        },
+    assert result["provider"] == provider
+    assert len(result["results"]) == 1
+    assert result["results"][0]["source"] == provider
+    assert result["results"][0]["rank"] == 1
+
+    mocked_call.assert_called_once()
+    call_args, call_kwargs = mocked_call.call_args
+    assert call_args[0] == expected_url
+    assert call_kwargs["timeout"] == expected_timeout
+    assert call_kwargs["proxies"] == {"http": proxy_url, "https": proxy_url}
+
+    if provider == "serper":
+        assert call_kwargs["headers"]["X-API-KEY"] == "k-serper"
+        assert call_kwargs["json"] == {"q": "vnag docs", "num": 3, "gl": "cn"}
+    elif provider == "bocha":
+        assert call_kwargs["headers"]["Authorization"] == "Bearer k-bocha"
+        assert call_kwargs["json"] == {
+            "query": "vnag docs",
+            "summary": True,
+            "freshness": "oneWeek",
+            "count": 3,
+        }
+    elif provider == "tavily":
+        assert "headers" not in call_kwargs
+        assert call_kwargs["json"] == {
+            "api_key": "k-tavily",
+            "query": "vnag docs",
+            "max_results": 3,
+            "search_depth": "basic",
+        }
+    else:
+        assert call_kwargs["headers"]["Accept"] == "application/json"
+        assert call_kwargs["headers"]["Authorization"] == "Bearer k-jina"
+        assert call_kwargs["headers"]["X-No-Content"] == "true"
+
+
+def test_web_search_auto_routing_freshness_and_keyless_jina_fallback(tmp_path: Path) -> None:
+    # 1. 未配置任何搜索密钥时 auto 模式仍尝试 jina
+    (tmp_path / "tool_search.json").write_text("{}", encoding="utf-8")
+    jina_ok = _fake_response(
+        json_data={
+            "data": [
+                {
+                    "title": "Keyless Jina",
+                    "url": "https://example.com/keyless",
+                    "description": "Works without key.",
+                }
+            ]
+        }
+    )
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "get", return_value=jina_ok) as mocked_get,
+    ):
+        result = web_tools.web_search("keyless query", count=2)
+
+    assert result["provider"] == "jina"
+    assert result["attempted_providers"] == ["jina"]
+    assert "Authorization" not in mocked_get.call_args.kwargs["headers"]
+
+    # 2. freshness 仅对 bocha 生效：配置 serper + bocha 且传 freshness 时优先 bocha
+    home_fresh: Path = tmp_path / "fresh"
+    home_fresh.mkdir()
+    (home_fresh / "tool_search.json").write_text(
+        '{"serper_key": "k-s", "bocha_key": "k-b"}',
+        encoding="utf-8",
+    )
+    bocha_ok = _fake_response(
+        json_data={
+            "data": {
+                "webPages": {
+                    "value": [
+                        {
+                            "name": "Fresh News",
+                            "url": "https://example.com/fresh",
+                            "summary": "Recent update.",
+                        }
+                    ]
+                }
+            }
+        }
+    )
+    with (
+        use_home_dir(home_fresh),
+        patch.object(requests, "post", return_value=bocha_ok) as mocked_post,
+    ):
+        fresh_res = web_tools.web_search("fresh news", count=2, freshness="  oneWeek  ")
+
+    assert fresh_res["provider"] == "bocha"
+    assert fresh_res["attempted_providers"] == ["bocha"]
+    assert mocked_post.call_args.args[0] == "https://api.bochaai.com/v1/web-search"
+    assert mocked_post.call_args.kwargs["json"]["freshness"] == "oneWeek"
+
+
+def test_web_search_malformed_payload_fallback_and_legitimate_empty_list(tmp_path: Path) -> None:
+    (tmp_path / "tool_search.json").write_text(
+        '{"serper_key": "k-s", "tavily_key": "k-t"}',
+        encoding="utf-8",
+    )
+
+    # 1. 单提供方畸形响应视为失败并回退到下一个提供方
+    malformed_serper = _fake_response(json_data={"message": "quota exceeded"})
+    good_tavily = _fake_response(
+        json_data={
+            "results": [
+                {
+                    "title": "Tavily Fallback",
+                    "url": "https://example.com/t",
+                    "content": "Recovered.",
+                },
+                {
+                    "title": "Skip Missing URL",
+                    "url": "",
+                    "content": "Ignored.",
+                },
+            ]
+        }
+    )
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "post", side_effect=[malformed_serper, good_tavily]),
+    ):
+        recovered = web_tools.web_search("fallback malformed", count=3)
+
+    assert recovered["provider"] == "tavily"
+    assert recovered["attempted_providers"] == ["serper", "tavily"]
+    assert len(recovered["results"]) == 1
+
+    # 2. 全部提供方畸形响应必须抛 ToolError，不得伪装成合法空列表
+    malformed_tavily = _fake_response(json_data={"results": "not-a-list"})
+    malformed_jina = _fake_response(json_data={"code": 500, "data": []})
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "post", side_effect=[malformed_serper, malformed_tavily]),
+        patch.object(requests, "get", return_value=malformed_jina),
+    ):
+        with pytest.raises(ToolError, match="Jina"):
+            web_tools.web_search("all malformed")
+
+    # 3. 合法空列表返回空 results，不抛 ToolError（即使后续回退失败也保留合法空结果语义）
+    empty_serper = _fake_response(json_data={"organic": []})
+    empty_tavily = _fake_response(json_data={"results": []})
+    jina_503 = _fake_response(
+        status_code=503,
+        http_error=requests.exceptions.HTTPError(
+            "503 Server Error",
+            response=SimpleNamespace(status_code=503),
+        ),
+    )
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "post", side_effect=[empty_serper, empty_tavily]),
+        patch.object(requests, "get", return_value=jina_503),
+    ):
+        empty_res = web_tools.web_search("legit empty")
+
+    assert empty_res == {
+        "query": "legit empty",
+        "provider": "auto",
+        "results": [],
+        "attempted_providers": ["serper", "tavily", "jina"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "method", "bad_payload"),
+    [
+        ("serper", "post", {"error_msg": "missing organic"}),
+        ("bocha", "post", {"code": 401, "data": {"webPages": {"value": []}}}),
+        ("bocha", "post", {"data": {"webPages": {}}}),
+        ("tavily", "post", {"results": None}),
+        ("jina", "get", {"status": "no data key"}),
+    ],
+)
+def test_web_search_explicit_provider_rejects_malformed_payload(
+    tmp_path: Path,
+    provider: str,
+    method: str,
+    bad_payload: dict[str, Any],
+) -> None:
+    (tmp_path / "tool_search.json").write_text(
+        '{"serper_key": "k-s", "bocha_key": "k-b", "tavily_key": "k-t", "jina_key": "k-j"}',
+        encoding="utf-8",
+    )
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, method, return_value=_fake_response(json_data=bad_payload)),
+    ):
+        with pytest.raises(ToolError):
+            web_tools.web_search("check malformed", provider=provider)
+
+
+def test_web_search_and_fetch_errors_never_leak_proxy_or_api_secrets(tmp_path: Path) -> None:
+    proxy_secret: str = "proxy_secret_pw_999"
+    token_secret: str = "upstream_token_888"
+    body_secret: str = "raw_vendor_secret_777"
+
+    (tmp_path / "tool_search.json").write_text(
+        f'{{"serper_key": "k-s", "tavily_key": "k-t", '
+        f'"proxy": "http://alice:{proxy_secret}@127.0.0.1:7890"}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "tool_web.json").write_text(
+        f'{{"proxy": "http://alice:{proxy_secret}@127.0.0.1:7890"}}',
+        encoding="utf-8",
+    )
+
+    proxy_exc = requests.exceptions.ProxyError(
+        f"Cannot connect to proxy http://alice:{proxy_secret}@127.0.0.1:7890"
+    )
+    http_exc = requests.exceptions.HTTPError(
+        f"401 Client Error for https://api.tavily.com/search?api_key={token_secret}: {body_secret}",
+        response=SimpleNamespace(status_code=401, text=body_secret),
+    )
+
+    with use_home_dir(tmp_path):
+        # 1. web_search 直接调用与 LocalTool.execute 两条路径均不泄露凭据
+        with patch.object(requests, "post", side_effect=proxy_exc):
+            with pytest.raises(ToolError) as direct_search_exc:
+                web_tools.web_search("secret check", provider="serper")
+            with pytest.raises(ToolError) as tool_search_exc:
+                web_tools.web_search_tool.execute({"query": "secret check", "provider": "serper"})
+
+        for exc_info in (direct_search_exc, tool_search_exc):
+            msg: str = str(exc_info.value)
+            tb: str = "".join(traceback.format_exception(exc_info.value))
+            assert "ProxyError" in msg
+            assert proxy_secret not in msg
+            assert proxy_secret not in tb
+
+        with patch.object(requests, "post", return_value=_fake_response(status_code=401, http_error=http_exc)):
+            with pytest.raises(ToolError) as http_search_exc:
+                web_tools.web_search("http check", provider="tavily")
+            assert "HTTP 401" in str(http_search_exc.value)
+            assert token_secret not in str(http_search_exc.value)
+            assert body_secret not in str(http_search_exc.value)
+
+        # 2. web_fetch 直接调用与 LocalTool.execute 两条路径均不泄露凭据
+        with patch.object(requests, "get", side_effect=proxy_exc):
+            with pytest.raises(ToolError) as direct_fetch_exc:
+                web_tools.web_fetch("https://example.com/private")
+            with pytest.raises(ToolError) as tool_fetch_exc:
+                web_tools.web_fetch_tool.execute({"url": "https://example.com/private"})
+
+        for exc_info in (direct_fetch_exc, tool_fetch_exc):
+            msg = str(exc_info.value)
+            tb = "".join(traceback.format_exception(exc_info.value))
+            assert "ProxyError" in msg
+            assert proxy_secret not in msg
+            assert proxy_secret not in tb
+
+        with patch.object(requests, "get", return_value=_fake_response(status_code=401, http_error=http_exc)):
+            with pytest.raises(ToolError) as http_fetch_exc:
+                web_tools.web_fetch("https://example.com/auth")
+            tb = "".join(traceback.format_exception(http_fetch_exc.value))
+            assert "HTTP 401" in str(http_fetch_exc.value)
+            assert token_secret not in str(http_fetch_exc.value)
+            assert body_secret not in str(http_fetch_exc.value)
+            assert token_secret not in tb
+
+        # 3. 非法入参校验
+        with pytest.raises(ToolError, match="query"):
+            web_tools.web_search("   ")
+        with pytest.raises(ToolError, match="count"):
+            web_tools.web_search("cursor", count=0)
+        with pytest.raises(ToolError, match="不支持的 provider"):
+            web_tools.web_search("cursor", provider="unknown")
+
+
+def test_web_fetch_uses_jina_reader_proxy_and_validates_url(tmp_path: Path) -> None:
+    (tmp_path / "tool_web.json").write_text(
+        '{"proxy": "http://127.0.0.1:7890"}',
+        encoding="utf-8",
+    )
+    fake_resp = _fake_response(text="# Example Page\n\nBody text.")
+
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "get", return_value=fake_resp) as mocked_get,
+    ):
+        body: str = web_tools.web_fetch("https://example.com/doc")
+
+    assert body == "# Example Page\n\nBody text."
+    mocked_get.assert_called_once_with(
+        "https://r.jina.ai/https://example.com/doc",
+        timeout=30,
+        proxies={"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+    )
+
+    for bad_url in ("", "   ", "file:///etc/passwd", "example.com"):
+        with pytest.raises(ToolError, match="http://"):
+            web_tools.web_fetch(bad_url)
+
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "get", side_effect=requests.exceptions.Timeout("read timed out")),
+    ):
+        with pytest.raises(ToolError, match="Timeout"):
+            web_tools.web_fetch("https://example.com/slow")
+
+
+def test_write_todos_stateless_declarative_validation() -> None:
+    assert todo_tools.write_todos_tool.name == "write_todos"
+    assert todo_tools.write_todos_tool.concurrency_safe is False
+    for removed in ("init_todos", "update_todos", "read_todos", "get_todos", "_todo_store", "_todo_lock"):
+        assert not hasattr(todo_tools, removed)
+
+    schema = todo_tools.write_todos_tool.get_schema().parameters
+    assert "$defs" not in schema
+    assert schema["properties"]["todos"]["items"]["additionalProperties"] is False
+    assert schema["properties"]["todos"]["items"]["properties"]["status"]["enum"] == [
+        "pending",
+        "in_progress",
+        "completed",
     ]
 
-
-def test_search_web_auto_falls_back_to_configured_provider() -> None:
-    raw_result = {
-        "data": {
-            "webPages": {
-                "value": [
-                    {
-                        "name": "Bocha Result",
-                        "url": "https://example.com/bocha",
-                        "summary": "Fallback result.",
-                    }
-                ]
-            }
+    out = todo_tools.write_todos_tool.execute(
+        {
+            "todos": [
+                {"content": "  分析需求  ", "status": "completed"},
+                {"content": "修改源码", "status": "in_progress"},
+                {"content": "执行回归"},
+            ]
         }
-    }
-
-    with (
-        patch.dict(
-            search_tools.setting,
-            {"serper_key": "", "bocha_key": "enabled", "tavily_key": "", "jina_key": ""},
-        ),
-        patch.object(search_tools, "bocha_search", return_value=raw_result) as mocked_bocha,
-    ):
-        result = search_tools.search_web("fallback case", provider="auto", count=2)
-
-    mocked_bocha.assert_called_once_with(
-        query="fallback case",
-        count=2,
-        summary=True,
-        freshness="noLimit",
     )
-    assert result["provider"] == "bocha"
-    assert result["attempted_providers"] == ["bocha"]
-    assert result["results"][0]["source"] == "bocha"
+    assert isinstance(out, str)
+    assert "共 3 项：已完成 1，进行中 1，待处理 1" in out
+    assert "1. [x] 分析需求" in out
+    assert "2. [-] 修改源码" in out
+    assert "3. [ ] 执行回归" in out
 
+    cleared = todo_tools.write_todos_tool.execute({"todos": []})
+    assert cleared == "待办列表已清空。"
 
-def test_search_web_auto_falls_back_after_provider_error() -> None:
-    serper_error = {"error": "Serper 搜索请求失败: timeout"}
-    tavily_result = {
-        "results": [
-            {
-                "title": "Tavily Result",
-                "url": "https://example.com/tavily",
-                "content": "Recovered after fallback.",
-            }
-        ]
-    }
+    with pytest.raises(ToolError, match="不能为空"):
+        todo_tools.write_todos_tool.execute({"todos": [{"content": "   "}]})
 
+    with pytest.raises(ToolError, match="status"):
+        todo_tools.write_todos_tool.execute(
+            {"todos": [{"content": "非法状态", "status": "done"}]}
+        )
+
+    with pytest.raises(ToolError, match="extra_field"):
+        todo_tools.write_todos_tool.execute(
+            {"todos": [{"content": "多余字段", "extra_field": 1}]}
+        )
+
+    # 确认单轮搜索仅读取一次配置快照
     with (
-        patch.dict(
-            search_tools.setting,
-            {
-                "serper_key": "enabled",
+        patch.object(
+            _search,
+            "_get_setting",
+            return_value={
+                "serper_key": "k-s",
                 "bocha_key": "",
-                "tavily_key": "enabled",
-                "jina_key": "",
-            },
-        ),
-        patch.object(search_tools, "serper_search", return_value=serper_error) as mocked_serper,
-        patch.object(search_tools, "tavily_search", return_value=tavily_result) as mocked_tavily,
-    ):
-        result = search_tools.search_web("recover search", provider="auto", count=2)
-
-    mocked_serper.assert_called_once_with(query="recover search", num=2)
-    mocked_tavily.assert_called_once_with(query="recover search", max_results=2)
-    assert result["provider"] == "tavily"
-    assert result["attempted_providers"] == ["serper", "tavily"]
-    assert result["results"][0]["source"] == "tavily"
-
-
-def test_search_web_auto_falls_back_after_empty_results() -> None:
-    empty_serper = {"organic": []}
-    jina_result = {
-        "data": [
-            {
-                "title": "Jina Result",
-                "url": "https://example.com/jina",
-                "description": "Recovered from empty results.",
-            }
-        ]
-    }
-
-    with (
-        patch.dict(
-            search_tools.setting,
-            {"serper_key": "enabled", "bocha_key": "", "tavily_key": "", "jina_key": ""},
-        ),
-        patch.object(search_tools, "serper_search", return_value=empty_serper) as mocked_serper,
-        patch.object(search_tools, "jina_search", return_value=jina_result) as mocked_jina,
-    ):
-        result = search_tools.search_web("empty recover", provider="auto", count=2)
-
-    mocked_serper.assert_called_once_with(query="empty recover", num=2)
-    mocked_jina.assert_called_once_with(query="empty recover", with_content=False)
-    assert result["provider"] == "jina"
-    assert result["attempted_providers"] == ["serper", "jina"]
-    assert result["results"][0]["source"] == "jina"
-
-
-def test_search_web_auto_prefers_bocha_when_freshness_is_set() -> None:
-    bocha_result = {
-        "data": {
-            "webPages": {
-                "value": [
-                    {
-                        "name": "Fresh Result",
-                        "url": "https://example.com/fresh",
-                        "summary": "Freshness aware result.",
-                    }
-                ]
-            }
-        }
-    }
-
-    with (
-        patch.dict(
-            search_tools.setting,
-            {
-                "serper_key": "enabled",
-                "bocha_key": "enabled",
                 "tavily_key": "",
                 "jina_key": "",
+                "proxy": "",
             },
-        ),
-        patch.object(search_tools, "bocha_search", return_value=bocha_result) as mocked_bocha,
-        patch.object(search_tools, "serper_search") as mocked_serper,
-    ):
-        result = search_tools.search_web(
-            "fresh news",
-            provider="auto",
-            count=2,
-            freshness="oneWeek",
-        )
-
-    mocked_bocha.assert_called_once_with(
-        query="fresh news",
-        count=2,
-        summary=True,
-        freshness="oneWeek",
-    )
-    mocked_serper.assert_not_called()
-    assert result["provider"] == "bocha"
-    assert result["attempted_providers"] == ["bocha"]
-
-
-def test_search_web_normalizes_tavily_results() -> None:
-    raw_result = {
-        "results": [
-            {
-                "title": "Release Notes",
-                "url": "https://example.com/release",
-                "content": "Latest release details.",
-                "score": 0.98,
-            },
-            {
-                "title": "Discard Me",
-                "url": "",
-                "content": "Missing URL should be ignored.",
-            },
-        ]
-    }
-
-    with patch.object(search_tools, "tavily_search", return_value=raw_result) as mocked:
-        result = search_tools.search_web("release", provider="tavily", count=3)
-
-    mocked.assert_called_once_with(query="release", max_results=3)
-    assert result["provider"] == "tavily"
-    assert result["results"] == [
-        {
-            "title": "Release Notes",
-            "url": "https://example.com/release",
-            "snippet": "Latest release details.",
-            "source": "tavily",
-            "rank": 1,
-        }
-    ]
-
-
-def test_search_web_returns_structured_error_for_provider_failures() -> None:
-    with patch.object(
-        search_tools,
-        "serper_search",
-        return_value={"error": "Serper 搜索请求失败: timeout"},
-    ):
-        result = search_tools.search_web("timeout case", provider="serper")
-
-    assert result["query"] == "timeout case"
-    assert result["provider"] == "serper"
-    assert result["results"] == []
-    assert "timeout" in result["error"]
-
-
-def test_search_web_rejects_unknown_provider() -> None:
-    result = search_tools.search_web("cursor", provider="unknown")
-
-    assert result["query"] == "cursor"
-    assert result["provider"] == "unknown"
-    assert result["results"] == []
-    assert "不支持的 provider" in result["error"]
-
-
-def test_search_and_read_fetches_top_k_markdown_documents() -> None:
-    search_result = {
-        "query": "python packaging",
-        "provider": "serper",
-        "results": [
-            {
-                "title": "PEP 621",
-                "url": "https://example.com/pep-621",
-                "snippet": "Metadata for Python projects.",
-                "source": "serper",
-                "rank": 1,
-            },
-            {
-                "title": "PyPA Guide",
-                "url": "https://example.com/pypa-guide",
-                "snippet": "Packaging tutorial.",
-                "source": "serper",
-                "rank": 2,
-            },
-            {
-                "title": "Ignored",
-                "url": "https://example.com/ignored",
-                "snippet": "Should not be fetched.",
-                "source": "serper",
-                "rank": 3,
-            },
-        ],
-    }
-
-    with (
-        patch.object(search_tools, "search_web", return_value=search_result) as mocked_search,
+        ) as mocked_get_setting,
         patch.object(
-            search_tools,
-            "fetch_markdown",
-            side_effect=["# PEP 621", "# PyPA Guide"],
-        ) as mocked_fetch,
+            requests,
+            "post",
+            return_value=_fake_response(
+                json_data={"organic": [{"title": "Once", "link": "https://example.com/1", "snippet": "ok"}]}
+            ),
+        ),
     ):
-        result = search_tools.search_and_read(
-            "python packaging",
-            top_k=2,
-            provider="auto",
-        )
-
-    mocked_search.assert_called_once_with(
-        query="python packaging",
-        count=2,
-        provider="auto",
-    )
-    assert mocked_fetch.call_count == 2
-    assert [call.args[0] for call in mocked_fetch.call_args_list] == [
-        "https://example.com/pep-621",
-        "https://example.com/pypa-guide",
-    ]
-    assert result["query"] == "python packaging"
-    assert result["provider"] == "serper"
-    assert len(result["search_results"]) == 3
-    assert result["documents"] == [
-        {
-            "title": "PEP 621",
-            "url": "https://example.com/pep-621",
-            "snippet": "Metadata for Python projects.",
-            "markdown": "# PEP 621",
-        },
-        {
-            "title": "PyPA Guide",
-            "url": "https://example.com/pypa-guide",
-            "snippet": "Packaging tutorial.",
-            "markdown": "# PyPA Guide",
-        },
-    ]
-
-
-def test_search_and_read_returns_structured_error_when_search_fails() -> None:
-    with patch.object(
-        search_tools,
-        "search_web",
-        return_value={
-            "query": "bad case",
-            "provider": "serper",
-            "results": [],
-            "error": "Serper 搜索请求失败: timeout",
-        },
-    ):
-        result = search_tools.search_and_read("bad case")
-
-    assert result["query"] == "bad case"
-    assert result["provider"] == "serper"
-    assert result["search_results"] == []
-    assert result["documents"] == []
-    assert "timeout" in result["error"]
-
-
-def test_profile_tutorial_documents_research_profiles() -> None:
-    repo_root: Path = Path(__file__).resolve().parents[1]
-    profile_doc: str = repo_root.joinpath("docs/source/tutorial/profile.md").read_text(
-        encoding="utf-8"
-    )
-
-    assert "深度研究助手" in profile_doc
-    assert "search-tools_search-web" in profile_doc
-    assert "search-tools_search-and-read" in profile_doc
-    assert "web-tools_fetch-markdown" in profile_doc
-    assert "use_skills=True" in profile_doc
+        web_tools.web_search("single config read")
+    assert mocked_get_setting.call_count == 1

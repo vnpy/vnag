@@ -20,8 +20,8 @@ if TYPE_CHECKING:
     from ..agent import TaskAgent, ToolApproveCallback
     from ..engine import AgentEngine
 
-SUBAGENT_TOOL_NAME: Final[str] = "subagent-tools_subagent"
-LIST_SUBAGENT_MODELS_TOOL_NAME: Final[str] = "subagent-tools_list-subagent-models"
+SUBAGENT_TOOL_NAME: Final[str] = "subagent"
+LIST_SUBAGENT_MODELS_TOOL_NAME: Final[str] = "list_subagent_models"
 DEFAULT_MAX_SUBAGENT_DEPTH: Final[int] = 3
 
 _READ_ONLY_CONSTRAINT: Final[str] = (

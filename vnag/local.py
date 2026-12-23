@@ -13,7 +13,7 @@ import re
 import sys
 import traceback
 from types import ModuleType, UnionType
-from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints, overload
+from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin, get_type_hints, overload
 
 from pydantic import ConfigDict, Field, StrictBool, StrictFloat, StrictInt, TypeAdapter, ValidationError, create_model
 from pydantic.fields import FieldInfo
@@ -26,6 +26,8 @@ _SENSITIVE_PARAM_PATTERN: re.Pattern[str] = re.compile(
     r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE)",
     re.IGNORECASE,
 )
+_TOOL_NAME_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]+$")
+RESERVED_TOOL_NAMES: Final[frozenset[str]] = frozenset({"get_skill"})
 _STRICT_SCALAR_MAP: dict[type[Any], Any] = {
     bool: StrictBool,
     int: StrictInt,
@@ -244,17 +246,22 @@ class LocalTool:
         *,
         concurrency_safe: bool = False,
     ) -> None:
-        """初始化本地工具，保持 `{module-dashed}_{name-dashed}` 命名向后兼容。"""
+        """初始化本地工具，采用简洁扁平注册名（默认取函数名，支持显式指定 name）。"""
         if not callable(function):
             raise TypeError(f"LocalTool 的 function 必须为可调用对象，实际为 {type(function).__name__}")
         func_name: str = getattr(function, "__name__", type(function).__name__)
         if is_async_callable(function):
             raise TypeError(f"LocalTool 仅支持同步函数，不支持 async 协程或异步生成器 [{func_name}]")
+        if not isinstance(name, str):
+            raise TypeError(f"name 必须为 str，实际为 {type(name).__name__}")
         if not isinstance(concurrency_safe, bool):
             raise TypeError(f"concurrency_safe 必须为 bool，实际为 {type(concurrency_safe).__name__}")
 
-        if name == "":
-            name = func_name
+        resolved_name: str = name if name != "" else func_name
+        if not _TOOL_NAME_PATTERN.fullmatch(resolved_name):
+            raise ValueError(
+                f"工具名称不合法: {resolved_name!r}（仅允许 ASCII 字母、数字、下划线和连字符）"
+            )
         if description == "":
             description = inspect.getdoc(function) or ""
 
@@ -267,13 +274,7 @@ class LocalTool:
         else:
             parameters = copy.deepcopy(parameters)
 
-        module: str = function.__module__.split(".")[-1]
-
-        # 使用"-"替换"_"，和MCP保持一致
-        name = name.replace("_", "-")
-        module = module.replace("_", "-")
-
-        self.name: str = f"{module}_{name}"
+        self.name: str = resolved_name
         self.description: str = description
         self.parameters: dict[str, Any] = parameters
         self.function: Callable[..., Any] = function
@@ -373,7 +374,7 @@ def tool(
     将同步函数声明为 LocalTool 的装饰器。
 
     支持无参 `@tool` 或带参 `@tool(concurrency_safe=True, name=..., description=...)`，
-    保持 `{module-dashed}_{name-dashed}` 命名兼容，并自动启用 Pydantic TypeAdapter
+    采用简洁扁平注册名（默认取函数名），并自动启用 Pydantic TypeAdapter
     JSON Schema 推导与执行前入参校验。
     """
     def _decorator(fn: Callable[..., Any]) -> LocalTool:
@@ -400,13 +401,38 @@ class LocalManager:
 
         self.load_tools()
 
-    def register_function(self, function: Callable[..., Any]) -> None:
-        """注册函数"""
-        local_tool: LocalTool = LocalTool(function)
-        self.register_tool(local_tool)
+    def register_function(
+        self,
+        function: Callable[..., Any],
+        *,
+        name: str = "",
+        description: str = "",
+        concurrency_safe: bool = False,
+        overwrite: bool = False,
+    ) -> None:
+        """将同步函数封装为 LocalTool 并注册到管理器。"""
+        local_tool: LocalTool = LocalTool(
+            function,
+            name=name,
+            description=description,
+            concurrency_safe=concurrency_safe,
+        )
+        self.register_tool(local_tool, overwrite=overwrite)
 
-    def register_tool(self, tool: LocalTool) -> None:
-        """注册工具"""
+    def register_tool(self, tool: LocalTool, *, overwrite: bool = False) -> None:
+        """注册工具；与保留工具名冲突或已存在同名非同一实例时默认抛出 ValueError。"""
+        if tool.name in RESERVED_TOOL_NAMES:
+            raise ValueError(
+                f"本地工具名称冲突: [{tool.name}] 为引擎内置保留工具名，不允许注册"
+            )
+        existing: LocalTool | None = self.tools.get(tool.name)
+        if existing is not None:
+            if existing is tool:
+                return
+            if not overwrite:
+                raise ValueError(
+                    f"本地工具名称冲突: [{tool.name}] 已注册，不允许重复注册同名工具"
+                )
         self.tools[tool.name] = tool
 
     def get_tool(self, tool_name: str) -> LocalTool | None:
@@ -438,15 +464,18 @@ class LocalManager:
         self._load_package_files(user_files, "tools")
 
     def _iter_tool_files(self, folder_path: Path) -> list[Path]:
-        """返回目录中排序后的全部 Python 源文件列表。"""
+        """返回目录中排序后的公开工具 Python 文件列表（跳过私有 `_*.py` 辅助模块，保留 `__init__.py`）。"""
         if not folder_path.is_dir():
             return []
-        return sorted(folder_path.glob("*.py"))
+        return [
+            filepath
+            for filepath in sorted(folder_path.glob("*.py"))
+            if filepath.stem == "__init__" or not filepath.stem.startswith("_")
+        ]
 
     def _register_module_tools(self, module: ModuleType) -> None:
-        """扫描模块中暴露的 LocalTool 实例并注册。"""
-        for name in dir(module):
-            value: Any = getattr(module, name)
+        """按定义顺序扫描模块中暴露的 LocalTool 实例并注册，重名冲突显式抛错。"""
+        for value in vars(module).values():
             if isinstance(value, LocalTool):
                 self.register_tool(value)
 
@@ -463,41 +492,75 @@ class LocalManager:
             )
             self._load_tools_from_module(target_module)
 
+    @staticmethod
+    def _clear_synthetic_package(package_name: str) -> None:
+        """清理隔离目录加载使用的合成包及其子模块在 sys.modules 中的残留项。"""
+        prefix: str = f"{package_name}."
+        for key in list(sys.modules.keys()):
+            if key == package_name or key.startswith(prefix):
+                sys.modules.pop(key, None)
+
     def _load_tools_from_files(self, folder_path: Path) -> None:
-        """从隔离目录直接按文件路径加载本地工具，避免修改全局 sys.path。"""
+        """从隔离目录在统一合成包命名空间下加载本地工具，复用同轮相对导入模块且不改全局 sys.path。"""
         tool_files: list[Path] = self._iter_tool_files(folder_path)
         if not tool_files:
             return
 
-        dir_key: str = hashlib.sha1(str(folder_path.resolve()).encode("utf-8")).hexdigest()[:8]
+        resolved_dir: str = str(folder_path.resolve())
+        dir_key: str = hashlib.sha1(resolved_dir.encode("utf-8")).hexdigest()[:8]
+        package_name: str = f"_vnag_tools_{dir_key}"
+        self._clear_synthetic_package(package_name)
+
+        has_init: bool = any(filepath.stem == "__init__" for filepath in tool_files)
+        if not has_init:
+            pkg_module: ModuleType = ModuleType(package_name)
+            pkg_module.__path__ = [resolved_dir]
+            pkg_module.__package__ = package_name
+            sys.modules[package_name] = pkg_module
 
         for filepath in tool_files:
             filename: str = filepath.stem
-            # 保持末段模块名与默认加载一致（__init__.py 归属 tools 包名）
-            leaf_name: str = "tools" if filename == "__init__" else filename
-            module_name: str = f"_vnag_tools_{dir_key}.{leaf_name}"
-            try:
-                spec = importlib.util.spec_from_file_location(module_name, filepath)
-                if spec is None or spec.loader is None:
+            is_init: bool = filename == "__init__"
+            module_name: str = package_name if is_init else f"{package_name}.{filename}"
+
+            # 同轮由 __init__.py 或兄弟模块经相对导入已加载的子模块直接复用，避免重复实例化 LocalTool
+            existing_module: ModuleType | None = sys.modules.get(module_name)
+            if existing_module is not None:
+                module: ModuleType = existing_module
+            else:
+                try:
+                    spec = importlib.util.spec_from_file_location(
+                        module_name,
+                        filepath,
+                        submodule_search_locations=[resolved_dir] if is_init else None,
+                    )
+                    if spec is None or spec.loader is None:
+                        continue
+
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = module
+                    spec.loader.exec_module(module)
+                except Exception:
+                    sys.modules.pop(module_name, None)
+                    msg: str = f"Local tool [{filepath}] load failed: {traceback.format_exc()}"
+                    print(msg)
                     continue
 
-                module: ModuleType = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = module
-                spec.loader.exec_module(module)
+            try:
                 self._register_module_tools(module)
-            except Exception:
-                sys.modules.pop(module_name, None)
-                msg: str = f"Local tool [{filepath}] load failed: {traceback.format_exc()}"
-                print(msg)
+            except ValueError:
+                self._clear_synthetic_package(package_name)
+                raise
 
     def _load_tools_from_module(self, module_name: str) -> None:
-        """从模块加载本地工具"""
+        """从模块加载本地工具，导入错误记录后跳过，工具重名冲突显式向上抛错。"""
         try:
             module: ModuleType = importlib.import_module(module_name)
-            self._register_module_tools(module)
         except Exception:
             msg: str = f"Local tool [{module_name}] load failed: {traceback.format_exc()}"
             print(msg)
+            return
+        self._register_module_tools(module)
 
     def list_tools(self) -> list[ToolSchema]:
         """列出所有已注册的本地工具"""
