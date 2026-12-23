@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field, ValidationError
 
-from ..gateway import sanitize_diagnostic
-from ..object import Profile, Session, SessionMeta
-from ..utility import write_text_atomic
+from .gateway import sanitize_diagnostic
+from .object import Profile, Session, SessionMeta
+from .utility import write_text_atomic
 
 if TYPE_CHECKING:
-    from ..agent import TaskAgent
+    from .agent import TaskAgent
 
 SESSION_INDEX_FILENAME: str = "_index.json"
 _SESSION_INDEX_VERSION: int = 1
@@ -222,13 +222,13 @@ class SessionIndexStore:
                 return
             file_path: Path = self.session_dir.joinpath(f"{agent.session.id}.json")
             write_fn(file_path, agent.session.model_dump_json(indent=4))
-            self._record_saved_locked(
+            self._record_saved(
                 agent.session,
                 file_path,
                 visible=agent.session.id not in self._ephemeral_ids,
             )
 
-    def _record_saved_locked(
+    def _record_saved(
         self,
         session: Session,
         file_path: Path,

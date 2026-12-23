@@ -39,7 +39,7 @@ _active_spill_dir: ContextVar[Path | None] = ContextVar(
 )
 
 
-def _is_safe_session_segment(session_id: str) -> bool:
+def _is_safe_segment(session_id: str) -> bool:
     """校验 session_id 为单一合法目录名，拒绝路径分隔符、尾随点/空格与 Windows 保留名。"""
     if not session_id or session_id in (".", ".."):
         return False
@@ -63,7 +63,7 @@ def resolve_session_spill_dir(home_dir: object, session_id: str) -> Path | None:
     若 session_id 非法，或 `spill` 目录 / 会话目录已指向符号链接或 Windows junction
     导致真实路径偏离预期，则返回 None 以安全降级关闭 Spill，避免扩大只读白名单。
     """
-    if not isinstance(home_dir, Path) or not _is_safe_session_segment(session_id):
+    if not isinstance(home_dir, Path) or not _is_safe_segment(session_id):
         return None
 
     home_real: Path = Path(os.path.realpath(str(home_dir.expanduser()), strict=False))
@@ -133,7 +133,7 @@ def slice_utf8_tail(text: str, max_bytes: int) -> tuple[str, bool]:
     return tail_bytes[start:].decode("utf-8", errors="ignore"), True
 
 
-def _encode_spill_segment(raw: str) -> str:
+def _encode_segment(raw: str) -> str:
     """将建议文件名编码为跨平台安全、防穿越且限长的单个文件名片段。"""
     if not raw or raw in (".", ".."):
         return "output.txt"
@@ -158,7 +158,7 @@ def save_spill_text(
     """将完整工具输出独占落盘至会话 spill_dir，返回 `(落盘路径, UTF-8 字节数)`。"""
     resolved_dir: Path = spill_dir.expanduser().resolve()
     resolved_dir.mkdir(parents=True, exist_ok=True)
-    safe_name: str = _encode_spill_segment(suggested_name)
+    safe_name: str = _encode_segment(suggested_name)
     token: str = secrets.token_hex(6)
     target: Path = (resolved_dir / f"{token}-{safe_name}").resolve()
     encoded: bytes = content.encode("utf-8")
@@ -169,7 +169,7 @@ def save_spill_text(
     return target, len(encoded)
 
 
-def _format_spill_notice(omitted_bytes: int, saved_path: Path) -> str:
+def _format_notice(omitted_bytes: int, saved_path: Path) -> str:
     """生成面向模型的溢写省略提示与只读回看指引。"""
     return (
         f"(Omitted {omitted_bytes} bytes. Full output stored at: "
@@ -218,7 +218,7 @@ def spill_tool_output(
         return content
 
     # 预留分隔符与提示文本的 Token 预算，剩余预算按首尾均分截取预览
-    worst_notice: str = _format_spill_notice(total_bytes, saved_path)
+    worst_notice: str = _format_notice(total_bytes, saved_path)
     reserved_tokens: int = (
         estimate_tokens(_SPILL_GAP)
         + estimate_tokens(f"\n\n{worst_notice}")
@@ -231,6 +231,6 @@ def spill_tool_output(
 
     kept_bytes: int = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
     omitted_bytes: int = max(0, total_bytes - kept_bytes)
-    notice: str = _format_spill_notice(omitted_bytes, saved_path)
+    notice: str = _format_notice(omitted_bytes, saved_path)
 
     return f"{head}{_SPILL_GAP}{tail}\n\n{notice}" if (head or tail) else notice

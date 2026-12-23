@@ -205,6 +205,13 @@ vnag/
 ├── vnag/                # 核心框架
 │   ├── agent.py         # 智能体（TaskAgent / AgentTool）
 │   ├── engine.py        # 智能体引擎
+│   ├── profile.py       # 内置配置预设与运行环境上下文
+│   ├── compaction.py    # 窗口安全上下文压缩与溢出自愈
+│   ├── storage.py       # 会话元数据索引与持久化辅助
+│   ├── spill.py         # 超长工具输出溢写
+│   ├── path_policy.py   # 路径安全边界控制器
+│   ├── local.py         # 本地工具管理器与 @tool 装饰器
+│   ├── mcp.py           # MCP 客户端桥接管理器
 │   ├── skill.py         # 技能系统
 │   ├── gateways/        # 大模型网关（13 种）
 │   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 subagent）

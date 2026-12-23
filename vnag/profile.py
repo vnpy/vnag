@@ -1,4 +1,4 @@
-"""官方场景化工具白名单、静态运行环境上下文与 Coding Profile 构造器。"""
+"""内置默认 Profile、场景化工具白名单与静态运行环境上下文构造器。"""
 
 from datetime import date
 from pathlib import Path
@@ -7,7 +7,14 @@ import shutil
 import sys
 from typing import Final
 
-from vnag.object import Profile
+from .object import Profile
+
+# 默认智能体配置
+default_profile: Profile = Profile(
+    name="聊天助手",
+    prompt="你是一个乐于助人的聊天助手，请根据用户的问题回答。",
+    tools=[],
+)
 
 CODING_CORE_TOOLS: Final[tuple[str, ...]] = (
     "run_shell",

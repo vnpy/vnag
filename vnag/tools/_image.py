@@ -23,8 +23,8 @@ IMAGE_CACHE_MAX_BYTES: Final[int] = 64 * 1024 * 1024
 UNAVAILABLE_IMAGE_MARKER: Final[str] = "[historical image attachment unavailable:"
 
 _PNG_MAGIC: Final[bytes] = b"\x89PNG\r\n\x1a\n"
-_PNG_VALID_BIT_DEPTHS: Final[frozenset[int]] = frozenset({1, 2, 4, 8, 16})
-_PNG_VALID_COLOR_TYPES: Final[frozenset[int]] = frozenset({0, 2, 3, 4, 6})
+_PNG_BIT_DEPTHS: Final[frozenset[int]] = frozenset({1, 2, 4, 8, 16})
+_PNG_COLOR_TYPES: Final[frozenset[int]] = frozenset({0, 2, 3, 4, 6})
 _JPEG_SOF_MARKERS: Final[frozenset[int]] = frozenset(
     {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 )
@@ -47,8 +47,8 @@ def _parse_png(data: bytes) -> tuple[int, int]:
     if (
         width <= 0
         or height <= 0
-        or bit_depth not in _PNG_VALID_BIT_DEPTHS
-        or color_type not in _PNG_VALID_COLOR_TYPES
+        or bit_depth not in _PNG_BIT_DEPTHS
+        or color_type not in _PNG_COLOR_TYPES
         or compression != 0
         or filter_method != 0
         or interlace not in (0, 1)
@@ -418,7 +418,7 @@ def append_tool_image_notes(text: str, notes: Sequence[str]) -> str:
     return f"{text}\n\n{joined}" if text else joined
 
 
-def read_image_sync(
+def read_image(
     path: str,
     policy: PathPolicy,
     *,

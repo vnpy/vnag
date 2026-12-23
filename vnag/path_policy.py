@@ -43,7 +43,7 @@ class PathAccessError(PermissionError):
         super().__init__(f"路径访问被拒绝 ({path}): {reason}")
 
 
-def _strip_win32_extended_prefix(path_str: str) -> str:
+def _strip_win32_prefix(path_str: str) -> str:
     """去除 Windows API 返回的长路径前缀（仅用于内部规范化，不放行外部输入）。"""
     if sys.platform == "win32" and path_str.startswith("\\\\?\\"):
         body: str = path_str[4:]
@@ -56,7 +56,7 @@ def _strip_win32_extended_prefix(path_str: str) -> str:
 def _canonicalize_path(path: Path) -> Path:
     """解析路径为规范绝对路径，支持穿透符号链接、Windows junction 及尚未创建的后缀。"""
     resolved_str: str = os.path.realpath(str(path), strict=False)
-    return Path(_strip_win32_extended_prefix(resolved_str))
+    return Path(_strip_win32_prefix(resolved_str))
 
 
 def _coerce_dir_input(value: str | Path, label: str) -> Path:
@@ -88,7 +88,7 @@ def _deduplicate_roots(roots: Sequence[Path]) -> tuple[Path, ...]:
     return tuple(deduped)
 
 
-def _assert_spill_not_enclosing(
+def _check_spill_dir(
     spill_dir: Path | None,
     denied_roots: Sequence[Path],
 ) -> None:
@@ -205,7 +205,7 @@ class PathPolicy:
             denied_candidates.append(self.home_dir)
         self._denied_roots: tuple[Path, ...] = _deduplicate_roots(denied_candidates)
 
-        _assert_spill_not_enclosing(self._spill_dir, self._denied_roots)
+        _check_spill_dir(self._spill_dir, self._denied_roots)
 
     @property
     def spill_dir(self) -> Path | None:
@@ -224,7 +224,7 @@ class PathPolicy:
             if spill_dir is not None
             else None
         )
-        _assert_spill_not_enclosing(resolved_spill, self._denied_roots)
+        _check_spill_dir(resolved_spill, self._denied_roots)
         if resolved_spill == self._spill_dir:
             return self
 
@@ -235,7 +235,7 @@ class PathPolicy:
     def with_denied_root(self, root: str | Path) -> Self:
         """返回额外硬拒绝指定运行目录的策略；已覆盖时直接复用当前实例。"""
         extra: Path = _coerce_dir_input(root, "denied_root")
-        _assert_spill_not_enclosing(self._spill_dir, (extra,))
+        _check_spill_dir(self._spill_dir, (extra,))
         if any(_is_within(extra, existing) for existing in self._denied_roots):
             return self
 

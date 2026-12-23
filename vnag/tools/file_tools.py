@@ -5,16 +5,9 @@ from typing import Final
 
 from vnag.local import LocalTool
 from vnag.object import ToolError, ToolOutput
-from vnag.path_policy import PathMode, PathPolicy, resolve_path_policy
-from vnag.tools._image import IMAGE_MAX_BYTES, read_image_sync
-from vnag.tools._local_search import run_glob_sync, run_grep_sync
-from vnag.tools._patch import (
-    apply_patch_sync,
-    atomic_write_text,
-    check_not_binary,
-    ensure_regular_file,
-)
-from vnag.tools.spill import slice_utf8_head
+from vnag.path_policy import PathMode, resolve_path_policy
+from vnag.spill import slice_utf8_head
+from vnag.tools import _image, _local_search, _patch
 
 READ_DEFAULT_OFFSET: Final[int] = 1
 READ_DEFAULT_LIMIT: Final[int] = 2000
@@ -22,13 +15,12 @@ READ_MAX_LINE_LENGTH: Final[int] = 2000
 READ_MAX_BYTES: Final[int] = 50 * 1024
 
 
-def _resolve_path(path: str, mode: PathMode) -> tuple[Path, PathPolicy]:
+def _resolve_path(path: str, mode: PathMode) -> Path:
     """经当前生效的 PathPolicy 解析并校验目标路径。"""
-    policy: PathPolicy = resolve_path_policy()
-    return policy.resolve(path, mode), policy
+    return resolve_path_policy().resolve(path, mode)
 
 
-def _read_windowed_file(
+def _read_lines(
     target: Path,
     display_path: str,
     *,
@@ -42,7 +34,7 @@ def _read_windowed_file(
 
     预留路径头与最坏续读页脚的 UTF-8 字节预算，每行按 `{line_no}: {text}` 渲染字节累计。
     """
-    check_not_binary(target, display_path)
+    _patch.check_not_binary(target, display_path)
 
     # 预留顶部路径行、正文与页脚分隔空行及最坏续读页脚的字节预算
     worst_end: int = offset + limit
@@ -165,7 +157,7 @@ def _read_windowed_file(
     return selected, total_lines, truncated_by_bytes
 
 
-def _format_windowed_read(
+def _format_read(
     display_path: str,
     lines: list[tuple[int, str]],
     *,
@@ -210,17 +202,17 @@ def read(
     if isinstance(limit, bool) or limit < 1:
         raise ToolError("limit 必须为大于等于 1 的整数。")
 
-    abs_path, _ = _resolve_path(path, "read")
+    abs_path: Path = _resolve_path(path, "read")
     display_path: str = str(abs_path)
-    ensure_regular_file(abs_path, display_path)
+    _patch.ensure_regular_file(abs_path, display_path)
 
-    lines, total_lines, truncated_by_bytes = _read_windowed_file(
+    lines, total_lines, truncated_by_bytes = _read_lines(
         abs_path,
         display_path,
         offset=offset,
         limit=limit,
     )
-    return _format_windowed_read(
+    return _format_read(
         display_path,
         lines,
         offset=offset,
@@ -235,9 +227,9 @@ def write(path: str, content: str) -> str:
 
     适用于创建新文件或整篇重写；对已有文件做局部修改请优先使用 `edit` 或 `apply_patch`。
     """
-    abs_path, _ = _resolve_path(path, "write")
+    abs_path: Path = _resolve_path(path, "write")
     try:
-        atomic_write_text(abs_path, content)
+        _patch.atomic_write_text(abs_path, content)
         return f"成功将内容写入到文件 '{path}'。"
     except OSError as exc:
         raise ToolError(f"写入文件 '{path}' 失败: {exc}") from exc
@@ -261,10 +253,10 @@ def edit(
     if old_string == new_string:
         raise ToolError("old_string 与 new_string 不能相同。")
 
-    abs_path, _ = _resolve_path(path, "write")
+    abs_path: Path = _resolve_path(path, "write")
     display_path: str = str(abs_path)
-    ensure_regular_file(abs_path, display_path)
-    check_not_binary(abs_path, display_path)
+    _patch.ensure_regular_file(abs_path, display_path)
+    _patch.check_not_binary(abs_path, display_path)
 
     try:
         with abs_path.open("r", encoding="utf-8", newline="") as f:
@@ -291,7 +283,7 @@ def edit(
         else before.replace(old_string, new_string, 1)
     )
     try:
-        atomic_write_text(abs_path, after)
+        _patch.atomic_write_text(abs_path, after)
     except OSError as exc:
         raise ToolError(f'写入文件失败 "{display_path}": {exc}') from exc
 
@@ -307,8 +299,7 @@ def apply_patch(patch: str) -> str:
     适用于跨文件联动改造或多处集中补丁；全量预检通过后才落盘，任一文件或上下文不匹配则整批拒绝。
     单文件局部改动请优先使用 `edit`。
     """
-    policy: PathPolicy = resolve_path_policy()
-    return apply_patch_sync(patch, policy)
+    return _patch.apply_patch(patch, resolve_path_policy())
 
 
 def glob(pattern: str, path: str = ".") -> str:
@@ -318,8 +309,7 @@ def glob(pattern: str, path: str = ".") -> str:
     适用于按文件名、扩展名或目录结构定位文件（如 `**/*.py`、`src/*.json`）；
     按文件内容搜索请使用 `grep`。
     """
-    policy: PathPolicy = resolve_path_policy()
-    return run_glob_sync(pattern, path, policy)
+    return _local_search.run_glob(pattern, path, resolve_path_policy())
 
 
 def grep(pattern: str, path: str = ".", include: str = "") -> str:
@@ -328,8 +318,7 @@ def grep(pattern: str, path: str = ".", include: str = "") -> str:
 
     适用于定位符号定义、调用点或报错信息；可通过 `include` 指定单个相对 glob 过滤文件（如 `*.py`）。
     """
-    policy: PathPolicy = resolve_path_policy()
-    return run_grep_sync(pattern, path, include, policy)
+    return _local_search.run_grep(pattern, path, include, resolve_path_policy())
 
 
 def read_image(path: str) -> ToolOutput:
@@ -339,8 +328,7 @@ def read_image(path: str) -> ToolOutput:
     适用于查看截图、图表、扫描件、渲染后的 PDF 页面等视觉内容；按文件真实魔数校验格式与尺寸，
     拒绝目录、越界路径、超大文件与非图片文件。读取文本或代码请使用 `read`。
     """
-    policy: PathPolicy = resolve_path_policy()
-    return read_image_sync(path, policy, max_bytes=IMAGE_MAX_BYTES)
+    return _image.read_image(path, resolve_path_policy(), max_bytes=_image.IMAGE_MAX_BYTES)
 
 
 # 注册工具

@@ -14,7 +14,7 @@ from ..engine import AgentEngine, default_profile
 from ..gateway import sanitize_diagnostic
 from ..object import ToolSchema, Attachment, ModelInfo
 from ..agent import Profile, TaskAgent
-from ..tools._compaction import is_length_continuation_message, validate_fork_prefix
+from ..compaction import is_continuation_message, validate_fork_prefix
 from ..utility import get_folder_path
 from ..gateways import GATEWAY_CLASSES, get_gateway_class
 from ..gateways.catalog import get_model_info
@@ -806,7 +806,7 @@ class AgentWidget(QtWidgets.QWidget):
                 elif pending_tool_ids:
                     balanced_so_far = False
 
-                if is_length_continuation_message(message):
+                if is_continuation_message(message):
                     continue
 
                 if message.content or message.attachments:
@@ -849,7 +849,7 @@ class AgentWidget(QtWidgets.QWidget):
             if message.role is Role.SYSTEM:
                 continue
             elif message.role is Role.USER:
-                if is_length_continuation_message(message):
+                if is_continuation_message(message):
                     continue
                 if message.content or message.attachments:
                     if assistant_content:

@@ -261,7 +261,6 @@ def test_mcp_manager_marks_error_results_and_exceptions(
     import traceback
 
     import vnag.mcp as mcp_mod
-    from vnag.tools import _mcp
 
     (tmp_path / "mcp_config.json").write_text(
         json.dumps({"mcpServers": {"demo": {"command": "fake-mcp"}}}),
@@ -297,8 +296,8 @@ def test_mcp_manager_marks_error_results_and_exceptions(
     async def _fake_open_session(stack: Any, config: Any, sdk: Any) -> Any:
         return _FakeMcpSession()
 
-    dummy_sdk = _mcp.McpSdk(None, None, None, None, None)
-    monkeypatch.setattr(_mcp, "import_mcp_sdk", lambda: dummy_sdk)
+    dummy_sdk = mcp_mod.McpSdk(None, None, None, None, None)
+    monkeypatch.setattr(mcp_mod, "import_mcp_sdk", lambda: dummy_sdk)
     monkeypatch.setattr(mcp_mod, "_open_mcp_session", _fake_open_session)
 
     with McpManager(home_dir=tmp_path) as mgr:

@@ -14,7 +14,7 @@ from typing import IO, Any, Final
 
 from vnag.object import ToolError
 from vnag.path_policy import PathAccessError, PathPolicy
-from vnag.tools.spill import get_active_spill_dir, save_spill_text, slice_utf8_head
+from vnag.spill import get_active_spill_dir, save_spill_text, slice_utf8_head
 
 GLOB_MAX_RESULTS: Final[int] = 100
 GREP_MAX_MATCHES: Final[int] = 250
@@ -27,13 +27,13 @@ _CREDENTIAL_GLOB_PATTERNS: Final[tuple[str, ...]] = (
 )
 _MAX_SCAN_FILES: Final[int] = 50_000
 _MAX_FALLBACK_MATCHES: Final[int] = 5_000
-_MAX_GREP_FILE_BYTES: Final[int] = 2 * 1024 * 1024
-_MAX_GREP_LINE_CHARS: Final[int] = 65_536
+_MAX_FILE_BYTES: Final[int] = 2 * 1024 * 1024
+_MAX_LINE_CHARS: Final[int] = 65_536
 _MAX_BRACE_VARIANTS: Final[int] = 64
 _SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0
-_MAX_RG_STDOUT_BYTES: Final[int] = 16 * 1024 * 1024
-_MAX_RG_STDERR_BYTES: Final[int] = 64 * 1024
-_RG_GLOB_META_RE: Final[re.Pattern[str]] = re.compile(r"([*?\[\]{}!])")
+_MAX_STDOUT_BYTES: Final[int] = 16 * 1024 * 1024
+_MAX_STDERR_BYTES: Final[int] = 64 * 1024
+_GLOB_META_RE: Final[re.Pattern[str]] = re.compile(r"([*?\[\]{}!])")
 
 
 @dataclass(frozen=True)
@@ -203,10 +203,10 @@ def _to_display_path(target: Path, cwd: Path) -> str:
 
 def _escape_rg_glob(path_rel: str) -> str:
     """转义动态路径中的 ripgrep glob 元字符，防止受保护目录排除规则失效。"""
-    return _RG_GLOB_META_RE.sub(r"[\1]", path_rel)
+    return _GLOB_META_RE.sub(r"[\1]", path_rel)
 
 
-def _build_rg_security_globs(
+def _build_rg_excludes(
     policy: PathPolicy,
     search_root: Path,
 ) -> list[str]:
@@ -289,7 +289,7 @@ def _run_rg_process(
     *,
     cwd: Path,
     timeout: float = _SEARCH_TIMEOUT_SECONDS,
-    max_stdout_bytes: int = _MAX_RG_STDOUT_BYTES,
+    max_stdout_bytes: int = _MAX_STDOUT_BYTES,
 ) -> tuple[int, str, str]:
     """同步执行 ripgrep，流式限制 stdout/stderr 字节上限并在超时或超限时强杀回收。"""
     # 直接以显式 argv 启动 ripgrep，避免经由 Shell 解析
@@ -324,7 +324,7 @@ def _run_rg_process(
         target=_read_pipe_capped,
         kwargs={
             "pipe": proc.stderr,
-            "max_bytes": _MAX_RG_STDERR_BYTES,
+            "max_bytes": _MAX_STDERR_BYTES,
             "on_overflow": None,
             "proc": proc,
             "out": stderr_holder,
@@ -470,7 +470,7 @@ def _grep_python_fallback(
                 return
         try:
             st = resolved.stat()
-            if not resolved.is_file() or st.st_size > _MAX_GREP_FILE_BYTES:
+            if not resolved.is_file() or st.st_size > _MAX_FILE_BYTES:
                 return
             with resolved.open("rb") as fb:
                 head: bytes = fb.read(4096)
@@ -485,8 +485,8 @@ def _grep_python_fallback(
                     line_text: str = raw_line.rstrip("\r\n")
                     # 限制单行参与正则匹配的长度，缓解无 rg 降级时的超长行回溯风险
                     scan_text: str = (
-                        line_text[:_MAX_GREP_LINE_CHARS]
-                        if len(line_text) > _MAX_GREP_LINE_CHARS
+                        line_text[:_MAX_LINE_CHARS]
+                        if len(line_text) > _MAX_LINE_CHARS
                         else line_text
                     )
                     if regex.search(scan_text):
@@ -527,7 +527,7 @@ def _grep_python_fallback(
     return matches, capped
 
 
-def _parse_rg_json_matches(
+def _parse_rg_matches(
     stdout: str,
     policy: PathPolicy,
     *,
@@ -617,7 +617,7 @@ def _spill_search_overflow(
     return fallback_hint
 
 
-def _check_rg_exit_code(
+def _check_rg_status(
     tool_label: str,
     exit_code: int,
     stderr: str,
@@ -633,14 +633,14 @@ def _check_rg_exit_code(
     return f"Warning: rg exited with code {exit_code} ({detail}); results may be incomplete."
 
 
-def run_glob_sync(
+def run_glob(
     pattern: str,
     path: str,
     policy: PathPolicy,
     *,
     max_results: int = GLOB_MAX_RESULTS,
 ) -> str:
-    """执行 rg 优先、缺失降级 Python 的同步 glob 文件检索并受 PathPolicy 过滤。"""
+    """执行 rg 优先、缺失降级 Python 的 glob 文件检索并受 PathPolicy 过滤。"""
     normalized_pattern: str = validate_relative_glob(pattern, "pattern")
     search_root: Path = policy.resolve(path or ".", "read")
     if not search_root.exists():
@@ -659,7 +659,7 @@ def run_glob_sync(
             "--sort=modified",
             "--no-ignore",
             "--hidden",
-            *_build_rg_security_globs(policy, search_root),
+            *_build_rg_excludes(policy, search_root),
         ]
         exit_code, stdout, stderr = _run_rg_process(rg_bin, argv, cwd=search_root)
         for line in stdout.splitlines():
@@ -671,7 +671,7 @@ def run_glob_sync(
                 continue
             if resolved.is_file():
                 found_paths.append(resolved)
-        partial_note = _check_rg_exit_code(
+        partial_note = _check_rg_status(
             "glob", exit_code, stderr, has_results=bool(found_paths)
         )
     else:
@@ -708,7 +708,7 @@ def run_glob_sync(
     )
 
 
-def run_grep_sync(
+def run_grep(
     pattern: str,
     path: str,
     include: str,
@@ -716,7 +716,7 @@ def run_grep_sync(
     *,
     max_matches: int = GREP_MAX_MATCHES,
 ) -> str:
-    """执行 rg 优先、缺失降级 Python 的同步正则内容检索并受 PathPolicy 过滤。"""
+    """执行 rg 优先、缺失降级 Python 的正则内容检索并受 PathPolicy 过滤。"""
     if not pattern:
         raise ToolError("pattern 不能为空。")
 
@@ -741,16 +741,16 @@ def run_grep_sync(
         argv: list[str] = ["--no-config", "--json", f"--regexp={pattern}"]
         if normalized_include is not None and not is_file_target:
             argv.append(f"--glob={normalized_include}")
-        argv.extend(_build_rg_security_globs(policy, search_root))
+        argv.extend(_build_rg_excludes(policy, search_root))
         argv.extend(["--", target_arg])
 
         exit_code, stdout, stderr = _run_rg_process(rg_bin, argv, cwd=search_root)
-        matches: list[_GrepMatch] = _parse_rg_json_matches(
+        matches: list[_GrepMatch] = _parse_rg_matches(
             stdout,
             policy,
             base_dir=search_root,
         )
-        partial_note = _check_rg_exit_code(
+        partial_note = _check_rg_status(
             "grep", exit_code, stderr, has_results=bool(matches)
         )
     else:

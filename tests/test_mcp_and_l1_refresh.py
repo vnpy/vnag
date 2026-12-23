@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from vnag.agent import AgentTool
 from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
@@ -27,10 +28,8 @@ from vnag.object import (
     Usage,
 )
 from vnag.skill import SkillManager
-from vnag.tools import _mcp
-from vnag.tools.agent_tool import AgentTool
 
-_DUMMY_SDK: _mcp.McpSdk = _mcp.McpSdk(None, None, None, None, None)
+_DUMMY_SDK: mcp_mod.McpSdk = mcp_mod.McpSdk(None, None, None, None, None)
 
 
 def _write_mcp_config(home_dir: Path, servers: dict[str, Any]) -> Path:
@@ -49,7 +48,7 @@ def _make_tool_obj(name: str, desc: str = "desc") -> Any:
 
 
 def _patch_stub_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_mcp, "import_mcp_sdk", lambda: _DUMMY_SDK)
+    monkeypatch.setattr(mcp_mod, "import_mcp_sdk", lambda: _DUMMY_SDK)
 
 
 class _ScriptedGateway(BaseGateway):
@@ -77,7 +76,7 @@ class _ScriptedGateway(BaseGateway):
 
 
 def test_parse_mcp_config_transports_formatting_and_validation() -> None:
-    parsed = _mcp.parse_mcp_config(
+    parsed = mcp_mod.parse_mcp_config(
         {
             "mcpServers": {
                 "local": {
@@ -111,13 +110,13 @@ def test_parse_mcp_config_transports_formatting_and_validation() -> None:
     assert parsed["remote_sse_inferred"].transport == "sse"
     assert parsed["remote_sse_explicit"].transport == "sse"
     assert parsed["remote_sse_explicit"].sse_read_timeout == 120.0
-    assert _mcp.parse_mcp_config({}) == {}
-    assert _mcp.parse_mcp_config({"mcpServers": {}}) == {}
+    assert mcp_mod.parse_mcp_config({}) == {}
+    assert mcp_mod.parse_mcp_config({"mcpServers": {}}) == {}
 
     # 非 dict 顶层载荷（含假值）不得静默视为空配置
     for bad_top in (None, [], False, 0, "text"):
         with pytest.raises(ValueError, match="JSON 对象"):
-            _mcp.parse_mcp_config(bad_top)
+            mcp_mod.parse_mcp_config(bad_top)
 
     invalid_cases: list[dict[str, Any]] = [
         {"notMcpServers": {}},
@@ -131,7 +130,7 @@ def test_parse_mcp_config_transports_formatting_and_validation() -> None:
     ]
     for case in invalid_cases:
         with pytest.raises(ValueError):
-            _mcp.parse_mcp_config(case)
+            mcp_mod.parse_mcp_config(case)
 
     with pytest.raises(ValueError):
         McpManager(start_timeout=0)
@@ -145,13 +144,13 @@ def test_parse_mcp_config_transports_formatting_and_validation() -> None:
         content=[SimpleNamespace(type="image", mimeType="image/png")],
         structuredContent={"price": 4200.5},
     )
-    formatted_img = _mcp.format_mcp_tool_result(img_with_structured)
+    formatted_img = mcp_mod.format_mcp_tool_result(img_with_structured)
     assert "[image: image/png]" in formatted_img
     assert "4200.5" in formatted_img
 
     # Streamable HTTP 仅设置 headers 时仍保留 300s 读超时
-    http_client = _mcp.build_http_client(
-        _mcp.McpServerConfig(
+    http_client = mcp_mod.build_http_client(
+        mcp_mod.McpServerConfig(
             name="h",
             transport="streamable_http",
             url="https://example.com/mcp",
@@ -231,15 +230,15 @@ def test_official_mcp_sdk_real_client_session_roundtrip_offline(
         finally:
             task_pairs.append((enter_task, asyncio.current_task()))
 
-    real_sdk = _mcp.import_mcp_sdk()
-    patched_sdk = _mcp.McpSdk(
+    real_sdk = mcp_mod.import_mcp_sdk()
+    patched_sdk = mcp_mod.McpSdk(
         client_session=real_sdk.client_session,
         stdio_server_parameters=real_sdk.stdio_server_parameters,
         stdio_client=_memory_stdio_client,
         sse_client=real_sdk.sse_client,
         streamable_http_client=real_sdk.streamable_http_client,
     )
-    monkeypatch.setattr(_mcp, "import_mcp_sdk", lambda: patched_sdk)
+    monkeypatch.setattr(mcp_mod, "import_mcp_sdk", lambda: patched_sdk)
 
     with McpManager(home_dir=tmp_path, start_timeout=5.0, call_timeout=5.0) as mgr:
         schemas = mgr.list_tools()
@@ -282,7 +281,7 @@ def test_startup_partial_slow_cancel_and_loop_init_failure_never_deadlock(
         ) -> Any:
             return SimpleNamespace(isError=False, content=[SimpleNamespace(text=f"pong:{name}")])
 
-    async def _fake_open(stack: AsyncExitStack, config: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _fake_open(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         if config.name == "broken":
             raise RuntimeError("connect refused Authorization: Bearer super_secret_tok_999")
         if config.name == "cancelled":
@@ -318,7 +317,7 @@ def test_startup_partial_slow_cancel_and_loop_init_failure_never_deadlock(
 
     async def _open_healthy_and_hanging(
         stack: AsyncExitStack,
-        config: _mcp.McpServerConfig,
+        config: mcp_mod.McpServerConfig,
         sdk: Any,
     ) -> Any:
         if config.name == "hanging":
@@ -374,7 +373,7 @@ def test_cross_thread_timeouts_and_close_during_inflight_reconnect(
                 await asyncio.sleep(0.02)
             return SimpleNamespace(isError=False, content=[SimpleNamespace(text="late")])
 
-    async def _open_slow(stack: AsyncExitStack, config: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _open_slow(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         label: str = mode["stage"]
 
         @asynccontextmanager
@@ -479,7 +478,7 @@ def test_strict_removeprefix_collisions_aliases_and_pagination_guards(
         ) -> Any:
             return SimpleNamespace(isError=False, content=[SimpleNamespace(text=f"{self._server_name}:{name}")])
 
-    async def _open_multi(stack: AsyncExitStack, config: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _open_multi(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         return _PaginatedSession(config.name)
 
     monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_multi)
@@ -505,10 +504,10 @@ def test_strict_removeprefix_collisions_aliases_and_pagination_guards(
     # 跨服务暴露名冲突必须显式拒绝（db + admin_query vs db_admin + query -> 同为 db_admin_query）
     collision_snapshot_err = None
     try:
-        _mcp.build_tool_snapshot(
+        mcp_mod.build_tool_snapshot(
             {
-                "db": _mcp.build_server_schemas("db", [_make_tool_obj("admin_query")]),
-                "db_admin": _mcp.build_server_schemas("db_admin", [_make_tool_obj("query")]),
+                "db": mcp_mod.build_server_schemas("db", [_make_tool_obj("admin_query")]),
+                "db_admin": mcp_mod.build_server_schemas("db_admin", [_make_tool_obj("query")]),
             }
         )
     except ValueError as exc:
@@ -523,7 +522,7 @@ def test_strict_removeprefix_collisions_aliases_and_pagination_guards(
         async def list_tools(self, cursor: str | None = None) -> Any:
             return SimpleNamespace(tools=[_make_tool_obj("t1")], nextCursor="opaque_secret_cursor_777")
 
-    async def _open_cycle(stack: AsyncExitStack, config: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _open_cycle(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         return _CycleSession()
 
     monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_cycle)
@@ -570,7 +569,7 @@ def test_reconnect_server_atomic_swap_slow_close_and_keep_old_on_failure(
                 content=[SimpleNamespace(text=f"{self.version}:{name}")],
             )
 
-    async def _open_versioned(stack: AsyncExitStack, config: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _open_versioned(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         if config.name == "other":
             return _VersionedSession("other", ["ping"])
         state["opened_commands"].append(config.command)
@@ -733,7 +732,7 @@ def test_engine_l1_refresh_drains_inflight_call_and_syncs_next_turn(
                 content=[SimpleNamespace(text=f"ok:{self.ver}:{name}")],
             )
 
-    async def _open_turn(stack: AsyncExitStack, config: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _open_turn(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         session = _TurnSession(version_box["ver"])
 
         @asynccontextmanager
@@ -936,7 +935,7 @@ def test_engine_rejects_cross_source_tool_name_collisions(
 
         async def _open_col(
             stack: AsyncExitStack,
-            cfg: _mcp.McpServerConfig,
+            cfg: mcp_mod.McpServerConfig,
             sdk: Any,
             tool_name: str = raw_tool,
         ) -> Any:
@@ -956,7 +955,7 @@ def test_engine_rejects_cross_source_tool_name_collisions(
     _write_mcp_config(home_reconn, {"web": {"command": "fake-web"}})
     tools_box: dict[str, list[str]] = {"tools": ["ping"]}
 
-    async def _open_reconn(stack: AsyncExitStack, cfg: _mcp.McpServerConfig, sdk: Any) -> Any:
+    async def _open_reconn(stack: AsyncExitStack, cfg: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         return _DynamicSession(tools_box["tools"])
 
     monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_reconn)

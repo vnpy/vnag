@@ -16,10 +16,10 @@ from typing import IO, Any, Final
 from vnag.local import LocalTool
 from vnag.object import ToolError
 from vnag.path_policy import PathPolicy, resolve_path_policy
-from vnag.tools.spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
+from vnag.spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
 
 _MAX_OUTPUT_DEFAULT: Final[int] = 50_000
-_MIN_CHANNEL_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024
+_MIN_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024
 
 
 class _TailPipeCapture:
@@ -281,7 +281,7 @@ def run_shell(
     except OSError as exc:
         raise ToolError(f"启动命令失败 ({argv[0]}): {exc}") from exc
 
-    capture_cap: int = max(max_output * 4, _MIN_CHANNEL_CAPTURE_BYTES)
+    capture_cap: int = max(max_output * 4, _MIN_CAPTURE_BYTES)
     stdout_cap: _TailPipeCapture = _TailPipeCapture(capture_cap)
     stderr_cap: _TailPipeCapture = _TailPipeCapture(capture_cap)
     t_out = threading.Thread(

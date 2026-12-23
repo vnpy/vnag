@@ -13,8 +13,9 @@ import pytest
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import ModelInfo, Request, Response, ToolCall, ToolError
+from vnag import spill
 from vnag.path_policy import PathAccessError, PathPolicy, use_path_policy
-from vnag.tools import _local_search, _patch, file_tools, spill, terminal_tools
+from vnag.tools import _local_search, _patch, file_tools, terminal_tools
 
 
 class _DummyGateway(BaseGateway):
@@ -197,7 +198,7 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     def _boom_write(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(file_tools, "atomic_write_text", _boom_write)
+    monkeypatch.setattr(file_tools._patch, "atomic_write_text", _boom_write)
     with pytest.raises(ToolError, match="disk full"):
         file_tools.write("code.py", "x")
     with pytest.raises(ToolError, match="disk full"):
@@ -445,13 +446,13 @@ def test_glob_and_grep_python_fallback_security_limits_and_overflow(
         monkeypatch.setattr(_local_search, "_MAX_SCAN_FILES", 50_000)
 
         # 未触达扫描上限但超过展示条数时落盘到 spill_dir 并支持只读回看
-        capped_glob: str = _local_search.run_glob_sync(
+        capped_glob: str = _local_search.run_glob(
             "*.py", ".", policy, max_results=2
         )
         assert "Showing 2 of" in capped_glob
         assert "Full sorted result stored at:" in capped_glob
 
-        capped_grep: str = _local_search.run_grep_sync(
+        capped_grep: str = _local_search.run_grep(
             "alpha", ".", "*.py", policy, max_matches=2
         )
         assert "Found 2 of" in capped_grep

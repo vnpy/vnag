@@ -68,7 +68,7 @@ class _PlannedPatchOp:
     after: str = ""
 
 
-def get_existing_posix_mode(target: Path) -> int | None:
+def _get_posix_mode(target: Path) -> int | None:
     """在 POSIX 平台上获取已有文件的权限位，用于原子替换时保留可执行位。"""
     if os.name == "nt" or not target.exists():
         return None
@@ -87,7 +87,7 @@ def atomic_write_bytes(
     """通过同目录临时文件 + fsync + os.replace 原子写入原始字节并保留既有权限位。"""
     target.parent.mkdir(parents=True, exist_ok=True)
     preserved_mode: int | None = (
-        mode if mode is not None else get_existing_posix_mode(target)
+        mode if mode is not None else _get_posix_mode(target)
     )
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
@@ -206,7 +206,7 @@ def _seek_sequence(
     return None
 
 
-def _ensure_hunk_non_empty(hunk: PatchHunk, line_no: int) -> None:
+def _require_hunk_lines(hunk: PatchHunk, line_no: int) -> None:
     """确保更新 hunk 至少包含一条上下文、新增或删除行。"""
     if not hunk.old_lines and not hunk.new_lines:
         raise ToolError(f"补丁语法错误（第 {line_no} 行）: 更新 hunk 不能为空")
@@ -250,7 +250,7 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
 
     if is_marker:
         if previous is not None:
-            _ensure_hunk_non_empty(previous, line_no)
+            _require_hunk_lines(previous, line_no)
         op.hunks.append(
             PatchHunk(
                 line_number=line_no,
@@ -261,7 +261,7 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
 
     if trimmed == _PATCH_EOF:
         if previous is not None:
-            _ensure_hunk_non_empty(previous, line_no)
+            _require_hunk_lines(previous, line_no)
             previous.is_end_of_file = True
         return
 
@@ -331,7 +331,7 @@ def parse_patch(patch_text: str) -> list[PatchOperation]:
             raise ToolError(
                 f"补丁语法错误（第 {op.line_number} 行）: 更新 '{op.path}' 至少需要一个 hunk"
             )
-        _ensure_hunk_non_empty(op.hunks[-1], line_no)
+        _require_hunk_lines(op.hunks[-1], line_no)
 
     for idx in range(1, len(numbered)):
         line_no, line_text = numbered[idx]
@@ -600,7 +600,7 @@ def _preflight_patch(
     return planned
 
 
-def apply_patch_sync(patch_text: str, policy: PathPolicy) -> str:
+def apply_patch(patch_text: str, policy: PathPolicy) -> str:
     """执行补丁解析、全量预检、原始字节快照、顺序原子写盘与失败尽力逆序回滚。"""
     operations: list[PatchOperation] = parse_patch(patch_text)
     if not operations:
@@ -617,7 +617,7 @@ def apply_patch_sync(patch_text: str, policy: PathPolicy) -> str:
             if touched.is_file():
                 originals[touched] = (
                     touched.read_bytes(),
-                    get_existing_posix_mode(touched),
+                    _get_posix_mode(touched),
                 )
             else:
                 originals[touched] = None

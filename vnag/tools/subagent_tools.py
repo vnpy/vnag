@@ -14,7 +14,7 @@ from ..local import tool
 from ..object import ModelInfo, Profile, ToolCall, ToolError
 from ..path_policy import get_active_path_policy, use_path_policy
 from ..skill import SkillManager
-from .spill import use_spill_dir
+from ..spill import use_spill_dir
 
 if TYPE_CHECKING:
     from ..agent import TaskAgent, ToolApproveCallback
@@ -310,7 +310,7 @@ def _resolve_child_route(
     return target_gateway, target_model, target_effort, switched_route
 
 
-def _child_policy_isolation_context(
+def _isolate_child_policy(
     ctx: SubagentContext,
 ) -> AbstractContextManager[None]:
     """隔离父会话私有 spill_dir 绑定，保留引擎显式固定 PathPolicy 或外层宿主策略。"""
@@ -472,7 +472,7 @@ def run_subagent(
 
         # 清除从父会话继承的私有 spill_dir 绑定，防止父子/兄弟代理共享溢写白名单
         with (
-            _child_policy_isolation_context(ctx),
+            _isolate_child_policy(ctx),
             use_spill_dir(None),
             use_subagent_context(child_ctx),
         ):

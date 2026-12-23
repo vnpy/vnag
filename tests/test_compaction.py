@@ -26,7 +26,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.tools._compaction import (
+from vnag.compaction import (
     PRUNE_MARKER,
     PRUNE_THRESHOLD_CHARS,
     compute_compaction_budget,

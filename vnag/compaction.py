@@ -1,4 +1,4 @@
-"""窗口安全两级上下文压缩、工具配对平衡边界与上下文溢出识别辅助。"""
+"""窗口安全上下文压缩（出站剪枝与滚动摘要）、工具配对边界校验与溢出识别。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -8,13 +8,13 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Final
 
-from ..constant import Role
-from ..gateway import sanitize_diagnostic
-from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
+from .constant import Role
+from .gateway import sanitize_diagnostic
+from .object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
 from .spill import estimate_tokens
 
 if TYPE_CHECKING:
-    from ..engine import AgentEngine
+    from .engine import AgentEngine
 
 TITLE_PROMPT: Final[str] = """
 请根据以上对话内容，生成一个简洁的标题来概括这次会话的主题。
@@ -46,7 +46,7 @@ LENGTH_CONTINUATION_PROMPT: Final[str] = (
     "上一条回复因输出长度限制被截断。请直接从中断处继续完成未尽的回复或工具调用，"
     "不要重复已输出内容，也不要展开冗长推理。"
 )
-LENGTH_TRUNCATED_ASSISTANT_PLACEHOLDER: Final[str] = (
+TRUNCATED_ASSISTANT_PLACEHOLDER: Final[str] = (
     "[... output truncated before text response ...]"
 )
 MAX_LENGTH_CONTINUATIONS: Final[int] = 2
@@ -60,11 +60,11 @@ PRUNE_HEAD_CHARS: Final[int] = 4_096
 PRUNE_TAIL_CHARS: Final[int] = 1_024
 PRUNE_MARKER: Final[str] = "\n\n[... tool result middle pruned ...]\n\n"
 PRUNE_ATTACHMENT_MARKER: Final[str] = "[... historical tool attachments omitted"
-TOOL_ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024
-DEFAULT_KEEP_RECENT_TOOL_MESSAGES: Final[int] = 2
-DEFAULT_KEEP_RECENT_IMAGE_MESSAGES: Final[int] = 2
+ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024
+KEEP_RECENT_TOOLS: Final[int] = 2
+KEEP_RECENT_IMAGES: Final[int] = 2
 
-DEFAULT_MAX_HEADROOM_TOKENS: Final[int] = 65_536
+MAX_HEADROOM_TOKENS: Final[int] = 65_536
 DEFAULT_RETAIN_RATIO: Final[float] = 0.16
 
 _CONTEXT_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
@@ -100,7 +100,7 @@ _CONTEXT_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     ),
 )
 
-_RATE_LIMIT_EXCLUSION_PATTERN: Final[re.Pattern[str]] = re.compile(
+_RATE_LIMIT_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:rate[\s_-]?limit|too[\s_-]+many[\s_-]+requests|"
     r"(?:tokens?|requests?)[\s_-]+per[\s_-]+(?:minute|second|hour|day)|"
     r"quota[\s_-]+exceeded|\binsufficient_quota\b)",
@@ -170,7 +170,7 @@ def build_repeat_reminder(tool_name: str, count: int, canonical_args: str) -> st
     )
 
 
-def collect_tool_results_with_repeat_check(
+def collect_tool_results(
     calls: Sequence[ToolCall],
     results: Sequence[ToolResult | None],
     repeat_key: tuple[str, str] | None,
@@ -201,7 +201,7 @@ def collect_tool_results_with_repeat_check(
     return completed, repeat_key, repeat_count
 
 
-def build_iteration_wrap_up_reminder(remaining: int) -> str:
+def build_iteration_reminder(remaining: int) -> str:
     """生成临近迭代上限的一次性温和收尾系统提醒。"""
     return (
         f"Only {remaining} iterations remain before the iteration limit. "
@@ -210,7 +210,7 @@ def build_iteration_wrap_up_reminder(remaining: int) -> str:
     )
 
 
-def is_length_continuation_message(message: Message) -> bool:
+def is_continuation_message(message: Message) -> bool:
     """判断消息是否为单轮长度截断自动续写注入的内部 USER 消息（精确匹配防撞车）。"""
     return (
         message.role == Role.USER
@@ -222,7 +222,7 @@ def is_length_continuation_message(message: Message) -> bool:
 
 def has_user_input(message: Message) -> bool:
     """判断消息是否构成真实用户输入轮次（区分纯 tool_results 与内部续写 USER 消息）。"""
-    if message.role != Role.USER or is_length_continuation_message(message):
+    if message.role != Role.USER or is_continuation_message(message):
         return False
     return bool(message.content or message.attachments)
 
@@ -268,7 +268,7 @@ def validate_fork_prefix(messages: Sequence[Message], message_count: int) -> Non
         raise ValueError(
             f"分叉边界 message_count={message_count} 落在未闭合的工具调用之后，缺失工具结果: {pending_call_ids}"
         )
-    if is_length_continuation_message(messages[message_count - 1]):
+    if is_continuation_message(messages[message_count - 1]):
         raise ValueError(
             f"分叉边界 message_count={message_count} 不能落在内部自动续写提示消息上"
         )
@@ -278,12 +278,12 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
     """构造仅含纯文本上下文的消息列表，供摘要与标题等派生请求使用。"""
     plaintext_messages: list[Message] = []
     for msg in messages:
-        if is_length_continuation_message(msg):
+        if is_continuation_message(msg):
             continue
         plain_msg: Message = msg.model_copy(deep=True)
         tool_result_lines: list[str] = [
             f"[{'工具错误' if tr.is_error else '工具结果'}{f':{tr.name}' if tr.name else ''}] "
-            f"{tr.content or (_format_pruned_attachments_note(tr.attachments) if tr.attachments else '')}"
+            f"{tr.content or (_format_attachment_note(tr.attachments) if tr.attachments else '')}"
             for tr in plain_msg.tool_results
         ]
         plain_msg.tool_calls = []
@@ -315,7 +315,7 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
 
 
 def resolve_model_info(
-    engine: "AgentEngine | Any",
+    engine: "AgentEngine",
     gateway_name: str,
     model: str,
 ) -> ModelInfo | None:
@@ -350,8 +350,8 @@ def resolve_model_info(
     return None
 
 
-def _resolve_window_and_reserved(
-    engine: "AgentEngine | Any",
+def _resolve_window(
+    engine: "AgentEngine",
     profile: Profile,
     gateway_name: str,
     model: str,
@@ -369,7 +369,7 @@ def _resolve_window_and_reserved(
 
 
 def resolve_compaction_budget(
-    engine: "AgentEngine | Any",
+    engine: "AgentEngine",
     profile: Profile,
     gateway_name: str,
     model: str,
@@ -377,7 +377,7 @@ def resolve_compaction_budget(
     """按 Profile.compaction_ratio 与目标模型上下文窗口计算安全压缩预算。"""
     if profile.compaction_ratio is None:
         return None
-    window_spec: tuple[int, int] | None = _resolve_window_and_reserved(
+    window_spec: tuple[int, int] | None = _resolve_window(
         engine, profile, gateway_name, model
     )
     if window_spec is None:
@@ -387,14 +387,14 @@ def resolve_compaction_budget(
     )
 
 
-def resolve_summary_input_budget(
-    engine: "AgentEngine | Any",
+def resolve_summary_budget(
+    engine: "AgentEngine",
     profile: Profile,
     gateway_name: str,
     model: str,
 ) -> int | None:
     """返回目标模型单次摘要请求可安全承载的输入 Token 预算；未知窗口返回 None。"""
-    window_spec: tuple[int, int] | None = _resolve_window_and_reserved(
+    window_spec: tuple[int, int] | None = _resolve_window(
         engine, profile, gateway_name, model
     )
     if window_spec is None:
@@ -403,12 +403,12 @@ def resolve_summary_input_budget(
     return usable if usable > 0 else None
 
 
-def count_prunable_tool_results(
+def count_prunable_results(
     messages: Sequence[Message],
     start: int,
     end: int,
 ) -> int:
-    """无拷贝统计区间 `[start, end)` 中满足 Stage 1 剪枝条件的超长工具结果条数。"""
+    """无拷贝统计区间 `[start, end)` 中满足文本剪枝条件的超长工具结果条数。"""
     upper: int = min(end, len(messages))
     if upper <= start:
         return 0
@@ -420,7 +420,7 @@ def count_prunable_tool_results(
     )
 
 
-def count_prunable_tool_attachments(
+def count_prunable_attachments(
     messages: Sequence[Message],
     start: int,
     end: int,
@@ -437,15 +437,15 @@ def count_prunable_tool_attachments(
     )
 
 
-def select_attachment_prune_cutoff(
+def select_attachment_cutoff(
     messages: Sequence[Message],
     *,
     offset: int = 1,
     end: int | None = None,
     keep_turns: int = 1,
-    keep_recent_image_messages: int = DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
+    keep_recent_images: int = KEEP_RECENT_IMAGES,
 ) -> int:
-    """单次逆扫计算 Stage 1 历史工具附件剥离水位：保留近期用户轮次与最近 N 条含附件工具消息。"""
+    """单次逆扫计算历史工具附件剥离水位：保留近期用户轮次与最近 N 条含附件工具消息。"""
     upper: int = len(messages) if end is None else min(end, len(messages))
     if offset < 1 or upper <= offset:
         return max(0, offset)
@@ -455,7 +455,7 @@ def select_attachment_prune_cutoff(
     turn_found: bool = False
     user_turns: int = 0
 
-    if keep_recent_image_messages <= 0:
+    if keep_recent_images <= 0:
         image_cutoff: int = upper
         image_found: bool = True
     else:
@@ -472,44 +472,44 @@ def select_attachment_prune_cutoff(
                 turn_found = True
         if not image_found and msg.tool_results and any(tr.attachments for tr in msg.tool_results):
             image_count += 1
-            if image_count == keep_recent_image_messages:
+            if image_count == keep_recent_images:
                 image_cutoff = idx
-            elif image_count > keep_recent_image_messages:
+            elif image_count > keep_recent_images:
                 image_found = True
         if turn_found and image_found:
             break
 
     # 仅当含附件工具消息总数超过保留上限时，image_cutoff 才启用，否则退回 offset
-    if keep_recent_image_messages > 0 and image_count <= keep_recent_image_messages:
+    if keep_recent_images > 0 and image_count <= keep_recent_images:
         image_cutoff = offset
 
     return max(turn_cutoff, image_cutoff)
 
 
-def select_tool_text_prune_cutoff(
+def select_text_cutoff(
     messages: Sequence[Message],
     *,
     offset: int = 1,
     end: int | None = None,
-    keep_recent_tool_messages: int = 0,
+    keep_recent_tools: int = 0,
 ) -> int:
-    """计算 Stage 1 超长工具文本剪枝水位，按需保护最近 N 条工具结果消息不被立即剪枝。"""
+    """计算超长工具文本剪枝水位，按需保护最近 N 条工具结果消息不被立即剪枝。"""
     upper: int = len(messages) if end is None else min(end, len(messages))
     if offset < 1 or upper <= offset:
         return max(0, offset)
-    if keep_recent_tool_messages <= 0:
+    if keep_recent_tools <= 0:
         return upper
 
     seen: int = 0
     for idx in range(upper - 1, offset - 1, -1):
         if messages[idx].tool_results:
             seen += 1
-            if seen == keep_recent_tool_messages:
+            if seen == keep_recent_tools:
                 return idx
     return offset
 
 
-def advance_stage1_watermarks(
+def advance_prune_watermarks(
     messages: Sequence[Message],
     *,
     offset: int,
@@ -517,33 +517,33 @@ def advance_stage1_watermarks(
     text_watermark: int,
     attachment_watermark: int,
     keep_turns: int,
-    keep_recent_tool_messages: int = 0,
-    keep_recent_image_messages: int = DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
+    keep_recent_tools: int = 0,
+    keep_recent_images: int = KEEP_RECENT_IMAGES,
 ) -> tuple[int, int, int]:
-    """推进 Stage 1 文本剪枝与历史工具附件剥离水位，返回 `(新文本水位, 新附件水位, 新增处理条数)`。"""
+    """推进出站文本剪枝与历史工具附件剥离水位，返回 `(新文本水位, 新附件水位, 新增处理条数)`。"""
     end: int = min(prune_until, len(messages))
-    text_cutoff: int = select_tool_text_prune_cutoff(
+    text_cutoff: int = select_text_cutoff(
         messages,
         offset=offset,
         end=end,
-        keep_recent_tool_messages=keep_recent_tool_messages,
+        keep_recent_tools=keep_recent_tools,
     )
     next_text: int = text_watermark
-    text_pruned: int = count_prunable_tool_results(
+    text_pruned: int = count_prunable_results(
         messages, max(offset, text_watermark), text_cutoff
     )
     if text_pruned > 0:
         next_text = max(text_watermark, text_cutoff)
 
-    att_cutoff: int = select_attachment_prune_cutoff(
+    att_cutoff: int = select_attachment_cutoff(
         messages,
         offset=offset,
         end=end,
         keep_turns=max(1, keep_turns),
-        keep_recent_image_messages=keep_recent_image_messages,
+        keep_recent_images=keep_recent_images,
     )
     next_att: int = attachment_watermark
-    att_pruned: int = count_prunable_tool_attachments(
+    att_pruned: int = count_prunable_attachments(
         messages, max(offset, attachment_watermark), att_cutoff
     )
     if att_pruned > 0:
@@ -568,7 +568,7 @@ def estimate_message_tokens(message: Message) -> int:
     for tr in message.tool_results:
         total += estimate_tokens(tr.name) + estimate_tokens(tr.content) + 6
         if tr.attachments:
-            total += TOOL_ATTACHMENT_ESTIMATE_TOKENS * len(tr.attachments)
+            total += ATTACHMENT_ESTIMATE_TOKENS * len(tr.attachments)
     if message.attachments:
         total += 256 * len(message.attachments)
     return total
@@ -595,7 +595,7 @@ def compute_compaction_budget(
     reserved_output: int,
     *,
     threshold_ratio: float,
-    max_headroom_tokens: int = DEFAULT_MAX_HEADROOM_TOKENS,
+    max_headroom_tokens: int = MAX_HEADROOM_TOKENS,
     retain_ratio: float = DEFAULT_RETAIN_RATIO,
 ) -> CompactionBudget | None:
     """按窗口安全公式计算主动压缩预算；窗口未知或不满足 0 < T < W 护栏时返回 None。"""
@@ -631,7 +631,7 @@ def compute_compaction_budget(
     )
 
 
-def _prune_tool_result_text(content: str) -> str | None:
+def _prune_result_text(content: str) -> str | None:
     """对单条超长工具结果执行头尾保留剪枝；未超阈值或剪枝无净缩减时返回 None。"""
     if len(content) <= PRUNE_THRESHOLD_CHARS:
         return None
@@ -639,8 +639,8 @@ def _prune_tool_result_text(content: str) -> str | None:
     return pruned if len(pruned) < len(content) else None
 
 
-def _format_pruned_attachments_note(attachments: Sequence[Attachment]) -> str:
-    """生成 Stage 1 剥离历史工具附件后的简短占位说明。"""
+def _format_attachment_note(attachments: Sequence[Attachment]) -> str:
+    """生成剥离历史工具附件后的简短占位说明。"""
     names: list[str] = [
         att.name or (Path(att.path).name if att.path else "") or att.kind.value
         for att in attachments
@@ -648,7 +648,7 @@ def _format_pruned_attachments_note(attachments: Sequence[Attachment]) -> str:
     return f"{PRUNE_ATTACHMENT_MARKER}: {len(attachments)} ({', '.join(names)}) ...]"
 
 
-def prune_message_tool_results(
+def prune_tool_results(
     message: Message,
     *,
     prune_text: bool = True,
@@ -661,7 +661,7 @@ def prune_message_tool_results(
     updated_results: list[ToolResult] | None = None
     for idx, result in enumerate(message.tool_results):
         pruned_text: str | None = (
-            _prune_tool_result_text(result.content) if prune_text else None
+            _prune_result_text(result.content) if prune_text else None
         )
         drop_attachments: bool = strip_attachments and bool(result.attachments)
         if pruned_text is None and not drop_attachments:
@@ -675,7 +675,7 @@ def prune_message_tool_results(
         new_content: str = result.content if pruned_text is None else pruned_text
         updates: dict[str, Any] = {}
         if drop_attachments:
-            note: str = _format_pruned_attachments_note(result.attachments)
+            note: str = _format_attachment_note(result.attachments)
             new_content = f"{new_content}\n\n{note}" if new_content else note
             updates["attachments"] = []
         if new_content != result.content:
@@ -703,7 +703,7 @@ def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bo
                     pending.remove(tr.id)
         next_has_results: bool = idx + 1 < total and bool(messages[idx + 1].tool_results)
         next_is_continuation: bool = (
-            idx + 1 < total and is_length_continuation_message(messages[idx + 1])
+            idx + 1 < total and is_continuation_message(messages[idx + 1])
         )
         cuttable[idx] = (
             not pending and not next_has_results and not next_is_continuation
@@ -712,27 +712,22 @@ def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bo
     return cuttable
 
 
-def find_active_round_tail_start(
+def _find_round_tail(
     messages: Sequence[Message],
     *,
     offset: int,
-    keep_steps: int = 1,
 ) -> int:
-    """逆向定位活动窗口内末尾最近 `keep_steps` 个助手步的起始下标，保护当前最新步。"""
+    """逆向定位活动窗口内末尾最近一个助手步的起始下标，保护当前最新步。"""
     if offset < 1 or offset >= len(messages):
         return len(messages)
 
-    steps_to_keep: int = max(1, keep_steps)
-    assistant_seen: int = 0
     for idx in range(len(messages) - 1, offset - 1, -1):
         if messages[idx].role == Role.ASSISTANT:
-            assistant_seen += 1
-            if assistant_seen >= steps_to_keep:
-                return idx
+            return idx
     return offset
 
 
-def select_active_round_compaction_cutoff(
+def select_round_cutoff(
     messages: Sequence[Message],
     *,
     offset: int,
@@ -745,7 +740,7 @@ def select_active_round_compaction_cutoff(
     且仅当待压缩切片包含至少一条已完成助手步时返回 `(messages_to_compact, preserve_start)`，
     避免空压单条用户输入。
     """
-    tail_upper: int = find_active_round_tail_start(messages, offset=offset, keep_steps=1)
+    tail_upper: int = _find_round_tail(messages, offset=offset)
     if tail_upper <= offset:
         return None
 
@@ -825,7 +820,7 @@ def select_compaction_cutoff(
     return list(messages[offset:final_start]), final_start
 
 
-def split_messages_for_summary(
+def split_summary_chunks(
     messages: Sequence[Message],
     *,
     max_chunk_tokens: int,
@@ -923,7 +918,7 @@ def is_context_overflow_error(exc: BaseException) -> bool:
 
     # 优先全链排除 HTTP 429 与限流/配额错误，避免误将限流当作上下文溢出触发压缩与重试
     for status_code, text in records:
-        if status_code == 429 or (text and _RATE_LIMIT_EXCLUSION_PATTERN.search(text)):
+        if status_code == 429 or (text and _RATE_LIMIT_PATTERN.search(text)):
             return False
 
     return any(

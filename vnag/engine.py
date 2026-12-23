@@ -15,27 +15,19 @@ from .object import (
 )
 from .mcp import McpManager
 from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
-from .agent import Profile, TaskAgent, ToolApproveCallback
+from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
+from .profile import default_profile as default_profile
 from .skill import SkillManager
-from .tools.agent_tool import AgentTool
-from .tools._storage import (
+from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
+from .storage import (
     SESSION_INDEX_FILENAME as SESSION_INDEX_FILENAME,
     SessionIndexStore,
     session_to_meta,
     validate_profile_name,
 )
-from .tools.spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
-
-
-# 默认智能体配置
-default_profile: Profile = Profile(
-    name="聊天助手",
-    prompt="你是一个乐于助人的聊天助手，请根据用户的问题回答。",
-    tools=[]
-)
 
 
 def _validate_gateway_instance(gateway: BaseGateway) -> BaseGateway:
@@ -55,7 +47,7 @@ def _validate_gateway_name(name: str) -> str:
     return name
 
 
-def _resolve_default_gateway_name(gateway: BaseGateway) -> str:
+def _default_gateway_name(gateway: BaseGateway) -> str:
     """推导主网关在注册表中的默认名称，全部缺失时回退为 'default'。"""
     for attr in ("gateway_name", "default_name"):
         raw_name: object = getattr(gateway, attr, "")
@@ -87,7 +79,7 @@ class AgentEngine:
         self._default_gateway_name: str = (
             _validate_gateway_name(gateway_name)
             if gateway_name is not None
-            else _resolve_default_gateway_name(gateway)
+            else _default_gateway_name(gateway)
         )
         self._gateways: dict[str, BaseGateway] = {
             self._default_gateway_name: gateway
@@ -178,7 +170,7 @@ class AgentEngine:
         self._load_profiles()
         self._load_agents()
 
-    def _check_tool_name_conflict(self, name: str, *, source: str) -> None:
+    def _check_tool_conflict(self, name: str, *, source: str) -> None:
         """校验工具名未与保留工具名或其他工具来源重名。"""
         if name in RESERVED_TOOL_NAMES:
             raise ValueError(
@@ -204,7 +196,7 @@ class AgentEngine:
         with self._mcp_schema_lock:
             loaded: dict[str, ToolSchema] = {}
             for schema in self._local_manager.list_tools():
-                self._check_tool_name_conflict(schema.name, source="local")
+                self._check_tool_conflict(schema.name, source="local")
                 loaded[schema.name] = schema
             self._local_schemas = loaded
 
@@ -214,7 +206,7 @@ class AgentEngine:
         with self._mcp_schema_lock:
             loaded: dict[str, ToolSchema] = {}
             for schema in raw_schemas:
-                self._check_tool_name_conflict(schema.name, source="mcp")
+                self._check_tool_conflict(schema.name, source="mcp")
                 if schema.name in loaded:
                     raise ValueError(
                         f"工具名称冲突: MCP 工具 [{schema.name}] 存在重复定义"
@@ -459,11 +451,11 @@ class AgentEngine:
         """注册本地工具或智能体工具，阻止与保留名或其他工具来源重名。"""
         with self._mcp_schema_lock:
             if isinstance(tool, LocalTool):
-                self._check_tool_name_conflict(tool.name, source="local")
+                self._check_tool_conflict(tool.name, source="local")
                 self._local_manager.register_tool(tool)
                 self._local_schemas[tool.name] = tool.get_schema()
             elif isinstance(tool, AgentTool):
-                self._check_tool_name_conflict(tool.name, source="agent")
+                self._check_tool_conflict(tool.name, source="agent")
                 existing_agent: AgentTool | None = self._agent_tools.get(tool.name)
                 if existing_agent is not None and existing_agent is not tool:
                     raise ValueError(
@@ -508,7 +500,7 @@ class AgentEngine:
         local_tool: LocalTool | None = self._local_manager.get_tool(tool_name)
         return local_tool is not None and local_tool.concurrency_safe
 
-    def _get_local_path_policy(self, *, spill_dir: Path | None = None) -> PathPolicy:
+    def _local_path_policy(self, *, spill_dir: Path | None = None) -> PathPolicy:
         """确定本地工具执行期生效的 PathPolicy，保护引擎 home_dir 并按需挂载会话 spill_dir。"""
         base: PathPolicy | None = self.path_policy if self.path_policy is not None else get_active_path_policy()
         policy: PathPolicy = (
@@ -530,7 +522,7 @@ class AgentEngine:
 
         if error_message is None:
             try:
-                local_policy: PathPolicy = self._get_local_path_policy(spill_dir=requested_spill)
+                local_policy: PathPolicy = self._local_path_policy(spill_dir=requested_spill)
                 effective_spill = local_policy.spill_dir
 
                 mcp_schemas: dict[str, ToolSchema] = self._mcp_schemas
@@ -573,7 +565,7 @@ class AgentEngine:
     def stream(self, request: Request, *, gateway_name: str | None = None) -> Generator[Delta]:
         """按指定网关或默认主网关发起流式对话，仅在推进或关闭底层流时绑定引擎 PathPolicy。"""
         gateway: BaseGateway = self.get_gateway(gateway_name)
-        policy: PathPolicy = self._get_local_path_policy()
+        policy: PathPolicy = self._local_path_policy()
 
         def _iter() -> Generator[Delta]:
             with use_path_policy(policy):

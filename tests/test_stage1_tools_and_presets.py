@@ -13,20 +13,21 @@ from typing import Any
 
 import pytest
 
-from vnag.engine import default_profile
+from vnag import profile as profile_mod, spill
+from vnag.agent import default_profile as agent_default_profile
+from vnag.engine import default_profile as engine_default_profile
 from vnag.local import LocalManager
 from vnag.path_policy import PathPolicy, use_path_policy
-from vnag.tools import (
+from vnag.profile import (
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
     build_coding_profile,
     build_coding_prompt,
     build_runtime_context,
-    presets,
-    spill,
-    terminal_tools,
+    default_profile,
 )
+from vnag.tools import terminal_tools
 
 
 def _pid_alive(pid: int) -> bool:
@@ -297,10 +298,12 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
         "grep",
     )
 
-    assert presets.CODING_CORE_TOOLS == CODING_CORE_TOOLS == expected_core7
-    assert presets.IMAGE_READ_TOOL == IMAGE_READ_TOOL == "read_image"
-    assert presets.CODING_SYSTEM_PROMPT == CODING_SYSTEM_PROMPT
-    assert not hasattr(presets, "CODING_EXEC_TOOLS")
+    assert CODING_CORE_TOOLS == expected_core7
+    assert IMAGE_READ_TOOL == "read_image"
+    assert CODING_SYSTEM_PROMPT.strip() != ""
+    assert not hasattr(profile_mod, "CODING_EXEC_TOOLS")
+    assert default_profile is engine_default_profile
+    assert default_profile is agent_default_profile
 
     # spill.py 仅跳过自带上限控制的扁平核心工具 read 与 run_shell
     assert spill.DEFAULT_SPILL_SKIP_TOOLS == frozenset({"read", "run_shell"})

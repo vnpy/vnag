@@ -21,7 +21,7 @@ from vnag.object import (
     Usage,
 )
 from vnag.skill import SkillManager
-from vnag.tools.spill import get_active_spill_dir
+from vnag.spill import get_active_spill_dir
 from vnag.tools.subagent_tools import (
     LIST_SUBAGENT_MODELS_TOOL_NAME,
     SUBAGENT_TOOL_NAME,

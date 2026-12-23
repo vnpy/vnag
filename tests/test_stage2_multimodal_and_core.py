@@ -12,7 +12,17 @@ import zlib
 
 import pytest
 
-from vnag.agent import AgentTool, TaskAgent
+from vnag.agent import AgentTool, TaskAgent, default_profile as agent_default_profile
+from vnag.compaction import (
+    ATTACHMENT_ESTIMATE_TOKENS,
+    PRUNE_ATTACHMENT_MARKER,
+    PRUNE_MARKER,
+    PRUNE_THRESHOLD_CHARS,
+    count_prunable_attachments,
+    estimate_message_tokens,
+    prune_tool_results,
+    select_attachment_cutoff,
+)
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine, default_profile
 from vnag.gateway import BaseGateway
@@ -42,25 +52,14 @@ from vnag.object import (
     Usage,
 )
 from vnag.path_policy import PathAccessError, PathPolicy, get_active_path_policy, use_path_policy
-from vnag.tools import (
+from vnag.profile import (
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
-    _image,
     build_coding_profile,
-    file_tools,
+    default_profile as canonical_default_profile,
 )
-from vnag.tools._compaction import (
-    PRUNE_ATTACHMENT_MARKER,
-    PRUNE_MARKER,
-    PRUNE_THRESHOLD_CHARS,
-    TOOL_ATTACHMENT_ESTIMATE_TOKENS,
-    count_prunable_tool_attachments,
-    estimate_message_tokens,
-    prune_message_tool_results,
-    select_attachment_prune_cutoff,
-)
-from vnag.tools.agent_tool import AgentTool as ExtractedAgentTool
+from vnag.tools import _image, file_tools
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
@@ -161,8 +160,10 @@ class _ScriptedGateway(BaseGateway):
         return
 
 
-def test_agent_tool_extraction_reexport_and_top_level_core_line_budget(tmp_path: Path) -> None:
-    assert AgentTool is ExtractedAgentTool
+def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) -> None:
+    assert AgentTool.__module__ == "vnag.agent"
+    assert canonical_default_profile is default_profile
+    assert canonical_default_profile is agent_default_profile
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
     assert all(not name.startswith("agent_") for name in mgr.tools)
@@ -187,8 +188,24 @@ def test_agent_tool_extraction_reexport_and_top_level_core_line_budget(tmp_path:
     assert result.attachments == []
     assert engine.list_session_metas() == []
 
-    # 顶层核心严格 <= 5,000 非空行
+    # vnag/tools/ 仅保留 6 个工具模块、4 个私有辅助与 __init__.py
     core_dir: Path = _REPO_ROOT / "vnag"
+    tools_py_files: set[str] = {p.name for p in (core_dir / "tools").glob("*.py")}
+    assert tools_py_files == {
+        "__init__.py",
+        "file_tools.py",
+        "terminal_tools.py",
+        "web_tools.py",
+        "todo_tools.py",
+        "interaction_tools.py",
+        "subagent_tools.py",
+        "_local_search.py",
+        "_patch.py",
+        "_image.py",
+        "_search.py",
+    }
+
+    # 顶层核心严格 <= 6,000 非空行
     assert (core_dir / "agent.py").is_file()
     total_non_empty: int = sum(
         1
@@ -196,7 +213,7 @@ def test_agent_tool_extraction_reexport_and_top_level_core_line_budget(tmp_path:
         for line in py_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     )
-    assert 0 < total_non_empty <= 5000
+    assert 0 < total_non_empty <= 6000
 
 
 def test_tool_result_attachments_legacy_json_roundtrip_spill_and_data_url_rejection(
@@ -484,7 +501,7 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
         assert err_res.attachments == []
 
 
-def test_read_image_concurrent_wave_overlaps_and_preserves_request_order(
+def test_read_image_concurrent_batch_overlaps_and_preserves_request_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -501,9 +518,9 @@ def test_read_image_concurrent_wave_overlaps_and_preserves_request_order(
     state_lock: threading.Lock = threading.Lock()
     active_count: int = 0
     max_active: int = 0
-    orig_read_image_sync = file_tools.read_image_sync
+    orig_read_image = _image.read_image
 
-    def _wrapped_read_image_sync(
+    def _wrapped_read_image(
         path: str,
         policy: PathPolicy,
         *,
@@ -516,12 +533,12 @@ def test_read_image_concurrent_wave_overlaps_and_preserves_request_order(
         try:
             if path in {"img_0.png", "img_1.jpg"}:
                 barrier.wait()
-            return orig_read_image_sync(path, policy, max_bytes=max_bytes)
+            return orig_read_image(path, policy, max_bytes=max_bytes)
         finally:
             with state_lock:
                 active_count -= 1
 
-    monkeypatch.setattr(file_tools, "read_image_sync", _wrapped_read_image_sync)
+    monkeypatch.setattr(_image, "read_image", _wrapped_read_image)
 
     gw: _ScriptedGateway = _ScriptedGateway(
         steps=[
@@ -737,7 +754,7 @@ def test_anthropic_gateway_outbound_revalidation_blocks_post_read_file_tampering
     )
 
 
-def test_compaction_stage1_strips_old_tool_images_preserves_recent_and_pairing(
+def test_compaction_pruning_strips_old_tool_images_preserves_recent_and_pairing(
     tmp_path: Path,
 ) -> None:
     att1: Attachment = Attachment(kind=AttachmentKind.IMAGE, name="old1.png", mime="image/png", path="/tmp/old1.png")
@@ -749,14 +766,14 @@ def test_compaction_stage1_strips_old_tool_images_preserves_recent_and_pairing(
         role=Role.USER,
         tool_results=[ToolResult(id="c1", name=IMAGE_READ_TOOL, content="已读取图片", attachments=[att1])],
     )
-    pruned_msg: Message = prune_message_tool_results(msg_with_img, strip_attachments=True)
+    pruned_msg: Message = prune_tool_results(msg_with_img, strip_attachments=True)
     assert pruned_msg.tool_results[0].attachments == []
     assert PRUNE_ATTACHMENT_MARKER in pruned_msg.tool_results[0].content
     assert "old1.png" in pruned_msg.tool_results[0].content
     assert msg_with_img.tool_results[0].attachments == [att1]
     assert (
         estimate_message_tokens(msg_with_img) - estimate_message_tokens(pruned_msg)
-        >= TOOL_ATTACHMENT_ESTIMATE_TOKENS - 64
+        >= ATTACHMENT_ESTIMATE_TOKENS - 64
     )
 
     # 同时超长文本 + 附件时，两项剪枝正确叠加
@@ -771,12 +788,12 @@ def test_compaction_stage1_strips_old_tool_images_preserves_recent_and_pairing(
             )
         ],
     )
-    pruned_both: Message = prune_message_tool_results(huge_img_msg, prune_text=True, strip_attachments=True)
+    pruned_both: Message = prune_tool_results(huge_img_msg, prune_text=True, strip_attachments=True)
     assert PRUNE_MARKER in pruned_both.tool_results[0].content
     assert PRUNE_ATTACHMENT_MARKER in pruned_both.tool_results[0].content
     assert pruned_both.tool_results[0].attachments == []
 
-    # 2. TaskAgent 多轮 Stage 1：剥离 Turn 1 旧图、保留 Turn 2 近期图、保留配对与 Thinking 签名且跳过 Stage 2
+    # 2. TaskAgent 多轮出站剪枝：剥离 Turn 1 旧图、保留 Turn 2 近期图、保留配对与 Thinking 签名且跳过滚动摘要
     thinking_blocks: list[dict[str, Any]] = [
         {"index": 0, "type": "thinking", "thinking": "看图思考", "signature": "sig-keep"}
     ]
@@ -835,7 +852,7 @@ def test_compaction_stage1_strips_old_tool_images_preserves_recent_and_pairing(
     finally:
         agent.close()
 
-    # Stage 1 降压足够，未调用 Stage 2 摘要模型且 history_epoch 保持 0
+    # 出站剪枝降压足够，未调用滚动摘要模型且 history_epoch 保持 0
     assert len(gw.requests) == 1
     assert agent.session.summary == ""
     assert agent.session.history_epoch == 0
@@ -862,9 +879,9 @@ def test_compaction_stage1_strips_old_tool_images_preserves_recent_and_pairing(
         Message(role=Role.ASSISTANT, tool_calls=[ToolCall(id="s3", name=IMAGE_READ_TOOL, arguments={})]),
         Message(role=Role.USER, tool_results=[ToolResult(id="s3", name=IMAGE_READ_TOOL, content="3", attachments=[att3])]),
     ]
-    cutoff: int = select_attachment_prune_cutoff(single_turn_msgs, offset=1, keep_turns=2, keep_recent_image_messages=2)
+    cutoff: int = select_attachment_cutoff(single_turn_msgs, offset=1, keep_turns=2, keep_recent_images=2)
     assert cutoff == 5
-    assert count_prunable_tool_attachments(single_turn_msgs, 1, cutoff) == 1
+    assert count_prunable_attachments(single_turn_msgs, 1, cutoff) == 1
 
 
 def test_fork_and_delete_round_preserve_or_reset_attachment_watermarks(
@@ -891,7 +908,7 @@ def test_fork_and_delete_round_preserve_or_reset_attachment_watermarks(
         Message(role=Role.ASSISTANT, content="A3"),
     ])
     agent._init_round()
-    agent._apply_stage1_prune(len(agent.session.messages), keep_turns=2, keep_recent_image_messages=2)
+    agent._prune_context(len(agent.session.messages), keep_turns=2, keep_recent_images=2)
     assert agent._pruned_attachments_until_index == 5
 
     # 1. 完整前缀 fork 继承附件剥离水位，子会话出站投影与父会话保持一致 [0, 1]
@@ -1567,7 +1584,7 @@ def test_mixed_history_overflow_preserves_active_turn_signatures_and_skips_stale
                 )
             ],
             RuntimeError("prompt is too long: exceeds context window"),
-            # Stage 2 滚动摘要请求返回旧轮次摘要
+            # 滚动摘要请求返回旧轮次摘要
             [Delta(id="sum-1", content="旧轮次摘要文本", finish_reason=FinishReason.STOP)],
             # 摘要成功后的溢出重试请求
             [Delta(id="a3", content="混合历史溢出自愈成功", finish_reason=FinishReason.STOP)],
@@ -1643,7 +1660,7 @@ def test_mixed_history_overflow_preserves_active_turn_signatures_and_skips_stale
     ])
     agent2._init_round()
     try:
-        ok, warn = agent2._run_stage2_summary(agent2.session.messages[1:3], 3)
+        ok, warn = agent2._summarize_context(agent2.session.messages[1:3], 3)
         assert ok is True
         assert warn is None
         projected: list[Message] = agent2._get_request_messages()
@@ -1946,7 +1963,7 @@ def test_tool_image_cache_lru_eviction_and_concurrent_thread_safety(
             start_barrier.wait()
             for step in range(25):
                 idx: int = (worker_id + step) % 8
-                out: ToolOutput = _image.read_image_sync(f"img_{idx}.png", policy)
+                out: ToolOutput = _image.read_image(f"img_{idx}.png", policy)
                 att: Attachment = out.attachments[0]
                 snap: _image.ToolImageSnapshot | None = _image.resolve_tool_image_bytes(att, policy=policy)
                 assert snap is not None

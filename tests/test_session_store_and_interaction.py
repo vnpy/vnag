@@ -29,8 +29,8 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
+from vnag.storage import SESSION_INDEX_FILENAME
 from vnag.tools import interaction_tools
-from vnag.tools._storage import SESSION_INDEX_FILENAME
 from vnag.utility import write_text_atomic
 
 
