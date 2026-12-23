@@ -10,13 +10,13 @@ from typing import Any
 from .gateway import BaseGateway, sanitize_diagnostic
 from .interaction import AskHandler
 from .object import (
-    Attachment, Delta, ModelInfo, Request, Session, SessionMeta,
+    Attachment, Delta, ModelInfo, Request, Response, Session, SessionMeta,
     ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
 from .mcp import McpManager
 from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
 from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
-from .path_policy import PathPolicy, get_active_path_policy, use_path_policy
+from .path_policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
 from .profile import default_profile as default_profile
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
@@ -56,6 +56,17 @@ def _default_gateway_name(gateway: BaseGateway) -> str:
     return "default"
 
 
+def _same_path_policy(current: PathPolicy | None, requested: PathPolicy) -> bool:
+    """判断已有策略与目标 PathPolicy 的生效路径边界配置是否等价。"""
+    if current is requested:
+        return True
+    return current is not None and (
+        current.cwd, current.spill_dir, current.home_dir, current.read_allowlist, current.denied_roots
+    ) == (
+        requested.cwd, requested.spill_dir, requested.home_dir, requested.read_allowlist, requested.denied_roots
+    )
+
+
 class AgentEngine:
     """
     智能体引擎：负责智能体类的发现和注册，并提供智能体实例创建的工厂方法。
@@ -71,10 +82,7 @@ class AgentEngine:
     ) -> None:
         """初始化引擎、注册默认主网关并配置隔离路径，不在构造期创建目录。"""
         _validate_gateway_instance(gateway)
-        if path_policy is not None and not isinstance(path_policy, PathPolicy):
-            raise TypeError(
-                f"path_policy 必须为 PathPolicy 实例，实际为 {type(path_policy).__name__}"
-            )
+        validate_path_policy(path_policy)
 
         self._default_gateway_name: str = (
             _validate_gateway_name(gateway_name)
@@ -351,9 +359,11 @@ class AgentEngine:
     def create_agent(
         self, profile: Profile, save: bool = False, *,
         gateway_name: str | None = None, approve: ToolApproveCallback | None = None,
-        ask_handler: AskHandler | None = None, register: bool = True,
+        ask_handler: AskHandler | None = None, path_policy: PathPolicy | None = None,
+        register: bool = True,
     ) -> TaskAgent:
-        """新建智能体；可通过 gateway_name 路由、approve/ask_handler 绑定回调、register=False 免常驻注册。"""
+        """新建智能体；可通过 gateway_name 路由、approve/ask_handler/path_policy 绑定会话配置、register=False 免常驻注册。"""
+        validate_path_policy(path_policy)
         target_gateway: str = gateway_name or ""
         if target_gateway:
             self.get_gateway(target_gateway)
@@ -364,7 +374,10 @@ class AgentEngine:
 
         session: Session = Session(id=session_id, profile=profile.name, name="默认会话", gateway_name=target_gateway)
         try:
-            agent: TaskAgent = TaskAgent(self, profile, session, save=save, approve=approve, ask_handler=ask_handler)
+            agent: TaskAgent = TaskAgent(
+                self, profile, session, save=save,
+                approve=approve, ask_handler=ask_handler, path_policy=path_policy,
+            )
         except BaseException:
             if not register:
                 self._session_store.clear_ephemeral(session_id)
@@ -376,13 +389,16 @@ class AgentEngine:
 
     def fork_agent(
         self, session_id: str, *,
-        message_count: int | None = None, name: str | None = None, save: bool | None = None,
+        message_count: int | None = None, name: str | None = None,
+        save: bool | None = None, path_policy: PathPolicy | None = None,
     ) -> TaskAgent:
         """从指定会话的平衡前缀分叉创建新的智能体并注册到引擎。"""
         parent: TaskAgent | None = self.get_agent(session_id)
         if parent is None:
             raise ValueError(f"会话 [{session_id}] 不存在")
-        return parent.fork(message_count=message_count, name=name, save=save)
+        return parent.fork(
+            message_count=message_count, name=name, save=save, path_policy=path_policy
+        )
 
     def delete_agent(self, session_id: str) -> bool:
         """删除已知智能体（兼容未物化索引会话）：先删磁盘文件再清理内存与日志句柄。"""
@@ -414,11 +430,14 @@ class AgentEngine:
                 merged[sid] = session_to_meta(agent.session)
         return sorted(merged.values(), key=lambda m: m.id, reverse=True)
 
-    def get_agent(self, session_id: str) -> TaskAgent | None:
-        """获取智能体；未物化时在锁外按需反序列化单会话 JSON，失效条目自动隐去并告警。"""
+    def get_agent(self, session_id: str, *, path_policy: PathPolicy | None = None) -> TaskAgent | None:
+        """获取智能体；冷加载时绑定 path_policy，缓存命中且显式策略冲突时显式抛 ValueError。"""
+        validate_path_policy(path_policy)
         with self._session_lock:
             cached: TaskAgent | None = self._agents.get(session_id)
             if cached is not None:
+                if path_policy is not None and not _same_path_policy(cached.path_policy, path_policy):
+                    raise ValueError(f"会话 [{session_id}] 已加载且绑定了不同的 path_policy，禁止静默切换工作区")
                 return cached
 
         loaded: tuple[Session, Profile] | None = self._session_store.load_session(
@@ -428,11 +447,13 @@ class AgentEngine:
             return None
 
         session, profile = loaded
-        agent: TaskAgent = TaskAgent(self, profile, session, save=True)
+        agent: TaskAgent = TaskAgent(self, profile, session, save=True, path_policy=path_policy)
         with self._session_lock:
             existing: TaskAgent | None = self._agents.get(session.id)
             if existing is not None:
                 agent.close()
+                if path_policy is not None and not _same_path_policy(existing.path_policy, path_policy):
+                    raise ValueError(f"会话 [{session_id}] 已加载且绑定了不同的 path_policy，禁止静默切换工作区")
                 return existing
             if not self._session_store.contains(session_id):
                 agent.close()
@@ -500,20 +521,24 @@ class AgentEngine:
         local_tool: LocalTool | None = self._local_manager.get_tool(tool_name)
         return local_tool is not None and local_tool.concurrency_safe
 
-    def _local_path_policy(self, *, spill_dir: Path | None = None) -> PathPolicy:
-        """确定本地工具执行期生效的 PathPolicy，保护引擎 home_dir 并按需挂载会话 spill_dir。"""
-        base: PathPolicy | None = self.path_policy if self.path_policy is not None else get_active_path_policy()
-        policy: PathPolicy = (
-            PathPolicy(cwd=Path.cwd(), home_dir=self.home_dir)
-            if base is None
-            else base.with_denied_root(self.home_dir)
-        )
+    def has_tool(self, tool_name: str) -> bool:
+        """判断指定工具当前是否在引擎目录（含启用中的技能入口）中可用。"""
+        if tool_name == SkillManager.TOOL_NAME:
+            return self.get_skill_schema() is not None
+        with self._mcp_schema_lock:
+            return tool_name in self._local_schemas or tool_name in self._mcp_schemas or tool_name in self._agent_tools
+
+    def _local_path_policy(self, *, path_policy: PathPolicy | None = None, spill_dir: Path | None = None) -> PathPolicy:
+        """确定执行期生效的 PathPolicy（会话级 > 引擎默认 > 上下文绑定 > cwd），保护引擎 home_dir 并按需挂载 spill_dir。"""
+        base: PathPolicy | None = path_policy or self.path_policy or get_active_path_policy()
+        policy: PathPolicy = PathPolicy(cwd=Path.cwd(), home_dir=self.home_dir) if base is None else base.with_denied_root(self.home_dir)
         if spill_dir is not None and policy.spill_dir is None:
             policy = policy.with_spill_dir(spill_dir)
         return policy
 
-    def execute_tool(self, tool_call: ToolCall, *, spill_dir: Path | None = None) -> ToolResult:
+    def execute_tool(self, tool_call: ToolCall, *, spill_dir: Path | None = None, path_policy: PathPolicy | None = None) -> ToolResult:
         """执行单个工具并返回结果，统一收口异常为 is_error=True 并按需仅对文本溢写。"""
+        validated_policy: PathPolicy | None = validate_path_policy(path_policy)
         error_message: str | None = tool_call.parse_error or None
         result_content: str = ""
         result_attachments: list[Attachment] = []
@@ -522,7 +547,7 @@ class AgentEngine:
 
         if error_message is None:
             try:
-                local_policy: PathPolicy = self._local_path_policy(spill_dir=requested_spill)
+                local_policy: PathPolicy = self._local_path_policy(path_policy=validated_policy, spill_dir=requested_spill)
                 effective_spill = local_policy.spill_dir
 
                 mcp_schemas: dict[str, ToolSchema] = self._mcp_schemas
@@ -541,7 +566,8 @@ class AgentEngine:
                     prompt: Any = tool_call.arguments.get("prompt")
                     if not isinstance(prompt, str):
                         raise ToolError(f"工具 [{tool_call.name}] 缺少有效的字符串参数 prompt")
-                    result_content = agent_tool.execute(prompt)
+                    kwargs: dict[str, Any] = {"path_policy": validated_policy.with_spill_dir(None)} if validated_policy is not None else {}
+                    result_content = agent_tool.execute(prompt, **kwargs)
                 elif tool_call.name == SkillManager.TOOL_NAME:
                     skill_name: Any = tool_call.arguments.get("skill_name")
                     if not isinstance(skill_name, str):
@@ -562,10 +588,17 @@ class AgentEngine:
 
         return ToolResult(id=tool_call.id, name=tool_call.name, content=result_content, is_error=False, attachments=result_attachments)
 
-    def stream(self, request: Request, *, gateway_name: str | None = None) -> Generator[Delta]:
-        """按指定网关或默认主网关发起流式对话，仅在推进或关闭底层流时绑定引擎 PathPolicy。"""
+    def invoke(self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None) -> Response:
+        """按指定网关或默认主网关发起阻塞式对话，并在调用期间绑定生效 PathPolicy。"""
         gateway: BaseGateway = self.get_gateway(gateway_name)
-        policy: PathPolicy = self._local_path_policy()
+        policy: PathPolicy = self._local_path_policy(path_policy=validate_path_policy(path_policy))
+        with use_path_policy(policy):
+            return gateway.invoke(request)
+
+    def stream(self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None) -> Generator[Delta]:
+        """按指定网关或默认主网关发起流式对话，仅在推进或关闭底层流时绑定生效 PathPolicy。"""
+        gateway: BaseGateway = self.get_gateway(gateway_name)
+        policy: PathPolicy = self._local_path_policy(path_policy=validate_path_policy(path_policy))
 
         def _iter() -> Generator[Delta]:
             with use_path_policy(policy):

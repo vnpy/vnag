@@ -316,6 +316,13 @@ class PathPolicy:
         return True
 
 
+def validate_path_policy(policy: PathPolicy | None, *, name: str = "path_policy") -> PathPolicy | None:
+    """校验可选 PathPolicy 实例，非法类型立即抛出 TypeError。"""
+    if policy is not None and not isinstance(policy, PathPolicy):
+        raise TypeError(f"{name} 必须为 PathPolicy 实例，实际为 {type(policy).__name__}")
+    return policy
+
+
 def get_active_path_policy() -> PathPolicy | None:
     """返回当前上下文显式绑定的 PathPolicy；未绑定时返回 None。"""
     return _active_path_policy.get()
@@ -324,10 +331,7 @@ def get_active_path_policy() -> PathPolicy | None:
 @contextmanager
 def use_path_policy(policy: PathPolicy | None) -> Iterator[None]:
     """在当前调用上下文临时绑定 PathPolicy，退出时自动恢复。"""
-    if policy is not None and not isinstance(policy, PathPolicy):
-        raise TypeError(
-            f"policy 必须为 PathPolicy 实例或 None，实际为 {type(policy).__name__}"
-        )
+    validate_path_policy(policy, name="policy")
     token: Token[PathPolicy | None] = _active_path_policy.set(policy)
     try:
         yield
@@ -337,12 +341,9 @@ def use_path_policy(policy: PathPolicy | None) -> Iterator[None]:
 
 def resolve_path_policy(policy: PathPolicy | None = None) -> PathPolicy:
     """解析当前生效的 PathPolicy（显式传入 > 上下文绑定 > 锚定 Path.cwd() 的默认策略）。"""
-    if policy is not None:
-        if not isinstance(policy, PathPolicy):
-            raise TypeError(
-                f"policy 必须为 PathPolicy 实例，实际为 {type(policy).__name__}"
-            )
-        return policy
+    validated: PathPolicy | None = validate_path_policy(policy, name="policy")
+    if validated is not None:
+        return validated
 
     active: PathPolicy | None = _active_path_policy.get()
     if active is not None:

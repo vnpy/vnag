@@ -159,6 +159,13 @@ def _parse_enable_cache(raw: Any, *, is_deepseek: bool) -> bool:
     return default_value
 
 
+def _require_max_tokens(max_tokens: int | None) -> int:
+    """校验 Anthropic 必传参数 max_tokens 为大于 0 的整数，缺失或非法时显式抛错。"""
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError("max_tokens 为 Anthropic 必传参数，必须为大于 0 的整数")
+    return max_tokens
+
+
 def _read_non_neg_int(obj: Any, attr: str) -> int | None:
     """从 SDK usage 对象读取非负整数属性，缺失或非法时返回 None。"""
     value: Any = getattr(obj, attr, None)
@@ -481,19 +488,35 @@ class AnthropicGateway(BaseGateway):
 
         return system_prompt, anthropic_messages
 
+    def _normalize_effort(self, reasoning_effort: str | None) -> str:
+        """解析请求或网关级 reasoning_effort，统一归一为空串或小写档位。"""
+        raw_effort: str = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else self.reasoning_effort
+        )
+        effort: str = raw_effort.strip().lower()
+        return "" if effort == "auto" else effort
+
+    def resolve_thinking_budget(
+        self,
+        model: str,
+        reasoning_effort: str | None = None,
+    ) -> int | None:
+        """返回旧代际 Anthropic 固定思考预算 budget_tokens；不适用或自适应思考时返回 None。"""
+        if self._is_deepseek_endpoint() or self._supports_adaptive_thinking(model):
+            return None
+        effort: str = self._normalize_effort(reasoning_effort)
+        if not effort or effort == "off":
+            return None
+        return _EFFORT_BUDGET_MAP.get(effort, self.thinking_budget_tokens)
+
     def _build_thinking_params(
         self,
         request: Request,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
         """根据端点协议与推理档位构造 (thinking, extra_body, thinking_enabled)。"""
-        raw_effort: str = (
-            request.reasoning_effort
-            if request.reasoning_effort is not None
-            else self.reasoning_effort
-        )
-        effort: str = raw_effort.strip().lower()
-        if effort == "auto":
-            effort = ""
+        effort: str = self._normalize_effort(request.reasoning_effort)
 
         if self._is_deepseek_endpoint():
             if not effort:
@@ -521,7 +544,10 @@ class AnthropicGateway(BaseGateway):
                 True,
             )
 
-        budget: int = _EFFORT_BUDGET_MAP.get(effort, self.thinking_budget_tokens)
+        budget: int | None = self.resolve_thinking_budget(
+            request.model, request.reasoning_effort
+        )
+        assert budget is not None  # 前置分支已排除 DeepSeek、adaptive 与空/off 档位
         if budget < _MIN_THINKING_BUDGET:
             raise ValueError(
                 f"Anthropic 思考预算 budget_tokens ({budget}) 不能小于 {_MIN_THINKING_BUDGET}"
@@ -538,15 +564,21 @@ class AnthropicGateway(BaseGateway):
         request: Request,
         *,
         stream: bool,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """统一拼装 invoke() 与 stream() 的 messages.create 请求参数。"""
+        resolved_max_tokens: int = (
+            _require_max_tokens(request.max_tokens)
+            if max_tokens is None
+            else max_tokens
+        )
         system_prompt, anthropic_messages = self._convert_messages(request.messages)
         thinking_param, extra_body, thinking_enabled = self._build_thinking_params(request)
 
         create_params: dict[str, Any] = {
             "model": request.model,
             "messages": anthropic_messages,
-            "max_tokens": request.max_tokens,
+            "max_tokens": resolved_max_tokens,
         }
         if stream:
             create_params["stream"] = True
@@ -612,15 +644,14 @@ class AnthropicGateway(BaseGateway):
 
     def invoke(self, request: Request) -> Response:
         """常规调用接口：将已准备好的消息发送给模型并一次性产出文本与推理块。"""
+        max_tokens: int = _require_max_tokens(request.max_tokens)
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return Response(id="", content="LLM客户端未初始化", usage=Usage())
 
-        if not request.max_tokens:
-            self.write_log("max_tokens 为 Anthropic 必传参数")
-            return Response(id="", content="max_tokens 不能为空", usage=Usage())
-
-        create_params: dict[str, Any] = self._build_create_params(request, stream=False)
+        create_params: dict[str, Any] = self._build_create_params(
+            request, stream=False, max_tokens=max_tokens
+        )
         response: AnthropicMessage = self.client.messages.create(**create_params)
 
         usage: Usage = _merge_anthropic_usage(response.usage)
@@ -684,128 +715,138 @@ class AnthropicGateway(BaseGateway):
             message=message,
         )
 
+    @staticmethod
+    def _empty_stream() -> Generator[Delta]:
+        """返回立即结束的空流式生成器。"""
+        return
+        yield
+
     def stream(self, request: Request) -> Generator[Delta]:
         """流式调用接口：在适配器内拼装完整 thinking 签名与密文，块闭合时一次性产出。"""
+        max_tokens: int = _require_max_tokens(request.max_tokens)
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
-            return
+            return self._empty_stream()
 
-        if not request.max_tokens:
-            self.write_log("max_tokens 为 Anthropic 必传参数")
-            return
+        client: Anthropic = self.client
 
-        create_params: dict[str, Any] = self._build_create_params(request, stream=True)
-        stream: Stream[MessageStreamEvent] = self.client.messages.create(**create_params)
+        def _iter() -> Generator[Delta]:
+            create_params: dict[str, Any] = self._build_create_params(
+                request, stream=True, max_tokens=max_tokens
+            )
+            stream: Stream[MessageStreamEvent] = client.messages.create(**create_params)
 
-        response_id: str = ""
-        usage_acc: Usage = Usage()
-        pending_tools: dict[int, _PendingToolCall] = {}
-        pending_thinking: dict[int, _PendingThinking] = {}
+            response_id: str = ""
+            usage_acc: Usage = Usage()
+            pending_tools: dict[int, _PendingToolCall] = {}
+            pending_thinking: dict[int, _PendingThinking] = {}
 
-        try:
-            for stream_event in stream:
-                match stream_event.type:
-                    case "message_start":
-                        response_id = stream_event.message.id
-                        usage_acc = _merge_anthropic_usage(stream_event.message.usage)
+            try:
+                for stream_event in stream:
+                    match stream_event.type:
+                        case "message_start":
+                            response_id = stream_event.message.id
+                            usage_acc = _merge_anthropic_usage(stream_event.message.usage)
 
-                    case "content_block_start":
-                        idx: int = stream_event.index
-                        cb: Any = stream_event.content_block
-                        match getattr(cb, "type", ""):
-                            case "tool_use":
-                                pending_tools[idx] = _PendingToolCall(
-                                    id=cb.id,
-                                    name=cb.name,
-                                    initial_input=getattr(cb, "input", None),
+                        case "content_block_start":
+                            idx: int = stream_event.index
+                            cb: Any = stream_event.content_block
+                            match getattr(cb, "type", ""):
+                                case "tool_use":
+                                    pending_tools[idx] = _PendingToolCall(
+                                        id=cb.id,
+                                        name=cb.name,
+                                        initial_input=getattr(cb, "input", None),
+                                    )
+                                case "thinking":
+                                    init_thinking: str = getattr(cb, "thinking", "") or ""
+                                    init_sig: str = getattr(cb, "signature", "") or ""
+                                    pending_thinking[idx] = _PendingThinking(
+                                        index=idx,
+                                        block_type="thinking",
+                                        thinking_parts=[init_thinking] if init_thinking else [],
+                                        signature_parts=[init_sig] if init_sig else [],
+                                    )
+                                    if init_thinking:
+                                        yield Delta(id=response_id, thinking=init_thinking)
+                                case "redacted_thinking":
+                                    pending_thinking[idx] = _PendingThinking(
+                                        index=idx,
+                                        block_type="redacted_thinking",
+                                        redacted_data=getattr(cb, "data", "") or "",
+                                    )
+
+                        case "content_block_delta":
+                            idx = stream_event.index
+                            delta_obj: Any = stream_event.delta
+                            match getattr(delta_obj, "type", ""):
+                                case "text_delta":
+                                    yield Delta(id=response_id, content=delta_obj.text)
+                                case "thinking_delta":
+                                    thinking_chunk: str = getattr(delta_obj, "thinking", "") or ""
+                                    if thinking_chunk:
+                                        _get_or_create_thinking(
+                                            pending_thinking, idx
+                                        ).thinking_parts.append(thinking_chunk)
+                                        yield Delta(id=response_id, thinking=thinking_chunk)
+                                case "signature_delta":
+                                    # 在适配器内拼装签名碎片，待块闭合时一次性产出，避免被覆盖
+                                    sig_chunk: str = getattr(delta_obj, "signature", "") or ""
+                                    if sig_chunk:
+                                        _get_or_create_thinking(
+                                            pending_thinking, idx
+                                        ).signature_parts.append(sig_chunk)
+                                case "input_json_delta":
+                                    pending_tool = pending_tools.get(idx)
+                                    if pending_tool is not None:
+                                        pending_tool.json_parts.append(delta_obj.partial_json)
+
+                        case "content_block_stop":
+                            finished_state: _PendingThinking | None = pending_thinking.pop(
+                                stream_event.index,
+                                None,
+                            )
+                            if finished_state is not None:
+                                finished_item = finished_state.to_reasoning_item()
+                                if finished_item is not None:
+                                    yield Delta(id=response_id, reasoning=[finished_item])
+
+                        case "message_delta":
+                            finish_reason: FinishReason = FinishReason.UNKNOWN
+                            if stream_event.delta.stop_reason:
+                                finish_reason = ANTHROPIC_FINISH_REASON_MAP.get(
+                                    stream_event.delta.stop_reason, FinishReason.UNKNOWN
                                 )
-                            case "thinking":
-                                init_thinking: str = getattr(cb, "thinking", "") or ""
-                                init_sig: str = getattr(cb, "signature", "") or ""
-                                pending_thinking[idx] = _PendingThinking(
-                                    index=idx,
-                                    block_type="thinking",
-                                    thinking_parts=[init_thinking] if init_thinking else [],
-                                    signature_parts=[init_sig] if init_sig else [],
-                                )
-                                if init_thinking:
-                                    yield Delta(id=response_id, thinking=init_thinking)
-                            case "redacted_thinking":
-                                pending_thinking[idx] = _PendingThinking(
-                                    index=idx,
-                                    block_type="redacted_thinking",
-                                    redacted_data=getattr(cb, "data", "") or "",
-                                )
 
-                    case "content_block_delta":
-                        idx = stream_event.index
-                        delta_obj: Any = stream_event.delta
-                        match getattr(delta_obj, "type", ""):
-                            case "text_delta":
-                                yield Delta(id=response_id, content=delta_obj.text)
-                            case "thinking_delta":
-                                thinking_chunk: str = getattr(delta_obj, "thinking", "") or ""
-                                if thinking_chunk:
-                                    _get_or_create_thinking(
-                                        pending_thinking, idx
-                                    ).thinking_parts.append(thinking_chunk)
-                                    yield Delta(id=response_id, thinking=thinking_chunk)
-                            case "signature_delta":
-                                # 在适配器内拼装签名碎片，待块闭合时一次性产出，避免被覆盖
-                                sig_chunk: str = getattr(delta_obj, "signature", "") or ""
-                                if sig_chunk:
-                                    _get_or_create_thinking(
-                                        pending_thinking, idx
-                                    ).signature_parts.append(sig_chunk)
-                            case "input_json_delta":
-                                pending_tool = pending_tools.get(idx)
-                                if pending_tool is not None:
-                                    pending_tool.json_parts.append(delta_obj.partial_json)
-
-                    case "content_block_stop":
-                        finished_state: _PendingThinking | None = pending_thinking.pop(
-                            stream_event.index,
-                            None,
-                        )
-                        if finished_state is not None:
-                            finished_item = finished_state.to_reasoning_item()
-                            if finished_item is not None:
-                                yield Delta(id=response_id, reasoning=[finished_item])
-
-                    case "message_delta":
-                        finish_reason: FinishReason = FinishReason.UNKNOWN
-                        if stream_event.delta.stop_reason:
-                            finish_reason = ANTHROPIC_FINISH_REASON_MAP.get(
-                                stream_event.delta.stop_reason, FinishReason.UNKNOWN
+                            usage_acc = _merge_anthropic_usage(
+                                getattr(stream_event, "usage", None),
+                                base=usage_acc,
+                            )
+                            delta = Delta(
+                                id=response_id,
+                                finish_reason=finish_reason,
+                                usage=usage_acc.model_copy(),
                             )
 
-                        usage_acc = _merge_anthropic_usage(
-                            getattr(stream_event, "usage", None),
-                            base=usage_acc,
-                        )
-                        delta = Delta(
-                            id=response_id,
-                            finish_reason=finish_reason,
-                            usage=usage_acc.model_copy(),
-                        )
+                            if pending_tools:
+                                delta.tool_calls = [
+                                    pending_tools[tool_idx].to_tool_call()
+                                    for tool_idx in sorted(pending_tools)
+                                ]
+                                pending_tools.clear()
 
-                        if pending_tools:
-                            delta.tool_calls = [
-                                pending_tools[tool_idx].to_tool_call()
-                                for tool_idx in sorted(pending_tools)
-                            ]
-                            pending_tools.clear()
+                                if finish_reason not in {
+                                    FinishReason.TOOL_CALLS,
+                                    FinishReason.LENGTH,
+                                }:
+                                    delta.finish_reason = FinishReason.TOOL_CALLS
 
-                            if finish_reason not in {
-                                FinishReason.TOOL_CALLS,
-                                FinishReason.LENGTH,
-                            }:
-                                delta.finish_reason = FinishReason.TOOL_CALLS
+                            yield delta
+            finally:
+                if hasattr(stream, "close"):
+                    stream.close()
 
-                        yield delta
-        finally:
-            if hasattr(stream, "close"):
-                stream.close()
+        return _iter()
 
     def get_model_info(self, model_id: str) -> ModelInfo | None:
         """零网络查询 Anthropic 或 DeepSeek `/anthropic` 端点的静态模型元数据。"""
@@ -826,6 +867,7 @@ class AnthropicGateway(BaseGateway):
                     id=model.id,
                     provider=provider,
                     name=getattr(model, "display_name", None) or model.id,
+                    max_output_tokens=_read_non_neg_int(model, "max_tokens") or 0,
                 )
                 for model in self.client.models.list(limit=1000)
             ]

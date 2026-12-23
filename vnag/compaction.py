@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from .constant import Role
 from .gateway import sanitize_diagnostic
@@ -66,6 +66,9 @@ KEEP_RECENT_IMAGES: Final[int] = 2
 
 MAX_HEADROOM_TOKENS: Final[int] = 65_536
 DEFAULT_RETAIN_RATIO: Final[float] = 0.16
+DEFAULT_MAX_TOKENS: Final[int] = 16_384
+DEFAULT_MAX_TOKENS_CAP: Final[int] = 32_768
+DEFAULT_THINKING_TEXT_HEADROOM: Final[int] = 8_192
 
 _CONTEXT_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(
@@ -314,89 +317,113 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
     return plaintext_messages
 
 
-def resolve_model_info(
-    engine: "AgentEngine",
-    gateway_name: str,
-    model: str,
-) -> ModelInfo | None:
-    """查询目标模型能力元数据：优先零网络静态目录，缺失时回退引擎缓存 list_models()。"""
+def is_positive_int(value: Any) -> TypeGuard[int]:
+    """判断值是否为大于 0 的整数（显式排除 bool）。"""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def resolve_max_tokens(profile: Profile, model_info: ModelInfo | None = None, *, thinking_budget: int | None = None) -> int:
+    """统一解析输出 Token 预算：显式配置优先，自动路径封顶 32768 并为固定思考预算留足正文空间。"""
+    if is_positive_int(profile.max_tokens):
+        return profile.max_tokens
+    max_output: int = model_info.max_output_tokens if model_info is not None and model_info.max_output_tokens > 0 else 0
+    base: int = min(max_output, DEFAULT_MAX_TOKENS_CAP) if max_output > 0 else DEFAULT_MAX_TOKENS
+    if is_positive_int(thinking_budget) and base <= thinking_budget:
+        desired: int = thinking_budget + DEFAULT_THINKING_TEXT_HEADROOM
+        return min(max_output, desired) if max_output > 0 else desired
+    return base
+
+
+def resolve_thinking_budget(engine: "AgentEngine", gateway_name: str, model: str, reasoning_effort: str | None = None) -> int | None:
+    """查询目标网关对当前模型与推理档位启用的固定思考预算；不适用时返回 None。"""
+    get_gateway = getattr(engine, "get_gateway", None)
+    if not model or not callable(get_gateway):
+        return None
+    try:
+        resolver = getattr(get_gateway(gateway_name or None), "resolve_thinking_budget", None)
+        budget: Any = resolver(model, reasoning_effort) if callable(resolver) else None
+    except Exception:
+        return None
+    return budget if is_positive_int(budget) else None
+
+
+def _merge_model_info(primary: ModelInfo | None, fallback: ModelInfo | None) -> ModelInfo | None:
+    """合并两组模型元数据，保留两侧已知的正数上下文窗口、输出上限与推理档位。"""
+    if primary is None or fallback is None:
+        return primary or fallback
+    return ModelInfo(
+        id=primary.id or fallback.id, provider=primary.provider or fallback.provider, name=primary.name or fallback.name,
+        context_window=primary.context_window if primary.context_window > 0 else fallback.context_window,
+        max_output_tokens=primary.max_output_tokens if primary.max_output_tokens > 0 else fallback.max_output_tokens,
+        reasoning_efforts=list(primary.reasoning_efforts or fallback.reasoning_efforts),
+        default_reasoning_effort=primary.default_reasoning_effort if primary.default_reasoning_effort is not None else fallback.default_reasoning_effort,
+    )
+
+
+def resolve_model_info(engine: "AgentEngine", gateway_name: str, model: str, *, allow_list_models: bool = True) -> ModelInfo | None:
+    """查询目标模型能力元数据：优先零网络静态目录与引擎缓存，按需回退并合并动态列表互补字段。"""
     if not model:
         return None
 
+    static_info: ModelInfo | None = None
     get_gateway = getattr(engine, "get_gateway", None)
     if callable(get_gateway):
         try:
-            gateway: Any = get_gateway(gateway_name or None)
-            get_info = getattr(gateway, "get_model_info", None) if gateway is not None else None
+            get_info = getattr(get_gateway(gateway_name or None), "get_model_info", None)
             if callable(get_info):
-                info: ModelInfo | None = get_info(model)
-                if info is not None and info.context_window > 0:
-                    return info
+                static_info = get_info(model)
         except Exception:
             pass
+
+    cache: Any = getattr(engine, "_models_by_gateway", None)
+    resolved_gw: str = gateway_name or str(getattr(engine, "default_gateway_name", "") or "")
+    cached_models: Any = cache.get(resolved_gw) if isinstance(cache, dict) else None
+    cached_info: ModelInfo | None = next((m for m in cached_models if m.id == model), None) if isinstance(cached_models, list) else None
+    merged: ModelInfo | None = _merge_model_info(cached_info, static_info)
+
+    if not allow_list_models or (merged is not None and merged.context_window > 0 and merged.max_output_tokens > 0):
+        return merged
 
     list_models = getattr(engine, "list_models", None)
     if callable(list_models):
         try:
-            models: list[ModelInfo] = (
-                list_models(gateway_name) if gateway_name else list_models()
-            )
+            models: list[ModelInfo] = list_models(gateway_name) if gateway_name else list_models()
         except Exception:
-            return None
-        for item in models:
-            if item.id == model and item.context_window > 0:
-                return item
-
-    return None
+            return merged
+        return _merge_model_info(next((m for m in models if m.id == model), None), merged)
+    return merged
 
 
 def _resolve_window(
-    engine: "AgentEngine",
-    profile: Profile,
-    gateway_name: str,
-    model: str,
+    engine: "AgentEngine", profile: Profile, gateway_name: str, model: str,
+    *, model_info: ModelInfo | None = None, reasoning_effort: str | None = None,
 ) -> tuple[int, int] | None:
     """解析目标模型的 `(context_window, reserved_output)`；窗口未知时返回 None。"""
-    model_info: ModelInfo | None = resolve_model_info(engine, gateway_name, model)
-    if model_info is None or model_info.context_window <= 0:
+    resolved_info: ModelInfo | None = model_info if model_info is not None else resolve_model_info(engine, gateway_name, model)
+    if resolved_info is None or resolved_info.context_window <= 0:
         return None
-    reserved_output: int = (
-        profile.max_tokens
-        if profile.max_tokens is not None
-        else model_info.max_output_tokens
-    )
-    return model_info.context_window, reserved_output
+    effort: str | None = reasoning_effort if reasoning_effort is not None else profile.reasoning_effort
+    thinking_budget: int | None = resolve_thinking_budget(engine, gateway_name, model, effort)
+    return resolved_info.context_window, resolve_max_tokens(profile, resolved_info, thinking_budget=thinking_budget)
 
 
 def resolve_compaction_budget(
-    engine: "AgentEngine",
-    profile: Profile,
-    gateway_name: str,
-    model: str,
+    engine: "AgentEngine", profile: Profile, gateway_name: str, model: str,
+    *, model_info: ModelInfo | None = None, reasoning_effort: str | None = None,
 ) -> CompactionBudget | None:
     """按 Profile.compaction_ratio 与目标模型上下文窗口计算安全压缩预算。"""
     if profile.compaction_ratio is None:
         return None
-    window_spec: tuple[int, int] | None = _resolve_window(
-        engine, profile, gateway_name, model
-    )
-    if window_spec is None:
-        return None
-    return compute_compaction_budget(
-        window_spec[0], window_spec[1], threshold_ratio=profile.compaction_ratio
-    )
+    window_spec = _resolve_window(engine, profile, gateway_name, model, model_info=model_info, reasoning_effort=reasoning_effort)
+    return compute_compaction_budget(window_spec[0], window_spec[1], threshold_ratio=profile.compaction_ratio) if window_spec else None
 
 
 def resolve_summary_budget(
-    engine: "AgentEngine",
-    profile: Profile,
-    gateway_name: str,
-    model: str,
+    engine: "AgentEngine", profile: Profile, gateway_name: str, model: str,
+    *, model_info: ModelInfo | None = None, reasoning_effort: str | None = None,
 ) -> int | None:
     """返回目标模型单次摘要请求可安全承载的输入 Token 预算；未知窗口返回 None。"""
-    window_spec: tuple[int, int] | None = _resolve_window(
-        engine, profile, gateway_name, model
-    )
+    window_spec = _resolve_window(engine, profile, gateway_name, model, model_info=model_info, reasoning_effort=reasoning_effort)
     if window_spec is None:
         return None
     usable: int = window_spec[0] - max(0, window_spec[1])

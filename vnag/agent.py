@@ -8,17 +8,18 @@ from dataclasses import dataclass, field
 import inspect
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from .object import (
-    Session, Profile, Delta, Request, Response, Message,
+    Session, Profile, Delta, Request, Response, Message, ModelInfo,
     Usage, ToolCall, ToolError, ToolResult, ToolSchema, Attachment
 )
 from .constant import Role, FinishReason, DeltaEvent
 from .gateway import sanitize_diagnostic
 from .interaction import AskHandler, use_ask_handler
 from .local import is_async_callable
+from .path_policy import PathPolicy, validate_path_policy
 from .compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
@@ -41,10 +42,14 @@ from .compaction import (
     has_user_input,
     is_context_overflow_error,
     is_continuation_message,
+    is_positive_int,
     merge_reasoning,
     prune_tool_results,
     resolve_compaction_budget,
+    resolve_max_tokens,
+    resolve_model_info,
     resolve_summary_budget,
+    resolve_thinking_budget,
     select_compaction_cutoff,
     select_round_cutoff,
     split_summary_chunks,
@@ -70,6 +75,37 @@ if TYPE_CHECKING:
 type ToolApproveCallback = Callable[[ToolCall], bool]
 
 MAX_TOOL_CONCURRENCY: int = 8
+MAX_ALLOWED_TOOLS_HINT: Final[int] = 20
+MAX_DENIED_TOOL_HINT_CHARS: Final[int] = 512
+MAX_TOOL_NAME_HINT_CHARS: Final[int] = 64
+TOOL_ARG_LENGTH_HINT: Final[str] = (
+    "提示：本轮响应因达到 max_tokens 输出上限被截断（finish_reason=LENGTH），"
+    "工具参数 JSON 可能不完整。请拆小写入内容，或改用 edit / apply_patch 分段编辑。"
+)
+
+
+def _format_tool_denied_message(reason: str, allowed: tuple[str, ...]) -> str:
+    """构造受总字符与数量上限约束的工具拒绝提示，保留总数与省略计数。"""
+    safe_reason: str = sanitize_diagnostic(reason, max_len=200)
+    if not allowed:
+        return f"{safe_reason}；当前会话未启用任何工具。"
+
+    total: int = len(allowed)
+    shown: list[str] = []
+    best: str = f"{safe_reason}。当前可用工具 (共 {total} 个，已省略 {total} 个)"
+    for name in allowed[:MAX_ALLOWED_TOOLS_HINT]:
+        shown.append(sanitize_diagnostic(name, max_len=MAX_TOOL_NAME_HINT_CHARS))
+        k: int = len(shown)
+        joined: str = ", ".join(shown)
+        candidate: str = (
+            f"{safe_reason}。当前可用工具 ({total}): {joined}"
+            if k == total
+            else f"{safe_reason}。当前可用工具 (共 {total} 个，展示前 {k} 个): {joined} ... (另有 {total - k} 个已省略)"
+        )
+        if len(candidate) > MAX_DENIED_TOOL_HINT_CHARS:
+            break
+        best = candidate
+    return best
 
 
 def _warning_delta(response_id: str, message: str) -> Delta:
@@ -136,10 +172,12 @@ class TaskAgent:
         *,
         approve: ToolApproveCallback | None = None,
         ask_handler: AskHandler | None = None,
+        path_policy: PathPolicy | None = None,
     ) -> None:
-        """构造函数，可选通过 approve / ask_handler 绑定会话级同步审批与提问回调。"""
+        """构造函数，可选通过 approve / ask_handler / path_policy 绑定会话级回调与路径策略。"""
         _validate_callback(approve, "approve")
         _validate_callback(ask_handler, "ask_handler")
+        validate_path_policy(path_policy)
 
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
@@ -147,6 +185,7 @@ class TaskAgent:
         self.save: bool = save
         self.approve: ToolApproveCallback | None = approve
         self.ask_handler: AskHandler | None = ask_handler
+        self._path_policy: PathPolicy | None = path_policy
         self._tracer: LogTracer | None = None
         self.current_step: StepResult | None = None
         self.aborted: bool = False
@@ -285,10 +324,34 @@ class TaskAgent:
         return str(getattr(gateway, "gateway_name", "") or getattr(gateway, "default_name", ""))
 
     def _stream_request(self, request: Request, gateway_name: str = "") -> Generator[Delta]:
-        """按会话网关路由流式请求；未绑定时保持单参数引擎调用以兼容轻量桩。"""
+        """按会话网关与路径策略路由流式请求；未绑定时保持最小参数调用以兼容轻量桩。"""
+        kwargs: dict[str, Any] = {}
         if gateway_name:
-            return self.engine.stream(request, gateway_name=gateway_name)
-        return self.engine.stream(request)
+            kwargs["gateway_name"] = gateway_name
+        if self._path_policy is not None:
+            kwargs["path_policy"] = self._path_policy
+        return self.engine.stream(request, **kwargs)
+
+    def _resolve_model_info(
+        self, cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None, *, allow_list_models: bool = False
+    ) -> ModelInfo | None:
+        """查询当前会话模型能力元数据；普通推理默认零网络，仅压缩流程按需启用在线发现。"""
+        if cache is None:
+            return resolve_model_info(self.engine, self.session.gateway_name, self.session.model, allow_list_models=allow_list_models)
+        gw_id, model = self._current_gateway_id(), self.session.model
+        if not allow_list_models and (gw_id, model, True) in cache:
+            return cache[(gw_id, model, True)]
+        key: tuple[str, str, bool] = (gw_id, model, allow_list_models)
+        if key not in cache:
+            cache[key] = resolve_model_info(self.engine, self.session.gateway_name, self.session.model, allow_list_models=allow_list_models)
+        return cache[key]
+
+    def _resolve_max_tokens(self, cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None) -> int:
+        """统一解析当前请求的输出 Token 预算（显式正整数优先，否则按模型上限与固定思考预算解析）。"""
+        if is_positive_int(self.profile.max_tokens):
+            return self.profile.max_tokens
+        budget: int | None = resolve_thinking_budget(self.engine, self.session.gateway_name, self.session.model, self._resolve_reasoning_effort())
+        return resolve_max_tokens(self.profile, self._resolve_model_info(cache, allow_list_models=False), thinking_budget=budget)
 
     def _resolve_reasoning_effort(self) -> str | None:
         """按 session > profile > 网关默认（None）优先级解析推理强度。"""
@@ -425,6 +488,7 @@ class TaskAgent:
         messages_to_compact: list[Message],
         *,
         previous_summary: str | None = None,
+        model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
     ) -> Request:
         """构造单批滚动摘要的纯文本 Request。"""
         summary_messages: list[Message] = [self.session.messages[0]]
@@ -441,7 +505,7 @@ class TaskAgent:
             messages=self._build_plaintext_messages(summary_messages),
             tool_schemas=[],
             temperature=1.0,
-            max_tokens=self.profile.max_tokens,
+            max_tokens=self._resolve_max_tokens(model_info_cache),
             reasoning_effort=self._resolve_reasoning_effort(),
         )
 
@@ -499,18 +563,19 @@ class TaskAgent:
         return self._request_text(request)
 
     def _summarize_context(
-        self,
-        messages_to_compact: list[Message],
-        preserve_start: int,
+        self, messages_to_compact: list[Message], preserve_start: int,
+        *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
     ) -> tuple[bool, str | None]:
         """执行纯文本滚动摘要（已知窗口超限时按平衡边界分批）并写回会话；失败返回告警。"""
         if self.aborted:
             return False, None
 
         summary_input: list[Message] = [prune_tool_results(m, strip_attachments=True) for m in messages_to_compact]
+        model_info: ModelInfo | None = self._resolve_model_info(model_info_cache, allow_list_models=True)
         input_budget: int | None = resolve_summary_budget(
-            self.engine, self.profile, self.session.gateway_name, self.session.model
-        )
+            self.engine, self.profile, self.session.gateway_name, self.session.model,
+            model_info=model_info, reasoning_effort=self._resolve_reasoning_effort(),
+        ) if model_info is not None and model_info.context_window > 0 else None
         rolling_summary: str = self.session.summary
         chunks: list[list[Message]] = [summary_input]
 
@@ -520,19 +585,17 @@ class TaskAgent:
                 Message(role=Role.USER, content=COMPACTION_PROMPT),
             ]
             if rolling_summary:
-                overhead_msgs.append(
-                    Message(role=Role.USER, content=f"{SUMMARY_PREFIX}\n{rolling_summary}")
-                )
-            chunk_budget: int = max(
-                1, input_budget - estimate_request_tokens(overhead_msgs) - COMPACTION_MAX_TOKENS
-            )
+                overhead_msgs.append(Message(role=Role.USER, content=f"{SUMMARY_PREFIX}\n{rolling_summary}"))
+            chunk_budget: int = max(1, input_budget - estimate_request_tokens(overhead_msgs) - COMPACTION_MAX_TOKENS)
             chunks = split_summary_chunks(summary_input, max_chunk_tokens=chunk_budget)
 
         try:
             for chunk in chunks:
                 if self.aborted:
                     return False, None
-                req: Request = self._build_summary_request(chunk, previous_summary=rolling_summary)
+                req: Request = self._build_summary_request(
+                    chunk, previous_summary=rolling_summary, model_info_cache=model_info_cache
+                )
                 chunk_summary, summary_warning = self._stream_summary_text(req)
                 if self.aborted:
                     return False, None
@@ -565,36 +628,22 @@ class TaskAgent:
         """返回历史轮优先压缩的上界（当前活跃轮起点）；无可压缩历史轮时由活跃轮切点回退推进至本轮内部。"""
         return self.round_start if 1 <= self.round_start < len(self.session.messages) else None
 
-    def _resolve_budget_cached(
-        self,
-        budget_cache: dict[tuple[str, str, float | None, int | None], CompactionBudget | None] | None,
-    ) -> CompactionBudget | None:
-        """按当前网关、模型与 Profile 压缩配置解析窗口预算，并在单次 stream() 内缓存（含未知窗口 None）。"""
-        if budget_cache is None:
-            return resolve_compaction_budget(
-                self.engine, self.profile, self.session.gateway_name, self.session.model
-            )
-        cache_key: tuple[str, str, float | None, int | None] = (
-            self._current_gateway_id(),
-            self.session.model,
-            self.profile.compaction_ratio,
-            self.profile.max_tokens,
-        )
-        if cache_key not in budget_cache:
-            budget_cache[cache_key] = resolve_compaction_budget(
-                self.engine, self.profile, self.session.gateway_name, self.session.model
-            )
-        return budget_cache[cache_key]
-
     def _maybe_compact_session(
         self,
         tool_schemas: list[ToolSchema] | None = None,
         *,
         in_active_round: bool = False,
-        budget_cache: dict[tuple[str, str, float | None, int | None], CompactionBudget | None] | None = None,
+        model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
     ) -> str | None:
         """按窗口预算或固定阈值执行剪枝与摘要压缩（支持轮前与单轮步间），摘要失败返回告警文本。"""
-        budget: CompactionBudget | None = self._resolve_budget_cached(budget_cache)
+        budget: CompactionBudget | None = None
+        if self.profile.compaction_ratio is not None:
+            model_info: ModelInfo | None = self._resolve_model_info(model_info_cache, allow_list_models=True)
+            if model_info is not None and model_info.context_window > 0:
+                budget = resolve_compaction_budget(
+                    self.engine, self.profile, self.session.gateway_name, self.session.model,
+                    model_info=model_info, reasoning_effort=self._resolve_reasoning_effort(),
+                )
         # 步间主动压缩仅在配置了窗口比例且模型窗口已知时触发，保持纯 fixed_threshold 轮次边界语义
         if in_active_round and budget is None:
             return None
@@ -648,10 +697,12 @@ class TaskAgent:
         if not target:
             return None
 
-        _, warning = self._summarize_context(*target)
+        _, warning = self._summarize_context(*target, model_info_cache=model_info_cache)
         return warning
 
-    def _compact_for_overflow(self) -> tuple[bool, str | None]:
+    def _compact_for_overflow(
+        self, *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None
+    ) -> tuple[bool, str | None]:
         """遭遇上下文溢出时执行被动剪枝与滚动摘要（优先压历史轮，否则按需压本轮早期步与最新超长输出），产生有效缩减返回 True。"""
         estimated_before: int = estimate_request_tokens(self._get_request_messages())
         pruned_count: int = self._prune_context(
@@ -674,7 +725,7 @@ class TaskAgent:
         compacted: bool = False
         warning: str | None = None
         if target:
-            compacted, warning = self._summarize_context(*target)
+            compacted, warning = self._summarize_context(*target, model_info_cache=model_info_cache)
             if self.aborted:
                 return False, None
 
@@ -733,6 +784,7 @@ class TaskAgent:
             parent_gateway_name=self.session.gateway_name, parent_model=self.session.model,
             parent_reasoning_effort=self._resolve_reasoning_effort(),
             parent_approve=self.approve, parent_spill_dir=self._get_spill_dir(),
+            parent_path_policy=self._path_policy,
             depth=active.depth if active is not None else 0,
             max_depth=active.max_depth if active is not None else DEFAULT_MAX_SUBAGENT_DEPTH,
             force_read_only=active.force_read_only if active is not None else False,
@@ -740,16 +792,24 @@ class TaskAgent:
             aborted_check=_is_aborted,
         )
 
-    def _deny_subagent_tool(self, tool_call: ToolCall) -> ToolResult | None:
-        """若当前处于子代理上下文且工具越界，返回错误结果；允许执行返回 None。"""
-        err: str | None = validate_subagent_tool_call(self.engine, tool_call)
-        if err is None:
+    def _deny_tool_call(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None) -> ToolResult | None:
+        """统一校验子代理边界、Profile 工具白名单与当前引擎目录可用性；拒绝时附带限长可用工具清单。"""
+        allowed: tuple[str, ...] = tuple(dict.fromkeys(s.name for s in self._get_tool_schemas())) if allowed_tools is None else allowed_tools
+        has_tool: Any = getattr(self.engine, "has_tool", None)
+        safe_name: str = sanitize_diagnostic(tool_call.name, max_len=MAX_TOOL_NAME_HINT_CHARS)
+        reason: str | None = validate_subagent_tool_call(self.engine, tool_call)
+        if reason is None and tool_call.name not in allowed:
+            reason = f"工具 [{safe_name}] 未被当前会话授权或不存在"
+        elif reason is None and callable(has_tool) and not has_tool(tool_call.name):
+            reason = f"工具 [{safe_name}] 当前已不可用或已从目录移除"
+        if reason is None:
             return None
-        return ToolResult(id=tool_call.id, name=tool_call.name, content=err, is_error=True)
+        live_allowed: tuple[str, ...] = tuple(n for n in allowed if has_tool(n)) if callable(has_tool) else allowed
+        return ToolResult(id=tool_call.id, name=tool_call.name, content=_format_tool_denied_message(reason, live_allowed), is_error=True)
 
-    def _execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        """执行单个工具调用，先校验子代理工具白名单再绑定会话上下文执行。"""
-        denied: ToolResult | None = self._deny_subagent_tool(tool_call)
+    def _execute_tool(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None, truncated_by_length: bool = False) -> ToolResult:
+        """执行单个工具调用，强制校验子代理边界与 Profile 工具白名单，再绑定会话上下文执行。"""
+        denied: ToolResult | None = self._deny_tool_call(tool_call, allowed_tools=allowed_tools)
         if denied is not None:
             return denied
 
@@ -759,10 +819,16 @@ class TaskAgent:
                 use_subagent_context(self._build_subagent_context()),
                 use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
             ):
-                return self.engine.execute_tool(tool_call)
+                kwargs: dict[str, Any] = {"path_policy": self._path_policy} if self._path_policy is not None else {}
+                result: ToolResult = self.engine.execute_tool(tool_call, **kwargs)
         except Exception as e:
             msg: str = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(e).__name__}: {e}")
             return ToolResult(id=tool_call.id, name=tool_call.name, content=msg, is_error=True)
+
+        if truncated_by_length and tool_call.parse_error and result.is_error:
+            content = f"{result.content}\n{TOOL_ARG_LENGTH_HINT}" if result.content else TOOL_ARG_LENGTH_HINT
+            return result.model_copy(update={"content": content}, deep=True)
+        return result
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """查询当前 profile 声明的工具 Schema 列表（启用技能时追加 get_skill）。"""
@@ -773,9 +839,11 @@ class TaskAgent:
                 schemas.append(skill_schema)
         return schemas
 
-    def _is_concurrent_tool(self, tool_call: ToolCall) -> bool:
-        """判断单次工具调用是否允许进入只读并发批次（可写 subagent 与写/未知工具均串行）。"""
-        if tool_call.parse_error:
+    def _is_concurrent_tool(
+        self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None
+    ) -> bool:
+        """判断单次工具调用是否允许进入只读并发批次（未授权、坏 JSON、可写 subagent 与写/未知工具均串行）。"""
+        if tool_call.parse_error or (allowed_tools is not None and tool_call.name not in allowed_tools):
             return False
         if (
             tool_call.name == SUBAGENT_TOOL_NAME
@@ -783,19 +851,16 @@ class TaskAgent:
         ):
             return False
         checker: Any = getattr(self.engine, "is_tool_concurrency_safe", None)
-        if not callable(checker):
-            return False
-        return bool(checker(tool_call.name))
+        return bool(checker(tool_call.name)) if callable(checker) else False
 
     def _partition_tool_batches(
-        self,
-        calls: list[ToolCall],
+        self, calls: list[ToolCall], *, allowed_tools: tuple[str, ...] | None = None
     ) -> list[list[tuple[int, ToolCall]]]:
         """将单轮工具调用切分为连续只读可并发批次与独占串行屏障批次。"""
         batches: list[list[tuple[int, ToolCall]]] = []
         last_concurrent: bool = False
         for idx, call in enumerate(calls):
-            is_concurrent: bool = self._is_concurrent_tool(call)
+            is_concurrent: bool = self._is_concurrent_tool(call, allowed_tools=allowed_tools)
             if is_concurrent and last_concurrent:
                 batches[-1].append((idx, call))
             else:
@@ -845,9 +910,8 @@ class TaskAgent:
             self.tracer.on_tool_end(result)
 
     def _execute_tool_batch(
-        self,
-        items: list[tuple[int, ToolCall]],
-        pending_tools: _PendingToolBatch,
+        self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
+        *, allowed_tools: tuple[str, ...] | None = None, truncated_by_length: bool = False,
     ) -> None:
         """执行本批次已放行的工具调用：单项直接串行执行，多项经有界线程池并发执行。"""
         if not items:
@@ -855,15 +919,16 @@ class TaskAgent:
         if len(items) == 1:
             idx, tool_call = items[0]
             pending_tools.in_flight_indices.add(idx)
-            pending_tools.results[idx] = self._execute_tool(tool_call)
+            pending_tools.results[idx] = self._execute_tool(
+                tool_call, allowed_tools=allowed_tools, truncated_by_length=truncated_by_length
+            )
             pending_tools.in_flight_indices.discard(idx)
             return
-        self._run_concurrent_tools(items, pending_tools)
+        self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
 
     def _run_concurrent_tools(
-        self,
-        items: list[tuple[int, ToolCall]],
-        pending_tools: _PendingToolBatch,
+        self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
+        *, allowed_tools: tuple[str, ...] | None = None,
     ) -> None:
         """在有界线程池内并发执行同批次只读工具，逐任务透传 ContextVar 并按中止状态收尾。"""
         executor: ThreadPoolExecutor = ThreadPoolExecutor(
@@ -874,7 +939,7 @@ class TaskAgent:
         aborted_or_failed: bool = False
 
         def _run_if_active(call: ToolCall) -> ToolResult | None:
-            return None if self.aborted else self._execute_tool(call)
+            return None if self.aborted else self._execute_tool(call, allowed_tools=allowed_tools)
 
         try:
             for idx, tool_call in items:
@@ -1008,6 +1073,14 @@ class TaskAgent:
         return self._resolve_reasoning_effort()
 
     @property
+    def path_policy(self) -> PathPolicy | None:
+        """当前会话配置的原始 PathPolicy（会话级显式绑定优先，否则回退引擎默认；执行期由引擎叠加运行目录保护与会话溢写目录）。"""
+        if self._path_policy is not None:
+            return self._path_policy
+        engine_policy: Any = getattr(self.engine, "path_policy", None)
+        return engine_policy if isinstance(engine_policy, PathPolicy) else None
+
+    @property
     def messages(self) -> list[Message]:
         """会话消息"""
         return self.session.messages
@@ -1067,15 +1140,16 @@ class TaskAgent:
         repeat_count: int = 0
         wrap_up_reminded: bool = False
         length_continuations: int = 0
-        budget_cache: dict[tuple[str, str, float | None, int | None], CompactionBudget | None] = {}
+        model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] = {}
 
         tool_schemas: list[ToolSchema] = self._get_tool_schemas()
+        allowed_tools: tuple[str, ...] = tuple(dict.fromkeys(s.name for s in tool_schemas))
 
         try:
             # 新用户轮次开始前按需执行主动两级压缩
             compaction_warning: str | None = self._maybe_compact_session(
                 tool_schemas,
-                budget_cache=budget_cache,
+                model_info_cache=model_info_cache,
             )
             if self.aborted:
                 return
@@ -1091,7 +1165,7 @@ class TaskAgent:
                     step_compaction_warning: str | None = self._maybe_compact_session(
                         tool_schemas,
                         in_active_round=True,
-                        budget_cache=budget_cache,
+                        model_info_cache=model_info_cache,
                     )
                     if self.aborted:
                         break
@@ -1119,7 +1193,7 @@ class TaskAgent:
                         messages=self._get_request_messages(),
                         tool_schemas=tool_schemas,
                         temperature=self.profile.temperature,
-                        max_tokens=self.profile.max_tokens,
+                        max_tokens=self._resolve_max_tokens(model_info_cache),
                         reasoning_effort=self._resolve_reasoning_effort(),
                     )
                     self.tracer.on_llm_start(request)
@@ -1160,7 +1234,7 @@ class TaskAgent:
                             raise
 
                         self.current_step = None
-                        healed, overflow_warning = self._compact_for_overflow()
+                        healed, overflow_warning = self._compact_for_overflow(model_info_cache=model_info_cache)
                         if self.aborted:
                             break
                         if overflow_warning:
@@ -1195,11 +1269,12 @@ class TaskAgent:
                 # Action: 优先依据实际存在的工具调用驱动控制流，兼容误标 stop 的网关
                 if step.tool_calls:
                     rid: str = response_id or str(uuid4())
+                    truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
                     pending_tools = _PendingToolBatch(
                         calls=[tc.model_copy(deep=True) for tc in step.tool_calls]
                     )
 
-                    for batch_items in self._partition_tool_batches(pending_tools.calls):
+                    for batch_items in self._partition_tool_batches(pending_tools.calls, allowed_tools=allowed_tools):
                         if self.aborted:
                             break
 
@@ -1214,7 +1289,7 @@ class TaskAgent:
 
                             self.tracer.on_tool_start(tool_call)
                             denied: ToolResult | None = (
-                                self._deny_subagent_tool(tool_call)
+                                self._deny_tool_call(tool_call, allowed_tools=allowed_tools)
                                 or self._check_approval(tool_call)
                             )
                             if denied is not None:
@@ -1227,7 +1302,9 @@ class TaskAgent:
                         if self.aborted:
                             break
 
-                        self._execute_tool_batch(to_run, pending_tools)
+                        self._execute_tool_batch(
+                            to_run, pending_tools, allowed_tools=allowed_tools, truncated_by_length=truncated_by_length
+                        )
                         if self.aborted:
                             break
 
@@ -1424,8 +1501,10 @@ class TaskAgent:
         message_count: int | None = None,
         name: str | None = None,
         save: bool | None = None,
+        path_policy: PathPolicy | None = None,
     ) -> "TaskAgent":
-        """基于当前会话的合法平衡前缀创建分支智能体（校验工具配对并维护 summary/offset）。"""
+        """基于当前会话的合法平衡前缀创建分支智能体（校验工具配对、继承或覆盖 path_policy 并维护 summary/offset）。"""
+        validate_path_policy(path_policy)
         self._normalize_offset()
 
         prefix_len: int = len(self.session.messages) if message_count is None else message_count
@@ -1440,6 +1519,9 @@ class TaskAgent:
 
         new_name: str = (name or "").strip() or f"{self.session.name or '默认会话'} (分支)"
         effective_save: bool = self.save if save is None else save
+        effective_path_policy: PathPolicy | None = (
+            self._path_policy.with_spill_dir(None) if self._path_policy is not None else None
+        ) if path_policy is None else path_policy
 
         if effective_save and self.engine.get_profile(self.session.profile) is None:
             raise ValueError(f"Profile [{self.session.profile}] 未注册到引擎，无法持久化分叉会话")
@@ -1454,6 +1536,7 @@ class TaskAgent:
         child: TaskAgent = TaskAgent(
             self.engine, self.profile, new_session,
             save=effective_save, approve=self.approve, ask_handler=self.ask_handler,
+            path_policy=effective_path_policy,
         )
         if not reset_watermarks:
             child._pruned_until_index = min(self._pruned_until_index, prefix_len)
@@ -1482,7 +1565,7 @@ class TaskAgent:
             messages=messages,
             tool_schemas=[],
             temperature=1.0,
-            max_tokens=self.profile.max_tokens,
+            max_tokens=self._resolve_max_tokens(),
             reasoning_effort=self._resolve_reasoning_effort(),
         )
         title: str = self._request_text(request).strip()
@@ -1528,8 +1611,9 @@ class AgentTool:
             name=self.name, description=self.description, parameters=self.parameters
         )
 
-    def execute(self, prompt: str) -> str:
+    def execute(self, prompt: str, *, path_policy: PathPolicy | None = None) -> str:
         """执行子智能体任务，并在结束或异常时自动释放临时会话与日志句柄。"""
+        validate_path_policy(path_policy)
         params = inspect.signature(self.engine.create_agent).parameters
         accepts_register: bool = "register" in params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
@@ -1539,11 +1623,14 @@ class AgentTool:
             kwargs["gateway_name"] = self.gateway_name
         if accepts_register:
             kwargs["register"] = False
+        if path_policy is not None:
+            kwargs["path_policy"] = path_policy.with_spill_dir(None)
 
         agent: TaskAgent = self.engine.create_agent(self.profile, save=False, **kwargs)
         try:
             agent.set_model(self.model)
-            response: Response = agent.invoke(prompt)
+            with use_spill_dir(None):
+                response: Response = agent.invoke(prompt)
             return response.content
         finally:
             if not accepts_register:

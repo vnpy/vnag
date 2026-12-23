@@ -931,11 +931,16 @@ def test_task_agent_execute_tool_fallback_sanitizes_exception(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def _demo() -> str:
+        return "ok"
+
+    demo_tool: LocalTool = LocalTool(_demo, name="demo")
     gw: _ScriptedGateway = _ScriptedGateway()
     engine: AgentEngine = AgentEngine(gw, home_dir=tmp_path)
     engine.init()
+    engine.register_tool(demo_tool)
     agent: TaskAgent = engine.create_agent(
-        Profile(name="兜底脱敏", prompt="系统", tools=[]),
+        Profile(name="兜底脱敏", prompt="系统", tools=[demo_tool.name]),
         save=False,
     )
 

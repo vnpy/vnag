@@ -344,7 +344,9 @@ def run_shell(
     if timed_out:
         return _append_line(
             body,
-            f"[timed out after {timeout}s; process tree terminated]",
+            f"[timed out after {timeout}s; process tree terminated]\n"
+            "[hint: for long-running commands, pass a larger timeout parameter or "
+            "run in the background with stdin/stdout/stderr redirected to a log file]",
         )
 
     if bg_pipe_notice:

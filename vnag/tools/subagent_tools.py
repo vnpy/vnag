@@ -12,7 +12,7 @@ from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways.catalog import list_static_models
 from ..local import tool
 from ..object import ModelInfo, Profile, ToolCall, ToolError
-from ..path_policy import get_active_path_policy, use_path_policy
+from ..path_policy import PathPolicy, get_active_path_policy, use_path_policy
 from ..skill import SkillManager
 from ..spill import use_spill_dir
 
@@ -41,6 +41,7 @@ class SubagentContext:
     parent_reasoning_effort: str | None = None
     parent_approve: "ToolApproveCallback | None" = None
     parent_spill_dir: Path | None = None
+    parent_path_policy: PathPolicy | None = None
     depth: int = 0
     max_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH
     force_read_only: bool = False
@@ -87,7 +88,9 @@ def validate_subagent_tool_call(
 
     name: str = tool_call.name
     if name.startswith("agent_"):
-        return f"子代理隔离环境禁止调用 AgentTool [{name}]，请使用 {SUBAGENT_TOOL_NAME}"
+        if SUBAGENT_TOOL_NAME in ctx.allowed_tools:
+            return f"子代理隔离环境禁止调用 AgentTool [{name}]，请使用 {SUBAGENT_TOOL_NAME}"
+        return f"子代理隔离环境禁止调用 AgentTool [{name}]"
     if name not in ctx.allowed_tools:
         return f"子代理未被授权调用工具 [{name}]"
     if ctx.force_read_only and name != SkillManager.TOOL_NAME:
@@ -310,21 +313,35 @@ def _resolve_child_route(
     return target_gateway, target_model, target_effort, switched_route
 
 
+def _strip_parent_spill_dir(
+    policy: PathPolicy | None,
+    parent_spill_dir: Path | None,
+) -> PathPolicy | None:
+    """若策略挂载的 spill_dir 等于父会话私有目录，剥离该绑定以免父子共享。"""
+    if (
+        policy is not None
+        and parent_spill_dir is not None
+        and policy.spill_dir is not None
+        and policy.spill_dir == parent_spill_dir.expanduser().resolve()
+    ):
+        return policy.with_spill_dir(None)
+    return policy
+
+
 def _isolate_child_policy(
     ctx: SubagentContext,
+    child_policy: PathPolicy | None = None,
 ) -> AbstractContextManager[None]:
-    """隔离父会话私有 spill_dir 绑定，保留引擎显式固定 PathPolicy 或外层宿主策略。"""
+    """隔离父会话私有 spill_dir 绑定，保留会话级、引擎级或外层宿主 PathPolicy。"""
+    if child_policy is not None:
+        return use_path_policy(child_policy)
     if ctx.engine.path_policy is not None:
         return use_path_policy(ctx.engine.path_policy)
 
-    active_policy = get_active_path_policy()
-    if (
-        active_policy is not None
-        and ctx.parent_spill_dir is not None
-        and active_policy.spill_dir is not None
-        and active_policy.spill_dir == ctx.parent_spill_dir.expanduser().resolve()
-    ):
-        return use_path_policy(None)
+    active_policy: PathPolicy | None = get_active_path_policy()
+    stripped: PathPolicy | None = _strip_parent_spill_dir(active_policy, ctx.parent_spill_dir)
+    if stripped is not active_policy:
+        return use_path_policy(stripped)
     return nullcontext()
 
 
@@ -446,11 +463,17 @@ def run_subagent(
     if ctx.aborted_check is not None and ctx.aborted_check():
         raise ToolError("子代理任务已随父会话中止")
 
+    child_path_policy: PathPolicy | None = (
+        ctx.parent_path_policy.with_spill_dir(None)
+        if ctx.parent_path_policy is not None
+        else None
+    )
     child: TaskAgent = ctx.engine.create_agent(
         child_profile,
         save=False,
         gateway_name=target_gateway or None,
         approve=ctx.parent_approve,
+        path_policy=child_path_policy,
         register=False,
     )
     try:
@@ -461,6 +484,7 @@ def run_subagent(
             parent_model=target_model,
             parent_reasoning_effort=target_effort,
             parent_spill_dir=child._get_spill_dir(),
+            parent_path_policy=child_path_policy,
             depth=next_depth,
             max_depth=effective_max_depth,
             force_read_only=read_only,
@@ -472,7 +496,7 @@ def run_subagent(
 
         # 清除从父会话继承的私有 spill_dir 绑定，防止父子/兄弟代理共享溢写白名单
         with (
-            _isolate_child_policy(ctx),
+            _isolate_child_policy(ctx, child_path_policy),
             use_spill_dir(None),
             use_subagent_context(child_ctx),
         ):

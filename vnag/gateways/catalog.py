@@ -1,6 +1,7 @@
 """静态模型能力元数据目录与在线模型列表合并辅助。"""
 
 from collections.abc import Sequence
+import re
 from typing import Final
 
 from ..object import ModelInfo
@@ -10,6 +11,8 @@ __all__ = [
     "list_static_models",
     "merge_model_infos",
 ]
+
+_DATE_SUFFIX_PATTERN: Final[re.Pattern[str]] = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 
 _PROVIDER_ALIASES: Final[dict[str, str]] = {
     "moonshot": "kimi",
@@ -293,14 +296,27 @@ def _normalize_provider(provider: str) -> str:
     return _PROVIDER_ALIASES.get(lowered, lowered)
 
 
-def get_model_info(model_id: str, *, provider: str = "") -> ModelInfo | None:
-    """按模型 ID（可选 provider）查询静态模型能力元数据深拷贝，未知时返回 None。"""
-    found: ModelInfo | None = None
+def _lookup_static_model(model_id: str, provider: str) -> ModelInfo | None:
+    """精确按 `(provider, id)` 或 `id` 查找静态目录条目（不拷贝）。"""
     if provider:
-        found = _MODEL_BY_PROVIDER_ID.get((_normalize_provider(provider), model_id))
-    if found is None:
-        found = _MODEL_BY_ID.get(model_id)
-    return found.model_copy(deep=True) if found is not None else None
+        found: ModelInfo | None = _MODEL_BY_PROVIDER_ID.get((_normalize_provider(provider), model_id))
+        if found is not None:
+            return found
+    return _MODEL_BY_ID.get(model_id)
+
+
+def get_model_info(model_id: str, *, provider: str = "") -> ModelInfo | None:
+    """按模型 ID（可选 provider）查询静态模型能力元数据深拷贝；未知时去除末尾日期后缀回退匹配。"""
+    found: ModelInfo | None = _lookup_static_model(model_id, provider)
+    if found is not None:
+        return found.model_copy(deep=True)
+
+    base_id: str = _DATE_SUFFIX_PATTERN.sub("", model_id)
+    if base_id and base_id != model_id:
+        found = _lookup_static_model(base_id, provider)
+        if found is not None:
+            return found.model_copy(update={"id": model_id}, deep=True)
+    return None
 
 
 def list_static_models(provider: str = "") -> list[ModelInfo]:
