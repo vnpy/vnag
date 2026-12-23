@@ -6,6 +6,7 @@ from typing import cast
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..object import SessionMeta
+from ..profile import BUILTIN_PROFILES
 from ..utility import WORKING_DIR, write_text_file
 from ..agent import Profile, TaskAgent
 from .. import __version__
@@ -182,9 +183,13 @@ class MainWindow(QtWidgets.QMainWindow):
         # 清空模型
         self.profile_model.clear()
 
-        # 加载所有智能体配置
+        # 加载所有智能体配置（内置预设按默认顺序置顶，其余按名称排序）
         profiles: list[Profile] = self.engine.get_all_profiles()
-        profile_names: list[str] = sorted([p.name for p in profiles])
+        builtin_order: dict[str, int] = {p.name: i for i, p in enumerate(BUILTIN_PROFILES)}
+        profile_names: list[str] = sorted(
+            (p.name for p in profiles),
+            key=lambda n: (0, builtin_order[n]) if n in builtin_order else (1, n),
+        )
 
         for name in profile_names:
             item = QtGui.QStandardItem(name)

@@ -1,6 +1,7 @@
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Self
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from .constant import Role, FinishReason, DeltaEvent, AttachmentKind
 
@@ -152,6 +153,14 @@ class Profile(BaseModel):
         allow_inf_nan=False,
     )
     reasoning_effort: str | None = None
+    _dynamic_prompt: tuple[str, str] | None = PrivateAttr(default=None)
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """复制配置对象；显式覆写 prompt 时清除内置动态提示词标记。"""
+        copied: Self = super().model_copy(update=update, deep=deep)
+        if update and "prompt" in update:
+            copied._dynamic_prompt = None
+        return copied
 
     @field_validator("max_tokens", mode="before")
     @classmethod

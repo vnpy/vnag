@@ -17,7 +17,7 @@ from .mcp import McpManager
 from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
 from .agent import AgentTool, Profile, TaskAgent, ToolApproveCallback
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
-from .profile import default_profile as default_profile
+from .profile import BUILTIN_PROFILES, default_profile as default_profile, is_builtin_profile
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import (
@@ -223,15 +223,15 @@ class AgentEngine:
             self._mcp_schemas = loaded
 
     def _load_profiles(self) -> None:
-        """加载智能体配置"""
-        # 添加默认智能体配置
-        self._profiles[default_profile.name] = default_profile
+        """加载智能体配置（先注册内置预设，再加载用户磁盘配置以允许同名覆盖）。"""
+        for builtin in BUILTIN_PROFILES:
+            self._profiles[builtin.name] = builtin
 
         if not self.profile_dir.is_dir():
             return
 
         # 加载用户自定义配置
-        for file_path in self.profile_dir.glob("*.json"):
+        for file_path in sorted(self.profile_dir.glob("*.json")):
             profile: Profile = Profile.model_validate_json(file_path.read_bytes())
             self._profiles[profile.name] = profile
 
@@ -313,15 +313,19 @@ class AgentEngine:
         return True
 
     def delete_profile(self, name: str) -> bool:
-        """删除智能体配置，并隐去依赖该配置的未物化索引会话。"""
-        if name not in self._profiles:
+        """删除自定义配置或内置同名磁盘覆盖（删除同名覆盖后自动按原顺序恢复内置预设）。"""
+        current: Profile | None = self._profiles.get(name)
+        if current is None or is_builtin_profile(current):
             return False
 
-        profile_path: Path = self._profile_path(name)
-        self._profiles.pop(name)
-        profile_path.unlink(missing_ok=True)
-        self._session_store.hide_profile(name)
+        self._profile_path(name).unlink(missing_ok=True)
+        builtin: Profile | None = next((p for p in BUILTIN_PROFILES if p.name == name), None)
+        if builtin is not None:
+            self._profiles[name] = builtin
+            return True
 
+        self._profiles.pop(name)
+        self._session_store.hide_profile(name)
         return True
 
     def get_profile(self, name: str) -> Profile | None:

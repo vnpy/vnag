@@ -54,17 +54,22 @@ def handle_command(
 
     elif cmd == "/profile":
         if not arg:
-            renderer.show_info(f"当前 Profile: {agent.profile.name}")
+            available: str = ", ".join(p.name for p in engine.get_all_profiles())
+            renderer.show_info(f"当前 Profile: {agent.profile.name}（可用: {available}）")
         else:
             profile: Profile | None = engine.get_profile(arg)
             if profile:
+                current_model: str = agent.model
                 agent = engine.create_agent(profile, save=True)
+                if current_model:
+                    agent.set_model(current_model)
                 bridge = StreamBridge(agent, renderer)
                 set_cli_value("profile_name", arg)
                 renderer.show_info(f"已切换到 Profile: {arg}")
                 renderer.show_welcome(agent)
             else:
-                renderer.show_error(f"未找到 Profile: {arg}")
+                available = ", ".join(p.name for p in engine.get_all_profiles())
+                renderer.show_error(f"未找到 Profile: {arg}（可用: {available}）")
 
     elif cmd == "/retry":
         prompt, attachments = agent.pop_round()

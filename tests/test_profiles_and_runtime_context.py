@@ -1,0 +1,893 @@
+from collections.abc import Generator
+import ctypes
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+from vnag.constant import FinishReason, Role
+from vnag.engine import AgentEngine
+from vnag.gateway import BaseGateway
+from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
+from vnag.path_policy import PathPolicy, use_path_policy
+from vnag import profile as profile_mod
+from vnag.profile import (
+    AGENTIC_SYSTEM_PROMPT,
+    AGENTIC_TOOLS,
+    BUILTIN_PROFILE_NAMES,
+    BUILTIN_PROFILES,
+    CODING_CORE_TOOLS,
+    CODING_SYSTEM_PROMPT,
+    CORE_SYSTEM_PROMPT,
+    IMAGE_READ_TOOL,
+    _detect_resources,
+    _format_resources,
+    agentic_profile,
+    build_agentic_profile,
+    build_coding_profile,
+    build_coding_prompt,
+    build_runtime_context,
+    build_system_prompt,
+    build_tool_contracts,
+    coding_profile,
+    default_profile,
+    is_builtin_profile,
+    is_dynamic_prompt_profile,
+    resolve_session_prompt,
+)
+
+_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
+_EXPECTED_14_TOOLS: tuple[str, ...] = (
+    "run_shell",
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "glob",
+    "grep",
+    "read_image",
+    "web_search",
+    "web_fetch",
+    "write_todos",
+    "ask_user",
+    "subagent",
+    "list_subagent_models",
+)
+_ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_14_TOOLS, "get_skill")
+
+
+def _mentions_tool(text: str, name: str) -> bool:
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
+
+
+def _prompt_before_env(system_text: str) -> str:
+    return system_text.split("运行环境:", 1)[0]
+
+
+def _mentioned_known_tools(system_text: str) -> set[str]:
+    contract_part: str = _prompt_before_env(system_text)
+    return {name for name in _ALL_KNOWN_TOOL_NAMES if _mentions_tool(contract_part, name)}
+
+
+class _MockGateway(BaseGateway):
+    default_name: str = "Mock"
+    default_setting: dict[str, Any] = {}
+
+    def __init__(self, streams: list[list[Delta]] | None = None) -> None:
+        self.streams: list[list[Delta]] = list(streams or [])
+        self.requests: list[Request] = []
+
+    def init(self, setting: dict[str, Any]) -> bool:
+        return True
+
+    def invoke(self, request: Request) -> Response:
+        self.requests.append(request)
+        return Response(
+            id="mock-resp",
+            content="ok",
+            usage=Usage(input_tokens=1, output_tokens=1),
+            finish_reason=FinishReason.STOP,
+        )
+
+    def stream(self, request: Request) -> Generator[Delta]:
+        self.requests.append(request)
+        if self.streams:
+            yield from self.streams.pop(0)
+            return
+        yield Delta(id="mock-stream", content="ok", finish_reason=FinishReason.STOP)
+
+    def list_models(self) -> list[ModelInfo]:
+        return [ModelInfo(id="mock-model", provider="mock", name="mock-model")]
+
+
+def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
+    tmp_path: Path,
+) -> None:
+    assert AGENTIC_TOOLS == _EXPECTED_14_TOOLS
+    assert [p.name for p in BUILTIN_PROFILES] == ["聊天助手", "开发助手", "全能助手"]
+    assert BUILTIN_PROFILE_NAMES == frozenset({"聊天助手", "开发助手", "全能助手"})
+    assert is_builtin_profile(default_profile) is True
+    assert is_builtin_profile(coding_profile) is True
+    assert is_builtin_profile(agentic_profile) is True
+    assert is_builtin_profile(None) is False
+
+    # 私有动态标记绝不泄露进 model_dump / JSON，JSON 重载后为 False
+    assert "_dynamic_prompt" not in coding_profile.model_dump()
+    assert "_dynamic_prompt" not in coding_profile.model_dump_json()
+    reloaded_from_json = Profile.model_validate_json(coding_profile.model_dump_json())
+    assert is_dynamic_prompt_profile(coding_profile) is True
+    assert is_dynamic_prompt_profile(reloaded_from_json) is False
+    assert is_builtin_profile(reloaded_from_json) is False
+
+    # 1. 空隔离目录初始化自动注册三大内置 Profile，零写盘，且内置对象禁止直接删除
+    home_empty: Path = tmp_path / "home_empty"
+    engine_empty = AgentEngine(_MockGateway(), home_dir=home_empty)
+    engine_empty.init()
+    assert not home_empty.exists()
+    assert [p.name for p in engine_empty.get_all_profiles()] == ["聊天助手", "开发助手", "全能助手"]
+    assert engine_empty.delete_profile("聊天助手") is False
+    assert engine_empty.delete_profile("开发助手") is False
+    assert engine_empty.delete_profile("全能助手") is False
+    assert engine_empty.get_profile("开发助手") is coding_profile
+
+    # 2. 磁盘同名自定义覆盖：优先加载、不篡改 prompt、允许编辑保存，删除覆盖后原位恢复内置预设
+    home_override: Path = tmp_path / "home_override"
+    profile_dir: Path = home_override / "profile"
+    profile_dir.mkdir(parents=True)
+    custom_coding = Profile(
+        name="开发助手",
+        prompt="用户定制的开发提示词。",
+        tools=["read"],
+        max_iterations=30,
+    )
+    (profile_dir / "开发助手.json").write_text(
+        custom_coding.model_dump_json(indent=4),
+        encoding="utf-8",
+    )
+
+    ws: Path = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    engine_override = AgentEngine(_MockGateway(), home_dir=home_override)
+    engine_override.init()
+    loaded_coding = engine_override.get_profile("开发助手")
+    assert loaded_coding is not None
+    assert is_builtin_profile(loaded_coding) is False
+    assert is_dynamic_prompt_profile(loaded_coding) is False
+    assert loaded_coding.prompt == "用户定制的开发提示词。"
+
+    ag = engine_override.create_agent(
+        loaded_coding,
+        save=False,
+        path_policy=PathPolicy(cwd=ws, home_dir=home_override),
+    )
+    try:
+        assert ag.messages[0].role == Role.SYSTEM
+        assert ag.messages[0].content == "用户定制的开发提示词。"
+    finally:
+        ag.close()
+
+    # 用户可编辑并保存磁盘覆盖配置
+    edited = loaded_coding.model_copy(update={"prompt": "更新后的用户定制提示词。"}, deep=True)
+    assert engine_override.update_profile(edited) is True
+    assert engine_override.get_profile("开发助手") is edited
+    assert "更新后的用户定制提示词。" in (profile_dir / "开发助手.json").read_text(encoding="utf-8")
+
+    # 删除磁盘覆盖后自动按既有顺序恢复内置 coding_profile，且磁盘文件被删除
+    assert engine_override.delete_profile("开发助手") is True
+    assert not (profile_dir / "开发助手.json").exists()
+    assert [p.name for p in engine_override.get_all_profiles()] == ["聊天助手", "开发助手", "全能助手"]
+    assert engine_override.get_profile("开发助手") is coding_profile
+    # 恢复内置后再次删除被保护拒绝
+    assert engine_override.delete_profile("开发助手") is False
+
+
+def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> None:
+    assert build_tool_contracts([]) == ""
+    assert build_system_prompt([], include_runtime_context=False) == CORE_SYSTEM_PROMPT
+    assert build_system_prompt(["custom_ext"], include_runtime_context=False) == CORE_SYSTEM_PROMPT
+    assert _mentioned_known_tools(CORE_SYSTEM_PROMPT) == set()
+
+    for single in _EXPECTED_14_TOOLS:
+        prompt_text: str = build_system_prompt([single], include_runtime_context=False)
+        assert _mentioned_known_tools(prompt_text) == {single}
+
+    subsets: list[tuple[str, ...]] = [
+        ("read", "run_shell"),
+        ("web_search",),
+        ("web_fetch",),
+        ("web_search", "web_fetch"),
+        ("edit", "apply_patch"),
+        ("subagent",),
+        ("list_subagent_models",),
+        ("subagent", "list_subagent_models"),
+        CODING_CORE_TOOLS,
+        (*CODING_CORE_TOOLS, IMAGE_READ_TOOL),
+        _EXPECTED_14_TOOLS,
+    ]
+    for subset in subsets:
+        prompt_text = build_system_prompt(subset, include_runtime_context=False)
+        assert _mentioned_known_tools(prompt_text) == set(subset)
+
+    assert "cat" in CODING_SYSTEM_PROMPT and "find" in CODING_SYSTEM_PROMPT and "rg" in CODING_SYSTEM_PROMPT
+    assert "安全策略" in CODING_SYSTEM_PROMPT
+    assert "不可信" in AGENTIC_SYSTEM_PROMPT and "提示注入" in AGENTIC_SYSTEM_PROMPT
+    assert "并行" in AGENTIC_SYSTEM_PROMPT
+    assert AGENTIC_SYSTEM_PROMPT.startswith(CODING_SYSTEM_PROMPT)
+
+    for text in (CODING_SYSTEM_PROMPT, AGENTIC_SYSTEM_PROMPT):
+        lowered: str = text.lower()
+        for banned in ("deepseek", "dsh", "wave ", "phase ", "stage ", "p1.5", "terminal-bench", "harbor"):
+            assert banned not in lowered
+
+    ws: Path = (tmp_path / "proj").resolve()
+    ws.mkdir()
+    ap = build_agentic_profile(ws)
+    assert ap.name == "agentic"
+    assert ap.tools == list(_EXPECTED_14_TOOLS)
+    assert ap.use_skills is True
+    assert ap.max_iterations == 200
+    assert ap.compaction_ratio == 0.8
+    assert str(ws) in ap.prompt
+    assert ap.prompt.startswith(AGENTIC_SYSTEM_PROMPT)
+    assert is_dynamic_prompt_profile(ap) is True
+
+    with pytest.raises(ValueError, match="name"):
+        build_agentic_profile(ws, name="   ")
+    for bad_iters in (0, -2, True, 2.5):
+        with pytest.raises(ValueError, match="max_iterations"):
+            build_agentic_profile(
+                ws,
+                max_iterations=bad_iters,  # type: ignore[arg-type]  # 故意传入非法类型以验证入参校验
+            )
+
+    vision_p = build_coding_profile(ws, include_image_read=True)
+    assert _mentioned_known_tools(vision_p.prompt) == {*CODING_CORE_TOOLS, IMAGE_READ_TOOL}
+    assert build_coding_prompt(ws, tools=("read",), include_runtime_context=False) == build_system_prompt(
+        ("read",), include_runtime_context=False
+    )
+
+
+def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
+    tmp_path: Path,
+) -> None:
+    ws: Path = (tmp_path / "ws_sub").resolve()
+    home: Path = (tmp_path / "home_sub").resolve()
+    ws.mkdir()
+    home.mkdir()
+
+    # 1. model_copy(update={"tools": ...}) 保留动态标记并按裁剪后 tools 重建；覆写 prompt 自动清除标记
+    narrowed = coding_profile.model_copy(update={"tools": ["read"]}, deep=True)
+    assert is_dynamic_prompt_profile(narrowed) is True
+    custom_copy = coding_profile.model_copy(update={"prompt": "显式覆写提示"}, deep=True)
+    assert is_dynamic_prompt_profile(custom_copy) is False
+    factory_mutated = build_coding_profile(ws)
+    factory_mutated.prompt = "直接赋值覆写提示"
+    assert is_dynamic_prompt_profile(factory_mutated) is False
+
+    gw_copy = _MockGateway(
+        streams=[
+            [Delta(id="n-1", content="ok1", finish_reason=FinishReason.STOP)],
+            [Delta(id="c-1", content="ok2", finish_reason=FinishReason.STOP)],
+            [Delta(id="m-1", content="ok3", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    eng_copy = AgentEngine(gw_copy, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
+    eng_copy.init()
+    for prof in (narrowed, custom_copy, factory_mutated):
+        ag = eng_copy.create_agent(prof, save=False)
+        ag.set_model("mock-model")
+        try:
+            ag.invoke("hi")
+        finally:
+            ag.close()
+
+    req_n, req_c, req_m = gw_copy.requests
+    assert {s.name for s in req_n.tool_schemas} == {"read"}
+    assert _mentioned_known_tools(req_n.messages[0].content) == {"read"}
+    assert req_c.messages[0].content == "显式覆写提示"
+    assert req_m.messages[0].content == "直接赋值覆写提示"
+
+    # 2. 工厂 build_agentic_profile(ws) 派生只读子代理 + 递归达 max_depth=2 移除 subagent
+    gw_depth = _MockGateway(
+        streams=[
+            [
+                Delta(
+                    id="d0",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-d1",
+                            name="subagent",
+                            arguments={"task": "一层只读分析", "read_only": True, "max_depth": 2},
+                        )
+                    ],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [
+                Delta(
+                    id="d1",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-d2",
+                            name="subagent",
+                            arguments={"task": "二层只读核验", "read_only": True},
+                        )
+                    ],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="d2-end", content="二层完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="d1-end", content="一层完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="d0-end", content="顶层汇总", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    eng_depth = AgentEngine(gw_depth, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
+    eng_depth.init()
+    parent_factory = eng_depth.create_agent(build_agentic_profile(ws), save=False)
+    parent_factory.set_model("mock-model")
+    try:
+        assert parent_factory.invoke("递归只读委托").content == "顶层汇总"
+    finally:
+        parent_factory.close()
+
+    req_d0, req_d1, req_d2 = gw_depth.requests[0], gw_depth.requests[1], gw_depth.requests[2]
+    for req in (req_d0, req_d1, req_d2):
+        schema_names: set[str] = {s.name for s in req.tool_schemas if s.name != "get_skill"}
+        assert _mentioned_known_tools(req.messages[0].content) == schema_names
+        assert f"- cwd: {ws}" in req.messages[0].content
+    assert "subagent" in {s.name for s in req_d1.tool_schemas}
+    assert "subagent" not in {s.name for s in req_d2.tool_schemas}
+    assert "subagent" not in _mentioned_known_tools(req_d2.messages[0].content)
+
+    # 3. 可写子代理（read_only=False）继续派发只读孙代理（read_only=True）：孙代理零写工具泄露
+    gw_wr = _MockGateway(
+        streams=[
+            [
+                Delta(
+                    id="w0",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-w1",
+                            name="subagent",
+                            arguments={"task": "可写子任务", "read_only": False},
+                        )
+                    ],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [
+                Delta(
+                    id="w1",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-r2",
+                            name="subagent",
+                            arguments={"task": "只读孙任务", "read_only": True},
+                        )
+                    ],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="r2-end", content="孙完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="w1-end", content="子完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="w0-end", content="父完成", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    eng_wr = AgentEngine(gw_wr, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
+    eng_wr.init()
+    parent_wr = eng_wr.create_agent(agentic_profile, save=False)
+    parent_wr.set_model("mock-model")
+    try:
+        assert parent_wr.invoke("先写后只读").content == "父完成"
+    finally:
+        parent_wr.close()
+
+    req_w1, req_r2 = gw_wr.requests[1], gw_wr.requests[2]
+    assert _mentioned_known_tools(req_w1.messages[0].content) == set(_EXPECTED_14_TOOLS)
+    r2_schemas: set[str] = {s.name for s in req_r2.tool_schemas if s.name != "get_skill"}
+    assert _mentioned_known_tools(req_r2.messages[0].content) == r2_schemas
+    assert r2_schemas.isdisjoint({"run_shell", "write", "edit", "apply_patch", "write_todos", "ask_user"})
+
+
+def test_cross_workspace_fork_cold_load_and_policy_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws_a: Path = (tmp_path / "ws_a").resolve()
+    ws_b: Path = (tmp_path / "ws_b").resolve()
+    ws_ctx: Path = (tmp_path / "ws_ctx").resolve()
+    home: Path = (tmp_path / "home_fork").resolve()
+    skill_dir: Path = home / "skills" / "demo"
+    for d in (ws_a, ws_b, ws_ctx, skill_dir):
+        d.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: 示例技能\n---\n技能内容\n",
+        encoding="utf-8",
+    )
+
+    # 1. 策略优先级统一：会话级 > 引擎默认 > 上下文 use_path_policy() > Path.cwd()
+    monkeypatch.chdir(ws_a)
+    gw_ctx = _MockGateway(
+        streams=[
+            [
+                Delta(
+                    id="ctx-1",
+                    tool_calls=[ToolCall(id="ctx-sub", name="subagent", arguments={"task": "查上下文", "read_only": True})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="ctx-c1", content="子查完", finish_reason=FinishReason.STOP)],
+            [Delta(id="ctx-2", content="完成", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    eng_ctx = AgentEngine(gw_ctx, home_dir=home)
+    eng_ctx.init()
+    with use_path_policy(PathPolicy(cwd=ws_ctx, home_dir=home)):
+        ag_ctx = eng_ctx.create_agent(agentic_profile, save=False)
+        ag_ctx.set_model("mock-model")
+        try:
+            assert f"- cwd: {ws_ctx}" in ag_ctx.messages[0].content
+            assert ag_ctx.invoke("检查上下文 cwd").content == "完成"
+        finally:
+            ag_ctx.close()
+    assert f"- cwd: {ws_ctx}" in gw_ctx.requests[1].messages[0].content
+
+    # 2. 同工作区 fork/冷加载保持原 messages[0] 不变（保历史日期与前缀缓存），跨工作区仅定向更新环境块
+    gw1 = _MockGateway()
+    eng1 = AgentEngine(gw1, home_dir=home)
+    eng1.init()
+    parent = eng1.create_agent(
+        agentic_profile,
+        save=True,
+        path_policy=PathPolicy(cwd=ws_a, home_dir=home),
+    )
+    parent.set_model("mock-model")
+    # 模拟历史日期，验证同工作区恢复/分叉绝不刷新日期
+    parent.messages[0].content = re.sub(r"- date: \d{4}-\d{2}-\d{2}", "- date: 2020-01-01", parent.messages[0].content)
+    assert "demo-skill" in parent.messages[0].content
+    parent._save_session()
+    orig_sys: str = parent.messages[0].content
+    sid: str = parent.id
+
+    fork_same = parent.fork(save=False)
+    fork_cross = parent.fork(save=False, path_policy=PathPolicy(cwd=ws_b, home_dir=home))
+    try:
+        assert fork_same.messages[0].content == orig_sys
+        assert "- date: 2020-01-01" in fork_same.messages[0].content
+        assert f"- cwd: {ws_b}" in fork_cross.messages[0].content
+        assert str(ws_a) not in fork_cross.messages[0].content
+        assert "demo-skill" in fork_cross.messages[0].content
+        assert parent.messages[0].content == orig_sys
+    finally:
+        fork_same.close()
+        fork_cross.close()
+        parent.close()
+
+    # 同工作区冷加载保持历史日期与原 system 内容完全不变
+    eng_same = AgentEngine(_MockGateway(), home_dir=home)
+    eng_same.init()
+    cold_same = eng_same.get_agent(sid, path_policy=PathPolicy(cwd=ws_a, home_dir=home))
+    assert cold_same is not None
+    try:
+        assert cold_same.messages[0].content == orig_sys
+    finally:
+        cold_same.close()
+
+    # 跨工作区冷加载定向更新静态环境块中的 cwd，且保留技能目录与工具契约
+    eng_cross = AgentEngine(_MockGateway(), home_dir=home)
+    eng_cross.init()
+    cold_cross = eng_cross.get_agent(sid, path_policy=PathPolicy(cwd=ws_b, home_dir=home))
+    assert cold_cross is not None
+    try:
+        assert f"- cwd: {ws_b}" in cold_cross.messages[0].content
+        assert str(ws_a) not in cold_cross.messages[0].content
+        assert "demo-skill" in cold_cross.messages[0].content
+    finally:
+        cold_cross.close()
+
+
+def test_cgroup_v2_v1_permission_error_subcore_and_cross_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meminfo: Path = tmp_path / "meminfo"
+    meminfo.write_text(
+        "MemTotal:       16777216 kB\n"
+        "MemFree:         1024000 kB\n"
+        "MemAvailable:    8192000 kB\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(profile_mod, "_PROC_MEMINFO", meminfo)
+
+    # 1. cgroup v2 根配额
+    cg_v2: Path = tmp_path / "cg_v2"
+    cg_v2.mkdir()
+    proc_v2: Path = tmp_path / "proc_v2"
+    proc_v2.write_text("0::/\n", encoding="utf-8")
+    (cg_v2 / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
+    (cg_v2 / "memory.max").write_text(str(4 * 1024 ** 3), encoding="utf-8")
+    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_v2)
+    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_v2)
+    cpus, mem = _detect_resources()
+    assert (cpus, mem) == (2.0, 4 * 1024 ** 3)
+    assert _format_resources(cpus, mem) == "2 CPU, 4 GiB RAM"
+
+    # 2. 小数核与极小核绝不格式化成 0 CPU
+    assert _format_resources(4.0, None) == "4 CPU"
+    assert _format_resources(0.5, None) == "0.5 CPU"
+    assert _format_resources(0.001, None) == "0.001 CPU"
+    (cg_v2 / "cpu.max").write_text("100 100000\n", encoding="utf-8")
+    cpus_tiny, _ = _detect_resources()
+    assert cpus_tiny == pytest.approx(0.001)
+    assert _format_resources(cpus_tiny, None) == "0.001 CPU"
+
+    # 3. cgroup v2 嵌套回溯取祖先上限
+    nested_root: Path = tmp_path / "cg_v2_nested"
+    leaf_dir: Path = nested_root / "user.slice" / "app.scope"
+    leaf_dir.mkdir(parents=True)
+    proc_nested: Path = tmp_path / "proc_nested"
+    proc_nested.write_text("0::/user.slice/app.scope\n", encoding="utf-8")
+    (leaf_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    (leaf_dir / "memory.max").write_text("max\n", encoding="utf-8")
+    (nested_root / "user.slice" / "cpu.max").write_text("150000 100000\n", encoding="utf-8")
+    (nested_root / "user.slice" / "memory.max").write_text(str(512 * 1024 ** 2), encoding="utf-8")
+    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", nested_root)
+    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_nested)
+    cpus, mem = _detect_resources()
+    assert (cpus, mem) == (1.5, 512 * 1024 ** 2)
+    assert _format_resources(cpus, mem) == "1.5 CPU, 512 MiB RAM"
+
+    # 4. cgroup v1（含 cpu 目录 PermissionError 回退到 cpu,cpuacct）
+    cg_v1: Path = tmp_path / "cg_v1"
+    denied_cpu: Path = cg_v1 / "cpu"
+    denied_cpu.mkdir(parents=True)
+    cpuacct_dir: Path = cg_v1 / "cpu,cpuacct" / "docker" / "cid1"
+    mem_dir: Path = cg_v1 / "memory" / "docker" / "cid1"
+    cpuacct_dir.mkdir(parents=True)
+    mem_dir.mkdir(parents=True)
+    proc_v1: Path = tmp_path / "proc_v1"
+    proc_v1.write_text("4:cpu,cpuacct:/docker/cid1\n5:memory:/docker/cid1\n", encoding="utf-8")
+    (cpuacct_dir / "cpu.cfs_quota_us").write_text("300000\n", encoding="utf-8")
+    (cpuacct_dir / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
+    (mem_dir / "memory.limit_in_bytes").write_text(str(2 * 1024 ** 3), encoding="utf-8")
+    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_v1)
+    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_v1)
+
+    orig_path_read = Path.read_text
+    orig_is_dir = Path.is_dir
+
+    def _deny_v1_cpu_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if denied_cpu in self.parents or self == denied_cpu:
+            raise PermissionError(f"denied: {self}")
+        return orig_path_read(self, *args, **kwargs)
+
+    def _forbid_cgroup_is_dir(self: Path, *args: Any, **kwargs: Any) -> bool:
+        if cg_v1 in self.parents or self == cg_v1:
+            raise PermissionError(f"is_dir denied: {self}")
+        return orig_is_dir(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _deny_v1_cpu_read)
+        mp.setattr(Path, "is_dir", _forbid_cgroup_is_dir)
+        cpus, mem = _detect_resources()
+        assert (cpus, mem) == (3.0, 2 * 1024 ** 3)
+
+    # 5. cgroup v1 无限哨兵：宿主机可读时回退宿主机；宿主机未知时返回 None
+    (cpuacct_dir / "cpu.cfs_quota_us").write_text("-1\n", encoding="utf-8")
+    (mem_dir / "memory.limit_in_bytes").write_text("9223372036854771712\n", encoding="utf-8")
+    assert _detect_resources() == (16.0, 16 * 1024 ** 3)
+    with monkeypatch.context() as mp:
+        mp.setattr(profile_mod, "_PROC_MEMINFO", tmp_path / "missing_meminfo")
+        assert _detect_resources() == (16.0, None)
+
+    # 6. 越界 .. 路径严格被拦截，实际读取路径全部落在 cgroup 根目录内
+    cg_bad: Path = tmp_path / "cg_bad"
+    cg_bad.mkdir()
+    proc_bad: Path = tmp_path / "proc_bad"
+    proc_bad.write_text("0::/../../etc\n", encoding="utf-8")
+    (cg_bad / "cpu.max").write_text("200000 0\n", encoding="utf-8")
+    (cg_bad / "memory.max").write_text("corrupt\n", encoding="utf-8")
+    bad_meminfo: Path = tmp_path / "bad_meminfo"
+    bad_meminfo.write_text("MemTotal: invalid kB\n", encoding="utf-8")
+    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_bad)
+    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_bad)
+    monkeypatch.setattr(profile_mod, "_PROC_MEMINFO", bad_meminfo)
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+
+    accessed_paths: list[Path] = []
+    orig_read_text = profile_mod._read_text
+
+    def _recording_read(path: Path) -> str:
+        accessed_paths.append(path)
+        return orig_read_text(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(profile_mod, "_read_text", _recording_read)
+        assert _detect_resources() == (None, None)
+    cgroup_reads: list[Path] = [p for p in accessed_paths if p not in (proc_bad, bad_meminfo)]
+    assert cgroup_reads
+    for p in cgroup_reads:
+        assert p.resolve().is_relative_to(cg_bad.resolve())
+
+    # 7. macOS 与 Windows（mock GlobalMemoryStatusEx 成功与失败路径）精确断言
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        os,
+        "sysconf",
+        lambda key: 4096 if key == "SC_PAGE_SIZE" else 2 * 1024 * 1024,
+        raising=False,
+    )
+    assert _detect_resources() == (8.0, 8 * 1024 ** 3)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def _fake_win_mem_ok(buf: Any) -> int:
+        assert ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint32))[0] == 64
+        buf[1] = 16 * 1024 ** 3
+        return 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ctypes,
+            "windll",
+            SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=_fake_win_mem_ok)),
+            raising=False,
+        )
+        assert _detect_resources() == (8.0, 16 * 1024 ** 3)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ctypes,
+            "windll",
+            SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=lambda _buf: 0)),
+            raising=False,
+        )
+        assert _detect_resources() == (8.0, None)
+
+    def _fake_win_mem_err(_buf: Any) -> int:
+        raise OSError("GlobalMemoryStatusEx failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ctypes,
+            "windll",
+            SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=_fake_win_mem_err)),
+            raising=False,
+        )
+        assert _detect_resources() == (8.0, None)
+
+    # 8. 固定 Linux 平台：瞬时 MemFree/MemAvailable 变动不影响静态环境块，resources 行零易变词
+    ws_cache: Path = (tmp_path / "ws_free_disk_load_name").resolve()
+    ws_cache.mkdir()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_v2)
+    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_v2)
+    monkeypatch.setattr(profile_mod, "_PROC_MEMINFO", meminfo)
+    (cg_v2 / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    (cg_v2 / "memory.max").write_text("max\n", encoding="utf-8")
+
+    snap1: str = build_runtime_context(ws_cache)
+    meminfo.write_text(
+        "MemTotal:       16777216 kB\n"
+        "MemFree:          123456 kB\n"
+        "MemAvailable:     234567 kB\n",
+        encoding="utf-8",
+    )
+    snap2: str = build_runtime_context(ws_cache)
+    assert snap1 == snap2
+    resource_lines: list[str] = [line for line in snap1.splitlines() if line.startswith("- resources:")]
+    assert resource_lines == ["- resources: 8 CPU, 16 GiB RAM"]
+    for volatile_word in ("memfree", "memavailable", "load", "free", "disk"):
+        assert volatile_word not in resource_lines[0].lower()
+
+
+def test_zero_import_side_effects_and_late_cwd_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work_a: Path = (tmp_path / "work_a").resolve()
+    work_b: Path = (tmp_path / "work_b").resolve()
+    fake_home: Path = (tmp_path / "fake_home").resolve()
+    for d in (work_a, work_b, fake_home):
+        d.mkdir()
+
+    env: dict[str, str] = os.environ.copy()
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
+    env["PYTHONPATH"] = str(_REPO_ROOT)
+    probe: str = (
+        "import json\n"
+        "from vnag.profile import coding_profile, agentic_profile\n"
+        "print(json.dumps({'coding_has_env': '运行环境:' in coding_profile.prompt, "
+        "'agentic_has_env': '运行环境:' in agentic_profile.prompt}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=work_a,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"coding_has_env": False, "agentic_has_env": False}
+    assert list(fake_home.iterdir()) == []
+
+    # 无显式 PathPolicy 时在会话创建期读取当前 cwd，不固化 init 时旧目录
+    monkeypatch.chdir(work_a)
+    engine_cwd = AgentEngine(_MockGateway(), home_dir=tmp_path / "home_cwd")
+    engine_cwd.init()
+    monkeypatch.chdir(work_b)
+    ag_late = engine_cwd.create_agent(coding_profile, save=False)
+    try:
+        assert f"- cwd: {work_b}" in ag_late.messages[0].content
+        assert resolve_session_prompt(default_profile, work_b) == default_profile.prompt
+    finally:
+        ag_late.close()
+
+
+def test_cli_profile_switch_preserves_model_and_updates_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 轻量补齐缺失的可选 TUI 依赖，保证无 prompt_toolkit/rich 环境仍实跑真实 CLI 逻辑
+    stubbed: bool = False
+    for pkg, attrs in (
+        ("prompt_toolkit", {"PromptSession": object}),
+        ("prompt_toolkit.formatted_text", {"HTML": lambda s: s}),
+        ("prompt_toolkit.history", {"FileHistory": object}),
+        ("prompt_toolkit.completion", {"CompleteEvent": object, "Completer": object, "Completion": object}),
+        ("prompt_toolkit.document", {"Document": object}),
+        ("rich", {}),
+        ("rich.console", {"Console": object}),
+        ("rich.rule", {"Rule": object}),
+    ):
+        try:
+            importlib.import_module(pkg)
+        except ImportError:
+            stubbed = True
+            mod: Any = ModuleType(pkg)
+            for k, v in attrs.items():
+                setattr(mod, k, v)
+            monkeypatch.setitem(sys.modules, pkg, mod)
+
+    before_cli: set[str] = {k for k in sys.modules if k.startswith("vnag.cli")}
+    try:
+        cli_app: Any = importlib.import_module("vnag.cli.app")
+        cli_commands: Any = importlib.import_module("vnag.cli.commands")
+
+        ws: Path = (tmp_path / "cli_ws").resolve()
+        ws.mkdir()
+        monkeypatch.chdir(ws)
+
+        engine = AgentEngine(_MockGateway(), home_dir=tmp_path / "cli_home")
+        engine.init()
+        monkeypatch.setattr(cli_app, "get_cli_value", lambda _k, default="": default)
+        default_agent = cli_app._create_agent(engine)
+        default_agent.set_model("deepseek-chat")
+        assert default_agent.profile.name == "聊天助手"
+
+        info_msgs: list[str] = []
+        err_msgs: list[str] = []
+        welcomed: list[tuple[str, str]] = []
+
+        class _StubRenderer:
+            def show_info(self, text: str) -> None:
+                info_msgs.append(text)
+
+            def show_error(self, text: str) -> None:
+                err_msgs.append(text)
+
+            def show_welcome(self, ag: Any) -> None:
+                welcomed.append((ag.profile.name, ag.model))
+
+        saved_cli: dict[str, str] = {}
+        monkeypatch.setattr(cli_commands, "set_cli_value", lambda k, v: saved_cli.__setitem__(k, v))
+
+        renderer: Any = _StubRenderer()
+        bridge: Any = SimpleNamespace(agent=default_agent)
+        session: Any = object()
+
+        ag_cur, bridge = cli_commands.handle_command("/profile", engine, default_agent, bridge, renderer, session)
+        assert "聊天助手" in info_msgs[-1] and "开发助手" in info_msgs[-1] and "全能助手" in info_msgs[-1]
+
+        ag_cur, bridge = cli_commands.handle_command("/profile 开发助手", engine, ag_cur, bridge, renderer, session)
+        assert ag_cur.profile.name == "开发助手"
+        assert ag_cur.model == "deepseek-chat"
+        assert bridge.agent is ag_cur and bridge.agent.model == "deepseek-chat"
+        assert f"- cwd: {ws}" in ag_cur.messages[0].content
+        assert saved_cli["profile_name"] == "开发助手"
+
+        ag_cur, bridge = cli_commands.handle_command("/profile 全能助手", engine, ag_cur, bridge, renderer, session)
+        assert ag_cur.profile.name == "全能助手"
+        assert ag_cur.model == "deepseek-chat"
+        assert bridge.agent is ag_cur and bridge.agent.model == "deepseek-chat"
+        assert welcomed == [("开发助手", "deepseek-chat"), ("全能助手", "deepseek-chat")]
+
+        ag_cur, bridge = cli_commands.handle_command("/profile 不存在", engine, ag_cur, bridge, renderer, session)
+        assert "未找到 Profile" in err_msgs[-1] and "开发助手" in err_msgs[-1]
+        engine.close()
+    finally:
+        if stubbed:
+            for mod_name in [k for k in sys.modules if k.startswith("vnag.cli") and k not in before_cli]:
+                sys.modules.pop(mod_name, None)
+
+
+def test_gui_builtin_profile_order_protection_and_override_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("PySide6")
+    from vnag.ui.qt import QtCore, QtGui, QtWidgets
+    from vnag.ui.widget import ProfileDialog
+    from vnag.ui.window import MainWindow
+
+    qt_app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert qt_app is not None
+
+    home: Path = tmp_path / "gui_home"
+    profile_dir: Path = home / "profile"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "开发助手.json").write_text(
+        Profile(name="开发助手", prompt="磁盘覆盖开发助手", tools=["read"]).model_dump_json(indent=4),
+        encoding="utf-8",
+    )
+
+    engine = AgentEngine(_MockGateway(), home_dir=home)
+    engine.init()
+    engine.add_profile(Profile(name="AAA自定义", prompt="自定义提示", tools=["read"]))
+
+    warnings: list[str] = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda _p, _t, text, *_a: warnings.append(text))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *_a: QtWidgets.QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *_a: QtWidgets.QMessageBox.StandardButton.Yes)
+
+    combo = QtWidgets.QComboBox()
+    model = QtGui.QStandardItemModel()
+    combo.setModel(model)
+    MainWindow.update_profile_combo(SimpleNamespace(engine=engine, profile_combo=combo, profile_model=model))  # type: ignore[arg-type]  # 构造轻量对象验证排序逻辑
+    assert [combo.itemText(i) for i in range(combo.count())] == ["聊天助手", "开发助手", "全能助手", "AAA自定义"]
+
+    dialog = ProfileDialog(engine)
+    try:
+        # 真正内置预设（聊天助手、全能助手）不可修改与删除
+        for builtin_name in ("聊天助手", "全能助手"):
+            for i in range(dialog.profile_list.count()):
+                item = dialog.profile_list.item(i)
+                if item.data(QtCore.Qt.ItemDataRole.UserRole) == builtin_name:
+                    dialog.profile_list.setCurrentItem(item)
+                    dialog.on_profile_selected(item)
+                    break
+            dialog.prompt_text.setPlainText("试图覆盖")
+            dialog.save_profile()
+            assert "不能修改" in warnings[-1]
+            dialog.delete_profile()
+            assert "不能删除" in warnings[-1]
+
+        # 磁盘同名覆盖的 开发助手 允许编辑与删除，删除后自动恢复内置预设
+        for i in range(dialog.profile_list.count()):
+            item = dialog.profile_list.item(i)
+            if item.data(QtCore.Qt.ItemDataRole.UserRole) == "开发助手":
+                dialog.profile_list.setCurrentItem(item)
+                dialog.on_profile_selected(item)
+                break
+        dialog.prompt_text.setPlainText("GUI 编辑后的覆盖提示")
+        dialog.save_profile()
+        assert engine.get_profile("开发助手") is not None
+        assert engine.get_profile("开发助手").prompt == "GUI 编辑后的覆盖提示"  # type: ignore[union-attr]  # 已在上行断言非空
+        dialog.delete_profile()
+        assert engine.get_profile("开发助手") is coding_profile
+    finally:
+        dialog.close()
+        combo.close()
+        engine.close()

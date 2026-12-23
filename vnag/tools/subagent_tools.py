@@ -13,6 +13,7 @@ from ..gateways.catalog import list_static_models
 from ..local import tool
 from ..object import ModelInfo, Profile, ToolCall, ToolError
 from ..path_policy import PathPolicy, get_active_path_policy, use_path_policy
+from ..profile import build_system_prompt, is_dynamic_prompt_profile, mark_dynamic_profile
 from ..skill import SkillManager
 from ..spill import use_spill_dir
 
@@ -232,6 +233,7 @@ def _resolve_child_profile(
     read_only: bool,
     at_max_depth: bool,
     clear_inherited_effort: bool = False,
+    child_cwd: Path | None = None,
 ) -> Profile:
     """解析子代理 Profile 副本，剔除旧版 agent_* 旁路并按只读与深度边界过滤工具。"""
     cleaned_name: str = (profile_name or "").strip()
@@ -255,15 +257,25 @@ def _resolve_child_profile(
     if at_max_depth:
         filtered_tools = [name for name in filtered_tools if name != SUBAGENT_TOOL_NAME]
 
-    child_prompt: str = (
-        f"{base_profile.prompt}{_READ_ONLY_CONSTRAINT}"
-        if read_only and _READ_ONLY_CONSTRAINT.strip() not in base_profile.prompt
+    is_dynamic: bool = is_dynamic_prompt_profile(base_profile)
+    base_prompt: str = (
+        build_system_prompt(filtered_tools, cwd=child_cwd)
+        if is_dynamic
         else base_profile.prompt
     )
+    suffix: str = (
+        _READ_ONLY_CONSTRAINT
+        if read_only and _READ_ONLY_CONSTRAINT.strip() not in base_prompt
+        else ""
+    )
+    child_prompt: str = f"{base_prompt}{suffix}"
     updates: dict[str, Any] = {"tools": filtered_tools, "prompt": child_prompt}
     if clear_inherited_effort and not cleaned_name:
         updates["reasoning_effort"] = None
-    return base_profile.model_copy(update=updates, deep=True)
+    child_profile: Profile = base_profile.model_copy(update=updates, deep=True)
+    if is_dynamic:
+        mark_dynamic_profile(child_profile, suffix=suffix)
+    return child_profile
 
 
 def _resolve_child_route(
@@ -449,12 +461,21 @@ def run_subagent(
     target_gateway, target_model, target_effort, switched_route = _resolve_child_route(
         ctx, gateway, model, reasoning_effort
     )
+    child_path_policy: PathPolicy | None = (
+        ctx.parent_path_policy.with_spill_dir(None)
+        if ctx.parent_path_policy is not None
+        else None
+    )
+    effective_policy: PathPolicy | None = (
+        child_path_policy or ctx.engine.path_policy or get_active_path_policy()
+    )
     child_profile: Profile = _resolve_child_profile(
         ctx,
         profile,
         read_only=read_only,
         at_max_depth=next_depth >= effective_max_depth,
         clear_inherited_effort=switched_route and target_effort is None,
+        child_cwd=effective_policy.cwd if effective_policy is not None else None,
     )
     allowed_tool_names: set[str] = set(child_profile.tools)
     if child_profile.use_skills:
@@ -463,11 +484,6 @@ def run_subagent(
     if ctx.aborted_check is not None and ctx.aborted_check():
         raise ToolError("子代理任务已随父会话中止")
 
-    child_path_policy: PathPolicy | None = (
-        ctx.parent_path_policy.with_spill_dir(None)
-        if ctx.parent_path_policy is not None
-        else None
-    )
     child: TaskAgent = ctx.engine.create_agent(
         child_profile,
         save=False,

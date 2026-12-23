@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 from ..constant import Role, AttachmentKind
-from ..engine import AgentEngine, default_profile
+from ..engine import AgentEngine
+from ..profile import BUILTIN_PROFILE_NAMES, is_builtin_profile
 from ..gateway import sanitize_diagnostic
 from ..object import ToolSchema, Attachment, ModelInfo
 from ..agent import Profile, TaskAgent
@@ -1467,8 +1468,8 @@ class ProfileDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "错误", "名称不能为空！")
             return
 
-        if name == default_profile.name:
-            QtWidgets.QMessageBox.warning(self, "错误", "默认智能体配置不能修改！")
+        if is_builtin_profile(self.profiles.get(name)):
+            QtWidgets.QMessageBox.warning(self, "错误", "内置智能体配置不能修改！")
             return
 
         prompt: str = self.prompt_text.toPlainText()
@@ -1503,18 +1504,20 @@ class ProfileDialog(QtWidgets.QDialog):
 
         # 更新现有配置
         if name in self.profiles:
-            profile: Profile = self.profiles[name]
-
-            profile.prompt = prompt
-            profile.tools = selected_tools
-            profile.use_skills = use_skills
-            profile.temperature = temperature
-            profile.max_tokens = max_tokens
-            profile.max_iterations = max_iterations
-            profile.compaction_threshold = compaction_threshold
-            profile.compaction_turns = compaction_turns
-
-            self.engine.update_profile(profile)
+            updated: Profile = self.profiles[name].model_copy(
+                update={
+                    "prompt": prompt,
+                    "tools": selected_tools,
+                    "use_skills": use_skills,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "max_iterations": max_iterations,
+                    "compaction_threshold": compaction_threshold,
+                    "compaction_turns": compaction_turns,
+                },
+                deep=True,
+            )
+            self.engine.update_profile(updated)
         # 创建新配置
         else:
             profile = Profile(
@@ -1541,19 +1544,19 @@ class ProfileDialog(QtWidgets.QDialog):
             return
 
         profile_name: str = item.data(QtCore.Qt.ItemDataRole.UserRole)
-        if profile_name == default_profile.name:
-            QtWidgets.QMessageBox.warning(self, "错误", "默认智能体配置不能删除！")
+        if is_builtin_profile(self.profiles.get(profile_name)):
+            QtWidgets.QMessageBox.warning(self, "错误", "内置智能体配置不能删除！")
             return
 
-        # 检查智能体依赖（通过轻量元数据索引，不触发全量历史会话解析）
-        dependent_agents: list[str] = [
-            meta.name for meta in self.engine.list_session_metas() if meta.profile == profile_name
-        ]
-
-        if dependent_agents:
-            msg: str = "无法删除，以下智能体正在使用该配置: \n" + "\n".join(dependent_agents)
-            QtWidgets.QMessageBox.warning(self, "删除失败", msg)
-            return
+        # 检查智能体依赖（删除内置同名磁盘覆盖后会自动恢复内置预设，不影响既有会话）
+        if profile_name not in BUILTIN_PROFILE_NAMES:
+            dependent_agents: list[str] = [
+                meta.name for meta in self.engine.list_session_metas() if meta.profile == profile_name
+            ]
+            if dependent_agents:
+                msg: str = "无法删除，以下智能体正在使用该配置: \n" + "\n".join(dependent_agents)
+                QtWidgets.QMessageBox.warning(self, "删除失败", msg)
+                return
 
         reply: QtWidgets.QMessageBox.StandardButton = QtWidgets.QMessageBox.question(
             self,

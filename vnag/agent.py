@@ -19,7 +19,7 @@ from .constant import Role, FinishReason, DeltaEvent
 from .gateway import sanitize_diagnostic
 from .interaction import AskHandler, use_ask_handler
 from .local import is_async_callable
-from .path_policy import PathPolicy, validate_path_policy
+from .path_policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
@@ -55,7 +55,7 @@ from .compaction import (
     split_summary_chunks,
     validate_fork_prefix,
 )
-from .profile import default_profile as default_profile
+from .profile import default_profile as default_profile, is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .tools.subagent_tools import (
     DEFAULT_MAX_SUBAGENT_DEPTH,
@@ -237,11 +237,15 @@ class TaskAgent:
         self.round_start = len(self.session.messages)
 
     def _ensure_system_message(self) -> None:
-        """确保会话首条消息始终为 system"""
+        """确保会话首条消息始终为 system，跨工作区恢复或分叉动态预设时定向同步静态环境块。"""
+        policy: PathPolicy | None = self.path_policy or get_active_path_policy()
+        session_cwd: Path | None = policy.cwd if policy is not None else None
         if self.session.messages and self.session.messages[0].role == Role.SYSTEM:
+            if session_cwd is not None and is_dynamic_prompt_profile(self.profile):
+                self.session.messages[0].content = sync_runtime_context(self.session.messages[0].content, session_cwd)
             return
 
-        system_content: str = self.profile.prompt
+        system_content: str = resolve_session_prompt(self.profile, session_cwd)
 
         # 如果启用了技能，追加 Level 1 技能目录
         if self.profile.use_skills:
