@@ -11,15 +11,6 @@ import threading
 from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
-from .object import (
-    Session, Profile, Delta, Request, Response, Message, ModelInfo,
-    Usage, ToolCall, ToolError, ToolResult, ToolSchema, Attachment
-)
-from .constant import Role, FinishReason, DeltaEvent
-from .gateway import sanitize_diagnostic
-from .interaction import AskHandler, use_ask_handler
-from .local import is_async_callable
-from .path_policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
@@ -55,7 +46,21 @@ from .compaction import (
     split_summary_chunks,
     validate_fork_prefix,
 )
-from .profile import default_profile as default_profile, is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context
+from .constant import DeltaEvent, FinishReason, Role
+from .gateway import sanitize_diagnostic
+from .interaction import AskHandler, use_ask_handler
+from .local import is_async_callable
+from .object import (
+    Attachment, Delta, Message, ModelInfo, Profile, Request, Response,
+    Session, ToolCall, ToolError, ToolResult, ToolSchema, Usage,
+)
+from .path_policy import PathPolicy, get_active_path_policy, validate_path_policy
+from .profile import (
+    default_profile as default_profile,
+    is_dynamic_prompt_profile,
+    resolve_session_prompt,
+    sync_runtime_context,
+)
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .tools.subagent_tools import (
     DEFAULT_MAX_SUBAGENT_DEPTH,
@@ -66,24 +71,83 @@ from .tools.subagent_tools import (
     use_subagent_context,
     validate_subagent_tool_call,
 )
-from .utility import get_session_dir, write_text_atomic
 from .tracer import LogTracer, remove_file_sink
+from .utility import get_session_dir, write_text_atomic
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
 
-
 type ToolApproveCallback = Callable[[ToolCall], bool]
+# 模型能力元数据缓存，键序：(生效网关标识, 模型 ID, 是否允许触发 list_models 在线发现)
+type _ModelInfoCache = dict[tuple[str, str, bool], ModelInfo | None]
 
-MAX_TOOL_CONCURRENCY: int = 8
-MAX_PROTOCOL_ERROR_STREAK: Final[int] = 3
-MAX_ALLOWED_TOOLS_HINT: Final[int] = 20
-MAX_DENIED_TOOL_HINT_CHARS: Final[int] = 512
-MAX_TOOL_NAME_HINT_CHARS: Final[int] = 64
+MAX_TOOL_CONCURRENCY: int = 8  # 单批次只读工具并发线程池上限
+MAX_PROTOCOL_ERROR_STREAK: Final[int] = 3  # 连续整批协议错误触发熔断的阈值
+
+MAX_ALLOWED_TOOLS_HINT: Final[int] = 20  # 拒绝提示中最多列出的可用工具数量
+MAX_DENIED_TOOL_HINT_CHARS: Final[int] = 512  # 工具拒绝提示的总字符上限
+MAX_TOOL_NAME_HINT_CHARS: Final[int] = 64  # 拒绝提示中单个工具名的脱敏截断长度
+
 TOOL_ARG_LENGTH_HINT: Final[str] = (
     "提示：本轮响应因达到 max_tokens 输出上限被截断（finish_reason=LENGTH），"
     "工具参数 JSON 可能不完整。请拆小写入内容，或改用 edit / apply_patch 分段编辑。"
 )
+
+
+@dataclass
+class StepResult:
+    """单次 LLM 调用的聚合结果（ReAct 循环中的一个 step）。"""
+
+    id: str = ""
+    content: str = ""
+    thinking: str = ""
+    reasoning: list[dict[str, Any]] = field(default_factory=list)
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+    usage: Usage = field(default_factory=Usage)
+    finish_reason: FinishReason | None = None
+
+    source_gateway: str = ""
+    source_model: str = ""
+    history_epoch: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedStep:
+    """单步流式推理发起前的路由与请求准备快照。"""
+
+    requested_gateway_name: str
+    request: Request
+    step: StepResult
+
+
+def _step_to_message(step: StepResult, *, complete: bool = True) -> Message:
+    """将单步聚合结果转为助手历史消息；未完整收尾时丢弃未闭合的原生 reasoning 与未执行 tool_calls。"""
+    return Message(
+        role=Role.ASSISTANT,
+        content=step.content,
+        thinking=step.thinking,
+        reasoning=step.reasoning if complete else [],
+        tool_calls=step.tool_calls if complete else [],
+        usage=step.usage,
+        source_gateway=step.source_gateway,
+        source_model=step.source_model,
+        history_epoch=step.history_epoch,
+    )
+
+
+@dataclass
+class _PendingToolBatch:
+    """已入历史、等待结算闭合的单轮工具调用批次。"""
+
+    calls: list[ToolCall]
+    results: list[ToolResult | None] = field(init=False)  # 与 calls 下标对齐的结果槽，None 表示尚未结算
+    in_flight_indices: set[int] = field(default_factory=set, init=False)  # 已派发未返回的工具下标，中止时标为结果未知
+    traced_end_indices: set[int] = field(default_factory=set, init=False)  # 已触发 on_tool_end 的下标，防止追踪重复记录
+
+    def __post_init__(self) -> None:
+        """按待执行工具数量初始化结果占位槽。"""
+        self.results = [None] * len(self.calls)
 
 
 def _format_tool_denied_message(reason: str, allowed: tuple[str, ...]) -> str:
@@ -97,12 +161,12 @@ def _format_tool_denied_message(reason: str, allowed: tuple[str, ...]) -> str:
     best: str = f"{safe_reason}。当前可用工具 (共 {total} 个，已省略 {total} 个)"
     for name in allowed[:MAX_ALLOWED_TOOLS_HINT]:
         shown.append(sanitize_diagnostic(name, max_len=MAX_TOOL_NAME_HINT_CHARS))
-        k: int = len(shown)
+        shown_count: int = len(shown)
         joined: str = ", ".join(shown)
         candidate: str = (
             f"{safe_reason}。当前可用工具 ({total}): {joined}"
-            if k == total
-            else f"{safe_reason}。当前可用工具 (共 {total} 个，展示前 {k} 个): {joined} ... (另有 {total - k} 个已省略)"
+            if shown_count == total
+            else f"{safe_reason}。当前可用工具 (共 {total} 个，展示前 {shown_count} 个): {joined} ... (另有 {total - shown_count} 个已省略)"
         )
         if len(candidate) > MAX_DENIED_TOOL_HINT_CHARS:
             break
@@ -125,35 +189,6 @@ def _compaction_deltas(response_id: str, usage: Usage, warning: str | None) -> l
     return deltas
 
 
-@dataclass
-class StepResult:
-    """单次 LLM 调用的收集结果（ReAct 循环中的一个 step）"""
-    id: str = ""
-    content: str = ""
-    thinking: str = ""
-    reasoning: list[dict[str, Any]] = field(default_factory=list)
-    tool_calls: list[ToolCall] = field(default_factory=list)
-    usage: Usage = field(default_factory=Usage)
-    finish_reason: FinishReason | None = None
-    source_gateway: str = ""
-    source_model: str = ""
-    history_epoch: int = 0
-
-
-@dataclass
-class _PendingToolBatch:
-    """已入历史、等待结算闭合的单轮工具调用批次。"""
-
-    calls: list[ToolCall]
-    results: list[ToolResult | None] = field(init=False)
-    in_flight_indices: set[int] = field(default_factory=set, init=False)
-    traced_end_indices: set[int] = field(default_factory=set, init=False)
-
-    def __post_init__(self) -> None:
-        """按待执行工具数量初始化结果占位槽。"""
-        self.results = [None] * len(self.calls)
-
-
 def _add_usage(target: Usage, incoming: Usage) -> None:
     """将单次增量用量累加到聚合 Usage 对象。"""
     target.input_tokens += incoming.input_tokens
@@ -173,7 +208,7 @@ def _validate_callback(callback: object, name: str) -> None:
 
 
 class TaskAgent:
-    """标准的、可直接使用的任务智能体。"""
+    """标准任务智能体：编排单个会话的 ReAct 流式对话、工具调度、上下文压缩与持久化。"""
 
     def __init__(
         self,
@@ -186,27 +221,34 @@ class TaskAgent:
         ask_handler: AskHandler | None = None,
         path_policy: PathPolicy | None = None,
     ) -> None:
-        """构造函数，可选通过 approve / ask_handler / path_policy 绑定会话级回调与路径策略。"""
+        """初始化任务智能体，可选通过 approve / ask_handler / path_policy 绑定会话级回调与路径策略。"""
         _validate_callback(approve, "approve")
         _validate_callback(ask_handler, "ask_handler")
         validate_path_policy(path_policy)
 
+        # 核心依赖与持久化配置
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.session: Session = session
-        self.save: bool = save
+        self.save: bool = save  # 是否在关键状态节点将 session 原子落盘
+
+        # 会话级回调、路径边界与日志追踪
         self.approve: ToolApproveCallback | None = approve
         self.ask_handler: AskHandler | None = ask_handler
-        self._path_policy: PathPolicy | None = path_policy
-        self._tracer: LogTracer | None = None
-        self.current_step: StepResult | None = None
+        self._path_policy: PathPolicy | None = path_policy  # 会话显式路径边界，None 时回退引擎默认策略
+        self._tracer: LogTracer | None = None  # 延迟创建，避免仅浏览历史会话时打开日志文件
+
+        # 在途执行与中止控制
+        self.current_step: StepResult | None = None  # 当前流式推理步聚合态，供异常或中止时保留正文
         self.aborted: bool = False
-        self._cancel_event: threading.Event = threading.Event()
+        self._cancel_event: threading.Event = threading.Event()  # 本轮取消信号，透传给并发工具与子代理
+
+        # 轮次锚点与出站剪枝水位
         self.round_prompt: str = ""
         self.round_attachments: list[Attachment] = []
-        self.round_start: int = 0
-        self._pruned_until_index: int = 0
-        self._pruned_attachments_until_index: int = 0
+        self.round_start: int = 0  # 最后一轮用户输入在 session.messages 中的起始下标
+        self._pruned_until_index: int = 0  # 出站投影已截断长工具文本的消息下标水位
+        self._pruned_attachments_until_index: int = 0  # 出站投影已剥离旧工具附件的消息下标水位
 
         self._ensure_system_message()
         self._normalize_offset()
@@ -216,6 +258,7 @@ class TaskAgent:
     def tracer(self) -> LogTracer:
         """延迟初始化分会话日志追踪器，避免仅浏览历史会话时打开文件日志句柄。"""
         if self._tracer is None:
+            # 引擎侧可选属性均通过 getattr 读取，以兼容 L1/L2 中仅实现最小接口的轻量测试桩
             self._tracer = LogTracer(
                 session_id=self.session.id,
                 profile_name=self.profile.name,
@@ -228,20 +271,546 @@ class TaskAgent:
         """允许外部测试或宿主替换当前会话的日志追踪器实例。"""
         self._tracer = value
 
-    def _has_user_input(self, msg: Message) -> bool:
-        """判断消息是否构成有效的用户输入轮次。"""
-        return has_user_input(msg)
+    @property
+    def id(self) -> str:
+        """会话唯一标识。"""
+        return self.session.id
+
+    @property
+    def parent_id(self) -> str | None:
+        """父会话 ID（非分叉会话为 None）。"""
+        return self.session.parent_id
+
+    @property
+    def name(self) -> str:
+        """会话显示名称。"""
+        return self.session.name
+
+    @property
+    def gateway_name(self) -> str:
+        """当前会话绑定的网关名称（空串表示回退引擎默认主网关）。"""
+        return self.session.gateway_name
+
+    @property
+    def model(self) -> str:
+        """当前会话绑定的模型名称。"""
+        return self.session.model
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        """当前生效的推理强度（会话级覆盖优先，其次 Profile 级）。"""
+        return self._resolve_reasoning_effort()
+
+    @property
+    def path_policy(self) -> PathPolicy | None:
+        """当前会话配置的原始 PathPolicy（会话级显式绑定优先，否则回退引擎默认；执行期由引擎叠加运行目录保护与会话溢写目录）。"""
+        if self._path_policy is not None:
+            return self._path_policy
+        engine_policy: Any = getattr(self.engine, "path_policy", None)
+        return engine_policy if isinstance(engine_policy, PathPolicy) else None
+
+    @property
+    def messages(self) -> list[Message]:
+        """会话历史消息列表。"""
+        return self.session.messages
+
+    def stream(
+        self,
+        prompt: str,
+        attachments: list[Attachment] | None = None,
+    ) -> Generator[Delta]:
+        """
+        流式执行单轮 ReAct（Reasoning + Acting）对话编排。
+
+        流程分为 Thought（流式推理与首帧前溢出自愈）、Action（分批并发只读与串行写工具调度）
+        和 Observation（结果回收、重复调用提醒与协议错误熔断）三阶段；在正常结束、有界续写耗尽、
+        异常结束原因、协议熔断、达到迭代上限或外部中止时退出。
+
+        `stream()` 是唯一的 yield 源，不使用子生成器，确保异常与中止状态下的回滚和持久化闭合。
+        """
+        # 轮前准备：校验显式绑定网关并清理异常崩溃后可能悬挂于末尾的内部续写提示
+        if self.session.gateway_name:
+            self.engine.get_gateway(self.session.gateway_name)
+
+        if self.session.messages and is_continuation_message(self.session.messages[-1]):
+            self.session.messages.pop()
+            message_count: int = len(self.session.messages)
+            self._pruned_until_index = min(self._pruned_until_index, message_count)
+            self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, message_count)
+            self._normalize_offset()
+
+        # 初始化本轮取消信号并写入用户消息
+        self.aborted = False
+        self._cancel_event = threading.Event()
+        user_attachments: list[Attachment] = attachments or []
+        self.round_prompt = prompt
+        self.round_attachments = user_attachments
+        self.round_start = len(self.session.messages)
+        self.session.messages.append(Message(role=Role.USER, content=prompt, attachments=user_attachments))
+
+        # 轮次与回滚/工具批次状态
+        iteration: int = 0
+        response_id: str = ""
+        checkpoint: int = len(self.session.messages)  # 回滚点：保护本轮用户输入消息
+        pending_tools: _PendingToolBatch | None = None
+
+        # 重复调用追踪、收尾提醒、长度续写与协议熔断计数
+        repeat_key: tuple[str, str] | None = None
+        repeat_count: int = 0
+        wrap_up_reminded: bool = False
+        length_continuations: int = 0
+        protocol_error_streak: int = 0
+
+        # 本轮模型元数据缓存与固定工具白名单快照
+        model_info_cache: _ModelInfoCache = {}
+        tool_schemas: list[ToolSchema] = self._get_tool_schemas()
+        allowed_tools: tuple[str, ...] = tuple(dict.fromkeys(schema.name for schema in tool_schemas))  # 按声明顺序去重
+
+        try:
+            # 轮前压缩：按需执行两级主动压缩
+            compaction_usage: Usage = Usage()
+            compaction_warning: str | None = self._maybe_compact_session(
+                tool_schemas, model_info_cache=model_info_cache, usage=compaction_usage
+            )
+            if self.aborted:
+                return
+            for event_delta in _compaction_deltas(response_id, compaction_usage, compaction_warning):
+                yield event_delta
+                if self.aborted:
+                    return
+
+            while iteration < self.profile.max_iterations:
+                if self.aborted:
+                    break
+
+                iteration += 1
+                # 步间主动压缩：多步工具循环中按窗口比例检查并提前降压
+                if iteration > 1:
+                    step_usage: Usage = Usage()
+                    step_warning: str | None = self._maybe_compact_session(
+                        tool_schemas, in_active_round=True, model_info_cache=model_info_cache, usage=step_usage
+                    )
+                    if self.aborted:
+                        return
+                    for event_delta in _compaction_deltas(response_id, step_usage, step_warning):
+                        yield event_delta
+                        if self.aborted:
+                            return
+
+                checkpoint = len(self.session.messages)  # 回滚点：本步推理前已提交的历史边界
+
+                # Thought：发起单步模型流式推理；首帧前遇上下文溢出时尝试被动压缩并重试至多 1 次
+                overflow_retried: bool = False
+                step: StepResult | None = None
+                step_has_error: bool = False
+                while True:
+                    if self.aborted:
+                        break
+
+                    prepared: _PreparedStep = self._prepare_step(tool_schemas, model_info_cache)
+                    self.tracer.on_llm_start(prepared.request)
+
+                    step = prepared.step
+                    self.current_step = step
+                    emitted_delta: bool = False
+                    step_has_error = False
+
+                    try:
+                        delta_stream: Generator[Delta] = self._stream_request(
+                            prepared.request, prepared.requested_gateway_name
+                        )
+                        try:
+                            for delta in delta_stream:
+                                if self.aborted:
+                                    break
+                                self._apply_delta(step, delta)
+                                if delta.event == DeltaEvent.ERROR:
+                                    step_has_error = True
+                                self.tracer.on_llm_delta(delta)
+                                emitted_delta = True
+                                yield delta
+                                if self.aborted:
+                                    break
+                        finally:
+                            if hasattr(delta_stream, "close"):
+                                delta_stream.close()
+                        break
+                    except Exception as exc:
+                        # 仅首帧前允许自愈重试：emitted_delta 为 True 后正文已交付上层，重试会造成重复输出
+                        if overflow_retried or emitted_delta or self.aborted or not is_context_overflow_error(exc):
+                            raise
+
+                        self.current_step = None
+                        overflow_usage: Usage = Usage()
+                        healed, overflow_warning = self._compact_for_overflow(
+                            model_info_cache=model_info_cache, usage=overflow_usage
+                        )
+                        if self.aborted:
+                            return
+                        for event_delta in _compaction_deltas(response_id, overflow_usage, overflow_warning):
+                            yield event_delta
+                            if self.aborted:
+                                return
+                        if not healed:
+                            raise
+                        overflow_retried = True
+
+                if self.aborted or step is None:
+                    break
+                if not response_id and step.id:
+                    response_id = step.id
+
+                # 网关以显式错误结束时，仅保留可展示正文与思考并终止本轮
+                if step_has_error or step.finish_reason == FinishReason.ERROR:
+                    self.current_step = None
+                    if step.content or step.thinking:
+                        error_msg: Message = _step_to_message(step, complete=False)
+                        self.session.messages.append(error_msg)
+                        self.tracer.on_llm_end(error_msg)
+                    elif self.session.messages and is_continuation_message(self.session.messages[-1]):
+                        self.session.messages.pop()
+                    checkpoint = len(self.session.messages)  # 回滚点：保留已写入的错误态可见正文/思考
+                    break
+
+                assistant_msg: Message = _step_to_message(step)
+                self.session.messages.append(assistant_msg)
+                self.current_step = None
+                self.tracer.on_llm_end(assistant_msg)
+
+                # Action：优先依据实际存在的 tool_calls 驱动控制流，兼容误标 finish_reason=STOP 的网关
+                if step.tool_calls:
+                    event_response_id: str = response_id or str(uuid4())
+                    truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
+                    batch_all_protocol_errors: bool = True
+                    # 先登记待结算批次槽位，确保后续任意阶段中止都能按原序补齐闭合结果
+                    pending_tools = _PendingToolBatch(calls=[tool_call.model_copy(deep=True) for tool_call in step.tool_calls])
+
+                    for batch_items in self._partition_tool_batches(pending_tools.calls, allowed_tools=allowed_tools):
+                        if self.aborted:
+                            break
+
+                        to_run: list[tuple[int, ToolCall]] = []
+                        for index, tool_call in batch_items:
+                            if self.aborted:
+                                break
+
+                            yield Delta(id=event_response_id, event=DeltaEvent.TOOL_START, payload={"name": tool_call.name})
+                            if self.aborted:
+                                break
+
+                            self.tracer.on_tool_start(tool_call)
+                            policy_denied, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
+                            if not tool_call.parse_error and not is_protocol_error:
+                                batch_all_protocol_errors = False
+
+                            denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
+                            if denied is not None:
+                                pending_tools.results[index] = denied
+                            elif not self.aborted:
+                                to_run.append((index, tool_call))
+                            if self.aborted:
+                                break
+
+                        if self.aborted:
+                            break
+
+                        self._execute_tool_batch(
+                            to_run, pending_tools, allowed_tools=allowed_tools, truncated_by_length=truncated_by_length
+                        )
+                        if self.aborted:
+                            break
+
+                        for index, tool_call in batch_items:
+                            settled_result: ToolResult | None = pending_tools.results[index]
+                            if settled_result is None:
+                                continue
+
+                            self._record_tool_end(pending_tools, index, settled_result)
+                            yield Delta(
+                                id=event_response_id,
+                                event=DeltaEvent.TOOL_END,
+                                payload={"name": tool_call.name, "success": not settled_result.is_error},
+                            )
+                            if self.aborted:
+                                break
+
+                    if self.aborted:
+                        break
+
+                    # Observation：按原请求序收集结果、追踪连续重复调用并按需附加一次性收尾提醒
+                    length_continuations = 0
+                    completed_results, repeat_key, repeat_count = collect_tool_results(
+                        pending_tools.calls, pending_tools.results, repeat_key, repeat_count
+                    )
+                    remaining_iterations: int = self.profile.max_iterations - iteration
+                    if (
+                        not wrap_up_reminded
+                        and self.profile.max_iterations >= ITERATION_REMINDER_MIN_LIMIT
+                        and remaining_iterations == ITERATION_REMINDER_REMAINING
+                        and completed_results
+                    ):
+                        wrap_up_reminded = True
+                        wrap_up_note: str = build_iteration_reminder(remaining_iterations)
+                        last_result: ToolResult = completed_results[-1]
+                        completed_results[-1] = last_result.model_copy(
+                            update={"content": f"{last_result.content}\n\n<system-reminder>\n{wrap_up_note}\n</system-reminder>"},
+                            deep=True,
+                        )
+
+                    self.session.messages.append(Message(role=Role.USER, tool_results=completed_results))
+                    pending_tools = None
+                    checkpoint = len(self.session.messages)  # 回滚点：本步工具调用与结果已成对闭合
+                    self._save_session()
+
+                    protocol_error_streak = protocol_error_streak + 1 if batch_all_protocol_errors else 0
+                    if protocol_error_streak >= MAX_PROTOCOL_ERROR_STREAK:
+                        yield _warning_delta(response_id, "连续多次工具调用均出现协议错误，已中止本轮执行", code="protocol_error_limit")
+                        break
+                    continue
+
+                # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
+                checkpoint = len(self.session.messages)
+                protocol_error_streak = 0
+
+                # 终态收尾：无工具调用时按结束原因收尾；LENGTH 在有界续写预算与剩余迭代内自动续写
+                match step.finish_reason:
+                    case FinishReason.STOP:
+                        pass
+                    case FinishReason.LENGTH:
+                        if length_continuations < MAX_LENGTH_CONTINUATIONS and iteration < self.profile.max_iterations and not self.aborted:
+                            length_continuations += 1
+                            self.session.messages.append(Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT))
+                            checkpoint = len(self.session.messages)  # 回滚点：自动续写提示已写入历史
+                            continue
+                        yield _warning_delta(response_id, "模型输出因长度限制被截断", code="length_truncation")
+
+                    case FinishReason.TOOL_CALLS:
+                        yield _warning_delta(response_id, "模型返回了工具调用结束状态但未提供任何工具调用", code="empty_tool_calls")
+                    case FinishReason.UNKNOWN | FinishReason.ERROR | None:
+                        yield _warning_delta(response_id, "模型以非预期结束原因结束", code="unexpected_finish_reason")
+                break
+            else:  # 正常耗尽 max_iterations（非 break 退出）时触发上限告警
+                yield _warning_delta(response_id, "达到最大迭代次数限制", code="max_iterations")
+
+        except BaseException:
+            # 异常、KeyboardInterrupt 或生成器被关闭引发 GeneratorExit 时统一标记中止并结算
+            self.aborted = True
+            self._cancel_event.set()
+            raise
+        finally:
+            self._finalize_stream(checkpoint, pending_tools)
+
+    def invoke(self, prompt: str, attachments: list[Attachment] | None = None) -> Response:
+        """同步执行完整 ReAct 对话，聚合正文、用量、有效响应 ID 与最终结束状态。"""
+        full_content, response_id, fallback_id = "", "", ""
+        total_usage: Usage = Usage()
+        last_finish_reason: FinishReason | None = None
+        has_fatal_error: bool = False
+
+        for delta in self.stream(prompt, attachments=attachments):
+            # 优先采用携带实质模型输出或报错事件的响应 ID，避免被纯用量/告警事件的临时 UUID 覆盖
+            if delta.id:
+                fallback_id = fallback_id or delta.id
+                if delta.event == DeltaEvent.ERROR or (
+                    delta.event is None
+                    and (delta.content or delta.thinking or delta.reasoning or delta.tool_calls or delta.finish_reason is not None)
+                ):
+                    response_id = delta.id
+
+            if delta.content:
+                full_content += delta.content
+            if delta.usage:
+                _add_usage(total_usage, delta.usage)
+            if delta.finish_reason is not None:
+                last_finish_reason = delta.finish_reason
+            if delta.event == DeltaEvent.ERROR or (
+                delta.event == DeltaEvent.WARNING and delta.payload.get("code") in FATAL_WARNING_CODES
+            ):
+                has_fatal_error = True
+
+        finish_reason: FinishReason | None = FinishReason.ERROR if has_fatal_error else last_finish_reason
+        return Response(id=response_id or fallback_id, content=full_content, usage=total_usage, finish_reason=finish_reason)
+
+    def abort_stream(self) -> None:
+        """中止当前轮次流式生成并永久置位本轮取消信号。"""
+        self.aborted = True
+        self._cancel_event.set()
+
+    def close(self) -> None:
+        """显式幂等释放当前智能体关联的日志文件 sink 资源与免注册标记。"""
+        self._tracer = None
+        remove_file_sink(self.session.id, log_dir=getattr(self.engine, "log_dir", None))
+        store: Any = getattr(self.engine, "_session_store", None)
+        if store is not None:
+            store.clear_ephemeral(self.session.id)
+
+    def rename(self, name: str) -> None:
+        """重命名会话并持久化。"""
+        self.session.name = name
+        self._save_session()
+
+    def delete_round(self) -> None:
+        """删除最后一轮对话，截断到轮次起始位置并更新历史代际。"""
+        if self.round_start >= len(self.session.messages):
+            return
+
+        del self.session.messages[self.round_start :]
+        message_count: int = len(self.session.messages)
+        if self.session.summary and self.round_start < self.session.offset:
+            # 摘要已吸收本轮或后续被删消息时清空旧摘要并重置水位，避免已删内容残留
+            self.session.summary = ""
+            self.session.offset = 1
+            self._pruned_until_index = 0
+            self._pruned_attachments_until_index = 0
+        else:
+            self._pruned_until_index = min(self._pruned_until_index, message_count)
+            self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, message_count)
+        self.session.history_epoch += 1
+        self._normalize_offset()
+        self._init_round()
+        self._save_session()
+
+    def pop_round(self) -> tuple[str, list[Attachment]]:
+        """删除最后一轮对话并返回用户 prompt 和附件（用于重发）。"""
+        prompt: str = self.round_prompt
+        attachments: list[Attachment] = list(self.round_attachments)
+        self.delete_round()
+        return prompt, attachments
+
+    def set_gateway(self, gateway_name: str | None) -> None:
+        """设置会话绑定的网关并持久化；跨网关切换时递增 history_epoch 以安全降级旧签名。"""
+        target: str = gateway_name or ""
+        if target:
+            self.engine.get_gateway(target)
+
+        prev_gateway_name: str = self.session.gateway_name
+        prev_epoch: int = self.session.history_epoch
+        old_effective: str = self._current_gateway_id()
+
+        self.session.gateway_name = target
+        if old_effective != self._current_gateway_id():
+            self.session.history_epoch += 1
+
+        try:
+            self._save_session()
+        except BaseException:
+            self.session.gateway_name = prev_gateway_name
+            self.session.history_epoch = prev_epoch
+            raise
+
+    def set_model(self, model: str) -> None:
+        """设置模型；跨模型切换时递增 history_epoch 以安全降级旧签名。"""
+        if self.session.model and model != self.session.model:
+            self.session.history_epoch += 1
+        self.session.model = model
+        self._save_session()
+
+    def set_reasoning_effort(self, reasoning_effort: str | None) -> None:
+        """设置会话级推理强度覆盖并持久化（传 None 或空白串恢复继承）。"""
+        self.session.reasoning_effort = (reasoning_effort or "").strip() or None
+        self._save_session()
+
+    def fork(
+        self,
+        *,
+        message_count: int | None = None,
+        name: str | None = None,
+        save: bool | None = None,
+        path_policy: PathPolicy | None = None,
+    ) -> "TaskAgent":
+        """基于当前会话的合法平衡前缀创建分支智能体（校验工具配对、继承或覆盖 path_policy 并维护 summary/offset）。"""
+        validate_path_policy(path_policy)
+        self._normalize_offset()
+
+        prefix_len: int = len(self.session.messages) if message_count is None else message_count
+        validate_fork_prefix(self.session.messages, prefix_len)
+
+        # 分叉点回退到摘要偏移之前时清空旧摘要并重置剪枝水位，避免后置水位误伤前缀历史
+        reset_watermarks: bool = bool(self.session.summary and prefix_len < self.session.offset)
+        new_summary, new_offset = (
+            (self.session.summary, self.session.offset)
+            if self.session.summary and not reset_watermarks
+            else ("", 1)
+        )
+        new_name: str = (name or "").strip() or f"{self.session.name or '默认会话'} (分支)"
+        effective_save: bool = self.save if save is None else save
+        # 未显式覆写时继承父路径边界，但剥离父 spill_dir 使分支按新会话 ID 绑定独立溢写目录
+        effective_path_policy: PathPolicy | None = (
+            (self._path_policy.with_spill_dir(None) if self._path_policy is not None else None)
+            if path_policy is None
+            else path_policy
+        )
+
+        if effective_save and self.engine.get_profile(self.session.profile) is None:
+            raise ValueError(f"Profile [{self.session.profile}] 未注册到引擎，无法持久化分叉会话")
+
+        new_session: Session = Session(
+            id=self.engine._generate_session_id(),
+            profile=self.session.profile,
+            name=new_name,
+            gateway_name=self.session.gateway_name,
+            model=self.session.model,
+            messages=[msg.model_copy(deep=True) for msg in self.session.messages[:prefix_len]],
+            summary=new_summary,
+            offset=new_offset,
+            reasoning_effort=self.session.reasoning_effort,
+            history_epoch=self.session.history_epoch + 1,
+            parent_id=self.session.id,
+        )
+        child: TaskAgent = TaskAgent(
+            self.engine, self.profile, new_session,
+            save=effective_save, approve=self.approve, ask_handler=self.ask_handler, path_policy=effective_path_policy,
+        )
+        if not reset_watermarks:
+            child._pruned_until_index = min(self._pruned_until_index, prefix_len)
+            child._pruned_attachments_until_index = min(self._pruned_attachments_until_index, prefix_len)
+
+        try:
+            child._save_session()
+        except BaseException:
+            child.close()
+            raise
+
+        register_fn: Any = getattr(self.engine, "_register_agent", None)  # 兼容未实现 _register_agent 的轻量引擎测试桩
+        if callable(register_fn):
+            register_fn(child)
+        else:
+            self.engine._agents[new_session.id] = child
+        return child
+
+    def generate_title(self, max_length: int = 20) -> str:
+        """基于当前纯文本会话上下文生成简短会话标题并去除外层引号。"""
+        messages: list[Message] = self._build_plaintext_messages(self._get_request_messages())
+        messages.append(Message(role=Role.USER, content=TITLE_PROMPT.format(max_length=max_length)))
+
+        request: Request = Request(
+            model=self.session.model,
+            messages=messages,
+            tool_schemas=[],
+            temperature=1.0,
+            max_tokens=self._resolve_max_tokens(),
+            reasoning_effort=self._resolve_reasoning_effort(),
+        )
+        title: str = "".join(
+            delta.content for delta in self._stream_request(request, self.session.gateway_name) if delta.content
+        ).strip()
+        for left, right in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")):
+            if len(title) >= 2 and title.startswith(left) and title.endswith(right):
+                return title[1:-1].strip()
+        return title
+
+    # --- 会话初始化与持久化 ---
 
     def _init_round(self) -> None:
-        """从已有消息推导最后一轮的轮次状态"""
-        for i in range(len(self.session.messages) - 1, -1, -1):
-            msg: Message = self.session.messages[i]
+        """从已有消息逆向推导最后一轮的起始下标、用户提示与附件。"""
+        for index in range(len(self.session.messages) - 1, -1, -1):
+            msg: Message = self.session.messages[index]
             if msg.role == Role.SYSTEM:
                 break
-            if self._has_user_input(msg):
+            if has_user_input(msg):
                 self.round_prompt = msg.content
                 self.round_attachments = msg.attachments
-                self.round_start = i
+                self.round_start = index
                 return
 
         self.round_prompt = ""
@@ -258,61 +827,35 @@ class TaskAgent:
             return
 
         system_content: str = resolve_session_prompt(self.profile, session_cwd)
+        if self.profile.use_skills and (skill_catalog := self.engine.get_skill_catalog()):
+            system_content += "\n\n" + skill_catalog
 
-        # 如果启用了技能，追加 Level 1 技能目录
-        if self.profile.use_skills:
-            skill_catalog: str = self.engine.get_skill_catalog()
-            if skill_catalog:
-                system_content += "\n\n" + skill_catalog
-
-        system_message: Message = Message(
-            role=Role.SYSTEM,
-            content=system_content
-        )
-
+        system_message: Message = Message(role=Role.SYSTEM, content=system_content)
         if self.session.messages:
             self.session.messages.insert(0, system_message)
         else:
             self.session.messages.append(system_message)
-
         self._save_session()
 
     def _normalize_offset(self) -> None:
-        """规范化摘要偏移量，避免请求窗口越界"""
-        # 会话首条始终为 system，因此 offset 至少应跳过它
+        """规范化摘要偏移量，避免请求窗口越界。"""
         min_offset: int = 1
-
-        # 没有摘要时，不需要跳过任何普通消息，直接回到首条普通消息边界
         if not self.session.summary:
             self.session.offset = min_offset
             return
-
-        # 已有摘要时，offset 不能小于最小边界，也不能超过当前消息列表长度
-        self.session.offset = min(
-            max(self.session.offset, min_offset),
-            len(self.session.messages),
-        )
-
-    def _get_session_dir(self) -> Path:
-        """返回当前智能体关联的会话存储目录。"""
-        session_dir: Path | None = getattr(self.engine, "session_dir", None)
-        if session_dir is not None:
-            return session_dir
-        return get_session_dir()
+        self.session.offset = min(max(self.session.offset, min_offset), len(self.session.messages))
 
     def _save_session(self) -> None:
         """以 Pydantic v2 Rust JSON 编码原子保存会话，并经引擎同步边界更新索引。"""
         if not self.save:
             return
-
         save_via_engine: Any = getattr(self.engine, "_save_agent_session", None)
         if callable(save_via_engine):
             save_via_engine(self, write_text_atomic)
             return
 
-        session_dir: Path = self._get_session_dir()
-        file_path: Path = session_dir.joinpath(f"{self.session.id}.json")
-        write_text_atomic(file_path, self.session.model_dump_json(indent=4))
+        session_dir: Path = getattr(self.engine, "session_dir", None) or get_session_dir()
+        write_text_atomic(session_dir / f"{self.session.id}.json", self.session.model_dump_json(indent=4))
 
     def _merge_reasoning(self, collected: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> None:
         """将增量 reasoning 数据合并到已收集列表中（按 index 拼接字符串字段）。"""
@@ -324,6 +867,8 @@ class TaskAgent:
             if message.role == Role.ASSISTANT:
                 return message.usage.total_input_tokens
         return 0
+
+    # --- 网关路由、模型能力与出站消息投影 ---
 
     def _current_gateway_id(self) -> str:
         """返回当前会话生效网关在引擎注册表中的标识名称。"""
@@ -339,6 +884,36 @@ class TaskAgent:
             return ""
         return str(getattr(gateway, "gateway_name", "") or getattr(gateway, "default_name", ""))
 
+    def _prepare_step(
+        self,
+        tool_schemas: list[ToolSchema],
+        model_info_cache: _ModelInfoCache,
+    ) -> _PreparedStep:
+        """组装本步流式推理的路由目标、出站 Request 与初始 StepResult（不发起模型调用，不改写会话历史）。"""
+        requested_gateway_name: str = self.session.gateway_name
+        effective_gateway_name: str = self._current_gateway_id()
+        request_model: str = self.session.model
+        request_epoch: int = self.session.history_epoch
+
+        request: Request = Request(
+            model=request_model,
+            messages=self._get_request_messages(),
+            tool_schemas=tool_schemas,
+            temperature=self.profile.temperature,
+            max_tokens=self._resolve_max_tokens(model_info_cache),
+            reasoning_effort=self._resolve_reasoning_effort(),
+        )
+        step: StepResult = StepResult(
+            source_gateway=effective_gateway_name,
+            source_model=request_model,
+            history_epoch=request_epoch,
+        )
+        return _PreparedStep(
+            requested_gateway_name=requested_gateway_name,
+            request=request,
+            step=step,
+        )
+
     def _stream_request(self, request: Request, gateway_name: str = "") -> Generator[Delta]:
         """按会话网关与路径策略路由流式请求；未绑定时保持最小参数调用以兼容轻量桩。"""
         kwargs: dict[str, Any] = {}
@@ -348,21 +923,19 @@ class TaskAgent:
             kwargs["path_policy"] = self._path_policy
         return self.engine.stream(request, **kwargs)
 
-    def _resolve_model_info(
-        self, cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None, *, allow_list_models: bool = False
-    ) -> ModelInfo | None:
+    def _resolve_model_info(self, cache: _ModelInfoCache | None = None, *, allow_list_models: bool = False) -> ModelInfo | None:
         """查询当前会话模型能力元数据；普通推理默认零网络，仅压缩流程按需启用在线发现。"""
         if cache is None:
             return resolve_model_info(self.engine, self.session.gateway_name, self.session.model, allow_list_models=allow_list_models)
-        gw_id, model = self._current_gateway_id(), self.session.model
-        if not allow_list_models and (gw_id, model, True) in cache:
-            return cache[(gw_id, model, True)]
-        key: tuple[str, str, bool] = (gw_id, model, allow_list_models)
+        gateway_id, model = self._current_gateway_id(), self.session.model
+        if not allow_list_models and (gateway_id, model, True) in cache:
+            return cache[(gateway_id, model, True)]
+        key: tuple[str, str, bool] = (gateway_id, model, allow_list_models)
         if key not in cache:
             cache[key] = resolve_model_info(self.engine, self.session.gateway_name, self.session.model, allow_list_models=allow_list_models)
         return cache[key]
 
-    def _resolve_max_tokens(self, cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None) -> int:
+    def _resolve_max_tokens(self, cache: _ModelInfoCache | None = None) -> int:
         """统一解析当前请求的输出 Token 预算（显式正整数优先，否则按模型上限与固定思考预算解析）。"""
         if is_positive_int(self.profile.max_tokens):
             return self.profile.max_tokens
@@ -383,46 +956,42 @@ class TaskAgent:
             return False
         return True
 
-    def _project_messages(
-        self, messages: list[Message], *, start_index: int = 0
-    ) -> list[Message]:
+    def _project_messages(self, messages: list[Message], *, start_index: int = 0) -> list[Message]:
         """对出站消息执行跨模型/跨 epoch 推理降级、空截断占位与出站剪枝投影（不改写持久化历史）。"""
         current_gateway, current_model = self._current_gateway_id(), self.session.model
-        text_limit, att_limit = self._pruned_until_index, self._pruned_attachments_until_index
+        text_limit, attachment_limit = self._pruned_until_index, self._pruned_attachments_until_index
         projected: list[Message] = []
         total: int = len(messages)
 
-        for local_idx, msg in enumerate(messages):
-            session_idx: int = start_index + local_idx
+        for local_index, msg in enumerate(messages):
+            session_index: int = start_index + local_index
             candidate: Message = msg
             if (
                 candidate.role == Role.ASSISTANT
                 and not candidate.content.strip()
                 and not candidate.tool_calls
-                and local_idx + 1 < total
-                and messages[local_idx + 1].role == Role.USER
+                and local_index + 1 < total
+                and messages[local_index + 1].role == Role.USER
             ):
                 # 助手无有效正文且无工具调用（如纯思考截断/空异常响应）但后继存在 USER 时补占位，
                 # 避免各网关跳过空助手消息导致连续 USER 或发送非法空白文本，且不回放未完成思考块
                 candidate = candidate.model_copy(
-                    update={
-                        "content": TRUNCATED_ASSISTANT_PLACEHOLDER,
-                        "thinking": "",
-                        "reasoning": [],
-                    },
+                    update={"content": TRUNCATED_ASSISTANT_PLACEHOLDER, "thinking": "", "reasoning": []},
                     deep=True,
                 )
-            elif (
+
+            elif (  # 跨网关、跨模型或跨代际时剥离旧推理与思考块，避免上游签名校验失败
                 candidate.role == Role.ASSISTANT
                 and (candidate.reasoning or candidate.thinking)
                 and not self._can_replay_reasoning(candidate, current_gateway, current_model)
             ):
                 candidate = candidate.model_copy(update={"thinking": "", "reasoning": []}, deep=True)
-            elif candidate.tool_results and (session_idx < text_limit or session_idx < att_limit):
+
+            elif candidate.tool_results and (session_index < text_limit or session_index < attachment_limit):  # 按出站水位剪枝旧工具长文本与附件，不改持久化历史
                 candidate = prune_tool_results(
                     candidate,
-                    prune_text=session_idx < text_limit,
-                    strip_attachments=session_idx < att_limit,
+                    prune_text=session_index < text_limit,
+                    strip_attachments=session_index < attachment_limit,
                 )
             projected.append(candidate)
 
@@ -441,19 +1010,16 @@ class TaskAgent:
             goal_text: str = self.round_prompt
             if len(goal_text) > 4_000:
                 goal_text = f"{goal_text[:3_000]}\n...[已省略]...\n{goal_text[-1_000:]}"
-            summary_content = (
-                f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}\n\n"
-                f"[历史进展摘要]\n{self.session.summary}"
-            )
+            summary_content = f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}\n\n[历史进展摘要]\n{self.session.summary}"
         summary_msg: Message = Message(role=Role.USER, content=summary_content)
-        projected_tail: list[Message] = self._project_messages(
-            messages[self.session.offset:], start_index=self.session.offset
-        )
+        projected_tail: list[Message] = self._project_messages(messages[self.session.offset :], start_index=self.session.offset)
         return [messages[0], summary_msg, *projected_tail]
 
     def _build_plaintext_messages(self, messages: list[Message]) -> list[Message]:
         """构造仅含纯文本上下文的消息列表，供标题/摘要等派生请求使用。"""
         return build_plaintext_messages(messages)
+
+    # --- 上下文剪枝、滚动摘要与溢出自愈 ---
 
     def _get_compaction_target(
         self,
@@ -482,37 +1048,29 @@ class TaskAgent:
         """推进出站剪枝水位（长文本截断与旧图剥离，不改写历史），返回新增处理条数。"""
         self._normalize_offset()
         self._pruned_until_index, self._pruned_attachments_until_index, count = advance_prune_watermarks(
-            self.session.messages, offset=self.session.offset, prune_until=prune_until,
-            text_watermark=self._pruned_until_index, attachment_watermark=self._pruned_attachments_until_index,
+            self.session.messages,
+            offset=self.session.offset,
+            prune_until=prune_until,
+            text_watermark=self._pruned_until_index,
+            attachment_watermark=self._pruned_attachments_until_index,
             keep_turns=self.profile.compaction_turns if keep_turns is None else keep_turns,
             keep_recent_tools=keep_recent_tools,
             keep_recent_images=keep_recent_images,
         )
         return count
 
-    def _request_text(self, request: Request) -> str:
-        """聚合流式响应中的纯文本内容。"""
-        parts: list[str] = [
-            delta.content
-            for delta in self._stream_request(request, self.session.gateway_name)
-            if delta.content
-        ]
-        return "".join(parts).strip()
-
     def _build_summary_request(
         self,
         messages_to_compact: list[Message],
         *,
         previous_summary: str | None = None,
-        model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
+        model_info_cache: _ModelInfoCache | None = None,
     ) -> Request:
         """构造单批滚动摘要的纯文本 Request。"""
         summary_messages: list[Message] = [self.session.messages[0]]
         prior: str = self.session.summary if previous_summary is None else previous_summary
         if prior:
-            summary_messages.append(
-                Message(role=Role.USER, content=f"{SUMMARY_PREFIX}\n{prior}")
-            )
+            summary_messages.append(Message(role=Role.USER, content=f"{SUMMARY_PREFIX}\n{prior}"))
         summary_messages.extend(messages_to_compact)
         summary_messages.append(Message(role=Role.USER, content=COMPACTION_PROMPT))
 
@@ -568,27 +1126,33 @@ class TaskAgent:
         return text, None
 
     def _summarize_context(
-        self, messages_to_compact: list[Message], preserve_start: int,
-        *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None, usage: Usage | None = None,
+        self,
+        messages_to_compact: list[Message],
+        preserve_start: int,
+        *,
+        model_info_cache: _ModelInfoCache | None = None,
+        usage: Usage | None = None,
     ) -> tuple[bool, str | None]:
         """执行纯文本滚动摘要（已知窗口超限时按平衡边界分批）并写回会话；失败返回告警。"""
         if self.aborted:
             return False, None
 
-        summary_input: list[Message] = [prune_tool_results(m, strip_attachments=True) for m in messages_to_compact]
+        summary_input: list[Message] = [prune_tool_results(msg, strip_attachments=True) for msg in messages_to_compact]
         model_info: ModelInfo | None = self._resolve_model_info(model_info_cache, allow_list_models=True)
-        input_budget: int | None = resolve_summary_budget(
-            self.engine, self.profile, self.session.gateway_name, self.session.model,
-            model_info=model_info, reasoning_effort=self._resolve_reasoning_effort(),
-        ) if model_info is not None and model_info.context_window > 0 else None
+        input_budget: int | None = (
+            resolve_summary_budget(
+                self.engine, self.profile, self.session.gateway_name, self.session.model,
+                model_info=model_info, reasoning_effort=self._resolve_reasoning_effort(),
+            )
+            if model_info is not None and model_info.context_window > 0
+            else None
+        )
+
         rolling_summary: str = self.session.summary
         chunks: list[list[Message]] = [summary_input]
 
         if input_budget is not None:
-            overhead_msgs: list[Message] = [
-                self.session.messages[0],
-                Message(role=Role.USER, content=COMPACTION_PROMPT),
-            ]
+            overhead_msgs: list[Message] = [self.session.messages[0], Message(role=Role.USER, content=COMPACTION_PROMPT)]
             if rolling_summary:
                 overhead_msgs.append(Message(role=Role.USER, content=f"{SUMMARY_PREFIX}\n{rolling_summary}"))
             chunk_budget: int = max(1, input_budget - estimate_request_tokens(overhead_msgs) - COMPACTION_MAX_TOKENS)
@@ -598,10 +1162,8 @@ class TaskAgent:
             for chunk in chunks:
                 if self.aborted:
                     return False, None
-                req: Request = self._build_summary_request(
-                    chunk, previous_summary=rolling_summary, model_info_cache=model_info_cache
-                )
-                chunk_summary, summary_warning = self._stream_summary_text(req, usage=usage)
+                request: Request = self._build_summary_request(chunk, previous_summary=rolling_summary, model_info_cache=model_info_cache)
+                chunk_summary, summary_warning = self._stream_summary_text(request, usage=usage)
                 if self.aborted:
                     return False, None
                 if chunk_summary is None:
@@ -617,11 +1179,12 @@ class TaskAgent:
         self.session.offset = preserve_start
         next_epoch: int = self.session.history_epoch + 1
         # 步间主动压缩与溢出自愈期间，仅对保留区间内原代际仍有效的同模型/同网关助手消息结转签名
-        cur_gw, cur_model = self._current_gateway_id(), self.session.model
-        for msg in self.session.messages[max(preserve_start, self.round_start):]:
-            if msg.role == Role.ASSISTANT and (msg.reasoning or msg.thinking) and self._can_replay_reasoning(msg, cur_gw, cur_model):
+        current_gateway, current_model = self._current_gateway_id(), self.session.model
+        for msg in self.session.messages[max(preserve_start, self.round_start) :]:  # 仅扫描保留窗口与活跃轮交集，避免旧轮签名跨代泄漏
+            if msg.role == Role.ASSISTANT and (msg.reasoning or msg.thinking) and self._can_replay_reasoning(msg, current_gateway, current_model):
                 msg.history_epoch = next_epoch
         self.session.history_epoch = next_epoch
+
         if self._pruned_until_index <= preserve_start:
             self._pruned_until_index = 0
         if self._pruned_attachments_until_index <= preserve_start:
@@ -638,7 +1201,7 @@ class TaskAgent:
         tool_schemas: list[ToolSchema] | None = None,
         *,
         in_active_round: bool = False,
-        model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
+        model_info_cache: _ModelInfoCache | None = None,
         usage: Usage | None = None,
     ) -> str | None:
         """按窗口预算或固定阈值执行剪枝与摘要压缩（支持轮前与单轮步间），摘要失败返回告警文本。"""
@@ -653,6 +1216,7 @@ class TaskAgent:
         # 步间主动压缩仅在配置了窗口比例且模型窗口已知时触发，保持纯 fixed_threshold 轮次边界语义
         if in_active_round and budget is None:
             return None
+
         fixed_threshold: int = self.profile.compaction_threshold
         if budget is None and fixed_threshold <= 0:
             return None
@@ -671,13 +1235,7 @@ class TaskAgent:
 
         # 先在出站投影层剪枝超长旧工具输出（步间保护近期工具结果），降压达标则跳过 LLM 摘要
         keep_recent_tools: int = KEEP_RECENT_TOOLS if in_active_round else 0
-        if (
-            self._prune_context(
-                len(self.session.messages),
-                keep_recent_tools=keep_recent_tools,
-            )
-            > 0
-        ):
+        if self._prune_context(len(self.session.messages), keep_recent_tools=keep_recent_tools) > 0:
             estimated_after: int = estimate_request_tokens(self._get_request_messages(), schemas)
             adjusted_last: int = max(0, last_input_tokens - max(0, estimated_before - estimated_after))
             relieved: bool = (
@@ -690,16 +1248,9 @@ class TaskAgent:
 
         # 再在历史用户轮平衡边界生成滚动摘要；单轮长任务步间无更早轮次时回退至本轮早期工具步
         retain_tokens: int | None = budget.retain_tokens if budget is not None else None
-        target = self._get_compaction_target(
-            retain_tokens=retain_tokens,
-            max_preserve_start=self._round_upper_bound(),
-        )
+        target = self._get_compaction_target(retain_tokens=retain_tokens, max_preserve_start=self._round_upper_bound())
         if not target and in_active_round and retain_tokens is not None:
-            target = select_round_cutoff(
-                self.session.messages,
-                offset=self.session.offset,
-                retain_tokens=retain_tokens,
-            )
+            target = select_round_cutoff(self.session.messages, offset=self.session.offset, retain_tokens=retain_tokens)
         if not target:
             return None
 
@@ -707,26 +1258,17 @@ class TaskAgent:
         return warning
 
     def _compact_for_overflow(
-        self, *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None, usage: Usage | None = None,
+        self,
+        *,
+        model_info_cache: _ModelInfoCache | None = None,
+        usage: Usage | None = None,
     ) -> tuple[bool, str | None]:
         """遭遇上下文溢出时执行被动剪枝与滚动摘要（优先压历史轮，否则按需压本轮早期步与最新超长输出），产生有效缩减返回 True。"""
         estimated_before: int = estimate_request_tokens(self._get_request_messages())
-        pruned_count: int = self._prune_context(
-            len(self.session.messages),
-            keep_turns=1,
-            keep_recent_tools=1,
-            keep_recent_images=1,
-        )
-        target = self._get_compaction_target(
-            retain_tokens=0,
-            max_preserve_start=self._round_upper_bound(),
-        )
+        pruned_count: int = self._prune_context(len(self.session.messages), keep_turns=1, keep_recent_tools=1, keep_recent_images=1)
+        target = self._get_compaction_target(retain_tokens=0, max_preserve_start=self._round_upper_bound())
         if not target and pruned_count == 0:
-            target = select_round_cutoff(
-                self.session.messages,
-                offset=self.session.offset,
-                retain_tokens=0,
-            )
+            target = select_round_cutoff(self.session.messages, offset=self.session.offset, retain_tokens=0)
 
         compacted: bool = False
         warning: str | None = None
@@ -737,20 +1279,14 @@ class TaskAgent:
 
         # 若前期剪枝或旧轮摘要未实现实质降压（如极短旧历史 + 本轮单步超大输出），允许追加剪枝最新超长输出
         estimated_after: int = estimate_request_tokens(self._get_request_messages())
-        if (not compacted and pruned_count == 0) or (
-            estimated_before > 0 and estimated_after >= int(estimated_before * 0.85)
-        ):
-            extra_pruned: int = self._prune_context(
-                len(self.session.messages),
-                keep_turns=1,
-                keep_recent_tools=0,
-                keep_recent_images=1,
-            )
-            pruned_count += extra_pruned
+        if (not compacted and pruned_count == 0) or (estimated_before > 0 and estimated_after >= int(estimated_before * 0.85)):
+            pruned_count += self._prune_context(len(self.session.messages), keep_turns=1, keep_recent_tools=0, keep_recent_images=1)
 
         if compacted:
             return True, None
         return pruned_count > 0, warning
+
+    # --- 流式收集、工具调度与并发收尾 ---
 
     def _apply_delta(self, step: StepResult, delta: Delta) -> None:
         """将单个流式 Delta 增量归并到当前步的聚合结果中。"""
@@ -763,7 +1299,7 @@ class TaskAgent:
         if delta.reasoning:
             self._merge_reasoning(step.reasoning, delta.reasoning)
         if delta.tool_calls:
-            step.tool_calls.extend(tc.model_copy(deep=True) for tc in delta.tool_calls)
+            step.tool_calls.extend(tool_call.model_copy(deep=True) for tool_call in delta.tool_calls)
         if delta.usage:
             _add_usage(step.usage, delta.usage)
         if delta.finish_reason:
@@ -771,10 +1307,7 @@ class TaskAgent:
 
     def _get_spill_dir(self) -> Path | None:
         """返回当前会话私有的溢写目录路径（不创建目录，拒绝链接重定向与非法会话名）。"""
-        return resolve_session_spill_dir(
-            getattr(self.engine, "home_dir", None),
-            self.session.id,
-        )
+        return resolve_session_spill_dir(getattr(self.engine, "home_dir", None), self.session.id)
 
     def _build_subagent_context(self) -> SubagentContext:
         """构造当前工具执行期的父代理快照，透传每轮独立取消信号、深度与只读白名单。"""
@@ -786,10 +1319,13 @@ class TaskAgent:
             return turn_cancel.is_set() or (parent_aborted() if parent_aborted is not None else False)
 
         return SubagentContext(
-            engine=self.engine, parent_profile=self.profile,
-            parent_gateway_name=self.session.gateway_name, parent_model=self.session.model,
+            engine=self.engine,
+            parent_profile=self.profile,
+            parent_gateway_name=self.session.gateway_name,
+            parent_model=self.session.model,
             parent_reasoning_effort=self._resolve_reasoning_effort(),
-            parent_approve=self.approve, parent_spill_dir=self._get_spill_dir(),
+            parent_approve=self.approve,
+            parent_spill_dir=self._get_spill_dir(),
             parent_path_policy=self._path_policy,
             depth=active.depth if active is not None else 0,
             max_depth=active.max_depth if active is not None else DEFAULT_MAX_SUBAGENT_DEPTH,
@@ -798,28 +1334,57 @@ class TaskAgent:
             aborted_check=_is_aborted,
         )
 
-    def _deny_tool_call(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None) -> ToolResult | None:
-        """统一校验子代理边界、Profile 工具白名单与当前引擎目录可用性；拒绝时附带限长可用工具清单。"""
-        allowed: tuple[str, ...] = tuple(dict.fromkeys(s.name for s in self._get_tool_schemas())) if allowed_tools is None else allowed_tools
+    def _evaluate_tool_access(
+        self,
+        tool_call: ToolCall,
+        allowed_tools: tuple[str, ...] | None = None,
+    ) -> tuple[ToolResult | None, bool]:
+        """校验子代理边界、工具白名单与目录可用性，返回 `(拒绝结果或 None, 是否属于协议错误)`。"""
+        allowed: tuple[str, ...] = (
+            tuple(dict.fromkeys(schema.name for schema in self._get_tool_schemas()))
+            if allowed_tools is None
+            else allowed_tools
+        )
         has_tool: Any = getattr(self.engine, "has_tool", None)
         safe_name: str = sanitize_diagnostic(tool_call.name, max_len=MAX_TOOL_NAME_HINT_CHARS)
-        reason: str | None = validate_subagent_tool_call(self.engine, tool_call)
-        if reason is None and tool_call.name not in allowed:
-            reason = f"工具 [{safe_name}] 未被当前会话授权或不存在"
-        elif reason is None and callable(has_tool) and not has_tool(tool_call.name):
-            reason = f"工具 [{safe_name}] 当前已不可用或已从目录移除"
-        if reason is None:
-            return None
-        live_allowed: tuple[str, ...] = tuple(n for n in allowed if has_tool(n)) if callable(has_tool) else allowed
-        return ToolResult(id=tool_call.id, name=tool_call.name, content=_format_tool_denied_message(reason, live_allowed), is_error=True)
 
-    def _execute_tool(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None, truncated_by_length: bool = False) -> ToolResult:
+        # 子代理越界与未授权工具属于协议错误；轮中目录临时下线不计入协议熔断
+        is_protocol_error: bool = False
+        reason: str | None = validate_subagent_tool_call(self.engine, tool_call)
+        if reason is not None:
+            is_protocol_error = True
+        elif tool_call.name not in allowed:
+            reason = f"工具 [{safe_name}] 未被当前会话授权或不存在"
+            is_protocol_error = True
+        elif callable(has_tool) and not has_tool(tool_call.name):
+            reason = f"工具 [{safe_name}] 当前已不可用或已从目录移除"
+
+        if reason is None:
+            return None, False
+        live_allowed: tuple[str, ...] = tuple(name for name in allowed if has_tool(name)) if callable(has_tool) else allowed
+        denied: ToolResult = ToolResult(
+            id=tool_call.id, name=tool_call.name, content=_format_tool_denied_message(reason, live_allowed), is_error=True
+        )
+        return denied, is_protocol_error
+
+    def _deny_tool_call(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None) -> ToolResult | None:
+        """统一校验子代理边界、Profile 工具白名单与当前引擎目录可用性；拒绝时附带限长可用工具清单。"""
+        return self._evaluate_tool_access(tool_call, allowed_tools)[0]
+
+    def _execute_tool(
+        self,
+        tool_call: ToolCall,
+        *,
+        allowed_tools: tuple[str, ...] | None = None,
+        truncated_by_length: bool = False,
+    ) -> ToolResult:
         """执行单个工具调用，强制校验子代理边界与 Profile 工具白名单，再绑定会话上下文执行。"""
         denied: ToolResult | None = self._deny_tool_call(tool_call, allowed_tools=allowed_tools)
         if denied is not None:
             return denied
 
         try:
+            # 通过 ContextVar 将会话溢写目录、子代理上下文与交互处理器隐式透传给本地工具
             with (
                 use_spill_dir(self._get_spill_dir()),
                 use_subagent_context(self._build_subagent_context()),
@@ -827,50 +1392,46 @@ class TaskAgent:
             ):
                 kwargs: dict[str, Any] = {"path_policy": self._path_policy} if self._path_policy is not None else {}
                 result: ToolResult = self.engine.execute_tool(tool_call, **kwargs)
-        except Exception as e:
-            msg: str = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(e).__name__}: {e}")
+        except Exception as exc:
+            msg: str = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}")
             return ToolResult(id=tool_call.id, name=tool_call.name, content=msg, is_error=True)
 
         if truncated_by_length and tool_call.parse_error and result.is_error:
-            content = f"{result.content}\n{TOOL_ARG_LENGTH_HINT}" if result.content else TOOL_ARG_LENGTH_HINT
+            content: str = f"{result.content}\n{TOOL_ARG_LENGTH_HINT}" if result.content else TOOL_ARG_LENGTH_HINT
             return result.model_copy(update={"content": content}, deep=True)
         return result
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """查询当前 profile 声明的工具 Schema 列表（启用技能时追加 get_skill）。"""
         schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
-        if self.profile.use_skills:
-            skill_schema: ToolSchema | None = self.engine.get_skill_schema()
-            if skill_schema:
-                schemas.append(skill_schema)
+        if self.profile.use_skills and (skill_schema := self.engine.get_skill_schema()):
+            schemas.append(skill_schema)
         return schemas
 
-    def _is_concurrent_tool(
-        self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None
-    ) -> bool:
+    def _is_concurrent_tool(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None) -> bool:
         """判断单次工具调用是否允许进入只读并发批次（未授权、坏 JSON、可写 subagent 与写/未知工具均串行）。"""
         if tool_call.parse_error or (allowed_tools is not None and tool_call.name not in allowed_tools):
             return False
-        if (
-            tool_call.name == SUBAGENT_TOOL_NAME
-            and tool_call.arguments.get("read_only", True) is not True
-        ):
+        if tool_call.name == SUBAGENT_TOOL_NAME and tool_call.arguments.get("read_only", True) is not True:
             return False
         checker: Any = getattr(self.engine, "is_tool_concurrency_safe", None)
         return bool(checker(tool_call.name)) if callable(checker) else False
 
     def _partition_tool_batches(
-        self, calls: list[ToolCall], *, allowed_tools: tuple[str, ...] | None = None
+        self,
+        calls: list[ToolCall],
+        *,
+        allowed_tools: tuple[str, ...] | None = None,
     ) -> list[list[tuple[int, ToolCall]]]:
         """将单轮工具调用切分为连续只读可并发批次与独占串行屏障批次。"""
         batches: list[list[tuple[int, ToolCall]]] = []
         last_concurrent: bool = False
-        for idx, call in enumerate(calls):
+        for index, call in enumerate(calls):
             is_concurrent: bool = self._is_concurrent_tool(call, allowed_tools=allowed_tools)
             if is_concurrent and last_concurrent:
-                batches[-1].append((idx, call))
+                batches[-1].append((index, call))
             else:
-                batches.append([(idx, call)])
+                batches.append([(index, call)])
             last_concurrent = is_concurrent
         return batches
 
@@ -886,16 +1447,13 @@ class TaskAgent:
         except ToolError as exc:
             error_content = sanitize_diagnostic(str(exc)) or default_deny
         except Exception as exc:
-            error_content = sanitize_diagnostic(
-                f"工具 [{tool_call.name}] 审批回调异常，已拒绝执行: {type(exc).__name__}: {exc}"
-            )
+            error_content = sanitize_diagnostic(f"工具 [{tool_call.name}] 审批回调异常，已拒绝执行: {type(exc).__name__}: {exc}")
         else:
             if inspect.iscoroutine(decision):
                 decision.close()
             if not isinstance(decision, bool):
                 error_content = sanitize_diagnostic(
-                    f"工具 [{tool_call.name}] 审批回调返回值必须为 bool，"
-                    f"实际为 {type(decision).__name__}，已拒绝执行"
+                    f"工具 [{tool_call.name}] 审批回调返回值必须为 bool，实际为 {type(decision).__name__}，已拒绝执行"
                 )
             elif not decision:
                 error_content = default_deny
@@ -904,86 +1462,89 @@ class TaskAgent:
             return None
         return ToolResult(id=tool_call.id, name=tool_call.name, content=error_content, is_error=True)
 
-    def _record_tool_end(
-        self,
-        batch: _PendingToolBatch,
-        index: int,
-        result: ToolResult,
-    ) -> None:
+    def _record_tool_end(self, batch: _PendingToolBatch, index: int, result: ToolResult) -> None:
         """确保单个工具调用下标仅触发一次 LogTracer.on_tool_end()。"""
         if index not in batch.traced_end_indices:
             batch.traced_end_indices.add(index)
             self.tracer.on_tool_end(result)
 
     def _execute_tool_batch(
-        self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
-        *, allowed_tools: tuple[str, ...] | None = None, truncated_by_length: bool = False,
+        self,
+        items: list[tuple[int, ToolCall]],
+        pending_tools: _PendingToolBatch,
+        *,
+        allowed_tools: tuple[str, ...] | None = None,
+        truncated_by_length: bool = False,
     ) -> None:
         """执行本批次已放行的工具调用：单项直接串行执行，多项经有界线程池并发执行。"""
         if not items:
             return
         if len(items) == 1:
-            idx, tool_call = items[0]
-            pending_tools.in_flight_indices.add(idx)
-            pending_tools.results[idx] = self._execute_tool(
+            index, tool_call = items[0]
+            pending_tools.in_flight_indices.add(index)
+            pending_tools.results[index] = self._execute_tool(
                 tool_call, allowed_tools=allowed_tools, truncated_by_length=truncated_by_length
             )
-            pending_tools.in_flight_indices.discard(idx)
+            pending_tools.in_flight_indices.discard(index)
             return
         self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
 
     def _run_concurrent_tools(
-        self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
-        *, allowed_tools: tuple[str, ...] | None = None,
+        self,
+        items: list[tuple[int, ToolCall]],
+        pending_tools: _PendingToolBatch,
+        *,
+        allowed_tools: tuple[str, ...] | None = None,
     ) -> None:
         """在有界线程池内并发执行同批次只读工具，逐任务透传 ContextVar 并按中止状态收尾。"""
         executor: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=min(len(items), MAX_TOOL_CONCURRENCY),
             thread_name_prefix="vnag-tool",
         )
-        future_to_idx: dict[Future[ToolResult | None], int] = {}
+        future_to_index: dict[Future[ToolResult | None], int] = {}
         aborted_or_failed: bool = False
 
         def _run_if_active(call: ToolCall) -> ToolResult | None:
             return None if self.aborted else self._execute_tool(call, allowed_tools=allowed_tools)
 
         try:
-            for idx, tool_call in items:
+            for index, tool_call in items:
                 if self.aborted:
                     aborted_or_failed = True
                     break
-                ctx: contextvars.Context = contextvars.copy_context()
-                pending_tools.in_flight_indices.add(idx)
-                future_to_idx[executor.submit(ctx.run, _run_if_active, tool_call)] = idx
+                context: contextvars.Context = contextvars.copy_context()  # 为每个工作线程复制独立 ContextVar 快照
+                pending_tools.in_flight_indices.add(index)
+                future_to_index[executor.submit(context.run, _run_if_active, tool_call)] = index
 
-            pending: set[Future[ToolResult | None]] = set(future_to_idx.keys())
+            pending: set[Future[ToolResult | None]] = set(future_to_index.keys())
             while pending and not aborted_or_failed:
                 if self.aborted:
                     aborted_or_failed = True
                     break
-                done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    idx = future_to_idx[fut]
-                    result: ToolResult | None = fut.result()
-                    pending_tools.in_flight_indices.discard(idx)
+                done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)  # 短超时轮询以便及时响应外部中止
+                for future in done:
+                    index = future_to_index[future]
+                    result: ToolResult | None = future.result()
+                    pending_tools.in_flight_indices.discard(index)
                     if result is not None:
-                        pending_tools.results[idx] = result
+                        pending_tools.results[index] = result
         except BaseException:
             aborted_or_failed = True
             raise
         finally:
             if aborted_or_failed:
-                for fut, idx in future_to_idx.items():
-                    if idx not in pending_tools.in_flight_indices:
+                for future, index in future_to_index.items():
+                    if index not in pending_tools.in_flight_indices:
                         continue
-                    if fut.cancel():
-                        pending_tools.in_flight_indices.discard(idx)
-                    elif fut.done() and not fut.cancelled() and fut.exception() is None:
-                        settled: ToolResult | None = fut.result()
-                        pending_tools.in_flight_indices.discard(idx)
+                    if future.cancel():
+                        pending_tools.in_flight_indices.discard(index)
+                    elif future.done() and not future.cancelled() and future.exception() is None:
+                        settled: ToolResult | None = future.result()
+                        pending_tools.in_flight_indices.discard(index)
                         if settled is not None:
-                            pending_tools.results[idx] = settled
-            executor.shutdown(wait=not aborted_or_failed, cancel_futures=aborted_or_failed)
+                            pending_tools.results[index] = settled
+
+            executor.shutdown(wait=not aborted_or_failed, cancel_futures=aborted_or_failed)  # 中止时不阻塞等待卡住的后台线程
 
     def _close_pending_tools(self, batch: _PendingToolBatch) -> None:
         """按原调用序为中止时未结算工具补齐闭合错误结果并写入追踪日志。"""
@@ -1000,19 +1561,13 @@ class TaskAgent:
                 if index in batch.in_flight_indices
                 else f"工具 [{tool_call.name}] 已中止，未执行"
             )
-            aborted_result: ToolResult = ToolResult(
-                id=tool_call.id, name=tool_call.name, content=content, is_error=True
-            )
+            aborted_result: ToolResult = ToolResult(id=tool_call.id, name=tool_call.name, content=content, is_error=True)
             closed_results.append(aborted_result)
             self._record_tool_end(batch, index, aborted_result)
 
         self.session.messages.append(Message(role=Role.USER, tool_results=closed_results))
 
-    def _finalize_stream(
-        self,
-        checkpoint: int,
-        pending_tools: _PendingToolBatch | None,
-    ) -> None:
+    def _finalize_stream(self, checkpoint: int, pending_tools: _PendingToolBatch | None) -> None:
         """
         流式结束后的清理：闭合未结算工具或回滚未完成响应，并原子持久化会话。
 
@@ -1024,23 +1579,12 @@ class TaskAgent:
             if pending_tools is not None:
                 self._close_pending_tools(pending_tools)
             else:
-                # 回滚 checkpoint 之后的残留消息
                 if len(self.session.messages) > checkpoint:
                     del self.session.messages[checkpoint:]
 
-                # 仅保留可展示的正文与思考，丢弃未闭合的原生 reasoning 结构
                 step: StepResult | None = self.current_step
                 if step and (step.content or step.thinking):
-                    partial_msg: Message = Message(
-                        role=Role.ASSISTANT,
-                        content=step.content,
-                        thinking=step.thinking,
-                        usage=step.usage,
-                        source_gateway=step.source_gateway,
-                        source_model=step.source_model,
-                        history_epoch=step.history_epoch,
-                    )
-                    self.session.messages.append(partial_msg)
+                    self.session.messages.append(_step_to_message(step, complete=False))
                 elif self.session.messages and is_continuation_message(self.session.messages[-1]):
                     # 续写步尚未产生任何内容即中止/出错时清理末尾悬挂内部续写提示
                     self.session.messages.pop()
@@ -1048,585 +1592,8 @@ class TaskAgent:
         self.current_step = None
         self._save_session()
 
-    @property
-    def id(self) -> str:
-        """任务ID"""
-        return self.session.id
 
-    @property
-    def parent_id(self) -> str | None:
-        """父会话 ID（非分叉会话为 None）。"""
-        return self.session.parent_id
-
-    @property
-    def name(self) -> str:
-        """任务名称"""
-        return self.session.name
-
-    @property
-    def gateway_name(self) -> str:
-        """当前会话绑定的网关名称（空串表示回退引擎默认主网关）。"""
-        return self.session.gateway_name
-
-    @property
-    def model(self) -> str:
-        """模型名称"""
-        return self.session.model
-
-    @property
-    def reasoning_effort(self) -> str | None:
-        """当前生效的推理强度（会话级覆盖优先，其次 Profile 级）。"""
-        return self._resolve_reasoning_effort()
-
-    @property
-    def path_policy(self) -> PathPolicy | None:
-        """当前会话配置的原始 PathPolicy（会话级显式绑定优先，否则回退引擎默认；执行期由引擎叠加运行目录保护与会话溢写目录）。"""
-        if self._path_policy is not None:
-            return self._path_policy
-        engine_policy: Any = getattr(self.engine, "path_policy", None)
-        return engine_policy if isinstance(engine_policy, PathPolicy) else None
-
-    @property
-    def messages(self) -> list[Message]:
-        """会话消息"""
-        return self.session.messages
-
-    def stream(
-        self,
-        prompt: str,
-        attachments: list[Attachment] | None = None,
-    ) -> Generator[Delta]:
-        """
-        流式生成（ReAct 编排器）
-
-        实现 ReAct（Reasoning + Acting）循环：
-
-        1. Thought — 调用 LLM，流式收集响应（content / thinking / tool_calls）
-        2. Action — 若 LLM 请求工具调用，按连续只读批次与串行屏障依次播报开始、审批、执行并按原请求序播报完成
-        3. Observation — 将工具结果注入会话上下文，回到 step 1
-
-        循环在以下任一条件满足时退出：
-        - LLM 返回 finish_reason=STOP（正常结束）
-        - 无工具调用返回 finish_reason=LENGTH 且有界自动续写（默认最多 2 次）耗尽或已达迭代上限（发出 WARNING 事件）
-        - 无工具调用返回 finish_reason=TOOL_CALLS / UNKNOWN / ERROR / None（发出带稳定 code 的 WARNING 事件）
-        - 连续多步整批工具调用全部为协议错误（解析失败或未授权/未知工具）触发熔断（发出 WARNING 事件）
-        - 达到 max_iterations 上限（发出 WARNING 事件）
-        - 外部调用 abort_stream()（中止）
-        - 发生异常（标记中止后重新抛出）
-
-        配置了 `compaction_ratio` 且模型窗口已知时，会在轮前与 ReAct 步间按需执行两级主动压缩。
-        所有 Delta 均通过 yield 向上层（UI / Worker）传递，
-        stream() 是唯一的 yield 源，不使用子生成器。
-        """
-        # 若会话显式绑定了网关，先确认该网关已注册，避免失败时向历史残留未发送的用户消息
-        if self.session.gateway_name:
-            self.engine.get_gateway(self.session.gateway_name)
-
-        # 清理异常崩溃重载后可能残留于末尾的未响应内部续写提示，保证新轮角色交替合法
-        if self.session.messages and is_continuation_message(self.session.messages[-1]):
-            self.session.messages.pop()
-            msg_len: int = len(self.session.messages)
-            self._pruned_until_index = min(self._pruned_until_index, msg_len)
-            self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, msg_len)
-            self._normalize_offset()
-
-        self.aborted = False
-        self._cancel_event = threading.Event()
-        user_attachments: list[Attachment] = attachments or []
-        self.round_prompt = prompt
-        self.round_attachments = user_attachments
-        self.round_start = len(self.session.messages)
-        self.session.messages.append(
-            Message(role=Role.USER, content=prompt, attachments=user_attachments)
-        )
-
-        iteration: int = 0
-        response_id: str = ""
-        checkpoint: int = len(self.session.messages)
-        pending_tools: _PendingToolBatch | None = None
-        repeat_key: tuple[str, str] | None = None
-        repeat_count: int = 0
-        wrap_up_reminded: bool = False
-        length_continuations: int = 0
-        protocol_error_streak: int = 0
-        model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] = {}
-
-        tool_schemas: list[ToolSchema] = self._get_tool_schemas()
-        allowed_tools: tuple[str, ...] = tuple(dict.fromkeys(s.name for s in tool_schemas))
-
-        try:
-            # 新用户轮次开始前按需执行主动两级压缩
-            compaction_usage: Usage = Usage()
-            compaction_warning: str | None = self._maybe_compact_session(
-                tool_schemas, model_info_cache=model_info_cache, usage=compaction_usage
-            )
-            if self.aborted:
-                return
-            for event_delta in _compaction_deltas(response_id, compaction_usage, compaction_warning):
-                yield event_delta
-                if self.aborted:
-                    return
-
-            while iteration < self.profile.max_iterations:
-                if self.aborted:
-                    break
-
-                iteration += 1
-                if iteration > 1:
-                    step_usage: Usage = Usage()
-                    step_warning: str | None = self._maybe_compact_session(
-                        tool_schemas, in_active_round=True, model_info_cache=model_info_cache, usage=step_usage
-                    )
-                    if self.aborted:
-                        return
-                    for event_delta in _compaction_deltas(response_id, step_usage, step_warning):
-                        yield event_delta
-                        if self.aborted:
-                            return
-
-                checkpoint = len(self.session.messages)
-
-                # Thought：执行单步模型流式推理，首帧前遇上下文溢出则被动自愈重试至多 1 次
-                overflow_retried: bool = False
-                step: StepResult | None = None
-                step_has_error: bool = False
-                while True:
-                    if self.aborted:
-                        break
-
-                    req_gateway_name: str = self.session.gateway_name
-                    req_gateway: str = self._current_gateway_id()
-                    req_model: str = self.session.model
-                    req_epoch: int = self.session.history_epoch
-
-                    request: Request = Request(
-                        model=req_model,
-                        messages=self._get_request_messages(),
-                        tool_schemas=tool_schemas,
-                        temperature=self.profile.temperature,
-                        max_tokens=self._resolve_max_tokens(model_info_cache),
-                        reasoning_effort=self._resolve_reasoning_effort(),
-                    )
-                    self.tracer.on_llm_start(request)
-
-                    step = StepResult(
-                        source_gateway=req_gateway,
-                        source_model=req_model,
-                        history_epoch=req_epoch,
-                    )
-                    self.current_step = step
-                    emitted_delta: bool = False
-                    step_has_error = False
-
-                    try:
-                        delta_stream: Generator[Delta] = self._stream_request(
-                            request, req_gateway_name
-                        )
-                        try:
-                            for delta in delta_stream:
-                                if self.aborted:
-                                    break
-                                self._apply_delta(step, delta)
-                                if delta.event == DeltaEvent.ERROR:
-                                    step_has_error = True
-                                self.tracer.on_llm_delta(delta)
-                                emitted_delta = True
-                                yield delta
-                                if self.aborted:
-                                    break
-                        finally:
-                            if hasattr(delta_stream, "close"):
-                                delta_stream.close()
-                        break
-                    except Exception as exc:
-                        if (
-                            overflow_retried
-                            or emitted_delta
-                            or self.aborted
-                            or not is_context_overflow_error(exc)
-                        ):
-                            raise
-
-                        self.current_step = None
-                        overflow_usage: Usage = Usage()
-                        healed, overflow_warning = self._compact_for_overflow(
-                            model_info_cache=model_info_cache, usage=overflow_usage
-                        )
-                        if self.aborted:
-                            return
-                        for event_delta in _compaction_deltas(response_id, overflow_usage, overflow_warning):
-                            yield event_delta
-                            if self.aborted:
-                                return
-                        if not healed:
-                            raise
-                        overflow_retried = True
-
-                if self.aborted or step is None:
-                    break
-
-                if not response_id and step.id:
-                    response_id = step.id
-
-                if step_has_error or step.finish_reason == FinishReason.ERROR:
-                    self.current_step = None
-                    if step.content or step.thinking:
-                        err_msg: Message = Message(
-                            role=Role.ASSISTANT, content=step.content, thinking=step.thinking,
-                            usage=step.usage, source_gateway=step.source_gateway,
-                            source_model=step.source_model, history_epoch=step.history_epoch,
-                        )
-                        self.session.messages.append(err_msg)
-                        self.tracer.on_llm_end(err_msg)
-                    elif self.session.messages and is_continuation_message(self.session.messages[-1]):
-                        self.session.messages.pop()
-                    checkpoint = len(self.session.messages)
-                    break
-
-                assistant_msg: Message = Message(
-                    role=Role.ASSISTANT,
-                    content=step.content,
-                    thinking=step.thinking,
-                    reasoning=step.reasoning,
-                    tool_calls=step.tool_calls,
-                    usage=step.usage,
-                    source_gateway=step.source_gateway,
-                    source_model=step.source_model,
-                    history_epoch=step.history_epoch,
-                )
-                self.session.messages.append(assistant_msg)
-                self.current_step = None
-                self.tracer.on_llm_end(assistant_msg)
-
-                # Action: 优先依据实际存在的工具调用驱动控制流，兼容误标 stop 的网关
-                if step.tool_calls:
-                    rid: str = response_id or str(uuid4())
-                    truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
-                    batch_all_protocol_errors: bool = True
-                    pending_tools = _PendingToolBatch(
-                        calls=[tc.model_copy(deep=True) for tc in step.tool_calls]
-                    )
-
-                    for batch_items in self._partition_tool_batches(pending_tools.calls, allowed_tools=allowed_tools):
-                        if self.aborted:
-                            break
-
-                        to_run: list[tuple[int, ToolCall]] = []
-                        for idx, tool_call in batch_items:
-                            if self.aborted:
-                                break
-
-                            yield Delta(id=rid, event=DeltaEvent.TOOL_START, payload={"name": tool_call.name})
-                            if self.aborted:
-                                break
-
-                            self.tracer.on_tool_start(tool_call)
-                            policy_denied: ToolResult | None = self._deny_tool_call(tool_call, allowed_tools=allowed_tools)
-                            if not tool_call.parse_error and (
-                                policy_denied is None
-                                or (tool_call.name in allowed_tools and validate_subagent_tool_call(self.engine, tool_call) is None)
-                            ):
-                                batch_all_protocol_errors = False
-                            denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
-                            if denied is not None:
-                                pending_tools.results[idx] = denied
-                            elif not self.aborted:
-                                to_run.append((idx, tool_call))
-                            if self.aborted:
-                                break
-
-                        if self.aborted:
-                            break
-
-                        self._execute_tool_batch(
-                            to_run, pending_tools, allowed_tools=allowed_tools, truncated_by_length=truncated_by_length
-                        )
-                        if self.aborted:
-                            break
-
-                        for idx, tool_call in batch_items:
-                            settled_result: ToolResult | None = pending_tools.results[idx]
-                            if settled_result is None:
-                                continue
-                            self._record_tool_end(pending_tools, idx, settled_result)
-                            yield Delta(
-                                id=rid,
-                                event=DeltaEvent.TOOL_END,
-                                payload={"name": tool_call.name, "success": not settled_result.is_error},
-                            )
-                            if self.aborted:
-                                break
-
-                    if self.aborted:
-                        break
-
-                    # Observation：按原请求序收集结果、追踪连续重复调用并按需附加一次性收尾提醒
-                    length_continuations = 0
-                    completed_results, repeat_key, repeat_count = collect_tool_results(
-                        pending_tools.calls, pending_tools.results, repeat_key, repeat_count
-                    )
-                    remaining_iterations: int = self.profile.max_iterations - iteration
-                    if (
-                        not wrap_up_reminded
-                        and self.profile.max_iterations >= ITERATION_REMINDER_MIN_LIMIT
-                        and remaining_iterations == ITERATION_REMINDER_REMAINING
-                        and completed_results
-                    ):
-                        wrap_up_reminded = True
-                        last_result: ToolResult = completed_results[-1]
-                        wrap_up_note: str = build_iteration_reminder(remaining_iterations)
-                        completed_results[-1] = last_result.model_copy(
-                            update={
-                                "content": (
-                                    f"{last_result.content}\n\n"
-                                    f"<system-reminder>\n{wrap_up_note}\n</system-reminder>"
-                                )
-                            },
-                            deep=True,
-                        )
-                    self.session.messages.append(
-                        Message(role=Role.USER, tool_results=completed_results)
-                    )
-                    pending_tools = None
-                    checkpoint = len(self.session.messages)
-                    self._save_session()
-                    protocol_error_streak = protocol_error_streak + 1 if batch_all_protocol_errors else 0
-                    if protocol_error_streak >= MAX_PROTOCOL_ERROR_STREAK:
-                        yield _warning_delta(response_id, "连续多次工具调用均出现协议错误，已中止本轮执行", code="protocol_error_limit")
-                        break
-                    continue
-
-                # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
-                checkpoint = len(self.session.messages)
-                protocol_error_streak = 0
-
-                # 无工具调用时按结束原因收尾；LENGTH 在有界续写预算与剩余迭代内自动续写
-                match step.finish_reason:
-                    case FinishReason.STOP:
-                        pass
-                    case FinishReason.LENGTH:
-                        if (
-                            length_continuations < MAX_LENGTH_CONTINUATIONS
-                            and iteration < self.profile.max_iterations
-                            and not self.aborted
-                        ):
-                            length_continuations += 1
-                            self.session.messages.append(
-                                Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT)
-                            )
-                            checkpoint = len(self.session.messages)
-                            continue
-                        yield _warning_delta(response_id, "模型输出因长度限制被截断", code="length_truncation")
-                    case FinishReason.TOOL_CALLS:
-                        yield _warning_delta(response_id, "模型返回了工具调用结束状态但未提供任何工具调用", code="empty_tool_calls")
-                    case FinishReason.UNKNOWN | FinishReason.ERROR | None:
-                        yield _warning_delta(response_id, "模型以非预期结束原因结束", code="unexpected_finish_reason")
-
-                break
-            else:
-                # 仅当循环自然耗尽迭代上限退出时才发出警告
-                yield _warning_delta(response_id, "达到最大迭代次数限制", code="max_iterations")
-
-        except BaseException:
-            # 异常、KeyboardInterrupt 或生成器被关闭引发 GeneratorExit 时统一标记中止并结算
-            self.aborted = True
-            self._cancel_event.set()
-            raise
-        finally:
-            # 无论正常结束还是异常/中止，都执行清理和会话持久化
-            self._finalize_stream(checkpoint, pending_tools)
-
-    def close(self) -> None:
-        """显式幂等释放当前智能体关联的日志文件 sink 资源与免注册标记。"""
-        self._tracer = None
-        remove_file_sink(self.session.id, log_dir=getattr(self.engine, "log_dir", None))
-        store: Any = getattr(self.engine, "_session_store", None)
-        if store is not None:
-            store.clear_ephemeral(self.session.id)
-
-    def abort_stream(self) -> None:
-        """中止当前轮次流式生成并永久置位本轮取消信号。"""
-        self.aborted = True
-        self._cancel_event.set()
-
-    def invoke(self, prompt: str, attachments: list[Attachment] | None = None) -> Response:
-        """阻塞式生成，聚合正文、用量、有效响应 ID 与最终结束状态。"""
-        full_content, response_id, fallback_id = "", "", ""
-        total_usage: Usage = Usage()
-        last_finish_reason: FinishReason | None = None
-        has_fatal_error: bool = False
-
-        for delta in self.stream(prompt, attachments=attachments):
-            if delta.id:
-                fallback_id = fallback_id or delta.id
-                if delta.event == DeltaEvent.ERROR or (
-                    delta.event is None
-                    and (delta.content or delta.thinking or delta.reasoning or delta.tool_calls or delta.finish_reason is not None)
-                ):
-                    response_id = delta.id
-            if delta.content:
-                full_content += delta.content
-            if delta.usage:
-                _add_usage(total_usage, delta.usage)
-            if delta.finish_reason is not None:
-                last_finish_reason = delta.finish_reason
-            if delta.event == DeltaEvent.ERROR or (
-                delta.event == DeltaEvent.WARNING and delta.payload.get("code") in FATAL_WARNING_CODES
-            ):
-                has_fatal_error = True
-
-        finish_reason: FinishReason | None = FinishReason.ERROR if has_fatal_error else last_finish_reason
-        return Response(id=response_id or fallback_id, content=full_content, usage=total_usage, finish_reason=finish_reason)
-
-    def rename(self, name: str) -> None:
-        """重命名任务"""
-        self.session.name = name
-
-        self._save_session()
-
-    def delete_round(self) -> None:
-        """删除最后一轮对话，截断到轮次起始位置并更新历史代际。"""
-        if self.round_start >= len(self.session.messages):
-            return
-
-        del self.session.messages[self.round_start:]
-        msg_len: int = len(self.session.messages)
-        if self.session.summary and self.round_start < self.session.offset:
-            # 摘要已吸收本轮或后续被删消息时清空旧摘要并重置水位，避免已删内容残留
-            self.session.summary = ""
-            self.session.offset = 1
-            self._pruned_until_index = 0
-            self._pruned_attachments_until_index = 0
-        else:
-            self._pruned_until_index = min(self._pruned_until_index, msg_len)
-            self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, msg_len)
-        self.session.history_epoch += 1
-        self._normalize_offset()
-        self._init_round()
-        self._save_session()
-
-    def pop_round(self) -> tuple[str, list[Attachment]]:
-        """删除最后一轮对话并返回用户 prompt 和附件（用于重发）"""
-        prompt: str = self.round_prompt
-        attachments: list[Attachment] = list(self.round_attachments)
-        self.delete_round()
-        return prompt, attachments
-
-    def set_gateway(self, gateway_name: str | None) -> None:
-        """设置会话绑定的网关并持久化；跨网关切换时递增 history_epoch 以安全降级旧签名。"""
-        target: str = gateway_name or ""
-        if target:
-            self.engine.get_gateway(target)
-
-        prev_gateway_name: str = self.session.gateway_name
-        prev_epoch: int = self.session.history_epoch
-        old_effective: str = self._current_gateway_id()
-
-        self.session.gateway_name = target
-        new_effective: str = self._current_gateway_id()
-        if old_effective != new_effective:
-            self.session.history_epoch += 1
-
-        try:
-            self._save_session()
-        except BaseException:
-            self.session.gateway_name = prev_gateway_name
-            self.session.history_epoch = prev_epoch
-            raise
-
-    def set_model(self, model: str) -> None:
-        """设置模型；跨模型切换时递增 history_epoch 以安全降级旧签名。"""
-        if self.session.model and model != self.session.model:
-            self.session.history_epoch += 1
-        self.session.model = model
-
-        self._save_session()
-
-    def set_reasoning_effort(self, reasoning_effort: str | None) -> None:
-        """设置会话级推理强度覆盖并持久化（传 None 或空白串恢复继承）。"""
-        self.session.reasoning_effort = (reasoning_effort or "").strip() or None
-
-        self._save_session()
-
-    def fork(
-        self,
-        *,
-        message_count: int | None = None,
-        name: str | None = None,
-        save: bool | None = None,
-        path_policy: PathPolicy | None = None,
-    ) -> "TaskAgent":
-        """基于当前会话的合法平衡前缀创建分支智能体（校验工具配对、继承或覆盖 path_policy 并维护 summary/offset）。"""
-        validate_path_policy(path_policy)
-        self._normalize_offset()
-
-        prefix_len: int = len(self.session.messages) if message_count is None else message_count
-        validate_fork_prefix(self.session.messages, prefix_len)
-
-        # 分叉点回退到摘要偏移之前时清空旧摘要并重置剪枝水位，避免后置水位误伤前缀历史
-        reset_watermarks: bool = bool(self.session.summary and prefix_len < self.session.offset)
-        if self.session.summary and not reset_watermarks:
-            new_summary, new_offset = self.session.summary, self.session.offset
-        else:
-            new_summary, new_offset = "", 1
-
-        new_name: str = (name or "").strip() or f"{self.session.name or '默认会话'} (分支)"
-        effective_save: bool = self.save if save is None else save
-        effective_path_policy: PathPolicy | None = (
-            self._path_policy.with_spill_dir(None) if self._path_policy is not None else None
-        ) if path_policy is None else path_policy
-
-        if effective_save and self.engine.get_profile(self.session.profile) is None:
-            raise ValueError(f"Profile [{self.session.profile}] 未注册到引擎，无法持久化分叉会话")
-
-        new_session: Session = Session(
-            id=self.engine._generate_session_id(), profile=self.session.profile,
-            name=new_name, gateway_name=self.session.gateway_name, model=self.session.model,
-            messages=[msg.model_copy(deep=True) for msg in self.session.messages[:prefix_len]],
-            summary=new_summary, offset=new_offset, reasoning_effort=self.session.reasoning_effort,
-            history_epoch=self.session.history_epoch + 1, parent_id=self.session.id,
-        )
-        child: TaskAgent = TaskAgent(
-            self.engine, self.profile, new_session,
-            save=effective_save, approve=self.approve, ask_handler=self.ask_handler,
-            path_policy=effective_path_policy,
-        )
-        if not reset_watermarks:
-            child._pruned_until_index = min(self._pruned_until_index, prefix_len)
-            child._pruned_attachments_until_index = min(self._pruned_attachments_until_index, prefix_len)
-
-        try:
-            child._save_session()
-        except BaseException:
-            child.close()
-            raise
-
-        register_fn: Any = getattr(self.engine, "_register_agent", None)
-        if callable(register_fn):
-            register_fn(child)
-        else:
-            self.engine._agents[new_session.id] = child
-        return child
-
-    def generate_title(self, max_length: int = 20) -> str:
-        """生成会话标题"""
-        messages: list[Message] = self._build_plaintext_messages(self._get_request_messages())
-        messages.append(Message(role=Role.USER, content=TITLE_PROMPT.format(max_length=max_length)))
-
-        request: Request = Request(
-            model=self.session.model,
-            messages=messages,
-            tool_schemas=[],
-            temperature=1.0,
-            max_tokens=self._resolve_max_tokens(),
-            reasoning_effort=self._resolve_reasoning_effort(),
-        )
-        title: str = self._request_text(request).strip()
-        for left, right in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")):
-            if len(title) >= 2 and title.startswith(left) and title.endswith(right):
-                title = title[1:-1].strip()
-                break
-        return title
+# --- AgentTool：将 Profile 封装为单入参子智能体工具 ---
 
 
 class AgentTool:
@@ -1642,34 +1609,33 @@ class AgentTool:
         *,
         gateway_name: str | None = None,
     ) -> None:
-        """构造函数，可选通过 gateway_name 指定子智能体路由网关。"""
+        """初始化智能体工具，可选通过 gateway_name 指定子智能体路由网关。"""
         resolved_name: str = (name or profile.name).replace("_", "-")
         self.name: str = f"agent_{resolved_name}"
         self.description: str = description or f"调用智能体 [{profile.name}] 处理任务"
+
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.model: str = model
         self.gateway_name: str = gateway_name or ""
+
         self.parameters: dict[str, Any] = {
             "type": "object",
-            "properties": {
-                "prompt": {"type": "string", "description": "发送给智能体的提示词"}
-            },
+            "properties": {"prompt": {"type": "string", "description": "发送给智能体的提示词"}},
             "required": ["prompt"],
         }
 
     def get_schema(self) -> ToolSchema:
         """获取工具的 Schema。"""
-        return ToolSchema(
-            name=self.name, description=self.description, parameters=self.parameters
-        )
+        return ToolSchema(name=self.name, description=self.description, parameters=self.parameters)
 
     def execute(self, prompt: str, *, path_policy: PathPolicy | None = None) -> str:
         """执行子智能体任务，并在结束或异常时自动释放临时会话与日志句柄。"""
         validate_path_policy(path_policy)
+        # 动态探测 register 参数，向后兼容覆写旧版两参数 create_agent(profile, save=False) 的引擎子类
         params = inspect.signature(self.engine.create_agent).parameters
         accepts_register: bool = "register" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
         )
         kwargs: dict[str, Any] = {}
         if self.gateway_name:
@@ -1677,7 +1643,7 @@ class AgentTool:
         if accepts_register:
             kwargs["register"] = False
         if path_policy is not None:
-            kwargs["path_policy"] = path_policy.with_spill_dir(None)
+            kwargs["path_policy"] = path_policy.with_spill_dir(None)  # 剥离父 spill_dir，子会话按独立边界溢写
 
         agent: TaskAgent = self.engine.create_agent(self.profile, save=False, **kwargs)
         try:
@@ -1685,7 +1651,7 @@ class AgentTool:
             parts: list[str] = []
             fatal_errors: list[str] = []
             last_finish_reason: FinishReason | None = None
-            with use_spill_dir(None):
+            with use_spill_dir(None):  # 清空外层溢写上下文，防止父会话溢写目录透传给子智能体
                 for delta in agent.stream(prompt):
                     if delta.content:
                         parts.append(delta.content)
@@ -1695,6 +1661,7 @@ class AgentTool:
                         fatal_errors.append(str(delta.payload.get("message") or "子智能体流式响应报错"))
                     elif delta.event == DeltaEvent.WARNING and delta.payload.get("code") in FATAL_WARNING_CODES:
                         fatal_errors.append(str(delta.payload.get("message") or f"子智能体触发告警 {delta.payload.get('code')}"))
+
             if fatal_errors or last_finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
                 reason: str = "; ".join(fatal_errors) if fatal_errors else f"模型以 {last_finish_reason} 状态结束"
                 raise ToolError(sanitize_diagnostic(f"智能体工具 [{self.name}] 执行异常: {reason}"))

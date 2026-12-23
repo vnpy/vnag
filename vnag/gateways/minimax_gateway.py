@@ -1,3 +1,5 @@
+"""MiniMax 网关实现（支持 reasoning_details 交错思考）。"""
+
 from typing import Any
 
 from .completion_gateway import CompletionGateway
@@ -5,11 +7,11 @@ from .completion_gateway import CompletionGateway
 
 class MinimaxGateway(CompletionGateway):
     """
-    MiniMax 网关
+    MiniMax 网关。
 
     继承自 CompletionGateway，覆盖钩子方法以支持：
-    - reasoning_details 格式的 thinking 提取
-    - 请求中启用 reasoning_split 参数
+    - reasoning_details 数组格式的 thinking 提取（而非 reasoning_content 字符串）
+    - 请求中固定开启 reasoning_split=True，要求服务端将思考文本拆入 reasoning_details 字段
     - 回传 thinking 内容到后续请求（Interleaved Thinking）
 
     模型列表由父类 CompletionGateway.list_models() 经 GET /v1/models 获取。
@@ -17,14 +19,14 @@ class MinimaxGateway(CompletionGateway):
 
     default_name: str = "MiniMax"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "base_url": "https://api.minimaxi.com/v1",
         "api_key": "",
         "proxy": "",
     }
 
     def _get_reasoning_data(self, obj: Any) -> list[dict[str, Any]] | None:
-        """从对象中获取 reasoning_details 数据"""
+        """从对象中获取 reasoning_details 数据。"""
         if not hasattr(obj, "reasoning_details") or not obj.reasoning_details:
             return None
 
@@ -36,13 +38,14 @@ class MinimaxGateway(CompletionGateway):
             # 字典格式直接使用
             elif isinstance(detail, dict):
                 data.append(detail)
+
         return data if data else None
 
     def _extract_thinking(self, message: Any) -> str:
         """
-        从消息对象中提取 thinking 内容
+        从消息对象中提取 thinking 内容。
 
-        MiniMax 使用 reasoning_details 数组格式，每个元素包含 text 字段
+        MiniMax 使用 reasoning_details 数组格式，每个元素包含 text 字段。
         """
         reasoning_data = self._get_reasoning_data(message)
         if not reasoning_data:
@@ -55,15 +58,15 @@ class MinimaxGateway(CompletionGateway):
         return thinking
 
     def _extract_reasoning(self, message: Any) -> list[dict[str, Any]]:
-        """从消息对象中提取 reasoning 数据"""
+        """从消息对象中提取 reasoning_details 列表，供跨轮交错思考持久化。"""
         data: list[dict[str, Any]] | None = self._get_reasoning_data(message)
         return data if data else []
 
     def _extract_thinking_delta(self, delta: Any) -> str:
         """
-        从流式 delta 对象中提取 thinking 增量
+        从流式 delta 对象中提取 thinking 增量。
 
-        处理流式响应中的 reasoning_details 增量数据
+        处理流式响应中的 reasoning_details 增量数据。
         """
         reasoning_data = self._get_reasoning_data(delta)
         if not reasoning_data:
@@ -76,21 +79,21 @@ class MinimaxGateway(CompletionGateway):
         return thinking
 
     def _extract_reasoning_delta(self, delta: Any) -> list[dict[str, Any]]:
-        """从流式 delta 对象中提取 reasoning 增量数据"""
+        """从流式 delta 对象中提取 reasoning_details 增量数据。"""
         data: list[dict[str, Any]] | None = self._get_reasoning_data(delta)
         return data if data else []
 
     def _get_extra_body(self) -> dict[str, Any]:
         """
-        获取请求的额外参数
+        获取请求的额外参数。
 
-        启用 MiniMax 的 reasoning_split 功能，将 thinking 内容分离到 reasoning_details 中
+        启用 MiniMax 的 reasoning_split 功能，将 thinking 内容分离到 reasoning_details 中。
         """
         return {"reasoning_split": True}
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any]:
         """
-        将 thinking 转换为请求格式
+        将 thinking 转换为请求格式。
 
         使用 MiniMax 的 reasoning_details 格式回传 thinking 内容。
         这对于 Interleaved Thinking 多轮对话至关重要：

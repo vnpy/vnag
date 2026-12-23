@@ -21,17 +21,22 @@ if TYPE_CHECKING:
     from ..agent import TaskAgent, ToolApproveCallback
     from ..engine import AgentEngine
 
+# 子代理工具注册名
 SUBAGENT_TOOL_NAME: Final[str] = "subagent"
 LIST_SUBAGENT_MODELS_TOOL_NAME: Final[str] = "list_subagent_models"
-DEFAULT_MAX_SUBAGENT_DEPTH: Final[int] = 3
+
+# 递归派发默认最大深度
+DEFAULT_MAX_SUBAGENT_DEPTH: Final[int] = 3  # 单位：嵌套层数
+
+# 触发即判定子代理异常未完成的致命告警码
 FATAL_WARNING_CODES: Final[frozenset[str]] = frozenset({
     "max_iterations",
     "protocol_error_limit",
     "empty_tool_calls",
     "unexpected_finish_reason",
 })
-_FATAL_WARNING_CODES: Final[frozenset[str]] = FATAL_WARNING_CODES
 
+# 只读隔离模式自动附加到子代理系统提示词末尾的硬约束
 _READ_ONLY_CONSTRAINT: Final[str] = (
     "\n\n[只读子代理约束] 你当前处于只读隔离模式，仅可读取与分析信息，"
     "严禁修改任何文件、执行写命令或触发外部状态变更。"
@@ -42,18 +47,25 @@ _READ_ONLY_CONSTRAINT: Final[str] = (
 class SubagentContext:
     """运行期通过 ContextVar 透传给子代理工具的父代理不可变快照。"""
 
+    # 父会话引擎与默认模型路由
     engine: "AgentEngine"
     parent_profile: Profile
     parent_gateway_name: str
     parent_model: str
     parent_reasoning_effort: str | None = None
+
+    # 父会话审批与路径/溢写隔离配置
     parent_approve: "ToolApproveCallback | None" = None
     parent_spill_dir: Path | None = None
     parent_path_policy: PathPolicy | None = None
+
+    # 递归深度与只读/工具白名单边界
     depth: int = 0
     max_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH
     force_read_only: bool = False
     allowed_tools: frozenset[str] | None = None
+
+    # 父会话中止信号探测回调
     aborted_check: Callable[[], bool] | None = None
 
 
@@ -95,12 +107,17 @@ def validate_subagent_tool_call(
         return None
 
     name: str = tool_call.name
+    # 阻断旧版 AgentTool（agent_*），防止子代理绕过深度与只读隔离
     if name.startswith("agent_"):
         if SUBAGENT_TOOL_NAME in ctx.allowed_tools:
             return f"子代理隔离环境禁止调用 AgentTool [{name}]，请使用 {SUBAGENT_TOOL_NAME}"
         return f"子代理隔离环境禁止调用 AgentTool [{name}]"
+
+    # 工具白名单拦截：防止模型凭记忆硬调未授权的隐藏写工具或 MCP 工具
     if name not in ctx.allowed_tools:
         return f"子代理未被授权调用工具 [{name}]"
+
+    # 只读隔离兜底：仅放行并发安全工具（Skill 读取按只读豁免），并禁止以 read_only=False 提权
     if ctx.force_read_only and name != SkillManager.TOOL_NAME:
         if not engine.is_tool_concurrency_safe(name):
             return f"只读子代理禁止执行非只读工具 [{name}]"
@@ -141,6 +158,7 @@ def _format_model_line(gateway_name: str, info: ModelInfo) -> str:
         parts.append(f"efforts={','.join(info.reasoning_efforts)}")
     if info.default_reasoning_effort:
         parts.append(f"default_effort={info.default_reasoning_effort}")
+
     suffix: str = f" — {', '.join(parts)}" if parts else ""
     return f"- {gateway_name}/{info.id}{suffix}"
 
@@ -190,46 +208,46 @@ def list_subagent_models(
     ctx: SubagentContext = _require_context()
     engine: AgentEngine = ctx.engine
 
-    gw_arg: str = (gateway or "").strip()
-    model_arg: str = (model or "").strip()
+    gateway_name: str = (gateway or "").strip()
+    model_id: str = (model or "").strip()
 
-    if model_arg and not gw_arg:
+    if model_id and not gateway_name:
         raise ToolError("查询具体 model 详情时必须同时提供 gateway 参数")
 
     # 第 0 级：零网络列出已注册网关与当前父会话默认路由
-    if not gw_arg:
-        default_gw: str = engine.default_gateway_name
-        parent_gw: str = ctx.parent_gateway_name or default_gw
+    if not gateway_name:
+        default_gateway: str = engine.default_gateway_name
+        parent_gateway: str = ctx.parent_gateway_name or default_gateway
         lines: list[str] = [
             "已注册网关列表（零网络查询）：",
             *[
-                f"- {name}{' (default)' if name == default_gw else ''}"
+                f"- {name}{' (default)' if name == default_gateway else ''}"
                 for name in engine.list_gateways()
             ],
-            f"\n当前父会话路由: gateway={parent_gw}, model={ctx.parent_model or '(未设置)'}",
+            f"\n当前父会话路由: gateway={parent_gateway}, model={ctx.parent_model or '(未设置)'}",
             f"提示: 传入 gateway 参数调用 {LIST_SUBAGENT_MODELS_TOOL_NAME} 可查看该网关的可用模型与推理档位。",
         ]
         return "\n".join(lines)
 
-    gw_obj: BaseGateway = _require_registered_gateway(engine, gw_arg)
+    gateway_instance: BaseGateway = _require_registered_gateway(engine, gateway_name)
 
     # 第 2 级：按网关 + 模型 ID 查询单个模型详情
-    if model_arg:
-        info: ModelInfo | None = _lookup_model_info(engine, gw_arg, gw_obj, model_arg)
+    if model_id:
+        info: ModelInfo | None = _lookup_model_info(engine, gateway_name, gateway_instance, model_id)
         if info is None:
             return (
-                f"网关 [{gw_arg}] 的静态目录与模型列表中未找到 [{model_arg}]；"
+                f"网关 [{gateway_name}] 的静态目录与模型列表中未找到 [{model_id}]；"
                 "若上游服务支持该自定义模型 ID，仍可显式传入 subagent 尝试调用。"
             )
-        return f"模型能力详情:\n{_format_model_line(gw_arg, info)}"
+        return f"模型能力详情:\n{_format_model_line(gateway_name, info)}"
 
     # 第 1 级：按需列出指定网关的模型清单
-    models: list[ModelInfo] = _list_gateway_models(engine, gw_arg, gw_obj)
+    models: list[ModelInfo] = _list_gateway_models(engine, gateway_name, gateway_instance)
     if not models:
-        return f"网关 [{gw_arg}] 当前未返回可用模型列表。"
+        return f"网关 [{gateway_name}] 当前未返回可用模型列表。"
 
-    lines = [f"网关 [{gw_arg}] 可用模型 ({len(models)}):"]
-    lines.extend(_format_model_line(gw_arg, item) for item in models)
+    lines = [f"网关 [{gateway_name}] 可用模型 ({len(models)}):"]
+    lines.extend(_format_model_line(gateway_name, item) for item in models)
     return "\n".join(lines)
 
 
@@ -261,9 +279,11 @@ def _resolve_child_profile(
         filtered_tools = [
             name for name in filtered_tools if ctx.engine.is_tool_concurrency_safe(name)
         ]
+    # 触达最大递归深度时隐藏 subagent 工具，避免子代理继续无意义嵌套调用
     if at_max_depth:
         filtered_tools = [name for name in filtered_tools if name != SUBAGENT_TOOL_NAME]
 
+    # 按过滤后工具集合重建或保留系统提示词，并在只读模式下幂等追加硬约束
     is_dynamic: bool = is_dynamic_prompt_profile(base_profile)
     base_prompt: str = (
         build_system_prompt(filtered_tools, cwd=child_cwd)
@@ -276,6 +296,8 @@ def _resolve_child_profile(
         else ""
     )
     child_prompt: str = f"{base_prompt}{suffix}"
+
+    # 跨路由且沿用父 Profile 时清空继承的 reasoning_effort，避免跨模型档位错配
     updates: dict[str, Any] = {"tools": filtered_tools, "prompt": child_prompt}
     if clear_inherited_effort and not cleaned_name:
         updates["reasoning_effort"] = None
@@ -293,37 +315,39 @@ def _resolve_child_route(
 ) -> tuple[str, str, str | None, bool]:
     """解析并校验子代理路由，返回 `(target_gateway, target_model, target_effort, switched_route)`。"""
     engine: AgentEngine = ctx.engine
-    req_gateway: str = (gateway or "").strip()
-    req_model: str = (model or "").strip()
-    req_effort: str | None = (reasoning_effort or "").strip() or None
+    requested_gateway: str = (gateway or "").strip()
+    requested_model: str = (model or "").strip()
+    requested_effort: str | None = (reasoning_effort or "").strip() or None
 
-    target_gateway: str = req_gateway or ctx.parent_gateway_name
-    effective_target_gw: str = target_gateway or engine.default_gateway_name
-    effective_parent_gw: str = ctx.parent_gateway_name or engine.default_gateway_name
+    # 解析目标网关与模型：跨网关切换时必须显式提供 model，防止错用父网关模型 ID
+    target_gateway: str = requested_gateway or ctx.parent_gateway_name
+    effective_target_gateway: str = target_gateway or engine.default_gateway_name
+    effective_parent_gateway: str = ctx.parent_gateway_name or engine.default_gateway_name
 
-    gw_obj: BaseGateway = _require_registered_gateway(engine, effective_target_gw)
-    switched_gateway: bool = effective_target_gw != effective_parent_gw
+    gateway_instance: BaseGateway = _require_registered_gateway(engine, effective_target_gateway)
+    switched_gateway: bool = effective_target_gateway != effective_parent_gateway
 
-    if switched_gateway and not req_model:
+    if switched_gateway and not requested_model:
         raise ToolError(
-            f"切换到网关 [{effective_target_gw}] 时必须显式指定 model；"
-            f"可先调用 {LIST_SUBAGENT_MODELS_TOOL_NAME}(gateway=\"{effective_target_gw}\") 查询可用模型。"
+            f"切换到网关 [{effective_target_gateway}] 时必须显式指定 model；"
+            f"可先调用 {LIST_SUBAGENT_MODELS_TOOL_NAME}(gateway=\"{effective_target_gateway}\") 查询可用模型。"
         )
 
-    target_model: str = req_model or ctx.parent_model
+    target_model: str = requested_model or ctx.parent_model
     if not target_model:
         raise ToolError("缺少目标模型 model，请显式指定 model 或先为父会话设置模型")
 
+    # 推理档位继承规则：显式传值先验支持列表；未切换路由继承父档位；跨路由清空以采用目标模型默认
     switched_route: bool = switched_gateway or target_model != ctx.parent_model
-    if req_effort is not None:
-        info: ModelInfo | None = gw_obj.get_model_info(target_model)
-        if info is not None and info.reasoning_efforts and req_effort not in info.reasoning_efforts:
+    if requested_effort is not None:
+        info: ModelInfo | None = gateway_instance.get_model_info(target_model)
+        if info is not None and info.reasoning_efforts and requested_effort not in info.reasoning_efforts:
             supported: str = ", ".join(info.reasoning_efforts)
             raise ToolError(
-                f"模型 [{effective_target_gw}/{target_model}] 不支持 reasoning_effort={req_effort!r}，"
+                f"模型 [{effective_target_gateway}/{target_model}] 不支持 reasoning_effort={requested_effort!r}，"
                 f"支持档位: {supported}"
             )
-        target_effort: str | None = req_effort
+        target_effort: str | None = requested_effort
     elif not switched_route:
         target_effort = ctx.parent_reasoning_effort
     else:
@@ -376,26 +400,34 @@ def _collect_subagent_output(
     last_finish_reason: FinishReason | None = None
     aborted_by_parent: bool = False
 
+    # 阶段 1：消费子代理流式输出，及时响应父中止信号并分类收集正文、告警与错误
     for delta in child.stream(task):
         if aborted_check is not None and aborted_check():
             aborted_by_parent = True
             child.abort_stream()
             break
+
         if delta.content:
             content_parts.append(delta.content)
         if delta.finish_reason is not None:
             last_finish_reason = delta.finish_reason
+
         if delta.event == DeltaEvent.ERROR:
             fatal_errors.append(str(delta.payload.get("message") or "子代理流式响应报错"))
         elif delta.event == DeltaEvent.WARNING:
-            warn_code: Any = delta.payload.get("code")
-            warn_msg: Any = delta.payload.get("message")
-            text_msg: str = warn_msg if isinstance(warn_msg, str) and warn_msg else ""
-            if isinstance(warn_code, str) and warn_code in _FATAL_WARNING_CODES:
-                fatal_errors.append(text_msg or f"子代理触发告警 {warn_code}")
-            elif text_msg:
-                warnings.append(text_msg)
+            warning_code: Any = delta.payload.get("code")
+            warning_message: Any = delta.payload.get("message")
+            message_text: str = (
+                warning_message
+                if isinstance(warning_message, str) and warning_message
+                else ""
+            )
+            if isinstance(warning_code, str) and warning_code in FATAL_WARNING_CODES:
+                fatal_errors.append(message_text or f"子代理触发告警 {warning_code}")
+            elif message_text:
+                warnings.append(message_text)
 
+    # 阶段 2：校验中止状态与错误终态，异常未完成时附带脱敏摘要报错
     if aborted_by_parent or (aborted_check is not None and aborted_check()):
         raise ToolError("子代理任务已随父会话中止")
 
@@ -411,6 +443,7 @@ def _collect_subagent_output(
             detail += f"\n部分输出: {sanitize_diagnostic(result_text, max_len=256)}"
         raise ToolError(detail)
 
+    # 阶段 3：组装最终正文与非致命告警
     if result_text:
         return f"{result_text}\n\n[子代理告警: {'; '.join(warnings)}]" if warnings else result_text
     if warnings:
@@ -451,6 +484,7 @@ def run_subagent(
     ] = None,
 ) -> str:
     """启动临时子代理完成独立子任务，自动回收会话与日志句柄并支持异构多模型并行只读扇出。"""
+    # 阶段 1：校验调用上下文、只读隔离边界与递归深度上限
     ctx: SubagentContext = _require_context()
     cleaned_task: str = task.strip()
     if not cleaned_task:
@@ -470,9 +504,11 @@ def run_subagent(
             f"已达到子代理最大递归深度限制 (depth={ctx.depth}, max_depth={effective_max_depth})"
         )
 
+    # 阶段 2：解析目标路由、剥离父溢写目录并构造子代理 Profile 与工具白名单
     target_gateway, target_model, target_effort, switched_route = _resolve_child_route(
         ctx, gateway, model, reasoning_effort
     )
+
     child_path_policy: PathPolicy | None = (
         ctx.parent_path_policy.with_spill_dir(None)
         if ctx.parent_path_policy is not None
@@ -481,6 +517,7 @@ def run_subagent(
     effective_policy: PathPolicy | None = (
         child_path_policy or ctx.engine.path_policy or get_active_path_policy()
     )
+
     child_profile: Profile = _resolve_child_profile(
         ctx,
         profile,
@@ -489,10 +526,12 @@ def run_subagent(
         clear_inherited_effort=switched_route and target_effort is None,
         child_cwd=effective_policy.cwd if effective_policy is not None else None,
     )
+
     allowed_tool_names: set[str] = set(child_profile.tools)
     if child_profile.use_skills:
         allowed_tool_names.add(SkillManager.TOOL_NAME)
 
+    # 阶段 3：复核父会话中止状态并创建非持久化临时子代理实例
     if ctx.aborted_check is not None and ctx.aborted_check():
         raise ToolError("子代理任务已随父会话中止")
 
@@ -504,6 +543,8 @@ def run_subagent(
         path_policy=child_path_policy,
         register=False,
     )
+
+    # 阶段 4：构造子上下文、绑定隔离运行环境执行任务，并在退出时强制回收子代理句柄
     try:
         child_ctx: SubagentContext = replace(
             ctx,
@@ -518,6 +559,7 @@ def run_subagent(
             force_read_only=read_only,
             allowed_tools=frozenset(allowed_tool_names),
         )
+
         child.set_model(target_model)
         if target_effort is not None:
             child.set_reasoning_effort(target_effort)
@@ -529,9 +571,9 @@ def run_subagent(
             use_subagent_context(child_ctx),
         ):
             return _collect_subagent_output(child, cleaned_task, ctx.aborted_check)
+    except ToolError:
+        raise
     except Exception as exc:
-        if isinstance(exc, ToolError):
-            raise
         raise ToolError(
             sanitize_diagnostic(f"子代理执行失败: {type(exc).__name__}: {exc}")
         ) from exc

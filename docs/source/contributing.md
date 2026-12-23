@@ -94,53 +94,36 @@ git push origin feature/amazing-feature
 
 ### Python 风格
 
-- 遵循 PEP 8
-- 使用 Ruff 进行格式化和检查
-- 使用类型注解
+- 最低支持 **Python 3.13**，优先使用内置泛型（`list[T]`、`dict[K, V]`）与联合类型（`X | Y`）
+- 遵循 PEP 8，使用 `ruff check .` 与 `mypy vnag` 检查风格与类型
+- 使用清晰完整的类型注解表达参数与返回值类型
 
 ```python
 def example_function(param1: str, param2: int = 10) -> str:
-    """函数说明
-    
-    Args:
-        param1: 参数1说明
-        param2: 参数2说明
-    
-    Returns:
-        返回值说明
-    """
+    """按指定前缀格式化计数值。"""
     return f"{param1}: {param2}"
 ```
 
 ### 文档字符串
 
-使用 Google 风格的文档字符串：
+使用简洁的简体中文 docstring（单句可写在一行，多行起止 `"""` 各自独立成行）。类型注解已表达清楚的参数与返回值无需重复罗列，重点说明职责、边界条件与不变量：
 
 ```python
 class ExampleClass:
-    """类的简要说明
-    
-    详细说明（可选）。
-    
-    Attributes:
-        attr1: 属性1说明
-        attr2: 属性2说明
-    """
-    
+    """示例类：说明职责与生命周期边界。"""
+
     def method(self, arg: str) -> bool:
-        """方法说明
-        
-        Args:
-            arg: 参数说明
-        
-        Returns:
-            返回值说明
-        
-        Raises:
-            ValueError: 异常说明
         """
-        pass
+        执行校验并返回结果。
+
+        当输入为空白字符串时抛出 ValueError。
+        """
+        if not arg.strip():
+            raise ValueError("arg 不能为空")
+        return True
 ```
+
+> 注意：未显式传入 `description=` 的 `@tool` / `LocalTool` 函数，其 docstring 会直接作为发给大模型的工具描述 Schema，修改文案时需一并确认工具契约。
 
 ### 类型注解
 

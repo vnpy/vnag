@@ -26,27 +26,30 @@ class MainWindow(QtWidgets.QMainWindow):
     """主窗口（支持惰性会话窗口、非阻塞会话级提问与有序资源退出清理）。"""
 
     def __init__(self, engine: AgentEngine) -> None:
-        """构造函数"""
+        """初始化主窗口、专属线程池与非阻塞提问管理器。"""
         super().__init__()
 
+        # 引擎实例、已物化会话控件索引与当前激活会话 ID
         self.engine: AgentEngine = engine
-
         self.agent_widgets: dict[str, AgentWidget] = {}
-
         self.current_id: str = ""
 
+        # 窗口首次展示与退出幂等清理状态标志
         self.first_show: bool = True
         self._cleaned_up: bool = False
         self._engine_closed: bool = False
-        # 不将专属线程池挂在 MainWindow 子对象树上，避免窗口销毁期被阻塞任务无限卡死
+
+        # 专属后台线程池（独立于全局池且不挂在主窗口对象树下，便于退出期有界等待排空而不卡死销毁）与非阻塞提问协调器
         self.thread_pool: QtCore.QThreadPool = QtCore.QThreadPool()
         self.ask_manager: AskDialogManager = AskDialogManager(self, get_session_meta=engine.get_session_meta)
 
         self.init_ui()
         self.load_data()
 
+    # --- 界面布局、菜单与托盘初始化 ---
+
     def init_ui(self) -> None:
-        """初始化UI"""
+        """初始化窗口标题、菜单栏、中央分栏控件、系统托盘与状态栏。"""
         self.setWindowTitle(f"VeighNa Agent - {__version__} - [ {WORKING_DIR} ]")
 
         self.init_menu()
@@ -58,8 +61,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().addWidget(self.status_label, 1)
 
     def init_widgets(self) -> None:
-        """初始化中央控件"""
-        # 左侧会话相关
+        """构建左侧会话导航栏与右侧多会话堆叠展示区主布局。"""
+        # 1. 左侧会话导航区：新建按钮、智能体选择器与会话列表
         self.new_button: QtWidgets.QPushButton = QtWidgets.QPushButton("新建会话")
         self.new_button.setFixedHeight(50)
         self.new_button.clicked.connect(self.new_agent_widget)
@@ -113,10 +116,10 @@ class MainWindow(QtWidgets.QMainWindow):
         left_widget.setLayout(left_vbox)
         left_widget.setFixedWidth(350)
 
-        # 右侧聊天相关
+        # 2. 右侧多会话堆叠展示区
         self.stacked_widget: QtWidgets.QStackedWidget = QtWidgets.QStackedWidget()
 
-        # 主布局
+        # 3. 组装左右分栏主布局
         main_hbox: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
         main_hbox.addWidget(left_widget)
         main_hbox.addWidget(self.stacked_widget)
@@ -126,7 +129,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central_widget)
 
     def init_menu(self) -> None:
-        """初始化菜单"""
+        """构建顶部系统、会话、功能与帮助菜单栏。"""
         menu_bar: QtWidgets.QMenuBar = self.menuBar()
 
         sys_menu: QtWidgets.QMenu = menu_bar.addMenu("系统")
@@ -150,7 +153,7 @@ class MainWindow(QtWidgets.QMainWindow):
         help_menu.addAction("关于", self.show_about)
 
     def init_tray(self) -> None:
-        """初始化系统托盘"""
+        """初始化系统托盘图标、快捷菜单与单击激活行为。"""
         # 创建托盘图标
         self.tray_icon: QtWidgets.QSystemTrayIcon = QtWidgets.QSystemTrayIcon(self)
         self.tray_icon.setIcon(self.windowIcon())
@@ -173,22 +176,22 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.tray_icon.show()
 
+    # --- 配置与管理对话框 ---
+
     def update_profile_combo(self) -> None:
-        """更新智能体配置下拉框"""
-        # 记录当前选中项的名称
+        """更新智能体配置下拉框，保持内置预设按默认顺序置顶、其余按名称排序。"""
         current_name: str = self.profile_combo.currentText()
-
+        # 批量重建下拉项前屏蔽信号，避免清空和复位期间误触发变更回调
         self.profile_combo.blockSignals(True)
-
-        # 清空模型
         self.profile_model.clear()
 
-        # 加载所有智能体配置（内置预设按默认顺序置顶，其余按名称排序）
         profiles: list[Profile] = self.engine.get_all_profiles()
-        builtin_order: dict[str, int] = {p.name: i for i, p in enumerate(BUILTIN_PROFILES)}
+        builtin_order: dict[str, int] = {
+            profile.name: index for index, profile in enumerate(BUILTIN_PROFILES)
+        }
         profile_names: list[str] = sorted(
-            (p.name for p in profiles),
-            key=lambda n: (0, builtin_order[n]) if n in builtin_order else (1, n),
+            (profile.name for profile in profiles),
+            key=lambda name: (0, builtin_order[name]) if name in builtin_order else (1, name),
         )
 
         for name in profile_names:
@@ -196,7 +199,6 @@ class MainWindow(QtWidgets.QMainWindow):
             item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self.profile_model.appendRow(item)
 
-        # 设置当前选中项
         if current_name in profile_names:
             self.profile_combo.setCurrentText(current_name)
         else:
@@ -236,7 +238,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def show_profile_dialog(self) -> None:
-        """显示智能体管理界面"""
+        """打开智能体配置管理对话框，关闭后刷新左侧配置下拉框。"""
         dialog: ProfileDialog = ProfileDialog(self.engine, self)
         dialog.setWindowState(QtCore.Qt.WindowState.WindowMaximized)
         dialog.exec()
@@ -245,13 +247,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_profile_combo()
 
     def show_tool_dialog(self) -> None:
-        """显示工具"""
+        """打开工具浏览器对话框查看已注册本地与 MCP 工具 Schema。"""
         dialog: ToolDialog = ToolDialog(self.engine, self)
         dialog.setWindowState(QtCore.Qt.WindowState.WindowMaximized)
         dialog.exec()
 
     def show_model_dialog(self) -> None:
-        """显示模型"""
+        """打开模型浏览器管理常用模型，关闭后同步刷新各会话模型列表。"""
         dialog: ModelDialog = ModelDialog(self.engine, self)
         dialog.setWindowState(QtCore.Qt.WindowState.WindowMaximized)
         dialog.exec()
@@ -259,15 +261,17 @@ class MainWindow(QtWidgets.QMainWindow):
         for agent_widget in self.agent_widgets.values():
             agent_widget.load_favorite_models()
 
+    # --- 启动加载与会话列表惰性同步 ---
+
     def load_data(self) -> None:
-        """加载智能体配置和所有会话"""
+        """初始化智能体配置下拉框，并惰性加载会话列表元数据与首条会话控件。"""
         self.update_profile_combo()
         self.restore_selected_profile()
 
         self.load_agent_widgets()
 
     def restore_selected_profile(self) -> None:
-        """恢复上次保存的智能体配置选择"""
+        """恢复上次退出时保存的智能体配置选择。"""
         profile_name: str = load_selected_profile()
         if not profile_name:
             return
@@ -287,6 +291,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def update_agent_list(self) -> None:
         """基于引擎轻量元数据列表刷新左侧会话列表（不触发未加载会话解析）。"""
+        # 重建列表与恢复选中项期间屏蔽信号，避免触发 on_current_item_changed 造成递归切换
         self.session_list.blockSignals(True)
         self.session_list.clear()
 
@@ -313,8 +318,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return self.add_agent_widget(agent)
 
+    # --- 会话创建、切换与分叉 ---
+
     def new_agent_widget(self) -> None:
-        """创建新会话"""
+        """按当前选中的智能体配置新建持久会话并切换至该视图。"""
         name: str = self.profile_combo.currentText()
         if not name:
             QtWidgets.QMessageBox.warning(self, "错误", "请先选择一个智能体配置")
@@ -331,6 +338,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def add_agent_widget(self, agent: TaskAgent) -> AgentWidget:
         """为已物化智能体注入会话级非阻塞提问回调并创建会话窗口。"""
+        # 绑定 agent.aborted 作为取消判定，拦截流已停止后仍在排队或迟到的 ask_user 弹窗
         agent.ask_handler = self.ask_manager.make_handler(
             agent.id,
             is_cancelled=lambda: agent.aborted,
@@ -401,6 +409,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.fork_agent_widget(self.current_id)
 
+    # --- 会话重命名、删除与导出 ---
+
     def rename_agent_widget(self, session_id: str) -> None:
         """重命名会话（兼容尚未创建界面控件的历史会话）。"""
         agent: TaskAgent | None = self.engine.get_agent(session_id)
@@ -431,7 +441,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if reply != QtWidgets.QMessageBox.StandardButton.Yes:
             return
 
-        # 先置位在途流中止标志，再取消并关闭该会话挂起的交互提问弹窗
+        # 三步有序删除：1) 先停流并取消挂起提问 -> 2) 删除引擎磁盘会话 -> 3) 清理控件并切换替代会话
         widget: AgentWidget | None = self.agent_widgets.get(session_id)
         if widget is not None:
             widget.stop_stream()
@@ -490,7 +500,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "错误", f"无法保存文件：{e}")
 
     def rename_current_widget(self) -> None:
-        """重命名当前选中的会话"""
+        """重命名当前选中的会话。"""
         if not self.current_id:
             QtWidgets.QMessageBox.warning(self, "警告", "没有选中的会话")
             return
@@ -498,15 +508,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rename_agent_widget(self.current_id)
 
     def delete_current_widget(self) -> None:
-        """删除当前选中的会话"""
+        """删除当前选中的会话。"""
         if not self.current_id:
             QtWidgets.QMessageBox.warning(self, "警告", "没有选中的会话")
             return
 
         self.delete_agent_widget(self.current_id)
 
+    # --- 帮助信息与窗口显示事件 ---
+
     def show_about(self) -> None:
-        """显示关于"""
+        """弹出版本号与当前运行目录信息对话框。"""
         QtWidgets.QMessageBox.information(
             self,
             "关于",
@@ -521,11 +533,11 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def open_website(self) -> None:
-        """打开官网"""
+        """在系统默认浏览器中打开项目 GitHub 主页。"""
         QtGui.QDesktopServices.openUrl(QtCore.QUrl("https://www.github.com/vnpy/vnag"))
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
-        """重写显示事件，首次显示时检查配置"""
+        """重写显示事件，首次展示主窗口后延迟检查网关配置。"""
         super().showEvent(event)
 
         if self.first_show:
@@ -535,13 +547,15 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(100, self.check_gateway_setting)
 
     def check_gateway_setting(self) -> None:
-        """检查 Gateway 配置，如果未配置则弹出配置对话框"""
+        """检查是否已配置默认网关，未配置时自动引导打开配置对话框。"""
         gateway_type = get_setting("gateway_type")
         if not gateway_type:
             self.show_gateway_dialog()
 
+    # --- 托盘最小化与有序退出清理 ---
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        """重写关闭事件，最小化到托盘而不是退出"""
+        """重写关闭事件，点击关闭按钮时最小化到系统托盘而不是直接退出。"""
         event.ignore()
         self.hide()
         self.tray_icon.showMessage(
@@ -552,12 +566,12 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def on_tray_icon_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
-        """处理托盘图标激活事件"""
+        """响应托盘图标单击激活事件以恢复主窗口显示。"""
         if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
             self.show_normal()
 
     def show_normal(self) -> None:
-        """显示主界面"""
+        """从系统托盘或后台恢复显示并激活主窗口。"""
         self.show()
         self.activateWindow()
 
@@ -610,8 +624,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cleanup()
         QtWidgets.QApplication.quit()
 
+    # --- 列表快捷键与右键菜单交互 ---
+
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        """事件过滤器"""
+        """拦截会话列表的 Delete 按键以快捷触发当前会话删除。"""
         if obj is self.session_list and event.type() == QtCore.QEvent.Type.KeyPress:
             key_event: QtGui.QKeyEvent = cast(QtGui.QKeyEvent, event)
             if key_event.key() == QtCore.Qt.Key.Key_Delete:
@@ -627,13 +643,13 @@ class MainWindow(QtWidgets.QMainWindow):
         current: QtWidgets.QListWidgetItem | None,
         previous: QtWidgets.QListWidgetItem | None
     ) -> None:
-        """处理当前列表项改变事件（支持键盘导航）"""
+        """响应会话列表当前项变更并切换右侧会话视图（支持键盘导航）。"""
         if current:
             session_id: str = current.data(QtCore.Qt.ItemDataRole.UserRole)
             self.switch_agent_widget(session_id)
 
     def on_menu_requested(self, pos: QtCore.QPoint) -> None:
-        """显示会话的右键菜单"""
+        """在会话列表右键位置弹出分叉、重命名、导出与删除菜单。"""
         item: QtWidgets.QListWidgetItem | None = self.session_list.itemAt(pos)
         if not item:
             return

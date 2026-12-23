@@ -77,7 +77,16 @@ pip install -e ".[ui,mcp,tui]"
 
 ## 快速开始
 
-### 您的第一个 Agent (3步搞定)
+根据您的目标选择最快入口：
+
+- **5 分钟零 API Key 离线体验（推荐首次上手 / 读源码）**：直接运行最小离线示例，无需任何密钥或网络，也不触碰 `~/.vnag/`：
+  ```bash
+  python examples/agent/run_minimal_offline.py
+  ```
+- **阅读核心源码**：推荐先跑通上述离线示例，再按 `object.py → gateway.py → engine.py → agent.py → local.py → gateways/completion_gateway.py` 顺序跟读（详见 `docs/source/getting_started/source_reading.md`）。
+- **启动桌面聊天 UI**：完成下方 3 步配置真实 API 密钥即可体验图形化对话与管理界面。
+
+### 您的第一个桌面 Agent (3步搞定)
 
 跟随以下三个步骤，您将在3分钟内启动一个功能完备的聊天机器人UI。
 

@@ -196,11 +196,10 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 
 常见的文件工具行为说明：
 
-- `file-tools_read`：带 `1-based` 行号窗口化读取（内置体积上限保护）
-- `file-tools_edit`：严格唯一匹配替换（0 命中或未预期多匹配显式报错）
-- `file-tools_apply-patch`：多文件补丁全量预检、逐文件原子写入与失败尽力回滚
-- `file-tools_glob` / `file-tools_grep`：`rg` 优先、受 `PathPolicy` 约束的快速文件与内容搜索
-- 兼容保留 `file-tools_read-file`、`file-tools_read-file-snippet`、`file-tools_replace-content`、`file-tools_replace-line-block`、`file-tools_glob-files` 等既有工具名
+- `read`：带 `1-based` 行号窗口化读取（内置体积上限保护）
+- `edit`：严格唯一匹配替换（0 命中或未预期多匹配显式报错）
+- `apply_patch`：多文件补丁全量预检、逐文件原子写入与失败尽力回滚
+- `glob` / `grep`：`rg` 优先、受 `PathPolicy` 约束的快速文件与内容搜索
 
 ## 联网搜索工具配置
 
@@ -237,12 +236,13 @@ Profile 配置保存在 `.vnag/profile/` 目录下。
     "name": "代码助手",
     "prompt": "你是一个专业的编程助手...",
     "tools": [
-        "code-tools_execute-code",
-        "file-tools_read-file"
+        "glob",
+        "read",
+        "run_shell"
     ],
     "temperature": 1.0,
     "max_tokens": 4096,
-    "max_iterations": 50
+    "max_iterations": 200
 }
 ```
 

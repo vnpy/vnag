@@ -218,9 +218,9 @@ profile = Profile(
     prompt="你是一个功能强大的助手。",
     tools=[
         # 本地工具
-        "datetime-tools_current-date",
-        "code-tools_execute-code",
-        
+        "glob",
+        "read",
+
         # MCP 工具
         "filesystem_read_file",
         "filesystem_write_file",
@@ -230,6 +230,6 @@ profile = Profile(
 
 ## 下一步
 
-- [实现 RAG](rag.md) - 学习如何构建检索增强生成系统
+- [使用图形界面](chat_ui.md) - 使用 Chat UI 管理和调试 Agent
 - [核心组件 - 工具系统](../components/tool.md) - 深入了解工具架构
 

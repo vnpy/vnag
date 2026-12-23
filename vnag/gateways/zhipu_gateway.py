@@ -1,17 +1,18 @@
+"""智谱（Zhipu / GLM）网关实现（支持保留式交错思考）。"""
+
 from typing import Any
 
-from vnag.object import Request
-
+from ..object import Request
 from .completion_gateway import CompletionGateway
 
 
 class ZhipuGateway(CompletionGateway):
     """
-    智谱 (Zhipu) 网关
+    智谱 (Zhipu) 网关。
 
     继承自 CompletionGateway，覆盖钩子方法以支持：
     - reasoning_content 格式的 thinking 提取
-    - 请求中启用 thinking 参数（始终开启保留式思考）
+    - 请求中通过 `thinking={"type": "enabled", "clear_thinking": False}` 开启保留式思考，off 时发送 `type="disabled"`（区别于火山仅发 `type` 与百炼顶层 `enable_thinking`）
     - 回传 thinking 内容到后续请求（交错式思考）
 
     参考文档：
@@ -28,7 +29,7 @@ class ZhipuGateway(CompletionGateway):
 
     default_name: str = "ZhiPu"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "api_key": "",
         "proxy": "",
@@ -36,7 +37,7 @@ class ZhipuGateway(CompletionGateway):
 
     def _extract_thinking(self, message: Any) -> str:
         """
-        从消息对象中提取 thinking 内容
+        从消息对象中提取 thinking 内容。
 
         智谱使用 reasoning_content 字段（字符串，与 content 同级），
         格式与 DeepSeek 完全相同。
@@ -47,7 +48,7 @@ class ZhipuGateway(CompletionGateway):
 
     def _extract_thinking_delta(self, delta: Any) -> str:
         """
-        从流式 delta 对象中提取 thinking 增量
+        从流式 delta 对象中提取 thinking 增量。
 
         处理流式响应中的 reasoning_content 增量数据。
         reasoning_content 必定先于 content 出现。
@@ -58,7 +59,7 @@ class ZhipuGateway(CompletionGateway):
 
     def _get_extra_body(self) -> dict[str, Any]:
         """
-        获取请求的额外参数
+        获取请求的额外参数。
 
         始终启用 thinking，并固定使用保留式思考（clear_thinking=False），
         服务端跨轮保留推理上下文，提高缓存命中率和推理连贯性。
@@ -78,7 +79,7 @@ class ZhipuGateway(CompletionGateway):
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """
-        将 thinking 转换为请求格式
+        将 thinking 转换为请求格式。
 
         使用智谱的 reasoning_content 格式回传 thinking 内容。
 

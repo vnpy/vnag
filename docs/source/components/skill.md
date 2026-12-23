@@ -19,7 +19,7 @@ from vnag.object import Profile
 profile = Profile(
     name="全能助手",
     prompt="你是一个专业的开发助手。",
-    tools=["file-tools_read-file", "file-tools_write-file"],
+    tools=["read", "write"],
     use_skills=True  # 启用技能系统
 )
 ```
@@ -171,7 +171,7 @@ description: 采用“先搜索、再阅读正文”的联网研究流程。适�
 
 1. 先调用搜索工具，不要直接凭记忆回答
 2. 从结果中挑选 2 到 3 个高相关来源
-3. 使用 `web-tools_fetch-markdown` 阅读正文
+3. 使用 `web_fetch` 阅读正文
 4. 对重要结论进行交叉验证
 ```
 
@@ -232,8 +232,8 @@ description: 创建 React 组件
 ```markdown
 ## 前置工具
 
-- `search-tools_search-web`
-- `web-tools_fetch-markdown`
+- `web_search`
+- `web_fetch`
 
 如果当前 Profile 未启用这些工具，应先提示用户切换到包含这些工具的 Profile，或修改当前 Profile 配置后再继续。
 ```

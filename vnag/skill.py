@@ -1,4 +1,8 @@
-"""技能数据模型与两级加载管理器。"""
+"""
+技能数据模型与两级加载管理器。
+
+Level 1 将精简技能目录注入系统提示词，Level 2 由模型按需调用 get_skill 加载完整操作指南。
+"""
 
 import re
 import traceback
@@ -10,10 +14,13 @@ import yaml
 from .object import ToolError, ToolSchema
 from .utility import get_working_dir
 
+# SKILL.md 正文相对路径改写正则（子目录脚本、文档引用与 Markdown 链接）
 _PATTERN_DIRS: re.Pattern[str] = re.compile(r"(python\s+|`)((?:scripts|examples|templates|reference)/[^\s`\)]+)")
+
 _PATTERN_DOCS: re.Pattern[str] = re.compile(
     r"(see|read|refer to|check)\s+([a-zA-Z0-9_-]+\.(?:md|txt|json|yaml))([.,;\s])", re.IGNORECASE
 )
+
 _PATTERN_MARKDOWN: re.Pattern[str] = re.compile(
     r"(?:(Read|See|Check|Refer to|Load|View)\s+)?\[(`?[^`\]]+`?)\]\(((?:\./)?[^)]+\.(?:md|txt|json|yaml|js|py|html))\)",
     re.IGNORECASE,
@@ -26,9 +33,9 @@ class Skill:
 
     name: str
     description: str
-    content: str = ""
+    content: str = ""  # 已完成相对路径改写的技能正文
     metadata: dict[str, str] = field(default_factory=dict)
-    skill_dir: str = ""
+    skill_dir: str = ""  # 技能所在目录绝对路径，供正文脚本与资源定位
 
     def to_prompt(self) -> str:
         """将技能转换为提示词格式。"""
@@ -42,8 +49,8 @@ class SkillManager:
 
     def __init__(self, *, skills_dir: Path | None = None) -> None:
         """初始化技能管理器，支持显式指定隔离技能目录。"""
-        self._skills_dir: Path | None = skills_dir
-        self._skills: dict[str, Skill] = {}
+        self._skills_dir: Path | None = skills_dir  # 显式指定隔离目录；为 None 时回退工作区 skills/
+        self._skills: dict[str, Skill] = {}  # 整表替换式技能缓存（名称 -> Skill）
 
     def _scan_skills(self) -> dict[str, Skill]:
         """扫描技能目录并返回全新的技能字典，不直接修改现有缓存。"""
@@ -64,13 +71,13 @@ class SkillManager:
     def reload(self) -> list[str]:
         """显式重新扫描技能目录并原子重建技能缓存，返回刷新后的技能名称列表。"""
         new_skills: dict[str, Skill] = self._scan_skills()
-        self._skills = new_skills
+        self._skills = new_skills  # 整表原子替换，避免刷新中途读到半成品缓存
         return list(new_skills.keys())
 
     def _parse_skill_file(self, path: Path) -> Skill | None:
         """解析 SKILL.md 文件，提取 YAML frontmatter 和正文。"""
         try:
-            text: str = path.read_text(encoding="utf-8").lstrip("\ufeff")
+            text: str = path.read_text(encoding="utf-8").lstrip("\ufeff")  # 兼容带 UTF-8 BOM 的 SKILL.md
             match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
             if not match:
                 print(f"Skill [{path}] missing YAML frontmatter")
@@ -96,6 +103,7 @@ class SkillManager:
                 {str(k): str(v) for k, v in raw_meta.items()} if isinstance(raw_meta, dict) else {}
             )
             skill_dir: Path = path.parent
+
             return Skill(
                 name=name,
                 description=description,
@@ -108,7 +116,7 @@ class SkillManager:
             return None
 
     def _process_skill_paths(self, content: str, skill_dir: Path) -> str:
-        """将 SKILL.md 正文中的相对路径转换为绝对路径。"""
+        """将 SKILL.md 正文中实际存在的相对资源、文档与链接路径改写为绝对路径。"""
         def replace_dir_path(m: re.Match[str]) -> str:
             abs_path: Path = skill_dir / m.group(2)
             return f"{m.group(1)}{abs_path}" if abs_path.exists() else m.group(0)
@@ -138,6 +146,7 @@ class SkillManager:
         skills: dict[str, Skill] = self._skills
         if not skills:
             return ""
+
         lines: list[str] = [
             "## 可用技能\n",
             "你拥有以下专业技能，可在需要时通过 get_skill 工具加载完整操作指南：\n",
@@ -155,6 +164,7 @@ class SkillManager:
         skills: dict[str, Skill] = self._skills
         if not skills:
             return None
+
         names: list[str] = list(skills.keys())
         summary: str = "; ".join(f"{s.name}({' '.join(s.description.split())})" for s in skills.values())
         return ToolSchema(
@@ -171,6 +181,7 @@ class SkillManager:
         """执行 get_skill 工具调用，技能不存在时抛出 ToolError。"""
         if not isinstance(skill_name, str) or not skill_name:
             raise ToolError("技能名称不能为空")
+
         skills: dict[str, Skill] = self._skills
         skill: Skill | None = skills.get(skill_name)
         if not skill:

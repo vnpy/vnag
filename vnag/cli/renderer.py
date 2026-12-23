@@ -1,4 +1,4 @@
-"""CLI 渲染器：将结构化 Delta 渲染为终端输出"""
+"""CLI 渲染器：将结构化 Delta 渲染为终端输出。"""
 
 from typing import Any
 
@@ -11,18 +11,18 @@ from ..agent import TaskAgent
 
 
 class Renderer:
-    """CLI 渲染器"""
+    """基于 rich.Console 的终端流式渲染器，负责格式化 Delta 增量与交互提示。"""
 
     def __init__(self) -> None:
-        """构造函数"""
+        """初始化终端控制台实例与单轮流式内容缓冲。"""
         self.console: Console = Console()
 
-        # 流式内容缓冲区
+        # 流式内容缓冲区（同时作为思考/正文阶段切换状态机，控制标题行与分隔空行）
         self._content_buffer: str = ""
         self._thinking_buffer: str = ""
 
     def show_welcome(self, agent: TaskAgent) -> None:
-        """显示欢迎信息"""
+        """显示欢迎信息。"""
         self.console.print()
         self.console.print("  ✻ VeighNa Agent", style="bold blue")
         self.console.print(f"  Profile: {agent.profile.name}", style="dim")
@@ -32,17 +32,18 @@ class Renderer:
         self.console.print()
 
     def start_stream(self) -> None:
-        """流式输出开始"""
+        """流式输出开始，重置本轮内容与思考缓冲。"""
         self._content_buffer = ""
         self._thinking_buffer = ""
 
     def render_delta(self, delta: Delta) -> None:
-        """渲染单个 Delta"""
+        """渲染单个 Delta 增量或结构化控制事件。"""
         # 思考内容：标题 + dim 样式流式输出
         if delta.thinking:
             if not self._thinking_buffer:
                 self.console.print("  ⏵ Thinking…", style="dim italic")
             self._thinking_buffer += delta.thinking
+            # 显式关闭 highlight/markup，防止模型输出中的方括号（如代码索引、日志级别）被误解析为 rich 标签
             self.console.print(
                 delta.thinking, style="dim", end="",
                 highlight=False, markup=False,
@@ -100,18 +101,18 @@ class Renderer:
             )
 
     def finish_stream(self) -> None:
-        """流式输出结束"""
+        """流式输出结束并打印分隔线。"""
         self.console.print()
         self.console.print(Rule(style="dim"))
 
     def show_info(self, text: str) -> None:
-        """显示提示信息"""
+        """显示提示信息。"""
         self.console.print(text, style="dim")
 
     def show_error(self, text: str) -> None:
-        """显示错误信息"""
+        """显示错误信息。"""
         self.console.print(text, style="bold red")
 
     def show_goodbye(self) -> None:
-        """显示退出信息"""
+        """显示退出信息。"""
         self.console.print("\n再见。", style="dim")

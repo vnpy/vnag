@@ -1,5 +1,6 @@
 """文件原子写盘、普通文件校验与多文件 apply_patch 预检/回滚辅助。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -8,9 +9,10 @@ import stat
 import tempfile
 from typing import Final, Literal
 
-from vnag.object import ToolError
-from vnag.path_policy import PathAccessError, PathPolicy
+from ..object import ToolError
+from ..path_policy import PathAccessError, PathPolicy
 
+# 补丁协议块起止与文件操作头标记
 _PATCH_BEGIN: Final[str] = "*** Begin Patch"
 _PATCH_END: Final[str] = "*** End Patch"
 _PATCH_EOF: Final[str] = "*** End of File"
@@ -19,6 +21,7 @@ _PATCH_ADD: Final[str] = "*** Add File: "
 _PATCH_DELETE: Final[str] = "*** Delete File: "
 _PATCH_UPDATE: Final[str] = "*** Update File: "
 
+# 末级容错匹配用：常见 Unicode 破折号、弯引号与特殊空白归一化正则
 _DASH_RE: Final[re.Pattern[str]] = re.compile(r"[\u2010-\u2015\u2212]")
 _SQUOTE_RE: Final[re.Pattern[str]] = re.compile(r"[\u2018-\u201B]")
 _DQUOTE_RE: Final[re.Pattern[str]] = re.compile(r"[\u201C-\u201F]")
@@ -31,9 +34,9 @@ class PatchHunk:
 
     line_number: int
     context: str | None = None
-    old_lines: list[str] = field(default_factory=list)
-    new_lines: list[str] = field(default_factory=list)
-    changes: list[tuple[Literal[" ", "-", "+"], str]] = field(default_factory=list)
+    old_lines: list[str] = field(default_factory=list)  # 期望匹配的原文件行（含上下文与删除行）
+    new_lines: list[str] = field(default_factory=list)  # 替换后的新文件行（含上下文与新增行）
+    changes: list[tuple[Literal[" ", "-", "+"], str]] = field(default_factory=list)  # 逐行变更序列，供重建时保留上下文原行
     is_end_of_file: bool = False
 
 
@@ -89,12 +92,16 @@ def atomic_write_bytes(
     preserved_mode: int | None = (
         mode if mode is not None else _get_posix_mode(target)
     )
+
+    # 在目标同目录创建临时文件，确保后续 os.replace 落在同一文件系统内以保证原子性
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
         prefix=f".{target.name}.",
         suffix=".tmp",
     )
     tmp_path: Path = Path(tmp_name)
+
+    # 写盘并 fsync 落盘后恢复原 POSIX 权限位，再原子替换目标；任一步失败即清理临时文件
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -162,6 +169,11 @@ def check_not_binary(target: Path, display_path: str) -> None:
         raise ToolError(f'二进制文件不可作为文本处理（包含 NUL 字节）: "{display_path}"')
 
 
+def _identity_line(text: str) -> str:
+    """保持原行文本不变（一级精确匹配归一化器）。"""
+    return text
+
+
 def _normalize_punctuation(value: str) -> str:
     """归一化常见 Unicode 破折号、引号与空白字符以支持补丁末级容错定位。"""
     text: str = value.strip()
@@ -170,6 +182,15 @@ def _normalize_punctuation(value: str) -> str:
     text = _DQUOTE_RE.sub('"', text)
     text = _SPACE_RE.sub(" ", text)
     return text
+
+
+# 补丁片段定位的 4 级逐层放宽归一化策略：精确匹配 -> 去尾空白 -> 去首尾空白 -> Unicode 标点与空白归一化
+_LINE_NORMALIZERS: Final[tuple[Callable[[str], str], ...]] = (
+    _identity_line,
+    str.rstrip,
+    str.strip,
+    _normalize_punctuation,
+)
 
 
 def _seek_sequence(
@@ -184,22 +205,18 @@ def _seek_sequence(
     if len(pattern) > len(lines):
         return None
 
+    # 标记 End of File 时仅锚定文件末尾对应位置，否则从 start 向后顺序扫描
     last: int = len(lines) - len(pattern)
     if eof and last < start:
         return None
     first: int = last if eof else start
-    normalizers = (
-        lambda s: s,
-        lambda s: s.rstrip(),
-        lambda s: s.strip(),
-        _normalize_punctuation,
-    )
 
-    for norm in normalizers:
-        expected: list[str] = [norm(item) for item in pattern]
+    # 按由严到松 4 级归一化顺序依次尝试，优先返回最精确匹配
+    for normalize in _LINE_NORMALIZERS:
+        expected: list[str] = [normalize(item) for item in pattern]
         for idx in range(first, last + 1):
             if all(
-                norm(lines[idx + off]) == expected[off]
+                normalize(lines[idx + off]) == expected[off]
                 for off in range(len(expected))
             ):
                 return idx
@@ -231,6 +248,7 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
     previous: PatchHunk | None = op.hunks[-1] if op.hunks else None
     is_marker: bool = trimmed == "@@" or trimmed.startswith("@@ ")
 
+    # End of File 标记后的同一文件内仅允许忽略空行或开启新的 @@ hunk
     if previous is not None and previous.is_end_of_file:
         if trimmed == "":
             return
@@ -239,6 +257,7 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
                 f"补丁语法错误（第 {line_no} 行）: '{_PATCH_EOF}' 后预期为 '@@'"
             )
 
+    # Move to 指令仅允许出现在首个 hunk 之前，且每条更新操作最多声明一次
     if previous is None and op.move_to is None and trimmed.startswith(_PATCH_MOVE):
         dest: str = trimmed[len(_PATCH_MOVE) :].strip()
         if not dest:
@@ -265,6 +284,7 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
             previous.is_end_of_file = True
         return
 
+    # 空行按空上下文行容错处理；非空行首字符必须为 ' '、'+' 或 '-'
     prefix: str = line_text[:1]
     if line_text != "" and prefix not in (" ", "+", "-"):
         raise ToolError(
@@ -276,20 +296,22 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
         op.hunks.append(previous)
 
     body: str = line_text[1:] if line_text else ""
-    if prefix == "+":
-        previous.new_lines.append(body)
-        previous.changes.append(("+", body))
-    elif prefix == "-":
-        previous.old_lines.append(body)
-        previous.changes.append(("-", body))
-    else:
-        previous.old_lines.append(body)
-        previous.new_lines.append(body)
-        previous.changes.append((" ", body))
+    match prefix:
+        case "+":
+            previous.new_lines.append(body)
+            previous.changes.append(("+", body))
+        case "-":
+            previous.old_lines.append(body)
+            previous.changes.append(("-", body))
+        case _:
+            previous.old_lines.append(body)
+            previous.new_lines.append(body)
+            previous.changes.append((" ", body))
 
 
 def parse_patch(patch_text: str) -> list[PatchOperation]:
     """解析 `*** Begin Patch` ... `*** End Patch` 多文件补丁文本，不触碰文件系统。"""
+    # 阶段 1：剥离前导空白（保留行号偏移）与可选 heredoc 外壳，校验 Begin/End 包裹
     stripped_leading: str = patch_text.lstrip()
     leading_ws: str = patch_text[: len(patch_text) - len(stripped_leading)]
     line_offset: int = leading_ws.count("\n")
@@ -320,11 +342,13 @@ def parse_patch(patch_text: str) -> list[PatchOperation]:
             f"补丁语法错误（第 {numbered[-1][0]} 行）: 预期 '{_PATCH_END}'"
         )
 
+    # 阶段 2：逐行状态机解析 Add / Delete / Update 文件操作与 hunk
     operations: list[PatchOperation] = []
     ended: bool = False
     last_idx: int = len(numbered) - 1
 
     def _ensure_update_complete(op: PatchOperation | None, line_no: int) -> None:
+        """校验当前更新操作至少包含一个非空 hunk，否则抛出语法错误。"""
         if op is None or op.kind != "update":
             return
         if not op.hunks:
@@ -336,6 +360,7 @@ def parse_patch(patch_text: str) -> list[PatchOperation]:
     for idx in range(1, len(numbered)):
         line_no, line_text = numbered[idx]
         current: PatchOperation | None = operations[-1] if operations else None
+        # 更新块内部行仅去右侧空白以保留前导空格上下文标记；其余位置可去两侧空白识别文件头
         header: str = (
             line_text.rstrip()
             if current is not None and current.kind == "update" and idx < last_idx
@@ -392,6 +417,7 @@ def _build_replacement_lines(
     for kind, text in changes:
         match kind:
             case " ":
+                # 上下文行优先回填源文件真实原行，避免宽松归一化匹配意外改写未变更行的缩进或标点
                 rebuilt.append(
                     original[found + old_offset] if old_offset < matched_len else text
                 )
@@ -410,6 +436,7 @@ def apply_hunks(before: str, hunks: list[PatchHunk]) -> str:
     保留原文件的 CRLF/LF 风格、原始文件尾换行状态及未变更上下文行的真实缩进，
     不匹配时抛出 ToolError。
     """
+    # 阶段 1：记录原始换行风格与尾换行状态，拆分为纯行列表
     line_ending: str = "\r\n" if "\r\n" in before else "\n"
     normalized: str = before.replace("\r\n", "\n")
     has_trailing_nl: bool = normalized.endswith("\n")
@@ -419,6 +446,7 @@ def apply_hunks(before: str, hunks: list[PatchHunk]) -> str:
     replacements: list[tuple[int, int, list[str]]] = []
     line_index: int = 0
 
+    # 阶段 2：按顺序定位每个 hunk 并收集 `(起始行, 原长度, 替换行)` 计划
     for hunk in hunks:
         if hunk.context is not None:
             found_ctx: int | None = _seek_sequence(
@@ -476,6 +504,7 @@ def apply_hunks(before: str, hunks: list[PatchHunk]) -> str:
     for start, old_len, new_lines in reversed(replacements):
         lines[start : start + old_len] = new_lines
 
+    # 阶段 3：按原始换行风格重组文本并恢复尾换行状态
     if not lines:
         return ""
     joined: str = line_ending.join(lines)
@@ -503,6 +532,7 @@ def _preflight_patch(
     policy: PathPolicy,
 ) -> list[_PlannedPatchOp]:
     """全量预检全部补丁路径写权限、文件/目录冲突与 hunk 推演，任一失败零落盘。"""
+    # 在内存虚拟视图中顺序推演全部操作并汇总所有错误，确保预检阶段零磁盘写入
     planned: list[_PlannedPatchOp] = []
     virtual: dict[Path, str | None] = {}
     touched_file_keys: set[str] = set()
@@ -510,21 +540,23 @@ def _preflight_patch(
     errors: list[str] = []
 
     def _register_path_roles(target: Path) -> None:
+        """登记文件与祖先目录角色，拦截同一补丁内路径既作文件又作目录的结构冲突。"""
         key: str = _norm_key(target)
         if key in touched_dir_keys:
             raise ToolError(f"补丁内路径 '{target}' 同时作为目录与文件，存在结构冲突")
         for parent in target.parents:
             if parent == policy.cwd.parent:
                 break
-            p_key: str = _norm_key(parent)
-            if p_key in touched_file_keys:
+            parent_key: str = _norm_key(parent)
+            if parent_key in touched_file_keys:
                 raise ToolError(
                     f"补丁内父路径 '{parent}' 同时作为文件与目录，存在结构冲突"
                 )
-            touched_dir_keys.add(p_key)
+            touched_dir_keys.add(parent_key)
         touched_file_keys.add(key)
 
     def _load_virtual(target: Path) -> str | None:
+        """按需从磁盘加载普通 UTF-8 文件内容至内存虚拟视图并缓存结果。"""
         if target in virtual:
             return virtual[target]
         if not target.exists():
@@ -541,12 +573,14 @@ def _preflight_patch(
         return text
 
     def _resolve_target(raw_path: str, symlink_reason: str) -> Path:
+        """经 PathPolicy 解析写入目标、拒绝末级符号链接并登记路径角色。"""
         resolved: Path = policy.resolve(raw_path, "write")
         if is_terminal_symlink(raw_path, policy.cwd):
             raise PathAccessError(raw_path, symlink_reason)
         _register_path_roles(resolved)
         return resolved
 
+    # 逐条推演新增、删除与更新/移动操作，收集全部异常后统一报错
     for idx, op in enumerate(operations):
         try:
             src: Path = _resolve_target(
@@ -566,12 +600,14 @@ def _preflight_patch(
                         raise ToolError(f"无法新增 '{op.path}': 文件已存在")
                     virtual[src] = op.content
                     planned.append(_PlannedPatchOp(op, src, None, op.content))
+
                 case "delete":
                     existing: str | None = _load_virtual(src)
                     if existing is None:
                         raise ToolError(f"无法删除 '{op.path}': 文件不存在")
                     virtual[src] = None
                     planned.append(_PlannedPatchOp(op, src, None))
+
                 case "update":
                     existing = _load_virtual(src)
                     if existing is None:
@@ -625,6 +661,7 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:
     modified_paths: list[Path] = []
 
     def _mark_modified(path_item: Path) -> None:
+        """按首次修改顺序去重登记已落盘路径，供失败时逆序回滚。"""
         if path_item not in modified_paths:
             modified_paths.append(path_item)
 
@@ -635,33 +672,38 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:
                 case "add":
                     atomic_write_text(item.src, item.after)
                     _mark_modified(item.src)
+
                 case "delete":
                     item.src.unlink()
                     _mark_modified(item.src)
+
                 case "update":
-                    src_orig = originals.get(item.src)
-                    src_mode: int | None = src_orig[1] if src_orig is not None else None
+                    source_original = originals.get(item.src)
+                    source_mode: int | None = (
+                        source_original[1] if source_original is not None else None
+                    )
                     if item.dest is not None and item.dest != item.src:
-                        atomic_write_text(item.dest, item.after, mode=src_mode)
+                        atomic_write_text(item.dest, item.after, mode=source_mode)
                         _mark_modified(item.dest)
                         item.src.unlink()
                         _mark_modified(item.src)
                     else:
-                        atomic_write_text(item.src, item.after, mode=src_mode)
+                        atomic_write_text(item.src, item.after, mode=source_mode)
                         _mark_modified(item.src)
     except OSError as exc:
+        # 按实际修改逆序恢复原始字节与权限位（原不存在的文件执行删除），汇总未能恢复的路径
         rollback_failures: list[str] = []
         for path_to_restore in reversed(modified_paths):
-            orig_entry = originals.get(path_to_restore)
+            original_entry = originals.get(path_to_restore)
             try:
-                if orig_entry is None:
+                if original_entry is None:
                     path_to_restore.unlink(missing_ok=True)
                 else:
                     atomic_write_bytes(
-                        path_to_restore, orig_entry[0], mode=orig_entry[1]
+                        path_to_restore, original_entry[0], mode=original_entry[1]
                     )
-            except OSError as rb_exc:
-                rollback_failures.append(f"{path_to_restore}: {rb_exc}")
+            except OSError as rollback_exc:
+                rollback_failures.append(f"{path_to_restore}: {rollback_exc}")
 
         rollback_note: str = (
             "已尽力回滚恢复原文件内容。"
@@ -670,6 +712,7 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:
         )
         raise ToolError(f"补丁写盘失败: {exc}。{rollback_note}") from exc
 
+    # 按 A/M/D 分组生成变更摘要
     summary_lines: list[str] = ["补丁应用成功，已更新以下文件:"]
     for group_kind, prefix in (("add", "A"), ("update", "M"), ("delete", "D")):
         for item in planned:

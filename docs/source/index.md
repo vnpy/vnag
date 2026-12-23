@@ -68,13 +68,6 @@ components/index
 
 ```{toctree}
 :maxdepth: 2
-:caption: RAG 模块
-
-rag/index
-```
-
-```{toctree}
-:maxdepth: 2
 :caption: 图形界面
 
 ui/index

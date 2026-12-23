@@ -4,8 +4,8 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from vnag.local import LocalTool
-from vnag.object import ToolError
+from ..local import LocalTool
+from ..object import ToolError
 
 type TodoStatus = Literal["pending", "in_progress", "completed"]
 
@@ -40,9 +40,9 @@ def _format_todos(items: list[TodoItem]) -> str:
     lines: list[str] = [
         f"当前待办列表（共 {len(items)} 项：已完成 {completed}，进行中 {in_progress}，待处理 {pending}）："
     ]
-    for idx, item in enumerate(items, start=1):
+    for index, item in enumerate(items, start=1):
         marker: str = _STATUS_MARKERS[item.status]
-        lines.append(f"{idx}. {marker} {item.content}")
+        lines.append(f"{index}. {marker} {item.content}")
     return "\n".join(lines)
 
 
@@ -55,10 +55,10 @@ def write_todos(todos: list[TodoItem]) -> str:
     简单两步以内任务无需建立待办。
     """
     normalized: list[TodoItem] = []
-    for idx, raw_item in enumerate(todos, start=1):
+    for index, raw_item in enumerate(todos, start=1):
         text: str = raw_item.content.strip()
         if not text:
-            raise ToolError(f"第 {idx} 条待办事项内容不能为空。")
+            raise ToolError(f"第 {index} 条待办事项内容不能为空。")
         normalized.append(TodoItem(content=text, status=raw_item.status))
 
     return _format_todos(normalized)

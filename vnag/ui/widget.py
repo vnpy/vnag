@@ -1,4 +1,12 @@
-"""PySide6 会话交互控件、WebEngine 增量历史视图及各类管理对话框。"""
+"""
+PySide6 会话交互控件、WebEngine 增量历史视图及各类管理对话框。
+
+模块按职责分为四个分区（共 12 个类与若干格式化辅助函数）：
+1. 公共辅助与附件控件：辅助函数、QueuedMessage、AttachmentInputWidget、AttachmentChip、AttachmentPreviewWidget；
+2. WebEngine 历史视图：HistoryPage、HistoryWidget；
+3. 单会话交互主控件：AgentWidget；
+4. 错误与管理对话框：ErrorDialog、ProfileDialog、ToolDialog、ModelDialog、GatewayDialog。
+"""
 
 import json
 import mimetypes
@@ -7,7 +15,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 from ..constant import Role, AttachmentKind
 from ..engine import AgentEngine
@@ -45,6 +53,9 @@ from .factory import (
 from ._tool_tree import group_mcp_tool_schemas, sort_local_tool_schemas
 
 
+# --- 分区 1：公共辅助与附件输入预览控件 ---
+
+
 _DEFAULT_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium", "high", "max")
 
 
@@ -55,7 +66,8 @@ def _tool_status(name: str, *, success: bool) -> str:
 
 
 class QueuedMessage(NamedTuple):
-    """消息队列中的消息结构"""
+    """WebEngine 页面尚未加载完成时暂存于统一操作队列中的单条历史消息快照。"""
+
     role: Role
     content: str
     thinking: str
@@ -66,19 +78,19 @@ class QueuedMessage(NamedTuple):
 
 
 def get_attachment_source(attachment: Attachment) -> str:
-    """获取附件来源文本"""
+    """获取附件的规范化路径、URL 或名称来源文本。"""
     if attachment.path:
         return os.path.normpath(attachment.path)
     return attachment.url or attachment.name
 
 
 def format_attachment_text(attachment: Attachment) -> str:
-    """格式化附件摘要文本"""
+    """格式化附件的单行文本摘要（用于 Markdown 导出）。"""
     return f"[{attachment.kind.value}] {get_attachment_source(attachment)}"
 
 
 def get_attachment_display_name(attachment: Attachment) -> str:
-    """获取适合界面展示的附件名称"""
+    """获取适合界面展示的附件短名称。"""
     if attachment.name:
         return attachment.name
 
@@ -90,31 +102,31 @@ def get_attachment_display_name(attachment: Attachment) -> str:
 
 
 class AttachmentInputWidget(QtWidgets.QTextEdit):
-    """支持拖拽与粘贴附件的输入框"""
+    """支持文件拖拽与剪贴板图片/文件粘贴的多行文本输入框。"""
 
     attachment_paths_added: QtCore.Signal = QtCore.Signal(list)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
-        """构造函数"""
+        """初始化输入框并开启拖拽接收。"""
         super().__init__(parent)
         self.setAcceptDrops(True)
 
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
-        """处理拖拽进入事件"""
+        """处理拖拽进入事件。"""
         if self._extract_local_paths(event.mimeData()):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
-        """处理拖拽移动事件"""
+        """处理拖拽移动事件。"""
         if self._extract_local_paths(event.mimeData()):
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
-        """处理拖拽释放事件"""
+        """处理拖拽释放事件。"""
         paths: list[str] = self._extract_local_paths(event.mimeData())
         if paths:
             self.attachment_paths_added.emit(paths)
@@ -123,7 +135,7 @@ class AttachmentInputWidget(QtWidgets.QTextEdit):
         super().dropEvent(event)
 
     def canInsertFromMimeData(self, source: QtCore.QMimeData) -> bool:
-        """判断是否支持当前剪贴板数据"""
+        """判断当前剪贴板数据是否包含可接受的本地文件或图片。"""
         return (
             bool(self._extract_local_paths(source))
             or source.hasImage()
@@ -131,7 +143,7 @@ class AttachmentInputWidget(QtWidgets.QTextEdit):
         )
 
     def insertFromMimeData(self, source: QtCore.QMimeData) -> None:
-        """处理拖拽或粘贴进来的数据"""
+        """处理粘贴或拖入的本地路径与图片数据。"""
         paths: list[str] = self._extract_local_paths(source)
         if paths:
             self.attachment_paths_added.emit(paths)
@@ -146,7 +158,7 @@ class AttachmentInputWidget(QtWidgets.QTextEdit):
 
     @staticmethod
     def _extract_local_paths(source: QtCore.QMimeData) -> list[str]:
-        """从 MimeData 中提取本地文件路径"""
+        """从 MimeData 中提取本地文件路径列表。"""
         if not source.hasUrls():
             return []
 
@@ -161,7 +173,7 @@ class AttachmentInputWidget(QtWidgets.QTextEdit):
 
     @staticmethod
     def _save_image_from_mime_data(source: QtCore.QMimeData) -> str | None:
-        """将剪贴板图片保存为临时文件"""
+        """将剪贴板图片保存为临时 PNG 文件并返回路径。"""
         if not source.hasImage():
             return None
 
@@ -184,7 +196,7 @@ class AttachmentInputWidget(QtWidgets.QTextEdit):
 
 
 class AttachmentChip(QtWidgets.QFrame):
-    """单个附件的轻量预览标签"""
+    """单个待发送附件的轻量预览标签。"""
 
     remove_requested: QtCore.Signal = QtCore.Signal(int)
 
@@ -194,7 +206,7 @@ class AttachmentChip(QtWidgets.QFrame):
         index: int,
         parent: QtWidgets.QWidget | None = None
     ) -> None:
-        """构造函数"""
+        """初始化单个附件预览标签及其移除按钮。"""
         super().__init__(parent)
         self.attachment: Attachment = attachment
         self.index: int = index
@@ -236,18 +248,18 @@ class AttachmentChip(QtWidgets.QFrame):
         layout.addWidget(remove_button)
 
     def _elide_text(self, text: str, max_width: int) -> str:
-        """将长文本裁剪为单行展示"""
+        """将长文本按最大宽度右侧省略裁剪为单行展示。"""
         metrics: QtGui.QFontMetrics = self.fontMetrics()
         return metrics.elidedText(text, QtCore.Qt.TextElideMode.ElideRight, max_width)
 
 
 class AttachmentPreviewWidget(QtWidgets.QWidget):
-    """待发送附件预览区"""
+    """横向可滚动的待发送附件预览区容器。"""
 
     attachment_removed: QtCore.Signal = QtCore.Signal(int)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
-        """构造函数"""
+        """初始化水平滚动附件预览容器并默认隐藏。"""
         super().__init__(parent)
 
         self.setVisible(False)
@@ -274,7 +286,7 @@ class AttachmentPreviewWidget(QtWidgets.QWidget):
         layout.addWidget(self.scroll_area)
 
     def set_attachments(self, attachments: list[Attachment]) -> None:
-        """刷新附件预览卡片"""
+        """刷新待发送附件预览卡片列表。"""
         self._clear_content()
         if not attachments:
             self.setVisible(False)
@@ -289,12 +301,15 @@ class AttachmentPreviewWidget(QtWidgets.QWidget):
         self.setVisible(True)
 
     def _clear_content(self) -> None:
-        """清空当前卡片内容"""
+        """清空当前附件预览卡片内容。"""
         while self.content_layout.count():
             item = self.content_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+
+
+# --- 分区 2：WebEngine 会话历史视图 ---
 
 
 class HistoryPage(QtWebEngineCore.QWebEnginePage):
@@ -341,7 +356,7 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
     fork_requested: QtCore.Signal = QtCore.Signal(int)
 
     def __init__(self, profile_name: str, parent: QtWidgets.QWidget | None = None) -> None:
-        """构造函数"""
+        """初始化 WebEngine 会话历史页面、16ms 增量合并定时器与本地资源加载。"""
         super().__init__(parent)
 
         self.profile_name: str = profile_name
@@ -370,7 +385,7 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         self.stream_input_tokens: int = 0
         self.stream_output_tokens: int = 0
 
-        # 页面加载状态和统一有序操作缓冲（消息与流式脚本严格按到达顺序回放）
+        # 页面加载状态与统一有序操作队列：静态消息与流式脚本共用单一队列，防止分队回放时乱序
         self.page_loaded: bool = False
         self._pending_actions: list[QueuedMessage | str] = []
 
@@ -392,6 +407,8 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         html_path: str = os.path.join(current_path, "resources", "chat.html")
         self.load(QtCore.QUrl.fromLocalFile(html_path))
 
+    # --- 页面生命周期与 JS 队列回放 ---
+
     def _run_js(self, script: str) -> None:
         """执行前端 JS；页面尚未加载完成时安全入队并在 loadFinished 后按序回放。"""
         if self.page_loaded:
@@ -400,16 +417,16 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
             self._pending_actions.append(script)
 
     def _on_permission_requested(self, permission: QtWebEngineCore.QWebEnginePermission) -> None:
-        """处理权限请求，自动授予剪贴板权限"""
+        """处理页面权限请求，自动授予剪贴板读写权限以支持代码块复制。"""
         if permission.permissionType() == QtWebEngineCore.QWebEnginePermission.PermissionType.ClipboardReadWrite:
             permission.grant()
 
     def _on_zoom_factor_changed(self, zoom_factor: float) -> None:
-        """处理缩放倍数变化，自动保存"""
+        """响应页面缩放倍数变化并自动持久化。"""
         save_zoom_factor(zoom_factor)
 
     def _on_load_finished(self, success: bool) -> None:
-        """页面加载完成后的回调"""
+        """页面加载完成后输出欢迎语，并按原到达顺序回放排队消息与脚本。"""
         if not success:
             return
 
@@ -435,10 +452,12 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
                 )
 
     def _show_welcome_message(self) -> None:
-        """显示助手欢迎消息"""
+        """向会话顶部追加助手欢迎消息。"""
         js_content: str = json.dumps(f"你好，我是{self.profile_name}，有什么能帮上你的吗？")
         js_name: str = json.dumps(self.profile_name)
         self.page().runJavaScript(f"appendAssistantMessage({js_content}, {js_name})")
+
+    # --- 历史清理与静态消息追加 ---
 
     def _reset_pending_buffers(self) -> None:
         """停止合并定时器并清空未发送的增量与页面脚本缓冲。"""
@@ -468,7 +487,7 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         output_tokens: int = 0,
         fork_prefix_len: int = 0,
     ) -> None:
-        """在会话历史组件中添加消息"""
+        """在会话历史视图中追加一条完整用户或助手消息。"""
         attachments = list(attachments or [])
 
         # 如果页面未加载完成，则按顺序记入统一操作队列
@@ -517,8 +536,10 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
                 f"{input_tokens}, {output_tokens}, {int(fork_prefix_len)})"
             )
 
+    # --- 流式增量合并与定稿渲染 ---
+
     def start_stream(self) -> None:
-        """开始新的流式输出"""
+        """开始新的流式输出，重置单轮增量缓冲并在前端创建占位消息节点。"""
         self._flush_timer.stop()
         self._pending_content_deltas.clear()
         self._pending_thinking_deltas.clear()
@@ -537,6 +558,7 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
 
     def _schedule_flush(self) -> None:
         """调度 16ms 合并刷新，将待发增量切片发送到前端。"""
+        # 仅在定时器未运行时启动 16ms 节流窗口，合并高频小包以降低 runJavaScript 跨进程开销
         if not self._flush_timer.isActive():
             self._flush_timer.start()
 
@@ -568,6 +590,7 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         if not thinking_delta:
             return
         chunk: str = thinking_delta
+        # 多轮工具调用间若从正文切回思考，自动插入空行分隔各轮思考片段
         if self.last_type and self.last_type != "thinking" and self.full_thinking:
             chunk = "\n\n" + chunk
 
@@ -577,12 +600,13 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         self._schedule_flush()
 
     def update_usage(self, input_tokens: int, output_tokens: int) -> None:
-        """更新流式输出的 Token 使用量"""
+        """更新当前流式输出的累计 Token 使用量。"""
         self.stream_input_tokens = input_tokens
         self.stream_output_tokens = output_tokens
 
     def finish_stream(self, fork_prefix_len: int = 0) -> str:
         """冲刷最后剩余增量并定稿当前流式消息。"""
+        # 先停定时器再主动冲刷剩余增量，确保最后一批内容必先于 finishAssistantMessage 渲染
         self._flush_timer.stop()
         self._flush_deltas()
 
@@ -594,6 +618,9 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
             )
 
         return self.full_content
+
+
+# --- 分区 3：单会话交互主控件 ---
 
 
 class AgentWidget(QtWidgets.QWidget):
@@ -611,9 +638,10 @@ class AgentWidget(QtWidgets.QWidget):
         thread_pool: QtCore.QThreadPool | None = None,
         on_stop_ask: Callable[[str], None] | None = None,
     ) -> None:
-        """构造函数"""
+        """初始化会话控件、绑定引擎与智能体并加载网关、常用模型和历史记录。"""
         super().__init__(parent)
 
+        # 引擎、智能体与后台流式执行依赖
         self.engine: AgentEngine = engine
         self.agent: TaskAgent = agent
         self.worker: StreamWorker | None = None
@@ -622,8 +650,12 @@ class AgentWidget(QtWidgets.QWidget):
             thread_pool if thread_pool is not None else QtCore.QThreadPool.globalInstance()
         )
         self._on_stop_ask: Callable[[str], None] | None = on_stop_ask
+
+        # 流式期间的延迟模型刷新标记与运行中工具队列
         self._pending_reload_models: bool = False
         self._running_tools: list[str] = []
+
+        # 待发送附件列表
         self.pending_attachments: list[Attachment] = []
 
         self.init_ui()
@@ -631,14 +663,17 @@ class AgentWidget(QtWidgets.QWidget):
         self.load_favorite_models()
         self.display_history()
 
+    # --- 界面初始化 ---
+
     def init_ui(self) -> None:
-        """初始化UI"""
+        """构建历史消息视图、附件与输入区以及底部模型/操作工具栏。"""
         screen: QtGui.QScreen | None = QtWidgets.QApplication.primaryScreen()
         available_height: int = screen.availableGeometry().height() if screen else 900
 
         button_width: int = 80
         button_height: int = 50
 
+        # 1. 消息输入框与附件选取/预览控件
         self.input_widget: AttachmentInputWidget = AttachmentInputWidget()
         self.input_widget.setMaximumHeight(available_height // 4)
         self.input_widget.setPlaceholderText("在这里输入消息，按下回车或者点击按钮发送")
@@ -653,6 +688,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.attachment_preview_widget: AttachmentPreviewWidget = AttachmentPreviewWidget()
         self.attachment_preview_widget.attachment_removed.connect(self.remove_attachment)
 
+        # 2. 会话历史视图与工具执行提示条
         self.history_widget: HistoryWidget = HistoryWidget(profile_name=self.agent.profile.name)
         self.history_widget.fork_requested.connect(self._on_history_fork_requested)
 
@@ -661,6 +697,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.tool_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
         self.tool_label.hide()
 
+        # 3. 发送、停止、重发、删除与分叉操作按钮
         self.send_button: QtWidgets.QPushButton = QtWidgets.QPushButton("发送")
         self.send_button.clicked.connect(self.send_message)
         self.send_button.setFixedWidth(button_width)
@@ -691,6 +728,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.fork_button.setFixedHeight(button_height)
         self.fork_button.setEnabled(False)
 
+        # 4. 网关、模型与推理强度选择器
         self.gateway_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
         self.gateway_combo.setToolTip("当前会话使用的 AI 服务网关")
         self.gateway_combo.setFixedWidth(130)
@@ -708,6 +746,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.effort_combo.setFixedHeight(50)
         self.effort_combo.currentIndexChanged.connect(self.on_effort_changed)
 
+        # 5. 组装底部控制栏与整体垂直布局
         hbox = QtWidgets.QHBoxLayout()
         hbox.addWidget(self.attach_button)
         hbox.addStretch()
@@ -731,6 +770,8 @@ class AgentWidget(QtWidgets.QWidget):
         vbox = QtWidgets.QVBoxLayout(self)
         vbox.addWidget(self.history_widget)
         vbox.addLayout(composer_vbox)
+
+    # --- 历史渲染、分叉与 Markdown 导出 ---
 
     def _safe_fork_prefix_len(self, prefix_len: int) -> int:
         """校验给定前缀长度是否为合法工具平衡分叉点；不合法时返回 0。"""
@@ -771,6 +812,7 @@ class AgentWidget(QtWidgets.QWidget):
             nonlocal assistant_input_tokens, assistant_output_tokens, last_type
             if not assistant_content and not assistant_thinking:
                 return
+            # 仅当截至 prefix_len 历史工具调用与结果已完全配对闭合时，才允许在此气泡挂载分叉入口
             fork_len: int = prefix_len if (balanced_so_far and not pending_tool_ids) else 0
             self.history_widget.append_message(
                 Role.ASSISTANT,
@@ -807,6 +849,7 @@ class AgentWidget(QtWidgets.QWidget):
                 elif pending_tool_ids:
                     balanced_so_far = False
 
+                # 跳过 LENGTH 自动续写注入的内部提示消息，不在界面上显示为用户发言
                 if is_continuation_message(message):
                     continue
 
@@ -842,7 +885,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.update_buttons()
 
     def build_markdown_text(self) -> str:
-        """生成会话的 Markdown 纯文本（包含用户附件摘要，不含思考与工具信息）"""
+        """生成会话的 Markdown 纯文本（包含用户附件摘要，不含思考与工具信息）。"""
         parts: list[str] = [f"# {self.agent.name}\n\n"]
         assistant_content: str = ""
 
@@ -878,8 +921,10 @@ class AgentWidget(QtWidgets.QWidget):
 
         return "".join(parts).rstrip() + "\n"
 
+    # --- 消息发送、中止与轮次操作 ---
+
     def send_message(self) -> None:
-        """发送消息"""
+        """校验前置配置并启动后台 StreamWorker 发送当前输入与附件。"""
         if self.worker is not None:
             return
 
@@ -913,6 +958,8 @@ class AgentWidget(QtWidgets.QWidget):
         self.clear_attachments()
         self.history_widget.start_stream()
 
+        # 跨线程生命周期契约：连接 9 路 Queued 信号接收正文/思考/工具/告警/错误；
+        # Worker 收尾固定按 usage -> 可选 title -> finished 发射，由 on_stream_finished 统一解锁界面并清空 self.worker
         worker: StreamWorker = StreamWorker(self.agent, text, attachments)
         worker.signals.content.connect(self.on_stream_content)
         worker.signals.thinking.connect(self.on_stream_thinking)
@@ -942,12 +989,12 @@ class AgentWidget(QtWidgets.QWidget):
         self.history_widget.cleanup()
 
     def delete_round(self) -> None:
-        """删除最后一轮对话"""
+        """删除最后一轮对话并重绘历史。"""
         self.agent.delete_round()
         self.display_history()
 
     def resend_round(self) -> None:
-        """重新发送最后一轮对话"""
+        """撤回最后一轮对话并将原输入与附件回填至编辑区。"""
         prompt, attachments = self.agent.pop_round()
 
         self.input_widget.setText(prompt)
@@ -957,7 +1004,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.display_history()
 
     def update_buttons(self) -> None:
-        """更新功能按钮状态"""
+        """按当前流式状态与历史内容同步功能按钮和下拉框可用状态。"""
         running: bool = self.worker is not None
         enabled: bool = (not running) and bool(self.agent.round_prompt or self.agent.round_attachments)
         self.resend_button.setEnabled(enabled)
@@ -969,8 +1016,10 @@ class AgentWidget(QtWidgets.QWidget):
         self.model_combo.setEnabled(not running)
         self.effort_combo.setEnabled(not running)
 
+    # --- 附件管理与键盘输入事件 ---
+
     def select_attachments(self) -> None:
-        """选择附件"""
+        """弹出文件对话框选择待发送附件。"""
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self,
             "选择附件",
@@ -983,7 +1032,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.add_attachment_paths(paths)
 
     def add_attachment_paths(self, paths: list[str]) -> None:
-        """将路径列表转换为附件并添加到待发送列表"""
+        """将本地路径列表去重并转换为附件加入待发送列表。"""
         existing_paths: set[str] = {
             attachment.path
             for attachment in self.pending_attachments
@@ -1008,12 +1057,12 @@ class AgentWidget(QtWidgets.QWidget):
         self.refresh_attachment_preview()
 
     def clear_attachments(self) -> None:
-        """清空待发送附件"""
+        """清空待发送附件并隐藏预览区。"""
         self.pending_attachments.clear()
         self.refresh_attachment_preview()
 
     def remove_attachment(self, index: int) -> None:
-        """移除单个附件"""
+        """按索引移除单个待发送附件。"""
         if index < 0 or index >= len(self.pending_attachments):
             return
 
@@ -1021,7 +1070,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.refresh_attachment_preview()
 
     def refresh_attachment_preview(self) -> None:
-        """刷新附件预览区"""
+        """刷新附件预览区卡片与按钮提示文案。"""
         self.attachment_preview_widget.set_attachments(self.pending_attachments)
         attachment_count: int = len(self.pending_attachments)
         if attachment_count:
@@ -1030,7 +1079,7 @@ class AgentWidget(QtWidgets.QWidget):
             self.attach_button.setToolTip("添加图片或文件")
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        """事件过滤器"""
+        """拦截输入框回车键以触发发送（Shift+Enter 保留换行，流式运行中不触发）。"""
         if obj is self.input_widget and event.type() == QtCore.QEvent.Type.KeyPress:
             # 将 QEvent 转换为 QKeyEvent
             key_event: QtGui.QKeyEvent = cast(QtGui.QKeyEvent, event)
@@ -1043,23 +1092,26 @@ class AgentWidget(QtWidgets.QWidget):
                 return True
         return super().eventFilter(obj, event)
 
+    # --- 流式回调与工具状态展示 ---
+
     def on_stream_content(self, content: str) -> None:
-        """处理数据流返回的 content 数据块"""
+        """处理数据流返回的 content 数据块。"""
         self.history_widget.update_content(content)
 
     def on_stream_thinking(self, thinking_delta: str) -> None:
-        """处理数据流返回的 thinking 数据块"""
+        """处理数据流返回的 thinking 数据块。"""
         self.history_widget.update_thinking(thinking_delta)
 
     def on_stream_usage(self, input_tokens: int, output_tokens: int) -> None:
-        """处理数据流返回的 Token 使用量"""
+        """处理数据流返回的 Token 使用量。"""
         self.history_widget.update_usage(input_tokens, output_tokens)
 
     def on_stream_finished(self) -> None:
         """处理数据流结束事件（统一收口流式控件状态、可分叉前缀与延迟模型列表刷新）。"""
         self.worker = None
 
-        # 两批工具之间中止时，未开始的调用也会写入错误结果，但没有对应的界面信号。
+        # 中止时若仍有未闭合工具，或两批工具之间中止补写了错误结果但无对应界面信号，整页重绘以对齐持久化历史；
+        # 正常收尾则直接定稿当前流式消息气泡，并按工具配对平衡边界决定是否显示分叉入口
         if self._running_tools or (self.agent.aborted and self.agent.messages and self.agent.messages[-1].tool_results):
             self._running_tools.clear()
             self.tool_label.hide()
@@ -1072,6 +1124,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.send_button.setVisible(True)
         self.stop_button.setVisible(False)
 
+        # 流式期间被暂缓的常用模型列表刷新，在释放 worker 后再执行
         if self._pending_reload_models:
             self._pending_reload_models = False
             self.load_favorite_models()
@@ -1082,7 +1135,7 @@ class AgentWidget(QtWidgets.QWidget):
         dialog.exec()
 
     def _update_tool_label(self) -> None:
-        """并行调用可能同名，每次完成只移除其中一项。"""
+        """根据运行中工具列表刷新顶部工具提示条文案与显隐状态。"""
         self.tool_label.setText("正在执行 " + "、".join(self._running_tools))
         self.tool_label.setVisible(bool(self._running_tools))
 
@@ -1093,20 +1146,23 @@ class AgentWidget(QtWidgets.QWidget):
 
     def on_tool_end(self, tool_name: str, success: bool) -> None:
         """只展示工具名称与执行状态，不展示工具结果正文。"""
+        # 并行调用可能同名，每次完成只移除其中一项以保留其余仍在运行的调用
         self._running_tools.remove(tool_name)
         self._update_tool_label()
         self.history_widget.update_content(_tool_status(tool_name, success=success))
 
     def on_warning(self, message: str) -> None:
-        """处理系统警告事件"""
+        """处理系统警告事件并追加至当前回复视图。"""
         self.history_widget.update_content(f"\n[警告: {message}]\n")
 
     def on_title_generated(self, title: str) -> None:
-        """处理标题生成完成"""
+        """处理首轮自动标题生成完成事件并刷新会话列表。"""
         self.agent.rename(title)
 
         # 通知主窗口更新列表
         self.update_list()
+
+    # --- 网关、模型与推理强度选择 ---
 
     def refresh_gateways(self) -> None:
         """刷新可选 AI 服务网关下拉框并同步当前会话绑定网关。"""
@@ -1193,6 +1249,7 @@ class AgentWidget(QtWidgets.QWidget):
 
     def load_favorite_models(self) -> None:
         """按当前会话网关加载可用常用模型并同步推理档位（流式运行中延迟至结束后刷新）。"""
+        # 流式运行期间仅记脏标记，待 on_stream_finished 再刷新，避免运行中改动会话模型绑定
         if self.worker is not None:
             self._pending_reload_models = True
             return
@@ -1227,8 +1284,11 @@ class AgentWidget(QtWidgets.QWidget):
             self.refresh_reasoning_efforts()
 
 
+# --- 分区 4：错误提示与各类管理对话框 ---
+
+
 class ErrorDialog(QtWidgets.QDialog):
-    """可滚动、可复制的错误信息对话框"""
+    """可滚动、可复制的错误信息对话框。"""
 
     def __init__(
         self,
@@ -1236,7 +1296,7 @@ class ErrorDialog(QtWidgets.QDialog):
         message: str,
         parent: QtWidgets.QWidget | None = None
     ) -> None:
-        """构造函数"""
+        """初始化错误信息展示与一键复制对话框。"""
         super().__init__(parent)
 
         self.message: str = message
@@ -1270,15 +1330,15 @@ class ErrorDialog(QtWidgets.QDialog):
         layout.addLayout(button_layout)
 
     def copy_message(self) -> None:
-        """复制错误信息到剪贴板"""
+        """复制错误信息到剪贴板。"""
         QtWidgets.QApplication.clipboard().setText(self.message)
 
 
 class ProfileDialog(QtWidgets.QDialog):
-    """智能体管理界面"""
+    """智能体管理界面。"""
 
-    def __init__(self, engine: AgentEngine, parent: QtWidgets.QWidget | None = None):
-        """"""
+    def __init__(self, engine: AgentEngine, parent: QtWidgets.QWidget | None = None) -> None:
+        """初始化智能体配置管理对话框。"""
         super().__init__(parent)
 
         self.engine: AgentEngine = engine
@@ -1288,7 +1348,7 @@ class ProfileDialog(QtWidgets.QDialog):
         self.load_profiles()
 
     def init_ui(self) -> None:
-        """"""
+        """初始化三栏表单与工具树布局。"""
         self.setWindowTitle("智能体配置")
         self.setMinimumSize(1000, 600)
 
@@ -1386,7 +1446,7 @@ class ProfileDialog(QtWidgets.QDialog):
         self.setLayout(main_vbox)
 
     def load_profiles(self) -> None:
-        """加载配置"""
+        """从引擎刷新智能体配置列表。"""
         self.profile_list.clear()
 
         self.profiles = {p.name: p for p in self.engine.get_all_profiles()}
@@ -1396,50 +1456,52 @@ class ProfileDialog(QtWidgets.QDialog):
             item.setData(QtCore.Qt.ItemDataRole.UserRole, profile.name)
 
     def populate_tree(self) -> None:
-        """填充工具树"""
+        """填充本地工具（扁平展示）与 MCP 工具（按服务分组）勾选树。"""
         self.tool_tree.clear()
 
-        # 添加本地工具（扁平展示完整注册名，保留分类节点全选/三态能力）
+        group_flags = (
+            QtCore.Qt.ItemFlag.ItemIsUserCheckable
+            | QtCore.Qt.ItemFlag.ItemIsAutoTristate
+        )
+
+        def _make_group_item(
+            parent: QtWidgets.QTreeWidget | QtWidgets.QTreeWidgetItem,
+            label: str,
+        ) -> QtWidgets.QTreeWidgetItem:
+            group_item = QtWidgets.QTreeWidgetItem(parent, [label])
+            group_item.setFlags(group_item.flags() | group_flags)
+            group_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+            return group_item
+
+        def _make_tool_item(
+            parent: QtWidgets.QTreeWidgetItem,
+            tool_name: str,
+        ) -> None:
+            tool_item = QtWidgets.QTreeWidgetItem(parent, [tool_name])
+            tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+            tool_item.setData(0, QtCore.Qt.ItemDataRole.UserRole, tool_name)
+
+        # 本地工具：扁平展示完整注册名，保留分类根节点全选/三态能力
         local_tools: dict[str, ToolSchema] = self.engine.get_local_schemas()
         if local_tools:
-            local_root = QtWidgets.QTreeWidgetItem(self.tool_tree, ["本地工具"])
-            local_root.setFlags(
-                local_root.flags()
-                | QtCore.Qt.ItemFlag.ItemIsUserCheckable
-                | QtCore.Qt.ItemFlag.ItemIsAutoTristate
-            )
-            local_root.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-
+            local_root = _make_group_item(self.tool_tree, "本地工具")
             for schema in sort_local_tool_schemas(local_tools):
-                tool_item = QtWidgets.QTreeWidgetItem(local_root, [schema.name])
-                tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-                tool_item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema.name)
+                _make_tool_item(local_root, schema.name)
 
-        # 添加MCP工具（按服务分组）
+        # MCP 工具：按服务分组，保留服务节点全选/三态能力
         mcp_tools: dict[str, ToolSchema] = self.engine.get_mcp_schemas()
         if mcp_tools:
             mcp_root = QtWidgets.QTreeWidgetItem(self.tool_tree, ["MCP工具"])
-
             for server, server_entries in group_mcp_tool_schemas(mcp_tools):
-                server_item = QtWidgets.QTreeWidgetItem(mcp_root, [server])
-                server_item.setFlags(
-                    server_item.flags()
-                    | QtCore.Qt.ItemFlag.ItemIsUserCheckable
-                    | QtCore.Qt.ItemFlag.ItemIsAutoTristate
-                )
-                server_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-
+                server_item = _make_group_item(mcp_root, server)
                 for _, schema in server_entries:
-                    tool_item = QtWidgets.QTreeWidgetItem(server_item, [schema.name])
-                    tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                    tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-                    tool_item.setData(0, QtCore.Qt.ItemDataRole.UserRole, schema.name)
+                    _make_tool_item(server_item, schema.name)
 
         self.tool_tree.expandAll()
 
     def new_profile(self) -> None:
-        """新建智能体配置"""
+        """清空表单并复位工具勾选树以新建智能体配置。"""
         self.profile_list.clearSelection()
 
         self.name_line.setReadOnly(False)
@@ -1462,7 +1524,7 @@ class ProfileDialog(QtWidgets.QDialog):
         self.name_line.setFocus()
 
     def save_profile(self) -> None:
-        """保存智能体配置"""
+        """校验表单并新增或更新智能体配置。"""
         name: str = self.name_line.text()
         if not name:
             QtWidgets.QMessageBox.warning(self, "错误", "名称不能为空！")
@@ -1477,20 +1539,10 @@ class ProfileDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "错误", "系统提示词不能为空！")
             return
 
+        # 解析表单参数并收集已勾选的叶子工具项
         temp_text: str = self.temperature_line.text()
-        temperature: float | None = float(temp_text) if temp_text else None
-
         max_tokens_text: str = self.tokens_line.text()
-        max_tokens: int | None = int(max_tokens_text) if max_tokens_text else None
-
-        max_iterations: int = self.iterations_spin.value()
-
         compaction_threshold_text: str = self.compaction_threshold_line.text()
-        compaction_threshold: int = int(compaction_threshold_text) if compaction_threshold_text else 0
-
-        compaction_turns: int = self.compaction_turns_spin.value()
-
-        use_skills: bool = self.skills_check.isChecked()
 
         selected_tools: list[str] = []
         iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
@@ -1498,47 +1550,43 @@ class ProfileDialog(QtWidgets.QDialog):
             item: QtWidgets.QTreeWidgetItem = iterator.value()
             if item.checkState(0) == QtCore.Qt.CheckState.Checked:
                 tool_name: str = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
-                if tool_name:  # 工具项，不是分类
+                if tool_name:
                     selected_tools.append(tool_name)
             iterator += 1
 
-        # 更新现有配置
+        profile_fields: dict[str, Any] = {
+            "prompt": prompt,
+            "tools": selected_tools,
+            "use_skills": self.skills_check.isChecked(),
+            "temperature": float(temp_text) if temp_text else None,
+            "max_tokens": int(max_tokens_text) if max_tokens_text else None,
+            "max_iterations": self.iterations_spin.value(),
+            "compaction_threshold": (
+                int(compaction_threshold_text) if compaction_threshold_text else 0
+            ),
+            "compaction_turns": self.compaction_turns_spin.value(),
+        }
+
+        # 更新已有配置时使用 model_copy 保留表单未暴露的扩展字段，避免被覆盖丢失
         if name in self.profiles:
             updated: Profile = self.profiles[name].model_copy(
-                update={
-                    "prompt": prompt,
-                    "tools": selected_tools,
-                    "use_skills": use_skills,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "max_iterations": max_iterations,
-                    "compaction_threshold": compaction_threshold,
-                    "compaction_turns": compaction_turns,
-                },
+                update=profile_fields,
                 deep=True,
             )
             self.engine.update_profile(updated)
-        # 创建新配置
         else:
-            profile = Profile(
-                name=name,
-                prompt=prompt,
-                tools=selected_tools,
-                use_skills=use_skills,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                max_iterations=max_iterations,
-                compaction_threshold=compaction_threshold,
-                compaction_turns=compaction_turns,
-            )
-            self.engine.add_profile(profile)
+            self.engine.add_profile(Profile(name=name, **profile_fields))
 
         self.load_profiles()
-
-        QtWidgets.QMessageBox.information(self, "成功", f"{name} 智能体配置已保存！", QtWidgets.QMessageBox.StandardButton.Ok)
+        QtWidgets.QMessageBox.information(
+            self,
+            "成功",
+            f"{name} 智能体配置已保存！",
+            QtWidgets.QMessageBox.StandardButton.Ok,
+        )
 
     def delete_profile(self) -> None:
-        """删除智能体配置"""
+        """删除智能体配置（拦截内置预设，并校验自定义配置的会话引用）。"""
         item: QtWidgets.QListWidgetItem | None = self.profile_list.currentItem()
         if not item:
             return
@@ -1548,7 +1596,7 @@ class ProfileDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "错误", "内置智能体配置不能删除！")
             return
 
-        # 检查智能体依赖（删除内置同名磁盘覆盖后会自动恢复内置预设，不影响既有会话）
+        # 删除内置同名磁盘覆盖会自动回退内置预设，不影响既有会话；仅自定义配置校验引用
         if profile_name not in BUILTIN_PROFILE_NAMES:
             dependent_agents: list[str] = [
                 meta.name for meta in self.engine.list_session_metas() if meta.profile == profile_name
@@ -1565,14 +1613,15 @@ class ProfileDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
             QtWidgets.QMessageBox.StandardButton.No,
         )
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
 
-        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
-            self.engine.delete_profile(profile_name)
-            self.load_profiles()
-            self.new_profile()
+        self.engine.delete_profile(profile_name)
+        self.load_profiles()
+        self.new_profile()
 
     def on_profile_selected(self, item: QtWidgets.QListWidgetItem) -> None:
-        """显示选中智能体配置"""
+        """将选中的智能体配置内容回填至表单与工具树。"""
         self.name_line.setReadOnly(True)
 
         profile_name: str = item.data(QtCore.Qt.ItemDataRole.UserRole)
@@ -1613,10 +1662,10 @@ class ProfileDialog(QtWidgets.QDialog):
 
 
 class ToolDialog(QtWidgets.QDialog):
-    """显示可用工具的对话框"""
+    """显示可用工具与 JSON Schema 详情的浏览器对话框。"""
 
     def __init__(self, engine: AgentEngine, parent: QtWidgets.QWidget | None = None) -> None:
-        """构造函数"""
+        """初始化工具浏览器对话框。"""
         super().__init__(parent)
 
         self._engine: AgentEngine = engine
@@ -1624,7 +1673,7 @@ class ToolDialog(QtWidgets.QDialog):
         self.init_ui()
 
     def init_ui(self) -> None:
-        """初始化UI"""
+        """构建左侧工具分类树与右侧 JSON Schema 详情区布局。"""
         self.setWindowTitle("工具浏览器")
         self.setMinimumSize(800, 600)
 
@@ -1656,7 +1705,7 @@ class ToolDialog(QtWidgets.QDialog):
         self.populate_tree()
 
     def populate_tree(self) -> None:
-        """填充树"""
+        """填充本地工具与按服务分组的 MCP 工具浏览树。"""
         self.tree_widget.clear()
 
         # 添加本地工具（直接展示完整扁平工具名）
@@ -1702,7 +1751,7 @@ class ToolDialog(QtWidgets.QDialog):
             self.tree_widget.resizeColumnToContents(i)
 
     def on_item_clicked(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:
-        """处理项目点击事件"""
+        """响应树节点点击并在右侧展示对应工具的名称、描述与参数 Schema。"""
         schema: ToolSchema | None = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
 
         if schema:
@@ -1714,7 +1763,7 @@ class ToolDialog(QtWidgets.QDialog):
             self.detail_widget.setText(text)
 
     def show_context_menu(self, pos: QtCore.QPoint) -> None:
-        """显示右键菜单"""
+        """显示工具树的展开/折叠右键菜单。"""
         menu: QtWidgets.QMenu = QtWidgets.QMenu(self)
 
         expand_action: QtGui.QAction = menu.addAction("全部展开")
@@ -1727,10 +1776,10 @@ class ToolDialog(QtWidgets.QDialog):
 
 
 class ModelDialog(QtWidgets.QDialog):
-    """显示可用模型的对话框"""
+    """按网关浏览全部可用模型并维护常用模型排序的对话框。"""
 
     def __init__(self, engine: AgentEngine, parent: QtWidgets.QWidget | None = None) -> None:
-        """构造函数"""
+        """初始化模型浏览器对话框并绑定引擎实例。"""
         super().__init__(parent)
 
         self._engine: AgentEngine = engine
@@ -1738,7 +1787,7 @@ class ModelDialog(QtWidgets.QDialog):
         self.init_ui()
 
     def init_ui(self) -> None:
-        """初始化UI"""
+        """构建网关切换栏、左侧全量模型树与右侧常用模型排序列表布局。"""
         self.setWindowTitle("模型浏览器")
         self.setMinimumSize(800, 600)
 
@@ -1825,7 +1874,7 @@ class ModelDialog(QtWidgets.QDialog):
         self.load_settings()
 
     def populate_models(self, _gateway_name: str = "") -> None:
-        """按当前选中网关填充所有模型树"""
+        """按当前选中网关填充全量模型分类树。"""
         gateway_name: str | None = self.gateway_combo.currentText() or None
         by_provider: dict[str, list[ModelInfo]] = defaultdict(list)
         for info in self._engine.list_models(gateway_name):
@@ -1851,13 +1900,13 @@ class ModelDialog(QtWidgets.QDialog):
             self.tree_widget.resizeColumnToContents(i)
 
     def load_settings(self) -> None:
-        """加载配置"""
+        """加载已保存的常用模型列表。"""
         self.favorite_list.clear()
         favorite_models: list[str] = load_favorite_models()
         self.favorite_list.addItems(favorite_models)
 
     def save_settings(self) -> None:
-        """保存配置"""
+        """持久化常用模型列表并关闭对话框。"""
         models: list[str] = []
         for i in range(self.favorite_list.count()):
             item: QtWidgets.QListWidgetItem = self.favorite_list.item(i)
@@ -1869,7 +1918,7 @@ class ModelDialog(QtWidgets.QDialog):
         self.close()
 
     def add_model(self) -> None:
-        """添加模型到常用列表"""
+        """将左侧当前选中的模型添加到右侧常用列表。"""
         item: QtWidgets.QTreeWidgetItem = self.tree_widget.currentItem()
         if not item:
             return
@@ -1886,14 +1935,14 @@ class ModelDialog(QtWidgets.QDialog):
             self.favorite_list.addItem(model_name)
 
     def remove_model(self) -> None:
-        """从常用列表移除模型"""
+        """从常用列表中移除当前选中模型。"""
         item: QtWidgets.QListWidgetItem = self.favorite_list.currentItem()
         if item:
             row: int = self.favorite_list.row(item)
             self.favorite_list.takeItem(row)
 
     def move_model_up(self) -> None:
-        """上移常用模型"""
+        """将当前选中的常用模型上移一位。"""
         current_row: int = self.favorite_list.currentRow()
         if current_row > 0:
             item: QtWidgets.QListWidgetItem = self.favorite_list.takeItem(current_row)
@@ -1901,7 +1950,7 @@ class ModelDialog(QtWidgets.QDialog):
             self.favorite_list.setCurrentRow(current_row - 1)
 
     def move_model_down(self) -> None:
-        """下移常用模型"""
+        """将当前选中的常用模型下移一位。"""
         current_row: int = self.favorite_list.currentRow()
         if 0 <= current_row < self.favorite_list.count() - 1:
             item: QtWidgets.QListWidgetItem = self.favorite_list.takeItem(current_row)
@@ -1909,7 +1958,7 @@ class ModelDialog(QtWidgets.QDialog):
             self.favorite_list.setCurrentRow(current_row + 1)
 
     def show_context_menu(self, pos: QtCore.QPoint) -> None:
-        """显示右键菜单"""
+        """显示全量模型树的展开/折叠右键菜单。"""
         menu: QtWidgets.QMenu = QtWidgets.QMenu(self)
 
         expand_action: QtGui.QAction = menu.addAction("全部展开")
@@ -1921,7 +1970,7 @@ class ModelDialog(QtWidgets.QDialog):
         menu.exec(self.tree_widget.viewport().mapToGlobal(pos))
 
     def show_favorite_context_menu(self, pos: QtCore.QPoint) -> None:
-        """显示常用列表右键菜单"""
+        """显示常用模型列表的排序与移除右键菜单。"""
         item: QtWidgets.QListWidgetItem | None = self.favorite_list.itemAt(pos)
         if not item:
             return
@@ -1943,7 +1992,7 @@ class ModelDialog(QtWidgets.QDialog):
 
 
 class GatewayDialog(QtWidgets.QDialog):
-    """AI服务配置对话框"""
+    """AI 服务网关连接参数配置与次要网关热注册对话框。"""
 
     def __init__(
         self,
@@ -1951,7 +2000,7 @@ class GatewayDialog(QtWidgets.QDialog):
         *,
         engine: AgentEngine | None = None,
     ) -> None:
-        """构造函数"""
+        """初始化网关配置对话框、预建各厂商表单页并加载当前默认网关。"""
         super().__init__(parent)
 
         self._engine: AgentEngine | None = engine
@@ -1969,7 +2018,7 @@ class GatewayDialog(QtWidgets.QDialog):
         self.load_current_setting()
 
     def init_ui(self) -> None:
-        """初始化UI"""
+        """构建网关类型下拉框、参数表单堆栈与保存/取消按钮布局。"""
         self.setWindowTitle("AI服务配置")
         self.setMinimumSize(600, 300)
 
@@ -2012,7 +2061,7 @@ class GatewayDialog(QtWidgets.QDialog):
         self.setLayout(main_vbox)
 
     def init_gateway_pages(self) -> None:
-        """预先创建所有 Gateway 的配置页面"""
+        """预先创建所有 Gateway 的配置页面。"""
         for gateway_type in sorted(GATEWAY_CLASSES.keys()):
             page_widget: QtWidgets.QWidget = QtWidgets.QWidget()
             page_layout: QtWidgets.QFormLayout = QtWidgets.QFormLayout()
@@ -2021,6 +2070,7 @@ class GatewayDialog(QtWidgets.QDialog):
             try:
                 gateway_cls = get_gateway_class(gateway_type)
             except ImportError as exc:
+                # 缺失可选厂商 SDK 时降级展示安装指引页，不阻断其他网关表单初始化
                 hint_label: QtWidgets.QLabel = QtWidgets.QLabel(str(exc))
                 hint_label.setWordWrap(True)
                 page_layout.addRow(hint_label)
@@ -2065,7 +2115,7 @@ class GatewayDialog(QtWidgets.QDialog):
             self.page_indices[gateway_type] = index
 
     def load_current_setting(self) -> None:
-        """加载当前配置"""
+        """加载当前选中的默认 Gateway 类型并切换至对应表单页。"""
         gateway_type: str = load_gateway_type()
 
         if gateway_type and gateway_type in GATEWAY_CLASSES:
@@ -2077,12 +2127,12 @@ class GatewayDialog(QtWidgets.QDialog):
         self.on_type_changed(self.type_combo.currentText())
 
     def on_type_changed(self, gateway_type: str) -> None:
-        """Gateway 类型变更时切换显示页面"""
+        """Gateway 类型变更时切换对应的参数表单页。"""
         if gateway_type in self.page_indices:
             self.stack_widget.setCurrentIndex(self.page_indices[gateway_type])
 
     def get_field_label(self, key: str) -> str:
-        """获取字段显示标签"""
+        """将网关配置字段键名映射为界面中文标签。"""
         labels: dict[str, str] = {
             "base_url": "API 地址",
             "api_key": "API 密钥",
@@ -2097,7 +2147,7 @@ class GatewayDialog(QtWidgets.QDialog):
         return labels.get(key, key)
 
     def save_setting(self) -> None:
-        """保存配置"""
+        """校验并持久化当前网关配置，运行中引擎未注册该厂商时尝试即时热注册。"""
         gateway_type: str = self.type_combo.currentText()
 
         # 获取当前 Gateway 的控件
@@ -2148,5 +2198,5 @@ class GatewayDialog(QtWidgets.QDialog):
         self.accept()
 
     def was_modified(self) -> bool:
-        """返回配置是否被修改"""
+        """返回本次打开对话框期间是否已保存配置修改。"""
         return self.setting_modified

@@ -1,17 +1,18 @@
+"""火山引擎（火山方舟）网关实现。"""
+
 from typing import Any
 
-from vnag.object import Request
-
+from ..object import Request
 from .completion_gateway import CompletionGateway
 
 
 class VolcengineGateway(CompletionGateway):
     """
-    火山引擎（火山方舟）网关
+    火山引擎（火山方舟）网关。
 
     继承自 CompletionGateway，覆盖钩子方法以支持：
     - reasoning_content 格式的 thinking 提取
-    - 请求中启用 thinking 参数
+    - 请求中通过 `thinking={"type": "enabled"|"disabled"}` 二值开关控制思考模式（不带 DeepSeek 档位与智谱 clear_thinking 字段）
     - 回传 thinking 内容到后续请求（交错式思考 / 工具调用场景）
 
     参考文档：
@@ -26,7 +27,7 @@ class VolcengineGateway(CompletionGateway):
 
     default_name: str = "Volcengine"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "api_key": "",
         "proxy": "",
@@ -34,7 +35,7 @@ class VolcengineGateway(CompletionGateway):
 
     def _extract_thinking(self, message: Any) -> str:
         """
-        从消息对象中提取 thinking 内容
+        从消息对象中提取 thinking 内容。
 
         火山方舟使用 reasoning_content 字段（字符串，与 content 同级），
         格式与 DeepSeek / 智谱完全相同。
@@ -45,7 +46,7 @@ class VolcengineGateway(CompletionGateway):
 
     def _extract_thinking_delta(self, delta: Any) -> str:
         """
-        从流式 delta 对象中提取 thinking 增量
+        从流式 delta 对象中提取 thinking 增量。
 
         处理流式响应中的 reasoning_content 增量数据。
         reasoning_content 必定先于 content 出现。
@@ -56,7 +57,7 @@ class VolcengineGateway(CompletionGateway):
 
     def _get_extra_body(self) -> dict[str, Any] | None:
         """
-        获取请求的额外参数
+        获取请求的额外参数。
 
         启用火山方舟的深度思考模式。
         对于不支持思考的模型，此参数会被 API 自动忽略。
@@ -71,7 +72,7 @@ class VolcengineGateway(CompletionGateway):
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any] | None:
         """
-        将 thinking 转换为请求格式
+        将 thinking 转换为请求格式。
 
         使用 reasoning_content 格式回传 thinking 内容。
 

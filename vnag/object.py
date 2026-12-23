@@ -1,9 +1,11 @@
+"""框架核心数据模型定义（消息、请求/响应、流式块、工具、配置与会话）。"""
+
 from collections.abc import Mapping
 from typing import Any, Self
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
-from .constant import Role, FinishReason, DeltaEvent, AttachmentKind
+from .constant import AttachmentKind, DeltaEvent, FinishReason, Role
 
 
 def _reject_bool_max_tokens(value: Any) -> Any:
@@ -14,25 +16,27 @@ def _reject_bool_max_tokens(value: Any) -> Any:
 
 
 class Message(BaseModel):
-    """标准化的消息对象"""
+    """标准化的消息对象。"""
 
     role: Role
     content: str = ""
-    thinking: str = ""
-    reasoning: list[dict[str, Any]] = Field(default_factory=list)
-    tool_calls: list["ToolCall"] = Field(default_factory=list)
-    tool_results: list["ToolResult"] = Field(default_factory=list)
+    thinking: str = ""  # 展示用纯文本思考过程，非厂商原生加密载荷
+    reasoning: list[dict[str, Any]] = Field(default_factory=list)  # 厂商原生推理/签名块（按网关、模型与代际决定能否回放）
+
+    tool_calls: list["ToolCall"] = Field(default_factory=list)  # 助手发起的工具调用列表
+    tool_results: list["ToolResult"] = Field(default_factory=list)  # 以 Role.USER 消息回填的工具结果，用于闭合上一条 tool_calls
     attachments: list["Attachment"] = Field(default_factory=list)
-    usage: "Usage" = Field(default_factory=lambda: Usage())
-    source_gateway: str = ""
-    source_model: str = ""
-    history_epoch: int = 0
+    usage: "Usage" = Field(default_factory=lambda: Usage())  # 单步模型调用消耗，仅助手消息填充
+
+    source_gateway: str = ""  # 产出该助手消息的网关注册名，用于跨网关推理签名隔离
+    source_model: str = ""  # 产出该助手消息的模型 ID，用于跨模型推理签名隔离
+    history_epoch: int = 0  # 产出该消息时的会话代际，换模型/压缩/删轮后旧签名失效
 
 
 class Usage(BaseModel):
     """标准化的大模型用量统计（非重叠四分桶：input/cache_read/cache_write/output）。"""
 
-    input_tokens: int = 0
+    input_tokens: int = 0  # 非缓存命中的常规输入 token（与下述两项缓存分桶互斥）
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
@@ -44,15 +48,16 @@ class Usage(BaseModel):
 
 
 class Request(BaseModel):
-    """标准化的LLM请求对象"""
+    """标准化的 LLM 请求对象。"""
 
     model: str
     messages: list[Message]
     tool_schemas: list["ToolSchema"] = Field(default_factory=list)
+
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, gt=0)
-    reasoning_effort: str | None = None
+    reasoning_effort: str | None = None  # 推理强度档位（如 low/medium/high），None 走网关默认
 
     @field_validator("max_tokens", mode="before")
     @classmethod
@@ -62,7 +67,8 @@ class Request(BaseModel):
 
 
 class Response(BaseModel):
-    """标准化的LLM阻塞式响应对象"""
+    """标准化的 LLM 同步响应对象。"""
+
     id: str
     content: str
     thinking: str = ""
@@ -72,7 +78,7 @@ class Response(BaseModel):
 
 
 class Delta(BaseModel):
-    """标准化的LLM流式响应块"""
+    """标准化的 LLM 流式响应块。"""
 
     id: str
     content: str | None = None
@@ -81,25 +87,27 @@ class Delta(BaseModel):
     tool_calls: list["ToolCall"] | None = None
     finish_reason: FinishReason | None = None
     usage: Usage | None = None
-    event: DeltaEvent | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
+
+    event: DeltaEvent | None = None  # 运行时控制事件（工具起止/交互提问/告警/报错），普通模型增量流为 None
+    payload: dict[str, Any] = Field(default_factory=dict)  # 与 event 配套的结构化载荷（如 name/success/code/message）
 
 
 class ToolSchema(BaseModel):
-    """统一的工具类（纯描述，不包含执行逻辑）"""
+    """统一的工具 Schema 描述（纯元数据，不包含执行逻辑）。"""
+
     name: str
     description: str
     parameters: dict[str, Any] = Field(default_factory=dict)
 
     def get_schema(self) -> dict[str, Any]:
-        """返回工具的 Schema 定义"""
+        """返回 OpenAI function calling 风格的工具 Schema 字典。"""
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters
-            }
+                "parameters": self.parameters,
+            },
         }
 
 
@@ -108,22 +116,22 @@ class ToolError(RuntimeError):
 
 
 class ToolCall(BaseModel):
-    """工具调用请求"""
+    """工具调用请求。"""
 
     id: str
     name: str
     arguments: dict[str, Any]
-    raw_arguments: str | None = Field(default=None, exclude=True)
-    parse_error: str | None = None
+    raw_arguments: str | None = Field(default=None, exclude=True)  # 仅在进程内保留原始坏 JSON 参数供诊断，不落盘持久化
+    parse_error: str | None = None  # 工具参数 JSON 解析失败原因；非空时引擎跳过执行并回传协议错误
 
 
 class ToolResult(BaseModel):
     """工具执行结果（通用格式）。"""
 
-    id: str  # 工具调用ID，用于关联原始的工具调用
-    name: str  # 工具名称，某些API（如Gemini）需要
-    content: str  # 工具执行结果内容
-    is_error: bool = False  # 标识是否为错误结果（Anthropic支持）
+    id: str
+    name: str  # 部分厂商协议（如 Gemini）回传工具结果时要求显式携带工具名
+    content: str
+    is_error: bool = False  # 标记业务或参数失败，由支持错误语义的协议（如 Anthropic）原生透传
     attachments: list["Attachment"] = Field(default_factory=list)
 
 
@@ -135,25 +143,23 @@ class ToolOutput(BaseModel):
 
 
 class Profile(BaseModel):
-    """智能体配置数据"""
+    """智能体配置数据。"""
 
     name: str
     prompt: str
-    tools: list[str]
-    use_skills: bool = False
+    tools: list[str]  # 允许使用的工具名称白名单
+    use_skills: bool = False  # 是否启用技能系统（注入目录并开放 get_skill 入口）
+
     temperature: float | None = None
     max_tokens: int | None = None
-    max_iterations: int = 200
-    compaction_threshold: int = 0
-    compaction_turns: int = 3
-    compaction_ratio: float | None = Field(
-        default=None,
-        gt=0.0,
-        le=1.0,
-        allow_inf_nan=False,
-    )
-    reasoning_effort: str | None = None
-    _dynamic_prompt: tuple[str, str] | None = PrivateAttr(default=None)
+    max_iterations: int = 200  # 单轮 ReAct 最大推理-工具循环步数
+
+    compaction_threshold: int = 0  # 固定触发压缩的输入 token 阈值；>0 时优先于 compaction_ratio
+    compaction_turns: int = 3  # 固定阈值压缩时保留的最近完整轮数
+    compaction_ratio: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)  # 按模型窗口比例触发压缩（未设固定阈值时生效）
+    reasoning_effort: str | None = None  # 默认推理强度档位（会话级覆盖优先）
+
+    _dynamic_prompt: tuple[str, str] | None = PrivateAttr(default=None)  # 内置动态预设标记：(基准 prompt, 追加后缀)，被覆写后清空
 
     def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
         """复制配置对象；显式覆写 prompt 时清除内置动态提示词标记。"""
@@ -181,29 +187,31 @@ class SessionMeta(BaseModel):
 
 
 class Session(BaseModel):
-    """聊天交互会话历史"""
+    """聊天交互会话历史。"""
 
     id: str
     profile: str
     name: str
-    gateway_name: str = ""
+    gateway_name: str = ""  # 绑定的网关注册名，空串表示沿用引擎默认主网关
     model: str = ""
+
     messages: list[Message] = Field(default_factory=list)
-    summary: str = ""
-    offset: int = 1
+    summary: str = ""  # 早期历史滚动压缩生成的纯文本摘要
+    offset: int = 1  # 已纳入 summary 的历史消息截断下标（始终跳过 index 0 的 system 消息）
+
     reasoning_effort: str | None = None
-    history_epoch: int = 0
-    parent_id: str | None = None
+    history_epoch: int = 0  # 模型/网关切换、摘要压缩或删轮时递增，阻止跨代回放旧推理签名
+    parent_id: str | None = None  # 分叉来源父会话 ID，普通根会话为 None
 
 
 class Attachment(BaseModel):
-    """标准化的附件对象"""
+    """标准化的附件对象。"""
 
     kind: AttachmentKind
     name: str = ""
     mime: str = ""
-    url: str = ""
-    path: str = ""
+    url: str = ""  # 远端引用 URL（与 path 互斥，工具附件禁止内联 data: URL）
+    path: str = ""  # 本地文件路径（与 url 互斥，读取受当前 PathPolicy 边界约束）
     sha256: str = ""
 
 
@@ -213,7 +221,8 @@ class ModelInfo(BaseModel):
     id: str
     provider: str = ""
     name: str = ""
-    context_window: int = 0
-    max_output_tokens: int = 0
+
+    context_window: int = 0  # 0 表示未知
+    max_output_tokens: int = 0  # 0 表示未知
     reasoning_efforts: list[str] = Field(default_factory=list)
     default_reasoning_effort: str | None = None

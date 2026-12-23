@@ -4,125 +4,43 @@
 
 ## 内置本地工具
 
-VNAG 提供了多类内置工具：
+VNAG 内置 **14 个简洁扁平的核心本地工具**（不再使用模块前缀）：
 
-### 日期时间工具 (datetime_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `datetime-tools_current-date` | 获取当前日期（YYYY-MM-DD） |
-| `datetime-tools_current-time` | 获取当前时间（HH:MM:SS） |
-| `datetime-tools_current-datetime` | 获取当前日期和时间 |
-| `datetime-tools_day-of-week` | 获取今天是星期几 |
-
-### 文件系统工具 (file_tools)
+### 文件与搜索工具
 
 | 工具名称 | 说明 |
 |----------|------|
-| `file-tools_list-directory` | 列出目录内容 |
-| `file-tools_read-file` | 读取文件内容 |
-| `file-tools_read-file-snippet` | 按范围读取文件片段，并返回带行号的内容 |
-| `file-tools_write-file` | 写入文件内容 |
-| `file-tools_delete-file` | 删除文件 |
-| `file-tools_glob-files` | 按模式匹配文件 |
-| `file-tools_search-content` | 搜索文件内容 |
-| `file-tools_replace-content` | 按字符串替换文件内容，支持匹配次数校验与仅首处替换 |
-| `file-tools_replace-line-block` | 按 1-based 行号闭区间替换文件块 |
+| `read` | 按行范围分页读取文件并返回带行号的内容 |
+| `write` | 写入或新建工作区内的文件 |
+| `edit` | 按唯一文本片段精确替换文件内容（0 命中显式报错） |
+| `apply_patch` | 应用统一补丁修改一个或多个文件（全量预检、原子落盘） |
+| `glob` | 按通配符模式匹配文件（优先使用 `rg`） |
+| `grep` | 按正则搜索文件内容（优先使用 `rg`） |
+| `read_image` | 读取本地图片为多模态附件 |
 
 :::{note}
-文件系统工具默认通过 `PathPolicy` 锚定当前工作目录，无需再配置旧版 `.vnag/tool_filesystem.json`；`~/.vnag`、工作区根下 `.vnag`、引擎 `home_dir` 与任意位置的 `connect_*.json` 凭据路径均会被硬拒绝。
+文件系统与本地搜索工具默认通过 `PathPolicy` 锚定当前工作目录，无需再配置旧版 `.vnag/tool_filesystem.json`；`~/.vnag`、工作区根下 `.vnag`、引擎 `home_dir` 与任意位置的 `connect_*.json` 凭据路径均会被硬拒绝。
 :::
 
-:::{tip}
-`replace-content` 适合基于唯一文本片段做精确替换；`replace-line-block` 适合先用 `read-file-snippet` 获取行号，再按行区间稳定修改代码。
-:::
-
-### 网络工具 (network_tools)
+### 终端、联网、协同与交互工具
 
 | 工具名称 | 说明 |
 |----------|------|
-| `network-tools_ping` | Ping 测试 |
-| `network-tools_telnet` | 端口连通性测试 |
-| `network-tools_get-local-ip` | 获取本机局域网 IP |
-| `network-tools_get-public-ip` | 获取公网 IP |
-| `network-tools_get-mac-address` | 获取 MAC 地址 |
-
-### 代码执行工具 (code_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `code-tools_execute-code` | 执行 Python 代码字符串 |
-| `code-tools_execute-file` | 执行 Python 文件 |
-
-:::{danger}
-代码执行工具会在独立进程中运行代码，但没有沙箱隔离。请仅对可信代码使用。
-:::
-
-### Web 工具 (web_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `web-tools_fetch-html` | 获取网页 HTML 内容 |
-| `web-tools_fetch-json` | 获取并解析 JSON 数据 |
-| `web-tools_fetch-markdown` | 获取网页 Markdown 内容（推荐优先使用） |
-| `web-tools_check-link` | 检查链接状态 |
-
-:::{tip}
-`fetch-markdown` 使用 jina.ai Reader API 将网页转换为 Markdown 格式，更适合大模型阅读和理解，能有效减少 token 消耗。
-:::
-
-### 联网搜索工具 (search_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `search-tools_bocha-search` | 博查 Web Search API 搜索 |
-| `search-tools_tavily-search` | Tavily Search API 搜索 |
-| `search-tools_serper-search` | Serper Google 搜索 |
-| `search-tools_jina-search` | Jina Search API 搜索 |
-
-:::{note}
-联网搜索工具需要在 `.vnag/tool_search.json` 中配置 API 密钥。Jina Search 可以不配置密钥直接使用，但可能有请求限制。
-:::
-
-### 终端工具 (terminal_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `terminal-tools_execute-command` | 执行本地终端命令并返回输出 |
+| `run_shell` | 在工作目录内执行本地终端命令并返回输出 |
+| `web_search` | 统一联网搜索入口（按 `.vnag/tool_search.json` 自动选择与回退 provider） |
+| `web_fetch` | 抓取指定 URL 的网页正文并转换为适合模型阅读的文本 |
+| `write_todos` | 声明式输出并更新当前轮次的任务待办清单 |
+| `ask_user` | 向用户发起开放式/选项式提问并等待纯文本回答（依赖前端处理器） |
+| `subagent` | 派生同/异构模型子代理（默认 `read_only=True` 只读并发） |
+| `list_subagent_models` | 列出当前引擎所有已注册网关的可用模型 |
 
 ::::{warning}
-终端工具会直接执行本地命令，请仅在可信环境中使用，并为 Agent 提供明确的使用边界。
-::::
-
-### 待办工具 (todo_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `todo-tools_init-todos` | 初始化待办列表并返回 `list_id` |
-| `todo-tools_update-todos` | 根据 `list_id` 将指定步骤标记为已完成 |
-| `todo-tools_read-todos` | 根据 `list_id` 读取当前待办状态 |
-
-::::{note}
-`init-todos` 返回的 `list_id` 需要在后续 `update-todos` 和 `read-todos` 调用中重复使用。
-::::
-
-### 交互工具 (interaction_tools)
-
-| 工具名称 | 说明 |
-|----------|------|
-| `interaction-tools_ask-user` | 向用户提问并同步等待文本回答 |
-
-::::{note}
-`ask-user` 支持开放式、选项式和混合式提问。选项式返回选中项原文，而不是编号。
-::::
-
-::::{warning}
-交互工具依赖 GUI 或交互式 CLI 提供输入能力。在无人值守脚本、CI 或无交互终端环境中，不建议启用。
+`run_shell` 会直接执行本地命令，请仅在可信环境中使用；`ask_user` 依赖 GUI 或交互式 CLI 提供输入能力，不建议在无人值守脚本中启用。
 ::::
 
 ## 使用内置工具
 
-### 示例：日期助手
+### 示例：代码检索助手
 
 ```python
 from vnag.utility import load_json
@@ -136,33 +54,29 @@ def main():
     setting = load_json("connect_openai.json")
     gateway = CompletionGateway()
     gateway.init(setting)
-    
+
     engine = AgentEngine(gateway)
     engine.init()
-    
+
     # 查看可用工具
     print("可用工具：")
     for tool in engine.get_tool_schemas():
         print(f"  - {tool.name}: {tool.description}")
     print()
-    
-    # 创建使用日期工具的 Agent
+
+    # 创建使用文件检索工具的 Agent
     profile = Profile(
-        name="日期助手",
-        prompt="你是一个日期时间助手，可以帮用户查询日期相关信息。",
-        tools=[
-            "datetime-tools_current-date",
-            "datetime-tools_current-time",
-            "datetime-tools_day-of-week",
-        ]
+        name="代码检索助手",
+        prompt="你是一个代码检索助手，请使用 glob 和 read 查看当前目录文件。",
+        tools=["glob", "read"],
     )
-    
+
     agent = engine.create_agent(profile)
     agent.set_model("gpt-4o-mini")
-    
+
     # 测试工具调用
-    print("问：今天是星期几？\n")
-    for delta in agent.stream("今天是星期几？"):
+    print("问：列出当前目录的 Python 文件。\n")
+    for delta in agent.stream("列出当前目录的 Python 文件。"):
         if delta.content:
             print(delta.content, end="", flush=True)
     print("\n")
@@ -284,13 +198,13 @@ def example_tool(
 5. 基于结果生成回复
 
 ```
-用户: "今天是星期几？"
+用户: "列出当前目录的 Python 文件"
      ↓
-Agent: 需要查询日期 → 调用 datetime-tools_day-of-week
+Agent: 需要检索文件 → 调用 glob(pattern="*.py")
      ↓
-工具返回: "星期三"
+工具返回: "main.py\nutils.py"
      ↓
-Agent: "今天是星期三。"
+Agent: "当前目录下有 main.py 和 utils.py。"
 ```
 
 ## 文件系统工具权限（`PathPolicy`）

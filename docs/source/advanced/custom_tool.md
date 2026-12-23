@@ -128,7 +128,7 @@ code_expert_profile = Profile(
 - 给出代码示例
 - 解释原理
 """,
-    tools=["code-tools_execute-code"],
+    tools=["glob", "read", "run_shell"],
     temperature=0.3
 )
 
@@ -366,6 +366,5 @@ def get_user_info(user_id: str) -> str:
 
 ## 下一步
 
-- [自定义分段器](custom_segmenter.md) - 支持新的文档格式
 - [思维链集成](thinking.md) - 利用模型的思考过程
 

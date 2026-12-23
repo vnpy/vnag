@@ -8,7 +8,9 @@ from typing import Any, Final, Never
 
 from .object import Delta, ModelInfo, Request, Response, ToolCall, ToolError
 
-_MAX_DIAGNOSTIC_LEN: Final[int] = 512
+_MAX_DIAGNOSTIC_LEN: Final[int] = 512  # 错误诊断脱敏后的最大字符数
+
+# 诊断文本脱敏正则：依次覆盖认证头/Bearer、常见凭据键值对、sk- 令牌与控制字符
 _AUTH_SCHEME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"""(?i)(\b(?:authorization\s*["']?\s*[:=]\s*["']?\s*(?:bearer|basic|token)|bearer)\s+)([^\s"',;&{}]+)"""
 )
@@ -17,6 +19,44 @@ _CREDENTIAL_KV_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 _SK_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\b(sk-)[a-zA-Z0-9._-]{6,}")
 _CONTROL_CHAR_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+class BaseGateway(ABC):
+    """模型推理网关抽象基类：将已准备好的 Request 发送至厂商接口并返回 Response 或流式 Delta。"""
+
+    default_name: str = ""  # 网关默认注册名与配置标识（如 "openai"）
+    default_setting: dict[str, Any] = {}  # 网关配置项模板，供 UI 表单与配置序列化参考
+
+    @abstractmethod
+    def init(self, setting: dict[str, Any]) -> bool:
+        """使用厂商配置初始化底层客户端，返回是否就绪。"""
+        ...
+
+    @abstractmethod
+    def invoke(self, request: Request) -> Response:
+        """执行单次同步推理请求并返回完整 Response。"""
+        ...
+
+    @abstractmethod
+    def stream(self, request: Request) -> Generator[Delta]:
+        """执行流式推理请求，返回逐步产出 Delta 的生成器。"""
+        ...
+
+    @abstractmethod
+    def list_models(self) -> list[ModelInfo]:
+        """查询当前网关可用的模型列表。"""
+        ...
+
+    def get_model_info(self, model_id: str) -> ModelInfo | None:
+        """零网络开销查询单个已知模型的静态能力元数据，未知时返回 None。"""
+        from .gateways.catalog import get_model_info
+
+        provider: str = getattr(self, "gateway_name", "") or self.default_name
+        return get_model_info(model_id, provider=provider)
+
+    def write_log(self, text: str) -> None:
+        """输出网关运行日志。"""
+        print(text)
 
 
 def non_neg_int(value: Any) -> int:
@@ -34,26 +74,12 @@ def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_LEN) -> str
     cleaned = _AUTH_SCHEME_PATTERN.sub(r"\1***", cleaned)
     cleaned = _CREDENTIAL_KV_PATTERN.sub(r"\1***", cleaned)
     cleaned = _SK_TOKEN_PATTERN.sub(r"\1***", cleaned)
+
     if len(cleaned) <= max_len:
         return cleaned
     if max_len <= 3:
         return cleaned[: max(0, max_len)]
     return cleaned[: max_len - 3] + "..."
-
-
-def _reject_json_constant(token: str) -> Never:
-    """拒绝非标准 JSON 常量（NaN / Infinity / -Infinity）。"""
-    raise ValueError(f"包含非标准 JSON 常量: {token}")
-
-
-def _validate_arguments_dict(tool_name: str, parsed: dict[str, Any]) -> None:
-    """校验参数字典仅包含有限标准 JSON 值与合法 UTF-8 字符。"""
-    try:
-        json.dumps(parsed, allow_nan=False, ensure_ascii=False).encode("utf-8")
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ToolError(
-            sanitize_diagnostic(f"工具 [{tool_name}] 参数包含不可序列化值: {exc}")
-        ) from exc
 
 
 def parse_tool_arguments(tool_name: str, raw_arguments: str) -> dict[str, Any]:
@@ -65,21 +91,12 @@ def parse_tool_arguments(tool_name: str, raw_arguments: str) -> dict[str, Any]:
     不静默降级为空字典。
     """
     try:
-        parsed: Any = json.loads(
-            raw_arguments,
-            parse_constant=_reject_json_constant,
-        )
+        parsed: Any = json.loads(raw_arguments, parse_constant=_reject_json_constant)
     except (TypeError, ValueError, RecursionError) as exc:
-        raise ToolError(
-            sanitize_diagnostic(f"工具 [{tool_name}] 参数 JSON 解析失败: {exc}")
-        ) from exc
+        raise ToolError(sanitize_diagnostic(f"工具 [{tool_name}] 参数 JSON 解析失败: {exc}")) from exc
 
     if not isinstance(parsed, dict):
-        raise ToolError(
-            sanitize_diagnostic(
-                f"工具 [{tool_name}] 参数必须是 JSON 对象，实际为 {type(parsed).__name__}"
-            )
-        )
+        raise ToolError(sanitize_diagnostic(f"工具 [{tool_name}] 参数必须是 JSON 对象，实际为 {type(parsed).__name__}"))
 
     _validate_arguments_dict(tool_name, parsed)
     return parsed
@@ -101,15 +118,9 @@ def build_tool_call(call_id: str, name: str, raw_arguments: Any) -> ToolCall:
             arguments: dict[str, Any] = parse_tool_arguments(name, raw_arguments)
             return ToolCall(id=call_id, name=name, arguments=arguments)
 
-        raise ToolError(
-            sanitize_diagnostic(
-                f"工具 [{name}] 参数必须是 JSON 对象，实际为 {type(raw_arguments).__name__}"
-            )
-        )
+        raise ToolError(sanitize_diagnostic(f"工具 [{name}] 参数必须是 JSON 对象，实际为 {type(raw_arguments).__name__}"))
     except ToolError as exc:
-        raw_text: str = (
-            raw_arguments if isinstance(raw_arguments, str) else repr(raw_arguments)
-        )
+        raw_text: str = raw_arguments if isinstance(raw_arguments, str) else repr(raw_arguments)
         return ToolCall(
             id=call_id,
             name=name,
@@ -119,40 +130,15 @@ def build_tool_call(call_id: str, name: str, raw_arguments: Any) -> ToolCall:
         )
 
 
-class BaseGateway(ABC):
-    """网关基类：仅负责将已准备好的 messages 发给模型并返回流式结果。"""
+def _reject_json_constant(token: str) -> Never:
+    """拒绝非标准 JSON 常量（NaN / Infinity / -Infinity）。"""
+    raise ValueError(f"包含非标准 JSON 常量: {token}")
 
-    default_name: str = ""
 
-    default_setting: dict = {}
-
-    @abstractmethod
-    def init(self, setting: dict[str, Any]) -> bool:
-        """初始化客户端"""
-        pass
-
-    @abstractmethod
-    def invoke(self, request: Request) -> Response:
-        """阻塞式调用接口"""
-        pass
-
-    @abstractmethod
-    def stream(self, request: Request) -> Generator[Delta]:
-        """流式调用接口，返回一个StreamChunk的生成器"""
-        pass
-
-    @abstractmethod
-    def list_models(self) -> list[ModelInfo]:
-        """查询可用模型列表"""
-        pass
-
-    def get_model_info(self, model_id: str) -> ModelInfo | None:
-        """零网络开销查询单个已知模型的静态能力元数据，未知时返回 None。"""
-        from .gateways.catalog import get_model_info
-
-        provider: str = getattr(self, "gateway_name", "") or self.default_name
-        return get_model_info(model_id, provider=provider)
-
-    def write_log(self, text: str) -> None:
-        """写入日志"""
-        print(text)
+def _validate_arguments_dict(tool_name: str, parsed: dict[str, Any]) -> None:
+    """校验参数字典仅包含有限标准 JSON 值与合法 UTF-8 字符。"""
+    try:
+        # allow_nan=False 拦截 NaN/Infinity，.encode("utf-8") 同步拦截无法编码的孤立代理码位
+        json.dumps(parsed, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ToolError(sanitize_diagnostic(f"工具 [{tool_name}] 参数包含不可序列化值: {exc}")) from exc

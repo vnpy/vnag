@@ -9,7 +9,6 @@
 
 custom_gateway
 custom_tool
-custom_segmenter
 thinking
 ```
 
@@ -19,7 +18,6 @@ VNAG 的模块化设计使其易于扩展。您可以：
 
 - **自定义网关**：支持新的大模型 API
 - **自定义工具**：添加新的本地工具或 Agent 工具
-- **自定义分段器**：支持新的文档格式
 - **思维链集成**：利用模型的思考过程
 
 ## 扩展点
@@ -29,9 +27,6 @@ VNAG 的模块化设计使其易于扩展。您可以：
 | 网关 | `BaseGateway` | 对接新的大模型 API |
 | 本地工具 | `LocalTool` | 封装 Python 函数为工具 |
 | Agent 工具 | `AgentTool` | 将 Agent 封装为工具 |
-| 分段器 | - | 自定义文档切分逻辑 |
-| 嵌入器 | - | 自定义文本嵌入方法 |
-| 向量库 | - | 对接新的向量数据库 |
 
 ## 设计原则
 
@@ -48,6 +43,5 @@ VNAG 的模块化设计使其易于扩展。您可以：
 
 - [自定义网关](custom_gateway.md) - 支持新的大模型 API
 - [自定义工具](custom_tool.md) - 添加自定义工具
-- [自定义分段器](custom_segmenter.md) - 支持新的文档格式
 - [思维链集成](thinking.md) - 利用模型的思考过程
 

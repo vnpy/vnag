@@ -12,27 +12,34 @@ import threading
 import time
 from typing import IO, Any, Final
 
-from vnag.object import ToolError
-from vnag.path_policy import PathAccessError, PathPolicy
-from vnag.spill import get_active_spill_dir, save_spill_text, slice_utf8_head
+from ..object import ToolError
+from ..path_policy import PathAccessError, PathPolicy
+from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_head
 
-GLOB_MAX_RESULTS: Final[int] = 100
-GREP_MAX_MATCHES: Final[int] = 250
-GREP_MAX_LINE_BYTES: Final[int] = 2000
+# 返回结果展示与单行预览上限
+GLOB_MAX_RESULTS: Final[int] = 100  # 单位：文件路径条数
+GREP_MAX_MATCHES: Final[int] = 250  # 单位：命中行条数
+GREP_MAX_LINE_BYTES: Final[int] = 2000  # 单位：字节
+
+# 默认排除的 VCS 目录与凭据文件 glob 规则
 _VCS_EXCLUDES: Final[tuple[str, ...]] = (".git", ".svn", ".hg", ".bzr", ".jj", ".sl")
 _VCS_EXCLUDE_SET: Final[frozenset[str]] = frozenset(_VCS_EXCLUDES)
 _CREDENTIAL_GLOB_PATTERNS: Final[tuple[str, ...]] = (
     "![Cc][Oo][Nn][Nn][Ee][Cc][Tt]_*.[Jj][Ss][Oo][Nn]",
     "!**/[Cc][Oo][Nn][Nn][Ee][Cc][Tt]_*.[Jj][Ss][Oo][Nn]",
 )
-_MAX_SCAN_FILES: Final[int] = 50_000
-_MAX_FALLBACK_MATCHES: Final[int] = 5_000
-_MAX_FILE_BYTES: Final[int] = 2 * 1024 * 1024
-_MAX_LINE_CHARS: Final[int] = 65_536
-_MAX_BRACE_VARIANTS: Final[int] = 64
-_SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0
-_MAX_STDOUT_BYTES: Final[int] = 16 * 1024 * 1024
-_MAX_STDERR_BYTES: Final[int] = 64 * 1024
+
+# 纯 Python 降级检索与花括号展开的资源边界
+_MAX_SCAN_FILES: Final[int] = 50_000  # 单位：文件数
+_MAX_FALLBACK_MATCHES: Final[int] = 5_000  # 单位：命中行条数
+_MAX_FILE_BYTES: Final[int] = 2 * 1024 * 1024  # 单位：字节（2 MiB）
+_MAX_LINE_CHARS: Final[int] = 65_536  # 单位：字符
+_MAX_BRACE_VARIANTS: Final[int] = 64  # 单位：展开分支数
+
+# ripgrep 子进程超时、管道字节上限与 glob 元字符匹配
+_SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0  # 单位：秒
+_MAX_STDOUT_BYTES: Final[int] = 16 * 1024 * 1024  # 单位：字节（16 MiB）
+_MAX_STDERR_BYTES: Final[int] = 64 * 1024  # 单位：字节（64 KiB）
 _GLOB_META_RE: Final[re.Pattern[str]] = re.compile(r"([*?\[\]{}!])")
 
 
@@ -96,6 +103,7 @@ def _expand_braces(
     if open_idx == -1:
         return [pattern]
 
+    # 按嵌套深度定位首个完整花括号组并提取顶层逗号分隔的各分支
     depth: int = 0
     close_idx: int = -1
     parts: list[str] = []
@@ -118,9 +126,11 @@ def _expand_braces(
     if close_idx == -1 or len(parts) <= 1:
         return [pattern]
 
+    # 递归展开后缀与各分支的笛卡尔组合，累加超过上限时提前中止
     prefix: str = pattern[:open_idx]
     suffix: str = pattern[close_idx + 1 :]
     tails: list[str] = _expand_braces(suffix, max_variants=max_variants)
+
     expanded: list[str] = []
     for part in parts:
         for tail in tails:
@@ -138,6 +148,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     normalized: str = pattern.replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
+    # 不含路径分隔符的裸文件名模式默认匹配任意层级子目录
     if "/" not in normalized:
         normalized = f"**/{normalized}"
 
@@ -151,34 +162,37 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
         length: int = len(cleaned)
         while idx < length:
             ch: str = cleaned[idx]
-            if ch == "*":
-                if idx + 1 < length and cleaned[idx + 1] == "*":
-                    if idx + 2 < length and cleaned[idx + 2] == "/":
-                        buf.append("(?:.*/)?")
-                        idx += 3
+            match ch:
+                case "*":
+                    if idx + 1 < length and cleaned[idx + 1] == "*":
+                        # "**/" 匹配零层或多层目录前缀，独立 "**" 匹配跨目录任意字符
+                        if idx + 2 < length and cleaned[idx + 2] == "/":
+                            buf.append("(?:.*/)?")
+                            idx += 3
+                        else:
+                            buf.append(".*")
+                            idx += 2
                     else:
-                        buf.append(".*")
-                        idx += 2
-                else:
-                    buf.append("[^/]*")
+                        buf.append("[^/]*")
+                        idx += 1
+                case "?":
+                    buf.append("[^/]")
                     idx += 1
-            elif ch == "?":
-                buf.append("[^/]")
-                idx += 1
-            elif ch == "[":
-                end: int = cleaned.find("]", idx + 1)
-                if end == -1:
+                case "[":
+                    end: int = cleaned.find("]", idx + 1)
+                    if end == -1:
+                        buf.append(re.escape(ch))
+                        idx += 1
+                    else:
+                        inner: str = cleaned[idx + 1 : end]
+                        # 将 glob 字符类否定前缀 "!" 转换为正则否定前缀 "^"
+                        if inner.startswith("!"):
+                            inner = "^" + inner[1:]
+                        buf.append(f"[{inner}]")
+                        idx = end + 1
+                case _:
                     buf.append(re.escape(ch))
                     idx += 1
-                else:
-                    inner: str = cleaned[idx + 1 : end]
-                    if inner.startswith("!"):
-                        inner = "^" + inner[1:]
-                    buf.append(f"[{inner}]")
-                    idx = end + 1
-            else:
-                buf.append(re.escape(ch))
-                idx += 1
         buf.append("$")
         regex_parts.append("".join(buf))
 
@@ -215,6 +229,7 @@ def _build_rg_excludes(
     for vcs in _VCS_EXCLUDES:
         globs.append(f"--glob=!**/{vcs}")
         globs.append(f"--glob=!**/{vcs}/**")
+
     for cred_pat in _CREDENTIAL_GLOB_PATTERNS:
         globs.append(f"--glob={cred_pat}")
 
@@ -255,12 +270,16 @@ def _read_pipe_capped(
             chunk: bytes = read_once(65_536)
             if not chunk:
                 break
+
+            # 超限策略：stdout（带 on_overflow 回调）立即置位并强杀子进程；stderr 截断保留头部后继续排空
             if len(buf) + len(chunk) > max_bytes:
                 if on_overflow is not None:
                     on_overflow.set()
                     with suppress(OSError):
                         proc.kill()
                     break
+
+                # stderr 无回调：先保留上限内的前段错误摘要，再继续排空剩余字节
                 remain: int = max_bytes - len(buf)
                 if remain > 0:
                     buf.extend(chunk[:remain])
@@ -309,7 +328,7 @@ def _run_rg_process(
     stderr_holder: list[bytes] = []
     overflow_event: threading.Event = threading.Event()
 
-    t_out = threading.Thread(
+    stdout_thread = threading.Thread(
         target=_read_pipe_capped,
         kwargs={
             "pipe": proc.stdout,
@@ -320,7 +339,7 @@ def _run_rg_process(
         },
         daemon=True,
     )
-    t_err = threading.Thread(
+    stderr_thread = threading.Thread(
         target=_read_pipe_capped,
         kwargs={
             "pipe": proc.stderr,
@@ -331,23 +350,23 @@ def _run_rg_process(
         },
         daemon=True,
     )
-    t_out.start()
-    t_err.start()
+    stdout_thread.start()
+    stderr_thread.start()
 
     # 有限等待退出，超时或中断时强杀并回收子进程
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         _kill_and_reap(proc)
-        t_out.join(timeout=1.0)
-        t_err.join(timeout=1.0)
+        stdout_thread.join(timeout=1.0)
+        stderr_thread.join(timeout=1.0)
         raise ToolError(f"搜索超过 {int(timeout)} 秒已超时，请缩小检索范围。") from exc
     except BaseException:
         _kill_and_reap(proc)
         raise
 
-    t_out.join(timeout=2.0)
-    t_err.join(timeout=2.0)
+    stdout_thread.join(timeout=2.0)
+    stderr_thread.join(timeout=2.0)
 
     if overflow_event.is_set():
         raise ToolError(
@@ -408,6 +427,7 @@ def _glob_python_fallback(
             if scanned > _MAX_SCAN_FILES or time.monotonic() >= deadline:
                 capped = True
                 break
+
             candidate: Path = current_dir / filename
             try:
                 rel_posix: str = candidate.relative_to(search_root).as_posix()
@@ -415,6 +435,8 @@ def _glob_python_fallback(
                 continue
             if not matcher.match(rel_posix):
                 continue
+
+            # 命中模式后经 PathPolicy 复核读取权限与普通文件属性，过滤越界符号链接
             try:
                 resolved: Path = policy.resolve(candidate, "read")
                 if not resolved.is_file():
@@ -423,9 +445,11 @@ def _glob_python_fallback(
             except (PathAccessError, OSError):
                 continue
             matched.append((mtime_ns, resolved))
+
         if capped:
             break
 
+    # 按修改时间升序排列（同时间戳按路径字典序稳定兜底），与 rg --sort=modified 对齐
     matched.sort(key=lambda item: (item[0], str(item[1])))
     return [item[1] for item in matched], capped
 
@@ -453,14 +477,19 @@ def _grep_python_fallback(
     deadline: float = time.monotonic() + timeout
 
     def _scan_file(file_path: Path, rel_root: Path) -> None:
+        """在耗时与命中上限内校验并逐行正则扫描单个文本文件。"""
         nonlocal capped
         if len(matches) >= _MAX_FALLBACK_MATCHES or time.monotonic() >= deadline:
             capped = True
             return
+
+        # 经 PathPolicy 二次解析并校验读取权限
         try:
             resolved: Path = policy.resolve(file_path, "read")
         except PathAccessError:
             return
+
+        # 按相对路径执行可选 include glob 过滤
         if include_matcher is not None:
             try:
                 rel_key: str = file_path.relative_to(rel_root).as_posix()
@@ -468,6 +497,8 @@ def _grep_python_fallback(
                 rel_key = file_path.name
             if not include_matcher.match(rel_key):
                 return
+
+        # 跳过非普通文件、超大文件以及头部含 NUL 字节的二进制文件
         try:
             st = resolved.stat()
             if not resolved.is_file() or st.st_size > _MAX_FILE_BYTES:
@@ -476,6 +507,8 @@ def _grep_python_fallback(
                 head: bytes = fb.read(4096)
             if b"\x00" in head:
                 return
+
+            # 逐行扫描文本内容并记录命中
             with resolved.open("r", encoding="utf-8", errors="replace") as ft:
                 display: str = _to_display_path(resolved, cwd)
                 for line_no, raw_line in enumerate(ft, start=1):
@@ -503,6 +536,7 @@ def _grep_python_fallback(
         except OSError:
             return
 
+    # 单文件直接扫描；目录则有序遍历并在进入前剪枝 VCS、junction 与受限子目录
     if target.is_file():
         _scan_file(target, target.parent)
         return matches, capped
@@ -545,6 +579,7 @@ def _parse_rg_matches(
 
         if not isinstance(record, dict) or record.get("type") != "match":
             continue
+
         data: Any = record.get("data")
         if not isinstance(data, dict):
             continue
@@ -559,6 +594,7 @@ def _parse_rg_matches(
         ):
             continue
 
+        # 按实际搜索根还原路径并经 PathPolicy 二次校验，防止符号链接越界泄露
         raw_match: Path = Path(path_obj["text"])
         candidate: Path = (
             raw_match if raw_match.is_absolute() else (base_dir / raw_match)
@@ -652,6 +688,7 @@ def run_glob(
     found_paths: list[Path] = []
     partial_note: str = ""
     if rg_bin is not None:
+        # 阶段 1（rg 主路径）：禁用外部配置以保证排除规则可控，并在读盘前屏蔽敏感路径
         argv: list[str] = [
             "--no-config",
             "--files",
@@ -662,6 +699,8 @@ def run_glob(
             *_build_rg_excludes(policy, search_root),
         ]
         exit_code, stdout, stderr = _run_rg_process(rg_bin, argv, cwd=search_root)
+
+        # 对 rg 返回路径逐条经 PathPolicy 二次校验，拦截越界或失效符号链接
         for line in stdout.splitlines():
             if not line:
                 continue
@@ -681,6 +720,7 @@ def run_glob(
         if scan_capped:
             partial_note = "Scan limit reached; results may be incomplete."
 
+    # 阶段 2：格式化展示路径，超限时落盘完整排序结果并返回恢复指引
     display_paths: list[str] = [
         _to_display_path(item, policy.cwd) for item in found_paths
     ]
@@ -732,12 +772,15 @@ def run_grep(
         if not _glob_to_regex(normalized_include).match(target.name):
             return "No matches found"
 
+    # 阶段 1：优先使用 ripgrep 执行检索，缺失时降级为有界纯 Python 扫描
     rg_bin: str | None = shutil.which("rg")
     partial_note: str = ""
     if rg_bin is not None:
         is_file_target: bool = target.is_file()
         search_root: Path = target.parent if is_file_target else target
         target_arg: str = target.name if is_file_target else "."
+
+        # 禁用外部配置并用显式 "--" 分隔目标路径，防止以 "-" 开头的路径被误解析为选项
         argv: list[str] = ["--no-config", "--json", f"--regexp={pattern}"]
         if normalized_include is not None and not is_file_target:
             argv.append(f"--glob={normalized_include}")
@@ -764,6 +807,7 @@ def run_grep(
         if scan_capped:
             partial_note = "Scan limit reached; results may be incomplete."
 
+    # 阶段 2：按文件分组渲染命中预览，超限时落盘完整结果并返回恢复指引
     if not matches:
         return (
             f"No matches found\n\n({partial_note})"

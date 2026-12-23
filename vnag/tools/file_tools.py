@@ -3,16 +3,17 @@
 from pathlib import Path
 from typing import Final
 
-from vnag.local import LocalTool
-from vnag.object import ToolError, ToolOutput
-from vnag.path_policy import PathMode, resolve_path_policy
-from vnag.spill import slice_utf8_head
-from vnag.tools import _image, _local_search, _patch
+from ..local import LocalTool
+from ..object import ToolError, ToolOutput
+from ..path_policy import PathMode, resolve_path_policy
+from ..spill import slice_utf8_head
+from . import _image, _local_search, _patch
 
-READ_DEFAULT_OFFSET: Final[int] = 1
-READ_DEFAULT_LIMIT: Final[int] = 2000
-READ_MAX_LINE_LENGTH: Final[int] = 2000
-READ_MAX_BYTES: Final[int] = 50 * 1024
+# 文本分页读取默认窗口与输出预算
+READ_DEFAULT_OFFSET: Final[int] = 1  # 单位：1-based 行号
+READ_DEFAULT_LIMIT: Final[int] = 2000  # 单位：行
+READ_MAX_LINE_LENGTH: Final[int] = 2000  # 单位：字符
+READ_MAX_BYTES: Final[int] = 50 * 1024  # 单位：字节（50 KiB）
 
 
 def _resolve_path(path: str, mode: PathMode) -> Path:
@@ -49,13 +50,16 @@ def _read_lines(
     )
     body_budget: int = max(0, max_bytes - overhead_bytes)
 
+    # 窗口计数状态
     selected: list[tuple[int, str]] = []
     total_lines: int = 0
     output_bytes: int = 0
     truncated_by_bytes: bool = False
+
+    # 单行受限缓冲（+2 字符：兼容行尾 \r 并区分是否严格超长）
     line_cap: int = max_line_length + 2
-    line_buf: list[str] = []
-    line_buf_len: int = 0
+    line_buffer: list[str] = []
+    line_buffer_len: int = 0
     line_has_text: bool = False
 
     def _wants_next() -> bool:
@@ -66,14 +70,15 @@ def _read_lines(
         )
 
     def _flush_line() -> None:
+        """结算当前缓冲行：在窗口外仅计数，在窗口内按单行字符与总字节预算截断入窗。"""
         nonlocal total_lines, output_bytes, truncated_by_bytes
-        nonlocal line_buf, line_buf_len
+        nonlocal line_buffer, line_buffer_len
 
         wanted: bool = _wants_next()
         total_lines += 1
-        raw_line: str = "".join(line_buf)
-        line_buf = []
-        line_buf_len = 0
+        raw_line: str = "".join(line_buffer)
+        line_buffer = []
+        line_buffer_len = 0
 
         if not wanted:
             return
@@ -110,12 +115,13 @@ def _read_lines(
         selected.append((total_lines, text))
 
     def _append_piece(chunk: str, start: int, stop: int) -> None:
-        nonlocal line_buf_len
-        if _wants_next() and line_buf_len < line_cap:
-            piece: str = chunk[start : min(stop, start + line_cap - line_buf_len)]
+        """仅在目标窗口内且缓冲未满时追加当前行片段，避免缓存超长行冗余文本。"""
+        nonlocal line_buffer_len
+        if _wants_next() and line_buffer_len < line_cap:
+            piece: str = chunk[start : min(stop, start + line_cap - line_buffer_len)]
             if piece:
-                line_buf.append(piece)
-                line_buf_len += len(piece)
+                line_buffer.append(piece)
+                line_buffer_len += len(piece)
 
     # 分块流式扫描：在目标窗口外只计行数不缓存正文，防止超大单行撑爆内存
     try:
@@ -124,15 +130,16 @@ def _read_lines(
                 chunk: str = f.read(65_536)
                 if not chunk:
                     break
+
                 start: int = 0
                 while True:
-                    nl_pos: int = chunk.find("\n", start)
-                    if nl_pos == -1:
+                    newline_index: int = chunk.find("\n", start)
+                    if newline_index == -1:
                         break
-                    _append_piece(chunk, start, nl_pos)
+                    _append_piece(chunk, start, newline_index)
                     _flush_line()
                     line_has_text = False
-                    start = nl_pos + 1
+                    start = newline_index + 1
 
                 # 保存跨 64 KiB 块边界的残行片段，待遇到下一个换行或 EOF 时冲刷
                 if start < len(chunk):
@@ -147,6 +154,7 @@ def _read_lines(
     if line_has_text:
         _flush_line()
 
+    # 空文件（0 行）允许 offset=1 正常返回空页提示，其余越界 offset 显式报错
     if not truncated_by_bytes and offset > total_lines and not (
         total_lines == 0 and offset == 1
     ):
@@ -167,6 +175,7 @@ def _format_read(
 ) -> str:
     """将 1-based 窗口读取结果格式化为带行号和续读/文件尾提示的文本。"""
     end_line: int = lines[-1][0] if lines else max(0, offset - 1)
+
     if truncated_by_bytes:
         footer: str = (
             f"(Output capped. Showing lines {offset}-{end_line}. "
@@ -253,6 +262,7 @@ def edit(
     if old_string == new_string:
         raise ToolError("old_string 与 new_string 不能相同。")
 
+    # 解析路径边界并读取 UTF-8 原文
     abs_path: Path = _resolve_path(path, "write")
     display_path: str = str(abs_path)
     _patch.ensure_regular_file(abs_path, display_path)
@@ -266,6 +276,7 @@ def edit(
     except OSError as exc:
         raise ToolError(f'读取文件失败 "{display_path}": {exc}') from exc
 
+    # 校验匹配次数并执行原子替换写盘
     count: int = before.count(old_string)
     if count == 0:
         raise ToolError(
@@ -331,7 +342,7 @@ def read_image(path: str) -> ToolOutput:
     return _image.read_image(path, resolve_path_policy(), max_bytes=_image.IMAGE_MAX_BYTES)
 
 
-# 注册工具
+# 注册工具（只读工具标记 concurrency_safe=True 允许并发执行）
 read_tool: LocalTool = LocalTool(read, concurrency_safe=True)
 
 write_tool: LocalTool = LocalTool(write)

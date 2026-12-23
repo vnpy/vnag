@@ -72,6 +72,8 @@
 
 ### Agent 示例
 
+- **run_minimal_offline**（推荐第一课）：零 API Key、零网络、隔离临时目录的最小可运行闭环，演示 `Profile → AgentEngine → TaskAgent.stream()` 与自定义 `@tool` 工具调用，不触碰 `~/.vnag/`。
+
 - **run_task_agent**: 演示如何初始化 `AgentEngine`，创建智能体配置（Profile），并通过调用本地工具（`glob`/`read`/`run_shell`）和 MCP 工具（`filesystem_list_directory`）处理用户请求。
 
     - 使用时需要将 `connect_openai.json` 放置在 `.vnag/` 目录，并按需配置 `mcp_config.json`

@@ -10,7 +10,7 @@ from vnag.ui.qt import create_qapp, QtWidgets
 
 
 def main() -> None:
-    """主函数（启动 Qt GUI 界面）"""
+    """启动桌面图形界面：初始化日志、解析可用网关、初始化引擎并进入 Qt 事件循环。"""
     setup_logging(enable_console=True)
 
     qapp: QtWidgets.QApplication = create_qapp()
@@ -28,16 +28,17 @@ def main() -> None:
                 f"{exc}\n\n请在配置窗口切换到已安装依赖的 AI 服务，或安装对应依赖后重新启动。"
             )
             box.exec()
+
             dialog: GatewayDialog = GatewayDialog()
             if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                 return
 
     engine: AgentEngine = AgentEngine(gateway)
-    register_configured_gateways(engine)
+    register_configured_gateways(engine)  # 加载其余已配置厂商网关，供多模型/子代理切换
     engine.init()
 
     window: MainWindow = MainWindow(engine)
-    qapp.aboutToQuit.connect(window.cleanup)
+    qapp.aboutToQuit.connect(window.cleanup)  # 退出时有序排空工作线程并关闭引擎与 MCP
     window.showMaximized()
 
     qapp.exec()

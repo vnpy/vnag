@@ -1,7 +1,7 @@
 """与用户交互的本地工具。"""
 
-from vnag.interaction import AskPayload, get_ask_handler
-from vnag.local import LocalTool
+from ..interaction import AskPayload, get_ask_handler
+from ..local import LocalTool
 
 
 def _normalize_choices(choices: list[str] | None) -> list[str] | None:

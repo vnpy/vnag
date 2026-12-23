@@ -13,13 +13,21 @@ import threading
 import time
 from typing import IO, Any, Final
 
-from vnag.local import LocalTool
-from vnag.object import ToolError
-from vnag.path_policy import PathPolicy, resolve_path_policy
-from vnag.spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
+from ..local import LocalTool
+from ..object import ToolError
+from ..path_policy import PathPolicy, resolve_path_policy
+from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
 
-_MAX_OUTPUT_DEFAULT: Final[int] = 50_000
-_MIN_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024
+# 输出截断与后台环形缓冲上限
+_MAX_OUTPUT_DEFAULT: Final[int] = 50_000  # 单位：字节
+_MIN_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024  # 单位：字节（2 MiB）
+
+# 后台进程残留占管道时的恢复指引
+_BACKGROUND_STDIO_HINT: Final[str] = (
+    "to keep a background service running, redirect stdio (e.g., </dev/null >/tmp/out.log 2>&1 &)"
+)
+
+# 注入子进程的非交互默认环境变量，避免分页器或进度条阻塞管道
 _NON_INTERACTIVE_ENV: Final[dict[str, str]] = {
     "PAGER": "cat",
     "GIT_PAGER": "cat",
@@ -41,6 +49,7 @@ class _TailPipeCapture:
     """线程安全的单管道有界尾部字节收集器，允许主线程在读线程未退出时无阻塞读取快照。"""
 
     def __init__(self, max_buffer_bytes: int) -> None:
+        """初始化尾部缓冲上限与同步锁。"""
         self._max_bytes: int = max_buffer_bytes
         self._buf: bytearray = bytearray()
         self._dropped: bool = False
@@ -103,6 +112,7 @@ def _drain_pipe(pipe: IO[bytes] | None, capture: _TailPipeCapture) -> None:
     """在后台 daemon 线程持续单次非凑整读取管道直至 EOF，确保超时前输出即时入缓冲。"""
     if pipe is None:
         return
+    # 优先使用 read1 单次底层读，避免 BufferedReader.read(n) 为凑满缓冲区而阻塞并丢失超时前的已产出输出
     read_once = getattr(pipe, "read1", pipe.read)
     try:
         while True:
@@ -154,6 +164,7 @@ def _terminate_process_tree(
 ) -> None:
     """跨平台终止子进程及其派生的整棵进程树并尽力回收进程句柄。"""
     pid: int = proc.pid
+    # Windows：通过 taskkill /T 强制终止整棵进程树，失败时降级 kill 主进程
     if sys.platform == "win32":
         with suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
@@ -171,6 +182,7 @@ def _terminate_process_tree(
             proc.wait(timeout=5)
         return
 
+    # POSIX：向独立进程组先发 SIGTERM 优雅退出，宽限期后仍存活再发 SIGKILL
     _signal_posix_group(proc, signal.SIGTERM)
 
     deadline: float = time.monotonic() + max(0.05, grace_seconds)
@@ -219,6 +231,7 @@ def _format_tail_output(
                 spilled_path, _ = save_spill_text(
                     spill_dir, "run-shell.txt", combined
                 )
+
         if spilled_path is not None:
             label: str = (
                 "captured tail saved at" if ring_dropped else "full output"
@@ -272,6 +285,7 @@ def run_shell(
         raise ToolError("max_output 必须为大于 0 的整数。")
 
     policy: PathPolicy = resolve_path_policy()
+    # 命令可能产生写副作用，工作目录按 write 边界校验
     workdir: Path = policy.resolve(cwd or ".", "write")
     if not workdir.exists():
         raise ToolError(f"工作目录 '{workdir}' 不存在。")
@@ -297,18 +311,20 @@ def run_shell(
     except OSError as exc:
         raise ToolError(f"启动命令失败 ({argv[0]}): {exc}") from exc
 
-    capture_cap: int = max(max_output * 4, _MIN_CAPTURE_BYTES)
-    stdout_cap: _TailPipeCapture = _TailPipeCapture(capture_cap)
-    stderr_cap: _TailPipeCapture = _TailPipeCapture(capture_cap)
-    t_out = threading.Thread(
-        target=_drain_pipe, args=(proc.stdout, stdout_cap), daemon=True
+    # 环形缓冲至少保留 4 倍返回上限（且不低于 2 MiB），减少超长输出过早丢失尾部
+    capture_limit: int = max(max_output * 4, _MIN_CAPTURE_BYTES)
+    stdout_capture: _TailPipeCapture = _TailPipeCapture(capture_limit)
+    stderr_capture: _TailPipeCapture = _TailPipeCapture(capture_limit)
+
+    stdout_thread = threading.Thread(
+        target=_drain_pipe, args=(proc.stdout, stdout_capture), daemon=True
     )
-    t_err = threading.Thread(
-        target=_drain_pipe, args=(proc.stderr, stderr_cap), daemon=True
+    stderr_thread = threading.Thread(
+        target=_drain_pipe, args=(proc.stderr, stderr_capture), daemon=True
     )
-    t_out.start()
-    t_err.start()
-    readers: tuple[threading.Thread, threading.Thread] = (t_out, t_err)
+    stdout_thread.start()
+    stderr_thread.start()
+    readers: tuple[threading.Thread, threading.Thread] = (stdout_thread, stderr_thread)
 
     # 统一 deadline 下等待退出与管道收敛；超时或派生子进程占管道时强杀进程树
     deadline: float = time.monotonic() + timeout
@@ -322,7 +338,7 @@ def run_shell(
         _terminate_process_tree(proc)
         raise
 
-    bg_pipe_notice: str = ""
+    lingering_pipe_notice: str = ""
     if timed_out:
         # 强杀后仅短暂等待读线程收敛，不向仍阻塞读取的 BufferedReader 同步调用 close()
         _join_readers_until(readers, time.monotonic() + 0.5)
@@ -332,21 +348,16 @@ def run_shell(
         if not _join_readers_until(readers, drain_deadline):
             _terminate_process_tree(proc)
             pipes_closed: bool = _join_readers_until(readers, time.monotonic() + 0.5)
-            if pipes_closed:
-                bg_pipe_notice = (
-                    "[terminated lingering background processes still holding stdout/stderr pipes; "
-                    "to keep a background service running, redirect stdio (e.g., </dev/null >/tmp/out.log 2>&1 &)]"
-                )
-            else:
-                bg_pipe_notice = (
-                    "[attempted to terminate lingering background processes holding stdout/stderr pipes, "
-                    "but pipes remained open; to keep a background service running, redirect stdio "
-                    "(e.g., </dev/null >/tmp/out.log 2>&1 &)]"
-                )
+            status_prefix: str = (
+                "terminated lingering background processes still holding stdout/stderr pipes"
+                if pipes_closed
+                else "attempted to terminate lingering background processes holding stdout/stderr pipes, but pipes remained open"
+            )
+            lingering_pipe_notice = f"[{status_prefix}; {_BACKGROUND_STDIO_HINT}]"
 
     # 读取尾部快照、按 max_output 截尾落盘并正交追加状态尾标
-    stdout_raw, stdout_dropped = stdout_cap.snapshot()
-    stderr_raw, stderr_dropped = stderr_cap.snapshot()
+    stdout_raw, stdout_dropped = stdout_capture.snapshot()
+    stderr_raw, stderr_dropped = stderr_capture.snapshot()
     combined: str = _combine_streams(
         _decode_shell_bytes(stdout_raw),
         _decode_shell_bytes(stderr_raw),
@@ -365,8 +376,8 @@ def run_shell(
             "run in the background with stdin/stdout/stderr redirected to a log file]",
         )
 
-    if bg_pipe_notice:
-        body = _append_line(body, bg_pipe_notice)
+    if lingering_pipe_notice:
+        body = _append_line(body, lingering_pipe_notice)
 
     exit_code: int = 0 if proc.returncode is None else proc.returncode
     exit_marker: str = f"[exit code: {exit_code}]"

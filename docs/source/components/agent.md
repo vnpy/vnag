@@ -83,8 +83,8 @@ if agent.round_prompt:
     # 删除最后一轮对话
     agent.delete_round()
 
-    # 删除最后一轮并返回用户 prompt（用于重发）
-    prompt = agent.pop_round()
+    # 删除最后一轮并返回用户 prompt 与附件列表（用于重发）
+    prompt, attachments = agent.pop_round()
 
 # 生成会话标题
 title = agent.generate_title(max_length=20)
@@ -112,7 +112,7 @@ from vnag.agent import AgentTool
 expert_profile = Profile(
     name="代码专家",
     prompt="你是一个代码专家...",
-    tools=["code-tools_execute-code"]
+    tools=["glob", "read", "run_shell"]
 )
 
 # 封装为工具
@@ -224,8 +224,8 @@ from vnag.object import ToolCall
 # 执行工具
 tool_call = ToolCall(
     id="call_123",
-    name="datetime-tools_current-date",
-    arguments={}
+    name="glob",
+    arguments={"pattern": "*.py"}
 )
 result = engine.execute_tool(tool_call)
 ```
@@ -259,7 +259,7 @@ profile = Profile(
     use_skills=False,         # 是否启用技能
     temperature=1.0,          # 生成温度
     max_tokens=4096,          # 最大输出
-    max_iterations=50,        # 最大工具调用轮次
+    max_iterations=200,       # 最大工具调用轮次
     reasoning_effort=None,    # 可选推理强度（如 off/low/medium/high/max）
     compaction_threshold=0,   # 固定输入 token 阈值，0 表示关闭固定阈值触发
     compaction_ratio=None,    # 可选上下文窗口比例阈值，范围 (0, 1]
@@ -277,7 +277,7 @@ profile = Profile(
 | `use_skills` | bool | False | 是否启用技能系统 |
 | `temperature` | float | None | 生成温度。部分模型支持 0-2 范围调节，部分模型会固定为 `1.0` 或忽略该参数 |
 | `max_tokens` | int | None | 最大输出 token |
-| `max_iterations` | int | 50 | 最大工具调用轮次 |
+| `max_iterations` | int | 200 | 最大工具调用轮次 |
 | `reasoning_effort` | str \| None | None | 可选推理强度档位（缺省继承网关配置） |
 | `compaction_threshold` | int | 0 | 固定输入 token 阈值（按含缓存读写的 `usage.total_input_tokens` 比较，0 表示关闭固定阈值主动触发） |
 | `compaction_ratio` | float \| None | None | 可选上下文窗口占比触发阈值，范围 `(0, 1]`（结合 `ModelInfo.context_window` 计算窗口安全预算） |

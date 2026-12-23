@@ -1,59 +1,37 @@
 """联网检索与网页正文抓取工具：统一提供 web_search 与 web_fetch。"""
 
-from pathlib import Path
-import threading
-from typing import Any
+from typing import Any, Final
 
 import requests
 
-from vnag.local import LocalTool
-from vnag.object import ToolError
-from vnag.tools._search import format_request_error, run_web_search
-from vnag.utility import get_active_home_dir, load_json
+from ..local import LocalTool
+from ..object import ToolError
+from ._search import (
+    _get_requests_proxies as _build_requests_proxies,
+    _LazyStringSetting,
+    format_request_error,
+    run_web_search,
+)
 
 SETTING_NAME: str = "tool_web.json"
 
-_DEFAULT_SETTING: dict[str, str] = {
+_DEFAULT_SETTING: Final[dict[str, str]] = {
     "proxy": "",
 }
 
 # 默认配置（首次执行网页抓取工具时按需只读加载，不在导入期写盘）
-setting: dict[str, str] = dict(_DEFAULT_SETTING)
-_setting_loaded: bool = False
-_setting_lock: threading.Lock = threading.Lock()
+_setting_store: _LazyStringSetting = _LazyStringSetting(SETTING_NAME, _DEFAULT_SETTING)
+setting: dict[str, str] = _setting_store.values
 
 
 def _get_setting() -> dict[str, str]:
     """返回当前生效的网页工具配置；隔离上下文不共享全局状态。"""
-    active_home: Path | None = get_active_home_dir()
-    if active_home is not None:
-        isolated: dict[str, str] = dict(_DEFAULT_SETTING)
-        loaded: dict[str, Any] = load_json(SETTING_NAME, home_dir=active_home)
-        for key, value in loaded.items():
-            isolated[key] = "" if value is None else str(value)
-        return isolated
-
-    global _setting_loaded
-    with _setting_lock:
-        if _setting_loaded:
-            return dict(setting)
-
-    loaded = load_json(SETTING_NAME)
-    with _setting_lock:
-        if not _setting_loaded:
-            for key, value in loaded.items():
-                if not setting.get(key):
-                    setting[key] = "" if value is None else str(value)
-            _setting_loaded = True
-        return dict(setting)
+    return _setting_store.get(setting)
 
 
 def _get_requests_proxies() -> dict[str, str] | None:
     """将当前代理配置转换为 requests 可接受的 proxies 参数。"""
-    proxy: str = _get_setting().get("proxy", "").strip()
-    if not proxy:
-        return None
-    return {"http": proxy, "https": proxy}
+    return _build_requests_proxies(_get_setting())
 
 
 def web_search(
@@ -91,14 +69,14 @@ def web_fetch(url: str) -> str:
         raise ToolError("url 必须是以 http:// 或 https:// 开头的有效网页链接。")
 
     try:
-        jina_url: str = f"https://r.jina.ai/{cleaned_url}"
         response: requests.Response = requests.get(
-            jina_url,
-            timeout=30,
+            f"https://r.jina.ai/{cleaned_url}",
+            timeout=30,  # 单位：秒
             proxies=_get_requests_proxies(),
         )
         response.raise_for_status()
         return response.text
+    # 仅返回受控脱敏摘要并用 from None 断开异常链，防止原始异常正文泄露代理或请求凭据
     except requests.exceptions.RequestException as exc:
         raise ToolError(format_request_error("抓取网页内容", exc)) from None
 

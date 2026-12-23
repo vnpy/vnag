@@ -1,17 +1,20 @@
-from typing import Any
-from pathlib import Path
-from uuid import uuid4
+"""Ollama 原生 SDK 网关（支持本地/云端模型、交错思维链持久化与工具调用）。"""
+
 from collections.abc import Generator, Mapping
+from pathlib import Path
+from typing import Any, Final
+from uuid import uuid4
 
 from ollama import Client
 
-from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
-from vnag.gateways.catalog import merge_model_infos
-from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, ModelInfo
+from ..constant import AttachmentKind, FinishReason, Role
+from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
+from ..object import Delta, Message, ModelInfo, Request, Response, ToolCall, Usage
+from .catalog import merge_model_infos
 
 
-OLLAMA_FINISH_REASON_MAP: dict[str, FinishReason] = {
+# Ollama done_reason 映射：load/unload 表示仅完成模型装载或卸载的正常结束，归为 STOP
+OLLAMA_FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
     "stop": FinishReason.STOP,
     "length": FinishReason.LENGTH,
     "load": FinishReason.STOP,
@@ -19,25 +22,25 @@ OLLAMA_FINISH_REASON_MAP: dict[str, FinishReason] = {
 }
 
 
+def _extract_ollama_usage(response_or_chunk: Any) -> Usage:
+    """从 Ollama 完整响应或流式 done=True 尾块提取输入/输出 token 计数。"""
+    return Usage(
+        input_tokens=non_neg_int(getattr(response_or_chunk, "prompt_eval_count", None)),
+        output_tokens=non_neg_int(getattr(response_or_chunk, "eval_count", None)),
+    )
+
+
 class OllamaGateway(BaseGateway):
     """
-    Ollama 原生 SDK 网关
+    Ollama 原生 SDK 网关。
 
-    使用 ollama Python SDK 连接本地或云端 Ollama 服务，支持：
-    - thinking 字段的提取和流式输出
-    - 将 thinking 转换为内部 reasoning 结构，便于跨轮持久化
-    - 工具调用和工具结果回传
-    - 模型列表查询
-
-    reasoning 策略：
-    - UI 展示使用 `thinking` 字段
-    - 会话持久化和跨轮恢复使用 `reasoning` 列表
-    - assistant 历史消息会原样回传 thinking，以支持交错思维链
+    连接本地或云端 Ollama 服务，支持交错思维链（`thinking` 展示与 `reasoning` 持久化回传）、
+    函数调用与本地图片附件。
     """
 
     default_name: str = "Ollama"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "host": "http://localhost:11434",
         "api_key": "",
         "proxy": "",
@@ -46,18 +49,18 @@ class OllamaGateway(BaseGateway):
     }
 
     def __init__(self, gateway_name: str = "") -> None:
-        """构造函数"""
+        """初始化 Ollama 网关实例与默认思考档位及保活时长。"""
         if not gateway_name:
             gateway_name = self.default_name
-        self.gateway_name = gateway_name
+        self.gateway_name: str = gateway_name
 
-        self.client: Client | None = None
-        self.thinking_level: str = "medium"
-        self.keep_alive: str | int = "5m"
+        self.client: Client | None = None  # 经 init() 初始化后的 Ollama 客户端
+        self.thinking_level: str = "medium"  # gpt-oss 系列默认思考强度档位（low/medium/high）
+        self.keep_alive: str | int = "5m"  # 推理结束后模型在内存/显存中的保活时长
 
     def _get_message_thinking(self, msg: Message) -> str:
         """
-        获取消息中的 thinking 内容
+        获取消息中的 thinking 内容。
 
         优先使用 Message.thinking；若为空，则尝试从内部 reasoning
         结构中恢复 Ollama thinking 文本。
@@ -77,7 +80,7 @@ class OllamaGateway(BaseGateway):
         return "".join(parts)
 
     def _build_reasoning_items(self, thinking: str) -> list[dict[str, Any]]:
-        """将 thinking 文本封装为内部 reasoning 结构"""
+        """将 thinking 文本封装为内部 reasoning 结构。"""
         if not thinking:
             return []
 
@@ -93,10 +96,13 @@ class OllamaGateway(BaseGateway):
         images: list[str] = []
 
         for attachment in msg.attachments:
-            if attachment.kind == AttachmentKind.FILE:
-                raise ValueError("Ollama 网关暂不支持文件附件")
-            if attachment.kind != AttachmentKind.IMAGE:
-                raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
+            match attachment.kind:
+                case AttachmentKind.FILE:
+                    raise ValueError("Ollama 网关暂不支持文件附件")
+                case AttachmentKind.IMAGE:
+                    pass
+                case _:
+                    raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
             if attachment.url:
                 raise ValueError("Ollama 网关当前仅支持本地 path 图片附件")
@@ -107,6 +113,7 @@ class OllamaGateway(BaseGateway):
             if not file_path.is_file():
                 raise FileNotFoundError(f"附件文件不存在: {attachment.path}")
 
+            # Ollama Python SDK 直接接受本地路径并自动完成读取与编码
             images.append(str(file_path))
 
         return images
@@ -114,7 +121,7 @@ class OllamaGateway(BaseGateway):
     def _convert_tool_calls(
         self, tool_calls: list[ToolCall]
     ) -> list[dict[str, Any]]:
-        """将内部工具调用格式转换为 Ollama 消息格式"""
+        """将内部工具调用格式转换为 Ollama 消息格式。"""
         return [
             {
                 "function": {
@@ -127,7 +134,7 @@ class OllamaGateway(BaseGateway):
 
     def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         """
-        将内部 Message 格式转换为 Ollama chat messages
+        将内部 Message 格式转换为 Ollama chat messages。
 
         重要约束：
         - tool_results 需拆分为多条 tool 角色消息，并使用 tool_name
@@ -151,6 +158,7 @@ class OllamaGateway(BaseGateway):
 
             if msg.role == Role.ASSISTANT:
                 thinking: str = self._get_message_thinking(msg)
+                # Ollama 要求 assistant 消息必须带 content 键，仅有思考或工具调用时补空串
                 if msg.content or thinking or msg.tool_calls:
                     message_dict["content"] = msg.content or ""
                 if thinking:
@@ -183,6 +191,7 @@ class OllamaGateway(BaseGateway):
         if effort == "off":
             return False
 
+        # 仅 gpt-oss 系列支持 low/medium/high 分级思考；其余模型使用布尔开关 True
         model_name: str = model.lower()
         if "gpt-oss" in model_name:
             if effort in {"low", "medium", "high"}:
@@ -192,13 +201,14 @@ class OllamaGateway(BaseGateway):
         return True
 
     def _build_options(self, request: Request) -> dict[str, Any] | None:
-        """构建 Ollama options 参数"""
+        """构建 Ollama options 参数。"""
         options: dict[str, Any] = {}
 
         if request.temperature is not None:
             options["temperature"] = request.temperature
         if request.top_p is not None:
             options["top_p"] = request.top_p
+        # Ollama 以 num_predict 控制单次最大输出 token 数
         if request.max_tokens is not None:
             options["num_predict"] = request.max_tokens
 
@@ -224,9 +234,11 @@ class OllamaGateway(BaseGateway):
 
             name: str = getattr(function, "name", "") or ""
             raw_arguments: Any = getattr(function, "arguments", None)
+            # 兼容返回只读 Mapping 的 SDK 形态，转为普通 dict 供后续序列化使用
             if isinstance(raw_arguments, Mapping) and not isinstance(raw_arguments, dict):
                 raw_arguments = dict(raw_arguments)
             call_index: int = start_index + len(tool_calls)
+            # Ollama 协议不返回工具调用 ID，按响应 ID 与递增序号合成唯一标识
             tool_calls.append(
                 build_tool_call(
                     f"ollama-call-{response_id}-{call_index}",
@@ -238,7 +250,8 @@ class OllamaGateway(BaseGateway):
         return tool_calls
 
     def _get_finish_reason(self, done_reason: str | None, has_tool_calls: bool) -> FinishReason:
-        """将 Ollama done_reason 映射为内部 FinishReason"""
+        """将 Ollama done_reason 映射为内部 FinishReason。"""
+        # Ollama 产出工具调用时 done_reason 仍上报 stop，优先覆盖为 TOOL_CALLS
         if has_tool_calls:
             return FinishReason.TOOL_CALLS
 
@@ -264,6 +277,7 @@ class OllamaGateway(BaseGateway):
         self.keep_alive = setting.get("keep_alive", "5m")
 
         client_kwargs: dict[str, Any] = {"host": host}
+        # 对接 Ollama Cloud 或受鉴权保护的代理服务时，通过 Bearer 头透传 api_key
         if api_key:
             client_kwargs["headers"] = {
                 "Authorization": f"Bearer {api_key}"
@@ -273,8 +287,8 @@ class OllamaGateway(BaseGateway):
 
         try:
             self.client = Client(**client_kwargs)
-        except Exception as e:
-            self.write_log(sanitize_diagnostic(f"创建 Ollama 客户端失败: {e}"))
+        except Exception as exc:
+            self.write_log(sanitize_diagnostic(f"创建 Ollama 客户端失败: {exc}"))
             return False
 
         return True
@@ -307,7 +321,7 @@ class OllamaGateway(BaseGateway):
         return chat_params
 
     def invoke(self, request: Request) -> Response:
-        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
+        """常规调用接口：发送消息并一次性返回正文、思考内容、工具调用与用量。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return Response(id="", content="", usage=Usage())
@@ -317,8 +331,8 @@ class OllamaGateway(BaseGateway):
 
         try:
             response: Any = self.client.chat(**chat_params)
-        except Exception as e:
-            self.write_log(sanitize_diagnostic(f"Ollama 调用失败: {e}"))
+        except Exception as exc:
+            self.write_log(sanitize_diagnostic(f"Ollama 调用失败: {exc}"))
             return Response(id=response_id, content="", usage=Usage(), finish_reason=FinishReason.ERROR)
 
         message: Any = getattr(response, "message", None)
@@ -327,11 +341,7 @@ class OllamaGateway(BaseGateway):
         reasoning: list[dict[str, Any]] = self._build_reasoning_items(thinking)
         tool_calls: list[ToolCall] = self._parse_tool_calls(message, response_id)
 
-        usage: Usage = Usage(
-            input_tokens=non_neg_int(getattr(response, "prompt_eval_count", None)),
-            output_tokens=non_neg_int(getattr(response, "eval_count", None)),
-        )
-
+        usage: Usage = _extract_ollama_usage(response)
         finish_reason: FinishReason = self._get_finish_reason(
             getattr(response, "done_reason", None),
             has_tool_calls=bool(tool_calls),
@@ -355,7 +365,7 @@ class OllamaGateway(BaseGateway):
         )
 
     def stream(self, request: Request) -> Generator[Delta]:
-        """流式调用接口"""
+        """流式调用 Ollama chat 接口，增量产出思考文本、正文与结束统计。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return
@@ -375,6 +385,7 @@ class OllamaGateway(BaseGateway):
                 thinking_delta: str = getattr(message, "thinking", "") or ""
                 if thinking_delta:
                     delta.thinking = thinking_delta
+                    # 同步封装为 ollama_thinking 供上层持久化，下轮回传以维持交错思维链
                     delta.reasoning = self._build_reasoning_items(thinking_delta)
                     should_yield = True
 
@@ -392,11 +403,9 @@ class OllamaGateway(BaseGateway):
                         )
                     )
 
+            # Ollama 仅在 done=True 尾块附带 token 统计与结束原因，并在此统一汇总工具调用
             if getattr(chunk, "done", False):
-                delta.usage = Usage(
-                    input_tokens=non_neg_int(getattr(chunk, "prompt_eval_count", None)),
-                    output_tokens=non_neg_int(getattr(chunk, "eval_count", None)),
-                )
+                delta.usage = _extract_ollama_usage(chunk)
                 delta.finish_reason = self._get_finish_reason(
                     getattr(chunk, "done_reason", None),
                     has_tool_calls=bool(accumulated_tool_calls),
@@ -409,15 +418,15 @@ class OllamaGateway(BaseGateway):
                 yield delta
 
     def list_models(self) -> list[ModelInfo]:
-        """查询可用模型列表"""
+        """查询当前 Ollama 服务可用模型列表并合并静态能力元数据。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return []
 
         try:
             response: Any = self.client.list()
-        except Exception as e:
-            self.write_log(sanitize_diagnostic(f"查询 Ollama 模型列表失败: {e}"))
+        except Exception as exc:
+            self.write_log(sanitize_diagnostic(f"查询 Ollama 模型列表失败: {exc}"))
             return []
 
         model_names: set[str] = set()

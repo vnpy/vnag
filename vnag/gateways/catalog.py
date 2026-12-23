@@ -1,4 +1,10 @@
-"""静态模型能力元数据目录与在线模型列表合并辅助。"""
+"""
+静态模型能力元数据目录与在线模型列表合并辅助。
+
+多数厂商的 `/models` 接口仅返回模型 ID，缺少上下文窗口、最大输出与推理档位等能力元数据；
+本模块维护离线主力模型目录、支持带日期后缀快照 ID 的基线回退匹配，
+并提供在线列表与静态目录的无副作用合并能力。
+"""
 
 from collections.abc import Sequence
 import re
@@ -12,14 +18,17 @@ __all__ = [
     "merge_model_infos",
 ]
 
+# 匹配末尾日期快照后缀（-YYYYMMDD 或 -YYYY-MM-DD），供未知快照 ID 回退到基线模型
 _DATE_SUFFIX_PATTERN: Final[re.Pattern[str]] = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 
+# 常见厂商别名归一化映射（如调用方传 moonshot/qwen/google 时统一对齐目录 provider）
 _PROVIDER_ALIASES: Final[dict[str, str]] = {
     "moonshot": "kimi",
     "qwen": "bailian",
     "google": "gemini",
 }
 
+# 各厂商与代际模型支持的推理强度档位预设
 _EFFORTS_BINARY: Final[tuple[str, ...]] = ("off", "on")
 _EFFORTS_STANDARD: Final[tuple[str, ...]] = ("low", "medium", "high")
 _EFFORTS_STANDARD_OFF: Final[tuple[str, ...]] = ("off", "low", "medium", "high")
@@ -74,6 +83,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         reasoning_efforts=list(_EFFORTS_DEEPSEEK),
         default_reasoning_effort="off",
     ),
+
     # Anthropic
     ModelInfo(
         id="claude-opus-4-7",
@@ -120,6 +130,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         reasoning_efforts=list(_EFFORTS_STANDARD_OFF),
         default_reasoning_effort="off",
     ),
+
     # OpenAI
     ModelInfo(
         id="gpt-5.4",
@@ -164,6 +175,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         context_window=128_000,
         max_output_tokens=16_384,
     ),
+
     # Gemini
     ModelInfo(
         id="gemini-2.5-pro",
@@ -183,6 +195,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         reasoning_efforts=list(_EFFORTS_STANDARD_OFF),
         default_reasoning_effort="medium",
     ),
+
     # MiniMax
     ModelInfo(
         id="MiniMax-M2.5",
@@ -198,6 +211,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         context_window=204_800,
         max_output_tokens=16_384,
     ),
+
     # 智谱
     ModelInfo(
         id="glm-4.7",
@@ -217,6 +231,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         reasoning_efforts=list(_EFFORTS_BINARY),
         default_reasoning_effort="on",
     ),
+
     # Kimi / Moonshot
     ModelInfo(
         id="kimi-k2.5",
@@ -232,6 +247,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         context_window=262_144,
         max_output_tokens=32_768,
     ),
+
     # 百炼
     ModelInfo(
         id="qwen3-max",
@@ -251,6 +267,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         reasoning_efforts=list(_EFFORTS_BINARY),
         default_reasoning_effort="off",
     ),
+
     # 火山
     ModelInfo(
         id="doubao-seed-1-6",
@@ -261,6 +278,7 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
         reasoning_efforts=list(_EFFORTS_BINARY),
         default_reasoning_effort="on",
     ),
+
     # OpenRouter
     ModelInfo(
         id="anthropic/claude-sonnet-4.5",
@@ -282,9 +300,11 @@ _STATIC_MODELS: Final[tuple[ModelInfo, ...]] = (
     ),
 )
 
+# 双级静态索引：优先按 (provider, id) 精确命中以区分跨平台同名模型，未命中时再按 id 兜底
 _MODEL_BY_PROVIDER_ID: Final[dict[tuple[str, str], ModelInfo]] = {
     (item.provider, item.id): item for item in _STATIC_MODELS
 }
+
 _MODEL_BY_ID: Final[dict[str, ModelInfo]] = {
     item.id: item for item in _STATIC_MODELS
 }
@@ -302,6 +322,7 @@ def _lookup_static_model(model_id: str, provider: str) -> ModelInfo | None:
         found: ModelInfo | None = _MODEL_BY_PROVIDER_ID.get((_normalize_provider(provider), model_id))
         if found is not None:
             return found
+
     return _MODEL_BY_ID.get(model_id)
 
 
@@ -311,6 +332,7 @@ def get_model_info(model_id: str, *, provider: str = "") -> ModelInfo | None:
     if found is not None:
         return found.model_copy(deep=True)
 
+    # 剥离末尾日期后缀后回退匹配基线模型，但返回值须保留带日期的原始快照 ID
     base_id: str = _DATE_SUFFIX_PATTERN.sub("", model_id)
     if base_id and base_id != model_id:
         found = _lookup_static_model(base_id, provider)
@@ -348,6 +370,7 @@ def merge_model_infos(
     merged: list[ModelInfo] = []
 
     for item in dynamic:
+        # 显式提供 static 时按调用方目录精确查找；未提供时回退内置目录（含日期后缀匹配）
         base: ModelInfo | None = (
             static_map.get(item.id)
             if static_map is not None
@@ -357,6 +380,8 @@ def merge_model_infos(
             merged.append(item.model_copy(deep=True))
             continue
 
+        # 数值与字符串字段用 or 把 0/空串视为在线缺失并补全；
+        # default_reasoning_effort 允许显式非 None 值（含空串），故仅在 is None 时回退
         merged.append(
             ModelInfo(
                 id=item.id,

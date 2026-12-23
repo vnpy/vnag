@@ -11,13 +11,13 @@ from .setting import load_gateway_type
 
 
 def load_gateway_setting(gateway_type: str) -> dict[str, Any]:
-    """加载指定 gateway 的连接设置"""
+    """从 connect_{gateway_type.lower()}.json 加载指定 gateway 的连接设置。"""
     filename: str = f"connect_{gateway_type.lower()}.json"
     return load_json(filename)
 
 
 def save_gateway_setting(gateway_type: str, setting: dict[str, Any]) -> None:
-    """保存指定 gateway 的连接设置"""
+    """将指定 gateway 的连接设置保存到 connect_{gateway_type.lower()}.json。"""
     filename: str = f"connect_{gateway_type.lower()}.json"
     save_json(filename, setting)
 

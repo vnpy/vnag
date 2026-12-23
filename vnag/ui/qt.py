@@ -1,3 +1,5 @@
+"""PySide6 模块聚合、无控制台标准流兜底与 QApplication 初始化辅助。"""
+
 import ctypes
 import platform
 import sys
@@ -12,7 +14,8 @@ from ..utility import TEMP_DIR
 from .setting import load_font_family, load_font_size
 
 
-# 重定向 stdout/stderr，解决 pythonw.exe 启动问题
+# Windows 下通过 pythonw.exe 无控制台启动时 stdout/stderr 为 None，
+# 直接打印或库写入会报错，因此统一重定向到临时目录下的日志文件兜底
 if sys.executable.endswith("pythonw.exe"):
     pythonw_log_folder: Path = TEMP_DIR.joinpath("pythonw_log")
     pythonw_log_folder.mkdir(parents=True, exist_ok=True)
@@ -26,7 +29,7 @@ if sys.executable.endswith("pythonw.exe"):
 
 
 def create_qapp() -> QtWidgets.QApplication:
-    """创建Qt应用"""
+    """创建并配置全局 QApplication（深色样式表、持久化字体、应用图标与 Windows 任务栏标识）。"""
     # 设置样式
     qapp: QtWidgets.QApplication = QtWidgets.QApplication(sys.argv)
     qapp.setStyleSheet(qdarkstyle.load_stylesheet(qt_api="pyside6"))
@@ -42,7 +45,7 @@ def create_qapp() -> QtWidgets.QApplication:
     icon: QtGui.QIcon = QtGui.QIcon(str(icon_path))
     qapp.setWindowIcon(icon)
 
-    # 设置进程ID
+    # Windows 下显式设置 AppUserModelID，使任务栏按独立应用分组并展示自定义图标而非归入 python.exe
     if "Windows" in platform.uname():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vnag")
 

@@ -1,27 +1,40 @@
-import os
+"""AWS Bedrock Converse API 网关（支持 Claude 自适应/固定预算思考、密文回放与多模态工具附件）。"""
+
 import base64
-import re
-from typing import Any, Final
-from pathlib import Path
 from collections.abc import Generator
 import mimetypes
+import os
+from pathlib import Path
+import re
+from typing import Any, Final
 
 import boto3
 from botocore.config import Config as BotoConfig
 
-from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
-from vnag.gateways.catalog import merge_model_infos
-from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, ToolResult, Attachment, ModelInfo
-from vnag.tools._image import (
+from ..constant import AttachmentKind, FinishReason, Role
+from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
+from ..object import (
+    Attachment,
+    Delta,
+    Message,
+    ModelInfo,
+    Request,
+    Response,
+    ToolCall,
+    ToolResult,
+    Usage,
+)
+from ..tools._image import (
     ToolImageSnapshot,
     append_tool_image_notes,
     format_unavailable_tool_image_note,
     resolve_tool_image_bytes,
 )
+from .catalog import merge_model_infos
 
 
-BEDROCK_FINISH_REASON_MAP: dict[str, FinishReason] = {
+# Bedrock Converse stopReason 到内部 FinishReason 的映射
+BEDROCK_FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
     "end_turn": FinishReason.STOP,
     "max_tokens": FinishReason.LENGTH,
     "stop_sequence": FinishReason.STOP,
@@ -30,7 +43,7 @@ BEDROCK_FINISH_REASON_MAP: dict[str, FinishReason] = {
 
 # 这些模型只接受 adaptive thinking；budget_tokens 会被拒绝。
 # 子串同时覆盖 4.6/4.7/4.8 以及 5、5.1、5.5。
-_ADAPTIVE_THINKING_MARKERS: tuple[str, ...] = (
+_ADAPTIVE_THINKING_MARKERS: Final[tuple[str, ...]] = (
     "claude-opus-4-6",
     "claude-sonnet-4-6",
     "claude-opus-4-7",
@@ -43,11 +56,12 @@ _ADAPTIVE_THINKING_MARKERS: tuple[str, ...] = (
 )
 
 # Fable / Mythos 连 disabled 也不接受，请求里仍要发 adaptive。
-_ADAPTIVE_ONLY_MARKERS: tuple[str, ...] = (
+_ADAPTIVE_ONLY_MARKERS: Final[tuple[str, ...]] = (
     "claude-fable-5",
     "claude-mythos-5",
 )
 
+# Bedrock adaptive thinking 允许的 output_config.effort 档位白名单
 _BEDROCK_VALID_EFFORTS: Final[frozenset[str]] = frozenset({
     "low",
     "medium",
@@ -55,6 +69,8 @@ _BEDROCK_VALID_EFFORTS: Final[frozenset[str]] = frozenset({
     "xhigh",
     "max",
 })
+
+# Bedrock Converse 图片块支持的格式及单图大小/分辨率硬上限（3.75 MiB、8000 px）
 _BEDROCK_IMAGE_FORMATS: Final[frozenset[str]] = frozenset({
     "png",
     "jpeg",
@@ -63,14 +79,17 @@ _BEDROCK_IMAGE_FORMATS: Final[frozenset[str]] = frozenset({
 })
 _BEDROCK_IMAGE_MAX_BYTES: Final[int] = 3_932_160
 _BEDROCK_IMAGE_MAX_DIMENSION: Final[int] = 8000
+
+# Bedrock document.name 合法字符清洗与连续空白折叠正则
 _BEDROCK_DOC_NAME_INVALID_RE: Final[re.Pattern[str]] = re.compile(r"[^0-9A-Za-z\s\-\(\)\[\]]+")
 _BEDROCK_MULTI_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
 
 
 def _extract_bedrock_usage(raw_usage: dict[str, Any] | None) -> Usage:
-    """从 Bedrock Converse usage 字典提取四桶用量。"""
+    """从 Bedrock Converse usage 字典提取非重叠四桶用量（inputTokens 不含缓存，不做减法）。"""
     if not isinstance(raw_usage, dict):
         return Usage()
+    # Bedrock 返回的 inputTokens 与 cacheReadInputTokens/cacheWriteInputTokens 互不重叠，直接透传
     return Usage(
         input_tokens=non_neg_int(raw_usage.get("inputTokens")),
         output_tokens=non_neg_int(raw_usage.get("outputTokens")),
@@ -80,11 +99,11 @@ def _extract_bedrock_usage(raw_usage: dict[str, Any] | None) -> Usage:
 
 
 class BedrockGateway(BaseGateway):
-    """连接 AWS Bedrock Converse API 的网关，提供统一接口"""
+    """连接 AWS Bedrock Converse API 的网关，支持思考块、密文回放与多模态工具结果。"""
 
     default_name: str = "Bedrock"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "region_name": "us-east-1",
         "api_key": "",
         "proxy": "",
@@ -94,12 +113,16 @@ class BedrockGateway(BaseGateway):
     }
 
     def __init__(self, gateway_name: str = "") -> None:
-        """构造函数"""
+        """初始化 Bedrock 网关实例与默认思考参数。"""
         if not gateway_name:
             gateway_name = self.default_name
-        self.gateway_name = gateway_name
+        self.gateway_name: str = gateway_name
+
+        # 数据面客户端（bedrock-runtime，推理调用）与控制面客户端（bedrock，列举模型）
         self.client: Any | None = None
         self.meta_client: Any | None = None
+
+        # 网关级默认思考配置（仅对 Bedrock 托管的 Anthropic 模型生效）
         self.thinking_mode: str = "adaptive"
         self.thinking_effort: str = "medium"
         self.thinking_budget_tokens: int = 2000
@@ -140,52 +163,55 @@ class BedrockGateway(BaseGateway):
         unavailable_notes: list[str] = []
 
         for attachment in attachments:
-            if attachment.kind == AttachmentKind.IMAGE:
-                if is_tool_result:
-                    if attachment.url:
-                        raise ValueError("Bedrock 网关当前仅支持本地 path 附件")
-                    snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(
-                        attachment,
-                        max_bytes=_BEDROCK_IMAGE_MAX_BYTES,
-                        max_dimension=_BEDROCK_IMAGE_MAX_DIMENSION,
-                    )
-                    if snapshot is None:
-                        unavailable_notes.append(format_unavailable_tool_image_note(attachment))
-                        continue
-                    raw_bytes, mime = snapshot.data, snapshot.mime
-                else:
+            match attachment.kind:
+                case AttachmentKind.IMAGE:
+                    if is_tool_result:
+                        if attachment.url:
+                            raise ValueError("Bedrock 网关当前仅支持本地 path 附件")
+                        # 工具图片按 Bedrock 体积与分辨率硬上限缩放读取；快照缺失时降级为文本占位
+                        snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(
+                            attachment,
+                            max_bytes=_BEDROCK_IMAGE_MAX_BYTES,
+                            max_dimension=_BEDROCK_IMAGE_MAX_DIMENSION,
+                        )
+                        if snapshot is None:
+                            unavailable_notes.append(format_unavailable_tool_image_note(attachment))
+                            continue
+                        raw_bytes, mime = snapshot.data, snapshot.mime
+                    else:
+                        raw_bytes, mime = self._read_attachment_bytes(attachment)
+
+                    if not mime.startswith("image/"):
+                        raise ValueError(f"Bedrock 不支持的图片 MIME 类型: {mime}")
+                    image_format: str = mime.split("/", maxsplit=1)[1].lower()
+                    # Bedrock Converse 图片格式枚举仅认 "jpeg"，不认 "jpg"
+                    if image_format == "jpg":
+                        image_format = "jpeg"
+                    if image_format not in _BEDROCK_IMAGE_FORMATS:
+                        raise ValueError(f"Bedrock 不支持的图片格式: {mime}")
+                    content_blocks.append({
+                        "image": {
+                            "format": image_format,
+                            # Converse API 直接接收原始 bytes，无需手动 base64 编码
+                            "source": {"bytes": raw_bytes},
+                        }
+                    })
+
+                case AttachmentKind.FILE:
                     raw_bytes, mime = self._read_attachment_bytes(attachment)
+                    if mime != "application/pdf":
+                        raise ValueError("Bedrock 网关当前仅支持 PDF 文件附件")
+                    has_document = True
+                    content_blocks.append({
+                        "document": {
+                            "format": "pdf",
+                            "name": self._resolve_attachment_name(attachment),
+                            "source": {"bytes": raw_bytes},
+                        }
+                    })
 
-                if not mime.startswith("image/"):
-                    raise ValueError(f"Bedrock 不支持的图片 MIME 类型: {mime}")
-                image_format: str = mime.split("/", maxsplit=1)[1].lower()
-                if image_format == "jpg":
-                    image_format = "jpeg"
-                if image_format not in _BEDROCK_IMAGE_FORMATS:
-                    raise ValueError(f"Bedrock 不支持的图片格式: {mime}")
-                content_blocks.append({
-                    "image": {
-                        "format": image_format,
-                        "source": {"bytes": raw_bytes},
-                    }
-                })
-                continue
-
-            if attachment.kind == AttachmentKind.FILE:
-                raw_bytes, mime = self._read_attachment_bytes(attachment)
-                if mime != "application/pdf":
-                    raise ValueError("Bedrock 网关当前仅支持 PDF 文件附件")
-                has_document = True
-                content_blocks.append({
-                    "document": {
-                        "format": "pdf",
-                        "name": self._resolve_attachment_name(attachment),
-                        "source": {"bytes": raw_bytes},
-                    }
-                })
-                continue
-
-            raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
+                case _:
+                    raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
         return content_blocks, has_document, unavailable_notes
 
@@ -208,17 +234,14 @@ class BedrockGateway(BaseGateway):
             content_blocks.append({"text": combined_text})
         content_blocks.extend(attachment_blocks)
 
+        # Bedrock Converse 硬约束：携带 document 块的消息必须至少包含一个非空 text 块
         if has_document and not any("text" in block for block in content_blocks):
             content_blocks.insert(0, {"text": "请分析该文档。"})
 
         return content_blocks
 
-    def _build_user_content(self, msg: Message) -> list[dict[str, Any]]:
-        """构造 Bedrock user content blocks。"""
-        return self._build_content_blocks(msg.content, msg.attachments)
-
     def _build_tool_result_content(self, tool_result: ToolResult) -> list[dict[str, Any]]:
-        """构造 Bedrock Converse toolResult content blocks。"""
+        """构造 Bedrock Converse toolResult content blocks（无附件时保留单文本块以满足非空约束）。"""
         if not tool_result.attachments:
             return [{"text": tool_result.content}]
         return self._build_content_blocks(
@@ -231,7 +254,7 @@ class BedrockGateway(BaseGateway):
         self, messages: list[Message]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """
-        将内部格式转换为 Bedrock Converse 格式
+        将内部格式转换为 Bedrock Converse 格式。
 
         返回 (system_prompts, bedrock_messages)。
         system 消息单独提取；其余转换为 content block 数组。
@@ -261,6 +284,7 @@ class BedrockGateway(BaseGateway):
                         "toolUseId": tr.id,
                         "content": self._build_tool_result_content(tr),
                     }
+                    # 仅工具执行失败时附带 status="error"（省略即默认成功）
                     if tr.is_error:
                         tool_result_block["status"] = "error"
                     content_blocks.append({"toolResult": tool_result_block})
@@ -300,15 +324,15 @@ class BedrockGateway(BaseGateway):
                     })
                 continue
 
-            # user 消息
-            _append_user_blocks(self._build_user_content(msg))
+            _append_user_blocks(self._build_content_blocks(msg.content, msg.attachments))
 
         return system_prompts, bedrock_messages
 
     def _build_reasoning_content_block(
         self, item: dict[str, Any]
     ) -> dict[str, Any] | None:
-        """把内部 reasoning item 还原成一个 Converse content block。
+        """
+        把内部 reasoning item 还原成一个 Converse content block。
 
         reasoningText.text 在请求侧必填。扩展思考模型会返回只有 signature、
         或 text 为空的块；回放时补上空字符串，否则 botocore 会拒绝。
@@ -338,7 +362,7 @@ class BedrockGateway(BaseGateway):
         self, content_blocks: list[dict[str, Any]]
     ) -> tuple[str, list[dict[str, Any]]]:
         """
-        从 Bedrock 响应的 content blocks 中提取 reasoning 信息
+        从 Bedrock 响应的 content blocks 中提取 reasoning 信息。
 
         返回 (thinking_text, reasoning_list)。
         thinking_text 用于 UI 展示；reasoning_list 保留完整结构供跨轮回传。
@@ -403,6 +427,7 @@ class BedrockGateway(BaseGateway):
         if signature:
             item["signature"] = signature
 
+        # 流式 redactedContent 可能分片下发，先以原始 bytes 累积拼接，待块闭合时再统一 base64 编码
         redacted: Any = rc_delta.get("redactedContent")
         if redacted is not None:
             raw: bytes = redacted.encode("utf-8") if isinstance(redacted, str) else bytes(redacted)
@@ -460,27 +485,31 @@ class BedrockGateway(BaseGateway):
         reasoning_effort: str | None = None,
     ) -> dict[str, Any] | None:
         """按模型能力与请求推理强度构造 Bedrock 的 thinking 配置。"""
+        # 代际 1：非 Anthropic 托管模型不支持 Claude thinking 字段，直接忽略
         normalized_model_id: str = model_id.lower()
         if "anthropic" not in normalized_model_id:
             return None
 
-        req_effort: str = (reasoning_effort or "").strip().lower()
+        requested_effort: str = (reasoning_effort or "").strip().lower()
         adaptive_effort: str | None = (
-            req_effort if req_effort in _BEDROCK_VALID_EFFORTS else None
+            requested_effort if requested_effort in _BEDROCK_VALID_EFFORTS else None
         )
 
+        # 代际 2：Fable / Mythos 仅接受 adaptive（连 disabled 亦不允许）
         if self._adaptive_only_thinking(normalized_model_id):
             return self._adaptive_request_fields("adaptive", effort=adaptive_effort)
 
+        # 代际 3：Claude 4.6+ 自适应思考代际，按请求/默认配置切换 disabled 或 adaptive
         if self._supports_adaptive_thinking(normalized_model_id):
-            if req_effort == "off":
+            if requested_effort == "off":
                 return {"thinking": {"type": "disabled"}}
-            if not req_effort and self.thinking_mode == "disabled":
+            if not requested_effort and self.thinking_mode == "disabled":
                 return self._adaptive_request_fields("disabled")
             return self._adaptive_request_fields("adaptive", effort=adaptive_effort)
 
-        if req_effort == "off" or (
-            not req_effort and self.thinking_mode == "disabled"
+        # 代际 4：旧代际固定预算思考（off/disabled 时不发字段，启用时下发 budget_tokens）
+        if requested_effort == "off" or (
+            not requested_effort and self.thinking_mode == "disabled"
         ):
             return None
 
@@ -505,9 +534,9 @@ class BedrockGateway(BaseGateway):
         ):
             return None
 
-        req_effort: str = (reasoning_effort or "").strip().lower()
-        if req_effort == "off" or (
-            not req_effort and self.thinking_mode == "disabled"
+        requested_effort: str = (reasoning_effort or "").strip().lower()
+        if requested_effort == "off" or (
+            not requested_effort and self.thinking_mode == "disabled"
         ):
             return None
 
@@ -527,7 +556,7 @@ class BedrockGateway(BaseGateway):
             self.write_log("  - region_name: 区域未设置")
             return False
 
-        # 通过环境变量注入 API Key 认证
+        # 通过环境变量注入 Bedrock Bearer Token 认证（botocore 会自动读取 AWS_BEARER_TOKEN_BEDROCK）
         if api_key:
             os.environ["AWS_BEARER_TOKEN_BEDROCK"] = api_key
 
@@ -540,6 +569,7 @@ class BedrockGateway(BaseGateway):
             config_kwargs["proxies"] = {"https": proxy}
         boto_config = BotoConfig(**config_kwargs)
 
+        # 分别初始化数据面（bedrock-runtime）与控制面（bedrock）客户端
         try:
             self.client = boto3.client(
                 service_name="bedrock-runtime",
@@ -603,7 +633,7 @@ class BedrockGateway(BaseGateway):
         return converse_params
 
     def invoke(self, request: Request) -> Response:
-        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
+        """常规调用接口：发送消息并一次性返回正文、思考与推理块、工具调用与用量。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return Response(id="", content="", usage=Usage())
@@ -611,49 +641,35 @@ class BedrockGateway(BaseGateway):
         converse_params: dict[str, Any] = self._build_converse_params(request)
         response: dict[str, Any] = self.client.converse(**converse_params)
 
-        # 提取 usage
         usage: Usage = _extract_bedrock_usage(response.get("usage"))
-
-        # 提取 finish reason
         stop_reason: str = response.get("stopReason", "")
         finish_reason: FinishReason = BEDROCK_FINISH_REASON_MAP.get(
             stop_reason, FinishReason.UNKNOWN
         )
 
-        # 提取响应内容
         output_message: dict[str, Any] = response.get("output", {}).get(
             "message", {}
         )
-        content_blocks: list[dict[str, Any]] = output_message.get(
-            "content", []
-        )
+        content_blocks: list[dict[str, Any]] = output_message.get("content", [])
 
         content: str = ""
         tool_calls: list[ToolCall] = []
-
-        # 提取 reasoning
-        thinking, reasoning = self._extract_reasoning_from_blocks(
-            content_blocks
-        )
+        thinking, reasoning = self._extract_reasoning_from_blocks(content_blocks)
 
         for block in content_blocks:
             if "text" in block:
                 content += block["text"]
             elif "toolUse" in block:
-                tu: dict[str, Any] = block["toolUse"]
+                tool_use: dict[str, Any] = block["toolUse"]
                 tool_calls.append(
                     build_tool_call(
-                        tu.get("toolUseId", ""),
-                        tu.get("name", ""),
-                        tu.get("input", {}),
+                        tool_use.get("toolUseId", ""),
+                        tool_use.get("name", ""),
+                        tool_use.get("input", {}),
                     )
                 )
 
-        # 构建消息对象
-        response_id: str = response.get(
-            "ResponseMetadata", {}
-        ).get("RequestId", "")
-
+        response_id: str = response.get("ResponseMetadata", {}).get("RequestId", "")
         message = Message(
             role=Role.ASSISTANT,
             content=content,
@@ -672,124 +688,98 @@ class BedrockGateway(BaseGateway):
         )
 
     def stream(self, request: Request) -> Generator[Delta]:
-        """流式调用接口"""
+        """流式调用 Bedrock ConverseStream，按块拼装工具参数与完整推理项。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return
 
         converse_params: dict[str, Any] = self._build_converse_params(request)
-        response: dict[str, Any] = self.client.converse_stream(
-            **converse_params
-        )
-
-        response_id: str = response.get(
-            "ResponseMetadata", {}
-        ).get("RequestId", "")
+        response: dict[str, Any] = self.client.converse_stream(**converse_params)
+        response_id: str = response.get("ResponseMetadata", {}).get("RequestId", "")
 
         # 按 contentBlockIndex 累积工具调用和未完成的推理块
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
         pending_reasoning: dict[int, dict[str, Any]] = {}
 
         event_stream: Any = response.get("stream", [])
-
         for event in event_stream:
-            # contentBlockStart：记录工具调用和 reasoning 块的起始
-            if "contentBlockStart" in event:
-                start_data: dict[str, Any] = event["contentBlockStart"]
-                block_index: int = start_data.get("contentBlockIndex", 0)
-                start_block: dict[str, Any] = start_data.get("start", {})
+            match event:
+                case {"contentBlockStart": start_data}:
+                    block_index: int = start_data.get("contentBlockIndex", 0)
+                    start_block: dict[str, Any] = start_data.get("start", {})
+                    if "toolUse" in start_block:
+                        tool_use_start: dict[str, Any] = start_block["toolUse"]
+                        accumulated_tool_calls[block_index] = {
+                            "id": tool_use_start.get("toolUseId", ""),
+                            "name": tool_use_start.get("name", ""),
+                            "input": "",
+                        }
 
-                if "toolUse" in start_block:
-                    tu_start: dict[str, Any] = start_block["toolUse"]
-                    accumulated_tool_calls[block_index] = {
-                        "id": tu_start.get("toolUseId", ""),
-                        "name": tu_start.get("name", ""),
-                        "input": "",
-                    }
+                case {"contentBlockDelta": delta_data}:
+                    block_index = delta_data.get("contentBlockIndex", 0)
+                    delta_block: dict[str, Any] = delta_data.get("delta", {})
 
-            # contentBlockDelta：处理文本、reasoning、工具调用增量
-            elif "contentBlockDelta" in event:
-                delta_data: dict[str, Any] = event["contentBlockDelta"]
-                block_index = delta_data.get("contentBlockIndex", 0)
-                delta_block: dict[str, Any] = delta_data.get("delta", {})
+                    if "text" in delta_block:
+                        yield Delta(id=response_id, content=delta_block["text"])
 
-                # 文本增量
-                if "text" in delta_block:
+                    elif "reasoningContent" in delta_block:
+                        # reasoning 增量先攒在块内，文本仍实时交给界面
+                        thinking_text: str = self._append_reasoning_delta(
+                            pending_reasoning,
+                            block_index,
+                            delta_block["reasoningContent"],
+                        )
+                        if thinking_text:
+                            yield Delta(id=response_id, thinking=thinking_text)
+
+                    elif "toolUse" in delta_block and block_index in accumulated_tool_calls:
+                        accumulated_tool_calls[block_index]["input"] += delta_block[
+                            "toolUse"
+                        ].get("input", "")
+
+                case {"contentBlockStop": stop_block_data}:
+                    # 推理块结束才交出完整项；未收到 stop 的半截块不回放
+                    stop_index: int = stop_block_data.get("contentBlockIndex", 0)
+                    finished: dict[str, Any] | None = self._finish_reasoning_block(
+                        pending_reasoning,
+                        stop_index,
+                    )
+                    if finished:
+                        yield Delta(id=response_id, reasoning=[finished])
+
+                case {"messageStop": stop_data}:
+                    stop_reason: str = stop_data.get("stopReason", "")
+                    finish_reason: FinishReason = BEDROCK_FINISH_REASON_MAP.get(
+                        stop_reason, FinishReason.UNKNOWN
+                    )
+                    delta = Delta(id=response_id, finish_reason=finish_reason)
+
+                    # 只要累积了工具调用就按 block_index 排序输出，绝不静默吞掉坏 JSON 或截断参数
+                    if accumulated_tool_calls:
+                        tool_calls: list[ToolCall] = []
+                        for block_idx in sorted(accumulated_tool_calls):
+                            tc_data: dict[str, Any] = accumulated_tool_calls[block_idx]
+                            raw_input: str = tc_data["input"]
+                            # 仅在正常 TOOL_CALLS 终态下将无参工具的空输入补全为 "{}"；LENGTH 截断时保留空串暴露解析错
+                            if finish_reason == FinishReason.TOOL_CALLS and raw_input == "":
+                                raw_input = "{}"
+                            tool_calls.append(
+                                build_tool_call(tc_data["id"], tc_data["name"], raw_input)
+                            )
+                        accumulated_tool_calls.clear()
+                        delta.tool_calls = tool_calls
+
+                    yield delta
+
+                case {"metadata": meta_raw}:
+                    meta: dict[str, Any] = meta_raw or {}
                     yield Delta(
                         id=response_id,
-                        content=delta_block["text"],
+                        usage=_extract_bedrock_usage(meta.get("usage")),
                     )
-
-                # reasoning 增量先攒在块内，文本仍实时交给界面
-                elif "reasoningContent" in delta_block:
-                    thinking_text: str = self._append_reasoning_delta(
-                        pending_reasoning,
-                        block_index,
-                        delta_block["reasoningContent"],
-                    )
-                    if thinking_text:
-                        yield Delta(id=response_id, thinking=thinking_text)
-
-                # 工具调用输入增量
-                elif "toolUse" in delta_block:
-                    tu_delta: dict[str, Any] = delta_block["toolUse"]
-                    if block_index in accumulated_tool_calls:
-                        accumulated_tool_calls[block_index][
-                            "input"
-                        ] += tu_delta.get("input", "")
-
-            # 推理块结束才交出完整项。未收到 stop 的半截块不回放。
-            elif "contentBlockStop" in event:
-                stop_index: int = event["contentBlockStop"].get(
-                    "contentBlockIndex",
-                    0,
-                )
-                finished: dict[str, Any] | None = self._finish_reasoning_block(
-                    pending_reasoning,
-                    stop_index,
-                )
-                if finished:
-                    yield Delta(id=response_id, reasoning=[finished])
-
-            # messageStop：包含结束原因
-            elif "messageStop" in event:
-                stop_data: dict[str, Any] = event["messageStop"]
-                stop_reason: str = stop_data.get("stopReason", "")
-                finish_reason: FinishReason = BEDROCK_FINISH_REASON_MAP.get(
-                    stop_reason, FinishReason.UNKNOWN
-                )
-
-                delta = Delta(
-                    id=response_id,
-                    finish_reason=finish_reason,
-                )
-
-                # 只要累积了工具调用就按 block_index 排序输出，绝不静默吞掉坏 JSON 或截断参数
-                if accumulated_tool_calls:
-                    tool_calls: list[ToolCall] = []
-                    for block_idx in sorted(accumulated_tool_calls):
-                        tc_data: dict[str, Any] = accumulated_tool_calls[block_idx]
-                        raw_input: str = tc_data["input"]
-                        if finish_reason == FinishReason.TOOL_CALLS and raw_input == "":
-                            raw_input = "{}"
-                        tool_calls.append(
-                            build_tool_call(tc_data["id"], tc_data["name"], raw_input)
-                        )
-                    accumulated_tool_calls.clear()
-                    delta.tool_calls = tool_calls
-
-                yield delta
-
-            # metadata：包含 usage 信息
-            elif "metadata" in event:
-                meta: dict[str, Any] = event["metadata"] or {}
-                yield Delta(
-                    id=response_id,
-                    usage=_extract_bedrock_usage(meta.get("usage")),
-                )
 
     def list_models(self) -> list[ModelInfo]:
-        """通过 Bedrock ListFoundationModels 查询支持文本输出的模型列表"""
+        """通过 Bedrock ListFoundationModels 查询支持文本输出的活跃模型列表。"""
         if not self.meta_client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return []
@@ -798,23 +788,24 @@ class BedrockGateway(BaseGateway):
             response: dict[str, Any] = self.meta_client.list_foundation_models(
                 byOutputModality="TEXT",
             )
-        except Exception as e:
-            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {e}"))
+        except Exception as exc:
+            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {exc}"))
             return []
 
         summaries: list[dict[str, Any]] = response.get("modelSummaries", [])
         infos: list[ModelInfo] = []
 
-        for s in summaries:
-            model_id: str = s.get("modelId", "")
+        for summary in summaries:
+            model_id: str = summary.get("modelId", "")
             if not model_id:
                 continue
 
-            lifecycle: dict[str, Any] = s.get("modelLifecycle") or {}
+            # 跳过已进入 LEGACY 生命周期的弃用模型，避免返回不可调用条目
+            lifecycle: dict[str, Any] = summary.get("modelLifecycle") or {}
             if lifecycle.get("status") == "LEGACY":
                 continue
 
-            provider: str = (s.get("providerName") or "").lower()
+            provider: str = (summary.get("providerName") or "").lower()
             infos.append(ModelInfo(id=model_id, provider=provider, name=model_id))
 
         return merge_model_infos(sorted(infos, key=lambda x: x.id))

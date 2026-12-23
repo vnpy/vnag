@@ -9,12 +9,14 @@ from pathlib import Path
 import tempfile
 from typing import TYPE_CHECKING, Any
 
-DEFAULT_HOME_DIR_NAME: str = ".vnag"
-_active_home_dir: ContextVar[Path | None] = ContextVar(
+DEFAULT_HOME_DIR_NAME: str = ".vnag"  # 默认运行数据目录名
+
+_active_home_dir: ContextVar[Path | None] = ContextVar(  # 当前调用上下文激活的隔离运行目录
     "vnag_active_home_dir",
     default=None,
 )
 
+# 仅向类型检查器声明旧版目录常量，运行时由文末 __getattr__ 按需延迟解析
 if TYPE_CHECKING:
     WORKING_DIR: Path
     TEMP_DIR: Path
@@ -26,7 +28,7 @@ def _detect_default_dirs(temp_name: str = DEFAULT_HOME_DIR_NAME) -> tuple[Path, 
     """探测默认工作目录与运行目录路径（纯路径计算，不创建目录）。"""
     cwd: Path = Path.cwd()
     cwd_temp: Path = cwd / temp_name
-    if cwd_temp.exists():
+    if cwd_temp.exists():  # 工作区存在局部 .vnag 时优先使用，避免触碰用户主目录
         return cwd, cwd_temp
 
     home_path: Path = Path.home()
@@ -142,7 +144,7 @@ def write_text_atomic(path: str | Path, content: str) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=filepath.parent,
+            dir=filepath.parent,  # 保障 1：同目录建临时文件，确保与目标位于同一文件系统
             prefix=f".{filepath.name}.",
             suffix=".tmp",
             delete=False,
@@ -150,9 +152,9 @@ def write_text_atomic(path: str | Path, content: str) -> None:
             tmp_path = Path(f.name)
             f.write(content)
             f.flush()
-            os.fsync(f.fileno())
+            os.fsync(f.fileno())  # 保障 2：刷盘持久化后再替换，防掉电残留半截文件
 
-        os.replace(tmp_path, filepath)
+        os.replace(tmp_path, filepath)  # 保障 3：同文件系统原子替换目标文件
     except BaseException:
         if tmp_path is not None:
             with suppress(OSError):
@@ -195,7 +197,7 @@ def write_text_file(path: str | Path, content: str) -> None:
     p.write_text(content, encoding="utf-8")
 
 
-_COMPAT_DIR_GETTERS: dict[str, Callable[[], Path]] = {
+_COMPAT_DIR_GETTERS: dict[str, Callable[[], Path]] = {  # 旧版模块级目录常量到延迟解析函数的兼容映射
     "WORKING_DIR": get_working_dir,
     "TEMP_DIR": resolve_home_dir,
     "PROFILE_DIR": get_profile_dir,

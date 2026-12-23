@@ -1,35 +1,37 @@
-from typing import Any
-from pathlib import Path
-from collections.abc import Generator
+"""OpenAI Responses API 网关（同时兼容 DeepSeek `/responses` 端点）。"""
+
 import base64
+from collections.abc import Generator
 import json
 import mimetypes
+from pathlib import Path
+from typing import Any
 
 import httpx
 from openai import OpenAI
 from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
-from vnag.gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
-from vnag.gateways.catalog import merge_model_infos
-from vnag.object import (
+from ..constant import AttachmentKind, DeltaEvent, Role
+from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
+from ..object import (
+    Attachment,
+    Delta,
     FinishReason,
+    Message,
+    ModelInfo,
     Request,
     Response,
-    Delta,
-    Usage,
-    Message,
     ToolCall,
-    Attachment,
-    ModelInfo,
+    Usage,
 )
-from vnag.constant import Role, AttachmentKind, DeltaEvent
-from vnag.tools._image import (
+from ..tools._image import (
     ToolImageSnapshot,
     append_tool_image_notes,
     format_unavailable_tool_image_note,
     resolve_tool_image_bytes,
 )
+from .catalog import merge_model_infos
 
 
 def _extract_responses_usage(raw_usage: Any) -> Usage:
@@ -39,6 +41,7 @@ def _extract_responses_usage(raw_usage: Any) -> Usage:
 
     raw_input: int = non_neg_int(getattr(raw_usage, "input_tokens", None))
     output_tokens: int = non_neg_int(getattr(raw_usage, "output_tokens", None))
+
     details: Any = getattr(raw_usage, "input_tokens_details", None)
     cache_read: int = (
         non_neg_int(details.get("cached_tokens"))
@@ -46,6 +49,7 @@ def _extract_responses_usage(raw_usage: Any) -> Usage:
         else non_neg_int(getattr(details, "cached_tokens", None))
     )
 
+    # Responses API 的 input_tokens 已包含 cached_tokens，须扣除以换算为非重叠输入分桶
     return Usage(
         input_tokens=max(0, raw_input - cache_read),
         output_tokens=output_tokens,
@@ -58,11 +62,14 @@ def _resolve_incomplete_finish_reason(oai_resp: Any) -> FinishReason:
     details: Any = getattr(oai_resp, "incomplete_details", None)
     if details is None:
         return FinishReason.LENGTH
+
     reason: Any = (
         details.get("reason")
         if isinstance(details, dict)
         else getattr(details, "reason", None)
     )
+
+    # 仅 max_output_tokens 归为 LENGTH，其余不完整原因（如 content_filter）保留为 UNKNOWN
     if isinstance(reason, str) and reason.strip().lower() == "max_output_tokens":
         return FinishReason.LENGTH
     return FinishReason.UNKNOWN
@@ -89,6 +96,7 @@ def _build_responses_tool_call(item: Any) -> ToolCall:
     """将 Responses API function_call 项转换为 ToolCall，显式拦截未完成状态。"""
     tc: ToolCall = build_tool_call(item.call_id, item.name, item.arguments)
     item_status: Any = getattr(item, "status", None)
+    # 输出截断可能让 function_call 停在 status="incomplete"，即便 JSON 表面合法也必须拒执行
     if isinstance(item_status, str) and item_status.strip().lower() == "incomplete":
         if tc.parse_error:
             return tc
@@ -104,37 +112,51 @@ def _build_responses_tool_call(item: Any) -> ToolCall:
     return tc
 
 
+def _resolve_response_finish_reason(
+    status: str,
+    oai_resp: Any,
+    *,
+    has_tool_calls: bool,
+) -> FinishReason:
+    """将 Responses API 终态 status 与工具调用信息统一映射为 FinishReason。"""
+    if status == "failed":
+        return FinishReason.ERROR
+    # incomplete 优先于 has_tool_calls，避免响应被截断时仍按正常 TOOL_CALLS 继续派发
+    if status == "incomplete":
+        return _resolve_incomplete_finish_reason(oai_resp)
+    if has_tool_calls:
+        return FinishReason.TOOL_CALLS
+    if status == "completed":
+        return FinishReason.STOP
+    return FinishReason.UNKNOWN
+
+
 class OpenaiGateway(BaseGateway):
     """
-    OpenAI Responses API 网关
+    OpenAI Responses API 网关。
 
-    调用 OpenAI /v1/responses 端点，支持纯文本、function calling、
-    流式输出及思考文本透传。
-
-    reasoning 策略：
-    - 按推理档位请求 reasoning，兼容 DeepSeek 的显式关闭方式
-    - thinking 字段存放摘要或兼容端点返回的思考正文
-    - 不回传 reasoning items（避免触发 OpenAI 对 item 邻接关系的严格校验）
+    调用 `/v1/responses` 端点，支持多模态附件、function calling、流式输出与思考文本透传；
+    不回传 reasoning items，避免触发 OpenAI 对相邻 item 关系的严格校验。
     """
 
     default_name: str = "OpenAI"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "base_url": "",
         "api_key": "",
         "proxy": "",
-        "reasoning_effort": ["high", "medium", "low", "minimal", "off"]
+        "reasoning_effort": ["high", "medium", "low", "minimal", "off"],
     }
 
     def __init__(self, gateway_name: str = "") -> None:
-        """构造函数"""
+        """初始化 OpenAI Responses 网关实例与默认推理档位。"""
         if not gateway_name:
             gateway_name = self.default_name
-        self.gateway_name = gateway_name
+        self.gateway_name: str = gateway_name
 
-        self.client: OpenAI | None = None
-        self._is_deepseek: bool = False
-        self.reasoning_effort: str = "medium"
+        self.client: OpenAI | None = None  # 经 init() 初始化后的同步 OpenAI SDK 客户端
+        self._is_deepseek: bool = False  # 标识当前是否指向 DeepSeek /responses 兼容端点
+        self.reasoning_effort: str = "medium"  # 网关级默认推理强度档位
 
     def _resolve_attachment_source(self, attachment: Attachment) -> tuple[str, str]:
         """将附件转换为 Responses API 可接受的 URL 或 data URL。"""
@@ -185,44 +207,46 @@ class OpenaiGateway(BaseGateway):
         unavailable_notes: list[str] = []
 
         for attachment in attachments:
-            if attachment.kind == AttachmentKind.IMAGE:
-                if is_tool_result and attachment.path:
+            match attachment.kind:
+                case AttachmentKind.IMAGE:
+                    # 历史工具图片引用的本地快照可能已被清理，失效时降级为文字说明而非中断会话
+                    if is_tool_result and attachment.path:
+                        if attachment.url:
+                            raise ValueError("附件 url 和 path 不能同时设置")
+                        snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(attachment)
+                        if snapshot is None:
+                            unavailable_notes.append(format_unavailable_tool_image_note(attachment))
+                            continue
+                        source: str = (
+                            f"data:{snapshot.mime};base64,"
+                            f"{base64.b64encode(snapshot.data).decode('ascii')}"
+                        )
+                    else:
+                        source, mime = self._resolve_attachment_source(attachment)
+                        if mime and not mime.startswith("image/"):
+                            raise ValueError(f"不支持的图片 MIME 类型: {mime}")
+
+                    attachment_parts.append({
+                        "type": "input_image",
+                        "image_url": source,
+                    })
+
+                case AttachmentKind.FILE:
+                    source, _ = self._resolve_attachment_source(attachment)
                     if attachment.url:
-                        raise ValueError("附件 url 和 path 不能同时设置")
-                    snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(attachment)
-                    if snapshot is None:
-                        unavailable_notes.append(format_unavailable_tool_image_note(attachment))
-                        continue
-                    source: str = (
-                        f"data:{snapshot.mime};base64,"
-                        f"{base64.b64encode(snapshot.data).decode('ascii')}"
-                    )
-                else:
-                    source, mime = self._resolve_attachment_source(attachment)
-                    if mime and not mime.startswith("image/"):
-                        raise ValueError(f"不支持的图片 MIME 类型: {mime}")
-                attachment_parts.append({
-                    "type": "input_image",
-                    "image_url": source,
-                })
-                continue
+                        attachment_parts.append({
+                            "type": "input_file",
+                            "file_url": source,
+                        })
+                    else:
+                        attachment_parts.append({
+                            "type": "input_file",
+                            "filename": self._resolve_attachment_name(attachment),
+                            "file_data": source,
+                        })
 
-            if attachment.kind == AttachmentKind.FILE:
-                source, _ = self._resolve_attachment_source(attachment)
-                if attachment.url:
-                    attachment_parts.append({
-                        "type": "input_file",
-                        "file_url": source,
-                    })
-                else:
-                    attachment_parts.append({
-                        "type": "input_file",
-                        "filename": self._resolve_attachment_name(attachment),
-                        "file_data": source,
-                    })
-                continue
-
-            raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
+                case _:
+                    raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
         combined_text: str = append_tool_image_notes(text, unavailable_notes)
         if not attachment_parts:
@@ -261,6 +285,7 @@ class OpenaiGateway(BaseGateway):
         instructions: str | None = None
 
         for msg in messages:
+            # Responses API 将 system 提示词放在顶层 instructions，不混入 input 项
             if msg.role == Role.SYSTEM:
                 instructions = msg.content
                 continue
@@ -280,12 +305,13 @@ class OpenaiGateway(BaseGateway):
                 continue
 
             if msg.tool_calls:
-                # DeepSeek 要求工具调用组与结果之间不能插入助手正文。
+                # 助手正文须排在 function_call 之前，避免 DeepSeek 校验工具调用组与结果相邻性失败
                 if msg.content:
                     input_items.append({
                         "role": msg.role.value,
                         "content": msg.content,
                     })
+
                 for tc in msg.tool_calls:
                     input_items.append({
                         "type": "function_call",
@@ -296,6 +322,8 @@ class OpenaiGateway(BaseGateway):
                 continue
 
             content: str | list[dict[str, Any]] = self._build_user_content(msg)
+
+            # 跳过仅有思考而无正文与工具调用的空助手消息
             if msg.role == Role.ASSISTANT and not content:
                 continue
             input_items.append({
@@ -324,31 +352,31 @@ class OpenaiGateway(BaseGateway):
         tool_calls: list[ToolCall] = []
 
         for item in oai_resp.output or []:
-            if item.type == "message":
-                for part in item.content:
-                    if part.type == "output_text":
-                        content += part.text
+            match item.type:
+                case "message":
+                    for part in item.content:
+                        if part.type == "output_text":
+                            content += part.text
 
-            elif item.type == "function_call":
-                tool_calls.append(_build_responses_tool_call(item))
+                case "function_call":
+                    tool_calls.append(_build_responses_tool_call(item))
 
-            elif item.type == "reasoning":
-                parts: list[str] = [s.text for s in (item.summary or item.content or []) if s.text]
-                if parts:
-                    thinking = "\n".join(parts)
+                case "reasoning":
+                    # 优先读取 OpenAI reasoning.summary，缺失时回退到 DeepSeek 等端点的 content 字段
+                    parts: list[str] = [
+                        summary_item.text
+                        for summary_item in (item.summary or item.content or [])
+                        if summary_item.text
+                    ]
 
-        status = oai_resp.status or ""
-        if status == "failed":
-            finish_reason: FinishReason = FinishReason.ERROR
-        elif status == "incomplete":
-            finish_reason = _resolve_incomplete_finish_reason(oai_resp)
-        elif tool_calls:
-            finish_reason = FinishReason.TOOL_CALLS
-        elif status == "completed":
-            finish_reason = FinishReason.STOP
-        else:
-            finish_reason = FinishReason.UNKNOWN
+                    if parts:
+                        thinking = "\n".join(parts)
 
+        finish_reason: FinishReason = _resolve_response_finish_reason(
+            oai_resp.status or "",
+            oai_resp,
+            has_tool_calls=bool(tool_calls),
+        )
         usage: Usage = _extract_responses_usage(oai_resp.usage)
 
         message = Message(
@@ -406,9 +434,12 @@ class OpenaiGateway(BaseGateway):
             "model": request.model,
             "input": input_items,
         }
+
         if stream:
             create_params["stream"] = True
 
+        # DeepSeek /responses 关闭思考须显式发送 effort="none"，OpenAI 官方端点 off 时省略 reasoning 字段；
+        # 启用推理时统一附带 summary="detailed" 以请求可读思考摘要
         effort: str = (request.reasoning_effort or self.reasoning_effort or "").strip().lower()
         if effort == "off" and self._is_deepseek:
             create_params["reasoning"] = {"effort": "none"}
@@ -444,95 +475,97 @@ class OpenaiGateway(BaseGateway):
         return self._parse_response(oai_resp)
 
     def stream(self, request: Request) -> Generator[Delta]:
-        """流式调用接口"""
+        """流式调用 Responses API，按事件增量产出正文、思考文本、工具调用与终态。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return
 
         create_params: dict[str, Any] = self._build_create_params(request, stream=True)
         response_id: str = ""
+        # 记录每个推理 item_id 首个到达的思考流事件类型，防止 summary 与原文双份输出
         thinking_sources: dict[str, str] = {}
 
+        # 使用上下文管理器确保流正常结束或提前中断时自动关闭底层 HTTP 连接
         event: ResponseStreamEvent
         with self.client.responses.create(**create_params) as stream:
             for event in stream:
-                if event.type == "response.created":
-                    response_id = event.response.id
-                    continue
+                match event.type:
+                    case "response.created":
+                        response_id = event.response.id
 
-                if event.type == "response.output_text.delta":
-                    yield Delta(id=response_id, content=event.delta)
+                    case "response.output_text.delta":
+                        yield Delta(id=response_id, content=event.delta)
 
-                elif event.type == "response.reasoning_summary_text.delta" or event.type == "response.reasoning_text.delta":
-                    # 同一推理项只透传最先出现的文本流，避免重复展示摘要和正文。
-                    item_id: str = getattr(event, "item_id", "")
-                    if event.delta and thinking_sources.setdefault(item_id, event.type) == event.type:
-                        yield Delta(id=response_id, thinking=event.delta)
+                    case "response.reasoning_summary_text.delta" | "response.reasoning_text.delta":
+                        # 同一推理项只透传最先出现的文本流，避免重复展示摘要和正文
+                        item_id: str = getattr(event, "item_id", "")
+                        if event.delta and thinking_sources.setdefault(item_id, event.type) == event.type:
+                            yield Delta(id=response_id, thinking=event.delta)
 
-                elif event.type == "response.output_item.done":
-                    item = event.item
-                    if item.type == "function_call":
-                        tc: ToolCall = _build_responses_tool_call(item)
+                    case "response.output_item.done":
+                        # 单个 function_call 完整落定后立即以 TOOL_CALLS 增量上报
+                        item = event.item
+                        if item.type == "function_call":
+                            tool_call: ToolCall = _build_responses_tool_call(item)
+                            yield Delta(
+                                id=response_id,
+                                tool_calls=[tool_call],
+                                finish_reason=FinishReason.TOOL_CALLS,
+                            )
+
+                    case "response.failed":
+                        failed_resp: Any = getattr(event, "response", None)
+                        failed_id: str = response_id or str(getattr(failed_resp, "id", "") or "")
+                        failed_raw_usage: Any = getattr(failed_resp, "usage", None)
+                        yield Delta(
+                            id=failed_id,
+                            event=DeltaEvent.ERROR,
+                            payload={"message": _format_failed_response_error(failed_resp)},
+                            finish_reason=FinishReason.ERROR,
+                            usage=(
+                                _extract_responses_usage(failed_raw_usage)
+                                if failed_raw_usage is not None
+                                else None
+                            ),
+                        )
+                        return
+
+                    case "response.completed" | "response.incomplete":
+                        # 终态事件携带最终 output 与 usage；事件名或响应 status 任一为 incomplete 均按未完成处理
+                        oai_resp: OAIResponse = event.response
+                        has_function_calls: bool = any(
+                            output_item.type == "function_call"
+                            for output_item in (oai_resp.output or [])
+                        )
+                        effective_status: str = (
+                            "incomplete"
+                            if event.type == "response.incomplete"
+                            or (oai_resp.status or "") == "incomplete"
+                            else "completed"
+                        )
                         yield Delta(
                             id=response_id,
-                            tool_calls=[tc],
-                            finish_reason=FinishReason.TOOL_CALLS,
+                            finish_reason=_resolve_response_finish_reason(
+                                effective_status,
+                                oai_resp,
+                                has_tool_calls=has_function_calls,
+                            ),
+                            usage=_extract_responses_usage(oai_resp.usage),
                         )
-
-                elif event.type == "response.failed":
-                    failed_resp: Any = getattr(event, "response", None)
-                    failed_id: str = response_id or str(getattr(failed_resp, "id", "") or "")
-                    failed_raw_usage: Any = getattr(failed_resp, "usage", None)
-                    yield Delta(
-                        id=failed_id,
-                        event=DeltaEvent.ERROR,
-                        payload={"message": _format_failed_response_error(failed_resp)},
-                        finish_reason=FinishReason.ERROR,
-                        usage=(
-                            _extract_responses_usage(failed_raw_usage)
-                            if failed_raw_usage is not None
-                            else None
-                        ),
-                    )
-                    return
-
-                elif event.type == "response.completed" or event.type == "response.incomplete":
-                    oai_resp: OAIResponse = event.response
-                    status: str = oai_resp.status or ""
-                    has_function_calls: bool = any(
-                        item.type == "function_call" for item in (oai_resp.output or [])
-                    )
-
-                    if event.type == "response.incomplete" or status == "incomplete":
-                        finish_reason: FinishReason = _resolve_incomplete_finish_reason(oai_resp)
-                    elif has_function_calls:
-                        finish_reason = FinishReason.TOOL_CALLS
-                    else:
-                        finish_reason = FinishReason.STOP
-
-                    usage: Usage = _extract_responses_usage(oai_resp.usage)
-
-                    yield Delta(
-                        id=response_id,
-                        finish_reason=finish_reason,
-                        usage=usage,
-                    )
-                    return
+                        return
 
     def list_models(self) -> list[ModelInfo]:
-        """查询可用模型列表"""
+        """查询当前端点可用模型列表并合并静态能力元数据。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return []
 
-        models = self.client.models.list()
-        infos: list[ModelInfo] = []
-        for model in models:
-            infos.append(
-                ModelInfo(
-                    id=model.id,
-                    provider=model.owned_by or "",
-                    name=model.id,
-                )
+        infos: list[ModelInfo] = [
+            ModelInfo(
+                id=model.id,
+                provider=model.owned_by or "",
+                name=model.id,
             )
+            for model in self.client.models.list()
+        ]
         return merge_model_infos(sorted(infos, key=lambda x: x.id))

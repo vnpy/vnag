@@ -1,21 +1,33 @@
+"""Google AI Studio Gemini API 网关（支持思考预算配置、thought_signature 跨轮回放与降级重试）。"""
+
 import base64
-import json
-from typing import Any, Final
-from pathlib import Path
-from uuid import uuid4
 from collections.abc import Generator
+import json
 import mimetypes
+from pathlib import Path
+from typing import Any, Final
+from uuid import uuid4
 
 import google.genai as genai
 from google.genai import types
 
-from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway, non_neg_int, sanitize_diagnostic
-from vnag.gateways.catalog import merge_model_infos
-from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Attachment, ModelInfo
+from ..constant import AttachmentKind, FinishReason, Role
+from ..gateway import BaseGateway, non_neg_int, sanitize_diagnostic
+from ..object import (
+    Attachment,
+    Delta,
+    Message,
+    ModelInfo,
+    Request,
+    Response,
+    ToolCall,
+    Usage,
+)
+from .catalog import merge_model_infos
 
 
-GEMINI_FINISH_REASON_MAP: dict[str, FinishReason] = {
+# Gemini Candidate.finish_reason 到内部 FinishReason 的映射
+GEMINI_FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
     "STOP": FinishReason.STOP,
     "MAX_TOKENS": FinishReason.LENGTH,
     "SAFETY": FinishReason.UNKNOWN,
@@ -23,6 +35,7 @@ GEMINI_FINISH_REASON_MAP: dict[str, FinishReason] = {
 }
 
 
+# Gemini 2.5 系列推理档位到固定 thinking_budget token 数的映射
 _GEMINI_EFFORT_BUDGETS: Final[dict[str, int]] = {
     "low": 1024,
     "medium": 8192,
@@ -30,12 +43,14 @@ _GEMINI_EFFORT_BUDGETS: Final[dict[str, int]] = {
 }
 
 
-def _extract_gemini_usage(um: Any) -> Usage:
+def _extract_gemini_usage(usage_metadata: Any) -> Usage:
     """从 Gemini usage_metadata 提取非重叠四桶用量（output 含 thoughts_token_count）。"""
-    prompt_tokens: int = non_neg_int(getattr(um, "prompt_token_count", None))
-    candidates_tokens: int = non_neg_int(getattr(um, "candidates_token_count", None))
-    thoughts_tokens: int = non_neg_int(getattr(um, "thoughts_token_count", None))
-    cache_read: int = non_neg_int(getattr(um, "cached_content_token_count", None))
+    prompt_tokens: int = non_neg_int(getattr(usage_metadata, "prompt_token_count", None))
+    candidates_tokens: int = non_neg_int(getattr(usage_metadata, "candidates_token_count", None))
+    thoughts_tokens: int = non_neg_int(getattr(usage_metadata, "thoughts_token_count", None))
+    cache_read: int = non_neg_int(getattr(usage_metadata, "cached_content_token_count", None))
+    # 双口径换算：prompt_token_count 包含缓存命中量需扣除；
+    # candidates_token_count 不含思考消耗，需加上 thoughts_token_count 汇总为 output_tokens
     return Usage(
         input_tokens=max(0, prompt_tokens - cache_read),
         output_tokens=candidates_tokens + thoughts_tokens,
@@ -75,25 +90,27 @@ def _map_finish_reason(raw_reason: Any) -> FinishReason:
 
     value: Any = getattr(raw_reason, "value", raw_reason)
     key: str = str(value).upper()
+    # 兼容 "FinishReason.STOP" 等带枚举类前缀的字符串形态，剥离前缀后再查表
     if "." in key:
         key = key.rsplit(".", 1)[-1]
     return GEMINI_FINISH_REASON_MAP.get(key, FinishReason.UNKNOWN)
 
+
 class GeminiGateway(BaseGateway):
-    """连接 Google AI Studio Gemini API 的网关，提供统一接口"""
+    """连接 Google AI Studio Gemini API 的网关，支持思考配置、签名回放与函数调用。"""
 
     default_name: str = "Gemini"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "api_key": "",
         "proxy": "",
     }
 
     def __init__(self, gateway_name: str = "") -> None:
-        """构造函数"""
+        """初始化 Gemini 网关实例。"""
         if not gateway_name:
             gateway_name = self.default_name
-        self.gateway_name = gateway_name
+        self.gateway_name: str = gateway_name
         self.client: genai.Client | None = None
 
     def _read_attachment_bytes(self, attachment: Attachment) -> tuple[bytes, str]:
@@ -122,16 +139,17 @@ class GeminiGateway(BaseGateway):
         for attachment in msg.attachments:
             raw_bytes, mime = self._read_attachment_bytes(attachment)
 
-            if attachment.kind == AttachmentKind.IMAGE:
-                if not mime.startswith("image/"):
-                    raise ValueError(f"Gemini 不支持的图片 MIME 类型: {mime}")
-            elif attachment.kind == AttachmentKind.FILE:
-                if mime != "application/pdf":
-                    raise ValueError("Gemini 网关当前仅支持 PDF 文件附件")
-            else:
-                raise ValueError(
-                    f"当前网关暂不支持附件类型: {attachment.kind.value}"
-                )
+            match attachment.kind:
+                case AttachmentKind.IMAGE:
+                    if not mime.startswith("image/"):
+                        raise ValueError(f"Gemini 不支持的图片 MIME 类型: {mime}")
+                case AttachmentKind.FILE:
+                    if mime != "application/pdf":
+                        raise ValueError("Gemini 网关当前仅支持 PDF 文件附件")
+                case _:
+                    raise ValueError(
+                        f"当前网关暂不支持附件类型: {attachment.kind.value}"
+                    )
 
             parts.append(types.Part.from_bytes(
                 data=raw_bytes,
@@ -144,7 +162,7 @@ class GeminiGateway(BaseGateway):
         self, messages: list[Message]
     ) -> tuple[str, list[Any]]:
         """
-        将内部格式转换为 Gemini 格式
+        将内部格式转换为 Gemini 格式。
 
         返回 (system_instruction, contents)。
         system 消息合并为单个字符串；其余转换为 Content 列表。
@@ -175,6 +193,7 @@ class GeminiGateway(BaseGateway):
                 for tr in msg.tool_results:
                     if tr.attachments:
                         raise ValueError("Gemini 网关当前不支持在工具结果中回传附件")
+                    # Gemini 协议按函数名关联 function_response，以 error/result 键区分执行状态
                     response_data: dict[str, Any] = (
                         {"error": tr.content}
                         if tr.is_error
@@ -187,7 +206,7 @@ class GeminiGateway(BaseGateway):
                 _append_user_parts(parts)
                 continue
 
-            # assistant 消息：两级恢复策略
+            # assistant 消息：Gemini 对应角色名为 "model"，采用两级恢复策略
             if msg.role == Role.ASSISTANT:
                 parts = self._restore_assistant_parts(msg)
                 if parts:
@@ -206,7 +225,7 @@ class GeminiGateway(BaseGateway):
         self, msg: Message
     ) -> list[types.Part]:
         """
-        从 Message 恢复 assistant 的 Gemini parts
+        从 Message 恢复 assistant 的 Gemini parts。
 
         优先从 msg.reasoning 中恢复结构化 parts；
         若无则降级从 content / tool_calls 恢复。
@@ -221,6 +240,7 @@ class GeminiGateway(BaseGateway):
             gemini_items.sort(key=lambda x: x.get("index", 0))
             parts: list[types.Part] = []
 
+            # 仅还原 text 与 function_call 并回贴 thought_signature；跳过 thought 块以免把思考正文当作模型输出
             for item in gemini_items:
                 part_type: str = item.get("part_type", "")
 
@@ -279,7 +299,7 @@ class GeminiGateway(BaseGateway):
     def _convert_tools(
         self, tool_schemas: list[Any]
     ) -> list[types.Tool] | None:
-        """将内部工具 schema 转换为 Gemini Tool 定义"""
+        """将内部工具 schema 转换为 Gemini Tool 定义。"""
         if not tool_schemas:
             return None
 
@@ -300,7 +320,7 @@ class GeminiGateway(BaseGateway):
         tools: list[types.Tool] | None,
         enable_thinking: bool = True,
     ) -> types.GenerateContentConfig:
-        """构造 GenerateContentConfig"""
+        """构造 GenerateContentConfig。"""
         config_params: dict[str, Any] = {}
 
         if system_instruction:
@@ -314,6 +334,7 @@ class GeminiGateway(BaseGateway):
 
         if tools:
             config_params["tools"] = tools
+            # 禁用 google-genai SDK 自动工具调用循环，交由上层 Agent 统一调度与持久化
             config_params["automatic_function_calling"] = (
                 types.AutomaticFunctionCallingConfig(disable=True)
             )
@@ -345,7 +366,7 @@ class GeminiGateway(BaseGateway):
         str, str, list[dict[str, Any]], list[ToolCall], FinishReason, Usage
     ]:
         """
-        从非流式响应中提取结构化数据
+        从非流式响应中提取结构化数据。
 
         返回 (content, thinking, reasoning, tool_calls, finish_reason, usage)。
         """
@@ -405,7 +426,7 @@ class GeminiGateway(BaseGateway):
 
                 reasoning.append(item)
 
-        # 结束原因
+        # 结束原因（Gemini 下发 function_call 时常仍标为 STOP，存在工具调用时优先覆盖为 TOOL_CALLS）
         finish_reason: FinishReason = FinishReason.UNKNOWN
         if tool_calls:
             finish_reason = FinishReason.TOOL_CALLS
@@ -432,31 +453,23 @@ class GeminiGateway(BaseGateway):
             return False
 
         try:
+            # 固定使用 v1beta 以支持 thinking_config、thought_signature 等完整推理字段
+            http_options_kwargs: dict[str, Any] = {"api_version": "v1beta"}
             if proxy:
-                http_options = types.HttpOptions(
-                    api_version="v1beta",
-                    client_args={"proxy": proxy},
-                    async_client_args={"proxy": proxy},
-                )
-                self.client = genai.Client(
-                    api_key=api_key,
-                    http_options=http_options,
-                )
-            else:
-                self.client = genai.Client(
-                    api_key=api_key,
-                    http_options=types.HttpOptions(
-                        api_version="v1beta",
-                    ),
-                )
-        except Exception as e:
-            self.write_log(sanitize_diagnostic(f"创建 Gemini 客户端失败: {e}"))
+                http_options_kwargs["client_args"] = {"proxy": proxy}
+                http_options_kwargs["async_client_args"] = {"proxy": proxy}
+            self.client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(**http_options_kwargs),
+            )
+        except Exception as exc:
+            self.write_log(sanitize_diagnostic(f"创建 Gemini 客户端失败: {exc}"))
             return False
 
         return True
 
     def invoke(self, request: Request) -> Response:
-        """常规调用接口：将已准备好的消息发送给模型并一次性产出文本。"""
+        """常规调用接口：发送消息并一次性返回正文、思考、签名、工具调用与用量。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return Response(id="", content="", usage=Usage())
@@ -498,7 +511,7 @@ class GeminiGateway(BaseGateway):
             tool_calls, finish_reason, usage
         ) = self._extract_response_parts(response)
 
-        response_id: str = str(uuid4())
+        response_id: str = str(uuid4())  # Gemini API 不返回稳定响应 ID，由本地生成 UUID
 
         message = Message(
             role=Role.ASSISTANT,
@@ -518,7 +531,7 @@ class GeminiGateway(BaseGateway):
         )
 
     def stream(self, request: Request) -> Generator[Delta]:
-        """流式调用接口"""
+        """流式调用 Gemini generate_content_stream，增量产出思考、正文、签名与工具调用。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return
@@ -534,6 +547,7 @@ class GeminiGateway(BaseGateway):
         )
         has_thinking_config: bool = config.thinking_config is not None
 
+        # 预取首块以便在尚未向调用方输出任何内容前捕获不支持 thinking_config 的报错并无损降级重试
         first_chunk: types.GenerateContentResponse | None = None
         try:
             stream_iter = iter(
@@ -562,10 +576,13 @@ class GeminiGateway(BaseGateway):
             )
             first_chunk = None
 
+        # 本轮响应标识、工具调用汇总与终态/用量快照
         response_id: str = str(uuid4())
         accumulated_tool_calls: list[ToolCall] = []
         last_finish_reason: FinishReason | None = None
         last_usage: Usage | None = None
+
+        # 流式 reasoning 块单调序号及连续文本/思考合并状态（类型切换或携带签名时开启新块）
         next_part_index: int = 0
         active_text_index: int | None = None
         active_text_type: str = ""
@@ -574,6 +591,7 @@ class GeminiGateway(BaseGateway):
         def _process_chunk(
             chunk: types.GenerateContentResponse,
         ) -> Generator[Delta]:
+            """解析单个 Gemini 流式分片并增量产出思考、正文与结构化签名记录。"""
             nonlocal last_finish_reason
             nonlocal last_usage
             nonlocal next_part_index
@@ -705,20 +723,8 @@ class GeminiGateway(BaseGateway):
             usage=last_usage,
         )
 
-    def _to_model_infos(self, names: list[str]) -> list[ModelInfo]:
-        """将模型 ID 列表转为 ModelInfo 列表并合并静态能力元数据。"""
-        return merge_model_infos([
-            ModelInfo(id=name, provider="google", name=name)
-            for name in sorted(names)
-        ])
-
-    def _model_supports_chat(self, model: Any) -> bool:
-        """模型是否支持 generateContent（官方推荐的可对话模型判定）"""
-        actions = getattr(model, "supported_actions", None) or []
-        return "generateContent" in actions
-
     def list_models(self) -> list[ModelInfo]:
-        """通过 Gemini models.list 查询支持 generateContent 的模型列表"""
+        """通过 Gemini models.list 查询支持 generateContent 的模型列表并合并静态元数据。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
             return []
@@ -726,14 +732,18 @@ class GeminiGateway(BaseGateway):
         try:
             model_names: set[str] = set()
             for model in self.client.models.list():
+                # Gemini 模型资源名带 "models/" 前缀，剥离后再按 generateContent 能力筛选对话模型
                 name: str = (model.name or "").removeprefix("models/")
-                if not name or not self._model_supports_chat(model):
-                    continue
-                model_names.add(name)
+                supported_actions: Any = getattr(model, "supported_actions", None) or []
+                if name and "generateContent" in supported_actions:
+                    model_names.add(name)
 
             if not model_names:
                 return []
-            return self._to_model_infos(sorted(model_names))
-        except Exception as e:
-            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {e}"))
+            return merge_model_infos([
+                ModelInfo(id=name, provider="google", name=name)
+                for name in sorted(model_names)
+            ])
+        except Exception as exc:
+            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {exc}"))
             return []

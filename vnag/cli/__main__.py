@@ -1,4 +1,4 @@
-"""python -m vnag.cli 入口"""
+"""python -m vnag.cli 可执行入口。"""
 
 from .app import main
 

@@ -75,43 +75,7 @@ VNAG 按功能拆分了可选依赖组（extras），您可以按需组合安装
 | `tui` | `pip install -e ".[tui]"` | Prompt Toolkit + Rich 交互式命令行界面 |
 | `mcp` | `pip install -e ".[mcp]"` | 官方 `mcp>=1.24` SDK 远程工具支持 |
 | `gateways` | `pip install -e ".[gateways]"` | Anthropic、Bedrock、Gemini、Ollama 厂商 SDK（也可单独安装对应子项） |
-| `rag` | `pip install -e ".[rag]"` | Markdown/C++ 分段器、SentenceTransformers 与 ChromaDB/Qdrant/DuckDB |
 | `all` | `pip install -e ".[all]"` | 以上全部可选依赖 |
-
-### RAG 相关
-
-推荐直接安装 RAG 相关的全套依赖：
-
-```bash
-pip install -e .[rag]
-```
-
-或者根据需要单独安装：
-
-```bash
-# Markdown 分段器依赖
-pip install markdown-it-py
-
-# C++ 分段器依赖 (需配合系统 LLVM)
-pip install libclang
-
-# ChromaDB 向量库
-pip install chromadb
-
-# Qdrant 向量库
-pip install qdrant-client
-
-# Sentence Transformers 本地嵌入
-pip install sentence-transformers
-```
-
-### C++ 分段器
-
-如需使用 C++ 代码分段器，请安装 LLVM/Clang：
-
-- **Windows**: 下载 [LLVM 安装包](https://releases.llvm.org/)，并将 `bin` 目录添加到 PATH
-- **macOS**: `brew install llvm`
-- **Linux**: `sudo apt install libclang-dev`
 
 ### MCP 工具
 

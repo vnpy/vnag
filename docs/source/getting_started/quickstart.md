@@ -1,8 +1,20 @@
 # 快速开始
 
-本教程将帮助您在 3 分钟内启动一个功能完备的 AI Agent。
+本教程提供两种快速体验方式：**零 API Key 离线体验**（推荐首次上手与读源码）与 **真实大模型桌面/代码体验**。
 
-## 第一步：配置 API 密钥
+## 方式一：零 API Key 离线体验（30 秒）
+
+无需配置任何 API 密钥或网络，全部运行目录隔离在临时目录中，不触碰 `~/.vnag/`：
+
+```bash
+python examples/agent/run_minimal_offline.py
+```
+
+该脚本会走通一次完整的 `Profile → AgentEngine → TaskAgent.stream()` 与 `@tool` 调用闭环。如需进一步跟读源码，请查看 [源码阅读路径](source_reading.md)。
+
+## 方式二：连接真实大模型
+
+### 第一步：配置 API 密钥
 
 VNAG 需要 API 密钥来与大模型服务进行通信。
 
@@ -64,7 +76,7 @@ engine.init()
 profile = Profile(
     name="我的助手",
     prompt="你是一个乐于助人的 AI 助手。",
-    tools=["datetime-tools_current-date"],  # 工具列表，不需要工具时传空列表 []
+    tools=["glob", "read"],  # 工具列表，不需要工具时传空列表 []
     temperature=1.0
 )
 
@@ -84,16 +96,16 @@ VNAG 支持两种类型的工具：
 
 ### 本地工具
 
-内置的本地工具包括日期时间、文件系统、网络、代码执行、Web 等。在 Profile 中添加工具名称即可使用：
+内置提供 14 个简洁扁平的核心本地工具（涵盖文件读写/编辑/搜索、终端执行、联网搜索/抓取、待办、交互提问与只读子代理）。在 Profile 中添加工具名称即可使用：
 
 ```python
 profile = Profile(
     name="工具助手",
     prompt="你是一个能够使用工具的助手。",
     tools=[
-        "datetime-tools_current-date",      # 获取当前日期
-        "datetime-tools_day-of-week",       # 获取星期几
-        "network-tools_ping",               # 网络 ping 测试
+        "glob",       # 按模式列出匹配文件
+        "read",       # 分页读取文件内容
+        "run_shell",  # 在工作目录内执行终端命令
     ]
 )
 ```

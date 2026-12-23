@@ -1,12 +1,25 @@
-"""Gateway 懒加载注册表。"""
+"""
+Gateway 懒加载注册表。
+
+已注册 13 个网关按协议基类分为两组：
+- 6 个直接继承 BaseGateway 的原生协议网关：
+  Completion、OpenAI、Anthropic、Bedrock、Gemini、Ollama
+- 7 个继承 CompletionGateway 的派生厂商网关：
+  BaiLian、DeepSeek、MiniMax、Moonshot、OpenRouter、Volcengine、ZhiPu
+
+本模块仅在真正访问具体网关类时按需导入子模块，避免在启动或枚举名称时拉起
+可选第三方 SDK（如 anthropic、boto3、google-genai、ollama）。
+增删网关时须同步维护 TYPE_CHECKING 导入、_GATEWAY_SPECS 与 __all__。
+"""
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 import importlib
 from typing import TYPE_CHECKING, cast
 
+# 仅供静态类型检查可见，运行时不触发任何网关子模块与可选 SDK 的导入
 if TYPE_CHECKING:
-    from vnag.gateway import BaseGateway
+    from ..gateway import BaseGateway
 
     from .anthropic_gateway import AnthropicGateway
     from .bailian_gateway import BailianGateway
@@ -27,14 +40,17 @@ if TYPE_CHECKING:
 class _GatewaySpec:
     """单个网关模块的延迟加载元数据。"""
 
-    module_name: str
-    class_name: str
-    extra: str
-    packages: tuple[str, ...]
+    module_name: str  # 相对模块名（不含前导点）
+    class_name: str  # 模块内导出的 Gateway 类名
+    extra: str  # 对应的可选安装组名（空串表示仅需基础依赖）
+    packages: tuple[str, ...]  # 该网关声明依赖的第三方包前缀
 
 
 _OPENAI_PACKAGES: tuple[str, ...] = ("openai", "httpx")
 
+# 网关名称到延迟加载元数据的有序注册表：
+# - 键序决定 get_gateway_names() 与界面列表顺序，严禁随意变更
+# - 增删条目时须同步更新 TYPE_CHECKING 与 __all__
 _GATEWAY_SPECS: dict[str, _GatewaySpec] = {
     "OpenAI": _GatewaySpec("openai_gateway", "OpenaiGateway", "", _OPENAI_PACKAGES),
     "Completion": _GatewaySpec("completion_gateway", "CompletionGateway", "", _OPENAI_PACKAGES),
@@ -51,6 +67,7 @@ _GATEWAY_SPECS: dict[str, _GatewaySpec] = {
     "Gemini": _GatewaySpec("gemini_gateway", "GeminiGateway", "gemini", ("google.genai",)),
 }
 
+# 类名到注册网关名的反查表，供模块级 __getattr__ 与 __dir__ 按需导出使用
 _CLASS_TO_GATEWAY: dict[str, str] = {
     spec.class_name: gateway_name
     for gateway_name, spec in _GATEWAY_SPECS.items()
@@ -65,6 +82,8 @@ def _matches_declared_package(
     if not missing_name:
         return False
 
+    # 双向前缀匹配以兼容命名空间包：声明 google.genai 时，
+    # 缺失顶层 google 或子包 google.genai.types 均应命中安装指引
     for pkg in declared_packages:
         if (
             missing_name == pkg
@@ -92,6 +111,8 @@ def _load_gateway_class(name: str) -> type["BaseGateway"]:
             raise ImportError(
                 f"加载 {name} 网关失败，缺少依赖 '{missing_name}'，请先安装: {install_hint}"
             ) from exc
+
+        # 缺失模块不属于该网关声明的第三方依赖，保留原始异常便于排查内部导入问题
         raise
 
     return cast(type["BaseGateway"], getattr(module, spec.class_name))
@@ -132,6 +153,8 @@ def get_gateway_class(name: str) -> type["BaseGateway"]:
     """根据名称懒加载并返回 gateway 类；名称不存在时回退至 CompletionGateway。"""
     if name in _GATEWAY_SPECS:
         return _load_gateway_class(name)
+
+    # 未知网关名称回退至 CompletionGateway，便于接入自定义 OpenAI 兼容端点
     return _load_gateway_class("Completion")
 
 
@@ -148,6 +171,7 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(_CLASS_TO_GATEWAY.keys()))
 
 
+# 公开导出符号清单（增删网关类时须与 TYPE_CHECKING 及 _GATEWAY_SPECS 保持同步）
 __all__ = [
     "GATEWAY_CLASSES",
     "get_gateway_names",

@@ -108,7 +108,7 @@ def _add_file_sink(session_id: str, *, log_dir: Path | None = None) -> Path:
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
     with _tracer_lock:
-        if sink_key in _file_sink_map:
+        if sink_key in _file_sink_map:  # 双重检查锁：防止锁外建目录期间已被其他线程抢先注册
             return file_path
 
         handler_id: int = logger.add(
@@ -179,7 +179,7 @@ class LogTracer:
 
     def on_llm_delta(self, delta: Delta) -> None:
         """记录 LLM 返回流式数据块（Delta）事件。"""
-        self.logger.trace(f"LLM -> 收到数据块: {delta.model_dump_json(indent=4)}")
+        self.logger.trace(f"LLM -> 收到数据块: {delta.model_dump_json(indent=4)}")  # 文件 sink 默认 DEBUG 级别，TRACE 仅显式降级时落盘
 
     def on_llm_end(self, message: Message) -> None:
         """记录 LLM 调用结束事件。"""

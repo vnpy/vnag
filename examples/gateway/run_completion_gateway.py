@@ -1,24 +1,32 @@
+"""演示使用 CompletionGateway 调用 OpenAI Chat Completions 兼容接口。"""
+
+from typing import Any
+
 from vnag.utility import load_json
 from vnag.object import Message, Request, Response, Role, ToolSchema, ModelInfo
 from vnag.gateways.completion_gateway import CompletionGateway
 
 
 def main() -> None:
-    """"""
+    """加载配置并依次演示模型列举、阻塞调用、工具调用与流式输出。"""
     # 直接写入配置
-    # setting: dict = {
+    # setting: dict[str, Any] = {
     #     "base_url": "https://openrouter.ai/api/v1",
     #     "api_key": "123456"
     # }
 
     # 读取配置文件
-    setting: dict = load_json("connect_openai.json")
+    setting: dict[str, Any] = load_json("connect_openai.json")
+    if not setting:
+        print("错误：未找到有效的 connect_openai.json 配置文件。")
+        print("请在 .vnag 目录下创建该文件，并填入您的 OpenAI 兼容 API 配置。")
+        return
 
-    # 创建接口实例
+    # 创建并初始化接口实例
     gateway: CompletionGateway = CompletionGateway()
-
-    # 初始化接口
-    gateway.init(setting)
+    if not gateway.init(setting):
+        print("错误：CompletionGateway 初始化失败，请检查 connect_openai.json 配置。")
+        return
 
     # 列出支持模型
     model_infos: list[ModelInfo] = gateway.list_models()

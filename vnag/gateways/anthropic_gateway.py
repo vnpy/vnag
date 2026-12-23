@@ -11,10 +11,9 @@ import httpx
 from anthropic import Anthropic, Stream
 from anthropic.types import Message as AnthropicMessage, MessageStreamEvent
 
-from vnag.constant import AttachmentKind, FinishReason, Role
-from vnag.gateway import BaseGateway, build_tool_call, sanitize_diagnostic
-from vnag.gateways.catalog import get_model_info, list_static_models, merge_model_infos
-from vnag.object import (
+from ..constant import AttachmentKind, FinishReason, Role
+from ..gateway import BaseGateway, build_tool_call, sanitize_diagnostic
+from ..object import (
     Attachment,
     Delta,
     Message,
@@ -22,17 +21,18 @@ from vnag.object import (
     Request,
     Response,
     ToolCall,
-    ToolResult,
     Usage,
 )
-from vnag.tools._image import (
+from ..tools._image import (
     ToolImageSnapshot,
     append_tool_image_notes,
     format_unavailable_tool_image_note,
     resolve_tool_image_bytes,
 )
+from .catalog import get_model_info, list_static_models, merge_model_infos
 
 
+# Anthropic Messages API stop_reason 到内部 FinishReason 的映射
 ANTHROPIC_FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
     "end_turn": FinishReason.STOP,
     "max_tokens": FinishReason.LENGTH,
@@ -51,12 +51,14 @@ _NO_TEMPERATURE_MARKERS: Final[tuple[str, ...]] = (
     "claude-mythos-5",
 )
 
+# 支持 adaptive thinking 的 Claude 4.6+ 模型子串标记（配套 output_config.effort 使用）
 _ADAPTIVE_THINKING_MARKERS: Final[tuple[str, ...]] = (
     "claude-opus-4-6",
     "claude-sonnet-4-6",
     *_NO_TEMPERATURE_MARKERS,
 )
 
+# 旧代际 Claude 固定预算思考模式下，各 reasoning_effort 档位对应的 budget_tokens
 _EFFORT_BUDGET_MAP: Final[dict[str, int]] = {
     "low": 2048,
     "medium": 8192,
@@ -64,8 +66,13 @@ _EFFORT_BUDGET_MAP: Final[dict[str, int]] = {
     "max": 32768,
 }
 
+# Anthropic 协议规定的固定思考预算下限
 _MIN_THINKING_BUDGET: Final[int] = 1024
+
+# Prompt Caching 临时缓存断点标记载荷
 _EPHEMERAL_CACHE: Final[dict[str, str]] = {"type": "ephemeral"}
+
+# Anthropic Messages 原生接受的 base64 图片 MIME 类型白名单
 _ANTHROPIC_IMAGE_MIMES: Final[frozenset[str]] = frozenset({
     "image/jpeg",
     "image/png",
@@ -78,10 +85,10 @@ _ANTHROPIC_IMAGE_MIMES: Final[frozenset[str]] = frozenset({
 class _PendingToolCall:
     """流式组装中的单个 Anthropic tool_use 内容块。"""
 
-    id: str
-    name: str
-    initial_input: Any = None
-    json_parts: list[str] = field(default_factory=list)
+    id: str  # tool_use 块唯一标识
+    name: str  # 目标工具名称
+    initial_input: Any = None  # block_start 携带的初始入参（无增量 JSON 时回退使用）
+    json_parts: list[str] = field(default_factory=list)  # 逐片到达的 input_json_delta 文本
 
     def to_tool_call(self) -> ToolCall:
         """产出最终 ToolCall；无增量 JSON 时回退到 block_start 的初始输入。"""
@@ -97,11 +104,11 @@ class _PendingToolCall:
 class _PendingThinking:
     """流式组装中的单个 thinking / redacted_thinking 内容块。"""
 
-    index: int
-    block_type: str
-    thinking_parts: list[str] = field(default_factory=list)
-    signature_parts: list[str] = field(default_factory=list)
-    redacted_data: str = ""
+    index: int  # 原始 content_block 序号，供跨轮回放保序
+    block_type: str  # 块类型：thinking 或 redacted_thinking
+    thinking_parts: list[str] = field(default_factory=list)  # 逐片到达的思考正文碎片
+    signature_parts: list[str] = field(default_factory=list)  # 逐片到达的签名碎片
+    redacted_data: str = ""  # redacted_thinking 密文载荷
 
     def to_reasoning_item(self) -> dict[str, Any] | None:
         """在块闭合时构造完整 reasoning 字典；空块返回 None。"""
@@ -143,11 +150,14 @@ def _get_or_create_thinking(
 
 def _parse_enable_cache(raw: Any, *, is_deepseek: bool) -> bool:
     """解析 enable_cache 配置（兼容布尔值及 UI 保存的字符串 auto/true/false）。"""
+    # DeepSeek 端点默认由服务端自动命中前缀缓存，关闭显式 Anthropic cache_control 注入
     default_value: bool = not is_deepseek
     if raw is None:
         return default_value
+
     if isinstance(raw, bool):
         return raw
+
     if isinstance(raw, str):
         lowered: str = raw.strip().lower()
         if not lowered or lowered == "auto":
@@ -156,6 +166,7 @@ def _parse_enable_cache(raw: Any, *, is_deepseek: bool) -> bool:
             return True
         if lowered in {"false", "0", "no", "off"}:
             return False
+
     return default_value
 
 
@@ -167,15 +178,32 @@ def _require_max_tokens(max_tokens: int | None) -> int:
 
 
 def _read_non_neg_int(obj: Any, attr: str) -> int | None:
-    """从 SDK usage 对象读取非负整数属性，缺失或非法时返回 None。"""
+    """读取非负整数属性；缺失时返回 None，避免 message_delta 增量合并覆盖既有分桶计数。"""
     value: Any = getattr(obj, attr, None)
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
 
 
+def _make_base64_block(block_type: str, media_type: str, raw_bytes: bytes) -> dict[str, Any]:
+    """构造 Anthropic base64 编码的 image / document 内容块。"""
+    return {
+        "type": block_type,
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": base64.b64encode(raw_bytes).decode("ascii"),
+        },
+    }
+
+
 def _merge_anthropic_usage(raw_usage: Any, base: Usage | None = None) -> Usage:
-    """将 Anthropic / DeepSeek Messages 的 usage 字段合并为非重叠四分桶 Usage。"""
+    """
+    将 Anthropic / DeepSeek Messages 的 usage 字段合并为非重叠四分桶 Usage。
+
+    流式响应中 message_start 与 message_delta 分阶段下发部分字段，故以 base 承接已有计数、
+    仅覆写本次非 None 字段；且协议返回的 input_tokens 本身不含缓存读写量，直接写入不做减法。
+    """
     usage: Usage = base.model_copy() if base is not None else Usage()
     if raw_usage is None:
         return usage
@@ -198,6 +226,7 @@ def _merge_anthropic_usage(raw_usage: Any, base: Usage | None = None) -> Usage:
 
 def _apply_cache_breakpoints(create_params: dict[str, Any]) -> None:
     """按 Anthropic 缓存协议最多贴入 3 处 ephemeral 断点（system、末尾 tool、末尾消息）。"""
+    # 断点 1：系统提示词（需转换为内容块数组才能挂接 cache_control）
     system_value: Any = create_params.get("system")
     if isinstance(system_value, str) and system_value:
         create_params["system"] = [
@@ -208,10 +237,12 @@ def _apply_cache_breakpoints(create_params: dict[str, Any]) -> None:
             }
         ]
 
+    # 断点 2：工具定义列表最后一项（按前缀一次性覆盖全部工具 schema）
     tools: Any = create_params.get("tools")
     if isinstance(tools, list) and tools:
         tools[-1] = {**tools[-1], "cache_control": dict(_EPHEMERAL_CACHE)}
 
+    # 断点 3：末尾消息的最后一个非 thinking 块（协议禁止向 thinking / redacted_thinking 贴断点）
     wire_messages: Any = create_params.get("messages")
     if not isinstance(wire_messages, list) or not wire_messages:
         return
@@ -242,7 +273,7 @@ class AnthropicGateway(BaseGateway):
 
     default_name: str = "Anthropic"
 
-    default_setting: dict = {
+    default_setting: dict[str, Any] = {
         "base_url": "",
         "api_key": "",
         "proxy": "",
@@ -252,12 +283,16 @@ class AnthropicGateway(BaseGateway):
     }
 
     def __init__(self, gateway_name: str = "") -> None:
-        """构造函数"""
+        """初始化 Anthropic 网关实例与默认推理及缓存配置。"""
         if not gateway_name:
             gateway_name = self.default_name
         self.gateway_name: str = gateway_name
+
+        # 客户端连接与端点地址（base_url 同时用于识别 DeepSeek /anthropic 兼容端点）
         self.client: Anthropic | None = None
         self.base_url: str = ""
+
+        # 网关级默认思考档位、旧代际固定预算与 Prompt Caching 开关
         self.reasoning_effort: str = ""
         self.thinking_budget_tokens: int = 8192
         self.enable_cache: bool = True
@@ -302,49 +337,38 @@ class AnthropicGateway(BaseGateway):
         """将本地附件列表编码为 Anthropic image / document 内容块；历史工具图片失效时返回降级提示。"""
         content_blocks: list[dict[str, Any]] = []
         unavailable_notes: list[str] = []
+
         for attachment in attachments:
-            if attachment.kind == AttachmentKind.IMAGE:
-                if is_tool_result:
-                    if attachment.url:
-                        raise ValueError("Anthropic 网关当前仅支持本地 path 附件")
-                    if attachment.mime and attachment.mime.lower() not in _ANTHROPIC_IMAGE_MIMES:
-                        raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {attachment.mime}")
-                    snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(attachment)
-                    if snapshot is None:
-                        unavailable_notes.append(format_unavailable_tool_image_note(attachment))
-                        continue
-                    raw_bytes, mime = snapshot.data, snapshot.mime
-                else:
+            match attachment.kind:
+                case AttachmentKind.IMAGE:
+                    # 历史工具图片引用的本地快照可能已被清理，失效时退化为文字占位而非中断会话
+                    if is_tool_result:
+                        if attachment.url:
+                            raise ValueError("Anthropic 网关当前仅支持本地 path 附件")
+                        if attachment.mime and attachment.mime.lower() not in _ANTHROPIC_IMAGE_MIMES:
+                            raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {attachment.mime}")
+                        snapshot: ToolImageSnapshot | None = resolve_tool_image_bytes(attachment)
+                        if snapshot is None:
+                            unavailable_notes.append(format_unavailable_tool_image_note(attachment))
+                            continue
+                        raw_bytes, mime = snapshot.data, snapshot.mime
+                    else:
+                        raw_bytes, mime = self._read_attachment_bytes(attachment)
+
+                    mime = mime.lower()
+                    if mime not in _ANTHROPIC_IMAGE_MIMES:
+                        raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {mime}")
+                    content_blocks.append(_make_base64_block("image", mime, raw_bytes))
+
+                case AttachmentKind.FILE:
                     raw_bytes, mime = self._read_attachment_bytes(attachment)
+                    # Anthropic document 块当前仅接收 PDF 二进制内容
+                    if mime != "application/pdf":
+                        raise ValueError("Anthropic 网关当前仅支持 PDF 文件附件")
+                    content_blocks.append(_make_base64_block("document", mime, raw_bytes))
 
-                mime = mime.lower()
-                if mime not in _ANTHROPIC_IMAGE_MIMES:
-                    raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {mime}")
-                content_blocks.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": mime,
-                        "data": base64.b64encode(raw_bytes).decode("ascii"),
-                    },
-                })
-                continue
-
-            if attachment.kind == AttachmentKind.FILE:
-                raw_bytes, mime = self._read_attachment_bytes(attachment)
-                if mime != "application/pdf":
-                    raise ValueError("Anthropic 网关当前仅支持 PDF 文件附件")
-                content_blocks.append({
-                    "type": "document",
-                    "source": {
-                        "type": "base64",
-                        "media_type": mime,
-                        "data": base64.b64encode(raw_bytes).decode("ascii"),
-                    },
-                })
-                continue
-
-            raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
+                case _:
+                    raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
         return content_blocks, unavailable_notes
 
@@ -373,21 +397,6 @@ class AnthropicGateway(BaseGateway):
         content_blocks.extend(attachment_blocks)
         return content_blocks
 
-    def _build_user_content(self, msg: Message) -> str | list[dict[str, Any]]:
-        """构造 Anthropic user content。"""
-        return self._build_content(msg.content, msg.attachments)
-
-    def _build_tool_result_content(
-        self,
-        tool_result: ToolResult,
-    ) -> str | list[dict[str, Any]]:
-        """构造 Anthropic tool_result content：无附件保持纯字符串，有附件投影为内容块列表。"""
-        return self._build_content(
-            tool_result.content,
-            tool_result.attachments,
-            is_tool_result=True,
-        )
-
     def _build_assistant_reasoning_blocks(
         self,
         reasoning: list[dict[str, Any]],
@@ -397,6 +406,7 @@ class AnthropicGateway(BaseGateway):
             return []
 
         is_deepseek: bool = self._is_deepseek_endpoint()
+        # 按响应下发时的原始 content block 序号排序，满足 Anthropic 严格顺序校验
         ordered: list[dict[str, Any]] = sorted(
             reasoning,
             key=lambda item: item.get("index", 0) if isinstance(item.get("index"), int) else 0,
@@ -409,6 +419,7 @@ class AnthropicGateway(BaseGateway):
                 data: Any = item.get("data")
                 if isinstance(data, str) and data:
                     blocks.append({"type": "redacted_thinking", "data": data})
+
             elif block_type == "thinking":
                 text: str = str(item.get("thinking") or "")
                 signature: Any = item.get("signature")
@@ -438,6 +449,7 @@ class AnthropicGateway(BaseGateway):
 
         def _append_user(content: str | list[dict[str, Any]]) -> None:
             """追加 user 消息，紧邻前一条 user 消息时规范化为块数组并合并。"""
+            # Anthropic Messages 要求 user 与 assistant 严格交替，连续 user 须合并进同一块数组
             if anthropic_messages and anthropic_messages[-1]["role"] == "user":
                 merged: list[dict[str, Any]] = _to_blocks(anthropic_messages[-1]["content"])
                 merged.extend(_to_blocks(content))
@@ -456,7 +468,11 @@ class AnthropicGateway(BaseGateway):
                     {
                         "type": "tool_result",
                         "tool_use_id": tr.id,
-                        "content": self._build_tool_result_content(tr),
+                        "content": self._build_content(
+                            tr.content,
+                            tr.attachments,
+                            is_tool_result=True,
+                        ),
                         "is_error": tr.is_error,
                     }
                     for tr in msg.tool_results
@@ -465,6 +481,7 @@ class AnthropicGateway(BaseGateway):
                 continue
 
             if msg.role == Role.ASSISTANT:
+                # 跳过仅有思考而无正文与工具调用的未完成消息，避免发送非法空 assistant 块
                 if not msg.content and not msg.tool_calls:
                     continue
 
@@ -478,6 +495,7 @@ class AnthropicGateway(BaseGateway):
                     })
                     continue
 
+                # 协议要求回放的 thinking / redacted_thinking 块位于 assistant 内容数组最前端
                 content_blocks = list(reasoning_blocks)
                 if msg.content:
                     content_blocks.append({"type": "text", "text": msg.content})
@@ -494,7 +512,7 @@ class AnthropicGateway(BaseGateway):
                 })
                 continue
 
-            _append_user(self._build_user_content(msg))
+            _append_user(self._build_content(msg.content, msg.attachments))
 
         return system_prompt, anthropic_messages
 
@@ -528,6 +546,7 @@ class AnthropicGateway(BaseGateway):
         """根据端点协议与推理档位构造 (thinking, extra_body, thinking_enabled)。"""
         effort: str = self._normalize_effort(request.reasoning_effort)
 
+        # 路径 1：DeepSeek /anthropic 兼容端点（使用 thinking.type + output_config.effort）
         if self._is_deepseek_endpoint():
             if not effort:
                 return None, None, False
@@ -543,6 +562,7 @@ class AnthropicGateway(BaseGateway):
         if not effort or effort == "off":
             return None, None, False
 
+        # 路径 2：Claude 4.6+ 自适应思考代际（通过 extra_body 发送 adaptive + effort）
         if self._supports_adaptive_thinking(request.model):
             wire_effort = "high" if effort == "on" else effort
             return (
@@ -554,6 +574,7 @@ class AnthropicGateway(BaseGateway):
                 True,
             )
 
+        # 路径 3：旧代际 Claude 固定思考预算模式（校验 budget_tokens 下限及 max_tokens > budget_tokens）
         budget: int | None = self.resolve_thinking_budget(
             request.model, request.reasoning_effort
         )
@@ -617,6 +638,7 @@ class AnthropicGateway(BaseGateway):
                 for schema in request.tool_schemas
             ]
 
+        # 启用缓存时在全部参数拼装完毕后再贴断点，确保覆盖最终的 system/tools/messages
         if self.enable_cache:
             _apply_cache_breakpoints(create_params)
 
@@ -654,6 +676,7 @@ class AnthropicGateway(BaseGateway):
 
     def invoke(self, request: Request) -> Response:
         """常规调用接口：将已准备好的消息发送给模型并一次性产出文本与推理块。"""
+        # 优先校验 Anthropic 必传参数 max_tokens，早于客户端状态检查暴露入参错误
         max_tokens: int = _require_max_tokens(request.max_tokens)
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
@@ -686,6 +709,7 @@ class AnthropicGateway(BaseGateway):
                             if signature:
                                 item["signature"] = signature
                             reasoning.append(item)
+
                     case "redacted_thinking":
                         data: str = getattr(block, "data", "") or ""
                         if data:
@@ -694,10 +718,12 @@ class AnthropicGateway(BaseGateway):
                                 "type": "redacted_thinking",
                                 "data": data,
                             })
+
                     case "tool_use":
                         tool_calls.append(
                             build_tool_call(block.id, block.name, block.input)
                         )
+
                     case "text":
                         content += block.text
 
@@ -733,6 +759,7 @@ class AnthropicGateway(BaseGateway):
 
     def stream(self, request: Request) -> Generator[Delta]:
         """流式调用接口：在适配器内拼装完整 thinking 签名与密文，块闭合时一次性产出。"""
+        # 在返回生成器之前立即校验必传参数，确保调用方无需首次迭代就能感知参数错误
         max_tokens: int = _require_max_tokens(request.max_tokens)
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")
@@ -741,15 +768,16 @@ class AnthropicGateway(BaseGateway):
         client: Anthropic = self.client
 
         def _iter() -> Generator[Delta]:
+            """执行 Anthropic 流式事件迭代，按块组装签名、密文与工具参数。"""
             create_params: dict[str, Any] = self._build_create_params(
                 request, stream=True, max_tokens=max_tokens
             )
             stream: Stream[MessageStreamEvent] = client.messages.create(**create_params)
 
-            response_id: str = ""
-            usage_acc: Usage = Usage()
-            pending_tools: dict[int, _PendingToolCall] = {}
-            pending_thinking: dict[int, _PendingThinking] = {}
+            response_id: str = ""  # message_start 下发的消息 ID
+            usage_acc: Usage = Usage()  # 跨 message_start 与 message_delta 合并累计的用量
+            pending_tools: dict[int, _PendingToolCall] = {}  # 按块序号暂存未闭合的 tool_use
+            pending_thinking: dict[int, _PendingThinking] = {}  # 按块序号暂存未闭合的思考/密文块
 
             try:
                 for stream_event in stream:
@@ -759,59 +787,77 @@ class AnthropicGateway(BaseGateway):
                             usage_acc = _merge_anthropic_usage(stream_event.message.usage)
 
                         case "content_block_start":
-                            idx: int = stream_event.index
-                            cb: Any = stream_event.content_block
-                            match getattr(cb, "type", ""):
+                            block_index: int = stream_event.index
+                            content_block: Any = stream_event.content_block
+                            match getattr(content_block, "type", ""):
                                 case "tool_use":
-                                    pending_tools[idx] = _PendingToolCall(
-                                        id=cb.id,
-                                        name=cb.name,
-                                        initial_input=getattr(cb, "input", None),
+                                    pending_tools[block_index] = _PendingToolCall(
+                                        id=content_block.id,
+                                        name=content_block.name,
+                                        initial_input=getattr(content_block, "input", None),
                                     )
+
                                 case "thinking":
-                                    init_thinking: str = getattr(cb, "thinking", "") or ""
-                                    init_sig: str = getattr(cb, "signature", "") or ""
-                                    pending_thinking[idx] = _PendingThinking(
-                                        index=idx,
-                                        block_type="thinking",
-                                        thinking_parts=[init_thinking] if init_thinking else [],
-                                        signature_parts=[init_sig] if init_sig else [],
+                                    initial_thinking: str = (
+                                        getattr(content_block, "thinking", "") or ""
                                     )
-                                    if init_thinking:
-                                        yield Delta(id=response_id, thinking=init_thinking)
+                                    initial_signature: str = (
+                                        getattr(content_block, "signature", "") or ""
+                                    )
+                                    pending_thinking[block_index] = _PendingThinking(
+                                        index=block_index,
+                                        block_type="thinking",
+                                        thinking_parts=(
+                                            [initial_thinking] if initial_thinking else []
+                                        ),
+                                        signature_parts=(
+                                            [initial_signature] if initial_signature else []
+                                        ),
+                                    )
+                                    if initial_thinking:
+                                        yield Delta(id=response_id, thinking=initial_thinking)
+
                                 case "redacted_thinking":
-                                    pending_thinking[idx] = _PendingThinking(
-                                        index=idx,
+                                    pending_thinking[block_index] = _PendingThinking(
+                                        index=block_index,
                                         block_type="redacted_thinking",
-                                        redacted_data=getattr(cb, "data", "") or "",
+                                        redacted_data=getattr(content_block, "data", "") or "",
                                     )
 
                         case "content_block_delta":
-                            idx = stream_event.index
+                            block_index = stream_event.index
                             delta_obj: Any = stream_event.delta
                             match getattr(delta_obj, "type", ""):
                                 case "text_delta":
                                     yield Delta(id=response_id, content=delta_obj.text)
+
                                 case "thinking_delta":
-                                    thinking_chunk: str = getattr(delta_obj, "thinking", "") or ""
+                                    thinking_chunk: str = (
+                                        getattr(delta_obj, "thinking", "") or ""
+                                    )
                                     if thinking_chunk:
                                         _get_or_create_thinking(
-                                            pending_thinking, idx
+                                            pending_thinking, block_index
                                         ).thinking_parts.append(thinking_chunk)
                                         yield Delta(id=response_id, thinking=thinking_chunk)
+
                                 case "signature_delta":
                                     # 在适配器内拼装签名碎片，待块闭合时一次性产出，避免被覆盖
-                                    sig_chunk: str = getattr(delta_obj, "signature", "") or ""
-                                    if sig_chunk:
+                                    signature_chunk: str = (
+                                        getattr(delta_obj, "signature", "") or ""
+                                    )
+                                    if signature_chunk:
                                         _get_or_create_thinking(
-                                            pending_thinking, idx
-                                        ).signature_parts.append(sig_chunk)
+                                            pending_thinking, block_index
+                                        ).signature_parts.append(signature_chunk)
+
                                 case "input_json_delta":
-                                    pending_tool = pending_tools.get(idx)
+                                    pending_tool = pending_tools.get(block_index)
                                     if pending_tool is not None:
                                         pending_tool.json_parts.append(delta_obj.partial_json)
 
                         case "content_block_stop":
+                            # 仅在块闭合时交出完整思考/密文项，避免未闭合半截块进入跨轮历史
                             finished_state: _PendingThinking | None = pending_thinking.pop(
                                 stream_event.index,
                                 None,
@@ -845,6 +891,8 @@ class AnthropicGateway(BaseGateway):
                                 ]
                                 pending_tools.clear()
 
+                                # 部分兼容端点在输出工具调用时仍回报 end_turn，统一修正为 TOOL_CALLS；
+                                # 保留 LENGTH 以免遮蔽输出截断导致的残缺参数
                                 if finish_reason not in {
                                     FinishReason.TOOL_CALLS,
                                     FinishReason.LENGTH,
@@ -887,4 +935,5 @@ class AnthropicGateway(BaseGateway):
 
         if infos:
             return merge_model_infos(sorted(infos, key=lambda x: x.id))
+        # DeepSeek /anthropic 端点未完整提供 /models 列表，在线查询为空或异常时回退内置静态目录
         return list_static_models("deepseek") if is_deepseek else []

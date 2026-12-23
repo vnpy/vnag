@@ -11,10 +11,12 @@ import sys
 sys.path.insert(0, os.path.abspath('../..'))
 
 # -- Project information -----------------------------------------------------
+from vnag import __version__ as vnag_version
+
 project = 'VNAG'
 copyright = '2025, VeighNa Team'
 author = 'VeighNa Team'
-release = '0.6.0'
+release = vnag_version
 
 # -- General configuration ---------------------------------------------------
 extensions = [

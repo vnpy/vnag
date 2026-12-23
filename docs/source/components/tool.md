@@ -42,13 +42,17 @@ weather_tool = LocalTool(
 
 ### 工具命名规则
 
-本地工具的名称格式为 `{模块名}_{函数名}`，其中下划线 `_` 会被替换为连字符 `-`：
+本地工具默认采用**扁平函数名**（可直接用 `@tool` 装饰或传入 `LocalTool(fn)`），不再添加模块前缀；若不同来源发生重名，引擎会在注册阶段显式报错拒绝：
 
 ```python
-# 如果函数在 my_tools.py 模块中
-def get_weather(city: str): ...
+from vnag.local import tool
 
-# 工具名称将是：my-tools_get-weather
+@tool(concurrency_safe=True)
+def get_weather(city: str) -> str:
+    """获取城市天气信息。"""
+    return f"{city}天气晴朗"
+
+# 工具名称为：get_weather
 ```
 
 ### 注册工具
@@ -247,108 +251,24 @@ result = manager.execute_tool("read_file", {"path": "test.txt"})
 
 ## 内置工具
 
-VNAG 提供了多类内置工具：
+VNAG 内置 **14 个简洁扁平的核心本地工具**（无模块前缀），只读工具支持有界线程池并发执行，写/副作用工具串行执行：
 
-### datetime_tools
-
-```python
-"datetime-tools_current-date"       # 当前日期
-"datetime-tools_current-time"       # 当前时间
-"datetime-tools_current-datetime"   # 当前日期时间
-"datetime-tools_day-of-week"        # 星期几
-```
-
-### file_tools
-
-```python
-"file-tools_list-directory"     # 列出目录
-"file-tools_read-file"          # 读取文件
-"file-tools_read-file-snippet"  # 按范围读取文件片段（带行号）
-"file-tools_write-file"         # 写入文件
-"file-tools_delete-file"        # 删除文件
-"file-tools_glob-files"         # 匹配文件
-"file-tools_search-content"     # 搜索内容
-"file-tools_replace-content"    # 按文本替换内容
-"file-tools_replace-line-block" # 按行号替换内容块
-```
-
-### network_tools
-
-```python
-"network-tools_ping"            # Ping 测试
-"network-tools_telnet"          # 端口测试
-"network-tools_get-local-ip"    # 本机 IP
-"network-tools_get-public-ip"   # 公网 IP
-"network-tools_get-mac-address" # MAC 地址
-```
-
-### code_tools
-
-```python
-"code-tools_execute-code"  # 执行 Python 代码
-"code-tools_execute-file"  # 执行 Python 文件
-```
-
-### web_tools
-
-```python
-"web-tools_fetch-html"      # 获取网页 HTML
-"web-tools_fetch-json"      # 获取 JSON 数据
-"web-tools_fetch-markdown"  # 获取网页 Markdown（推荐优先使用）
-"web-tools_check-link"      # 检查链接状态
-```
-
-推荐在联网研究场景中先用搜索工具发现候选来源，再使用 `web-tools_fetch-markdown` 阅读正文，而不是只依据搜索结果中的 snippet 作答。
-
-### search_tools
-
-联网搜索工具，需要在 `.vnag/tool_search.json` 中配置 API 密钥。
-
-```python
-"search-tools_search-web"      # 统一搜索入口（默认推荐）
-"search-tools_search-and-read" # 搜索并读取前几个候选来源正文
-"search-tools_bocha-search"   # 博查 Web Search API
-"search-tools_tavily-search"  # Tavily Search API
-"search-tools_serper-search"  # Serper Google 搜索 API
-"search-tools_jina-search"    # Jina Search API
-```
-
-对普通联网研究场景，推荐优先使用 `search-tools_search-web` 作为默认搜索入口；如果希望减少多步编排失败，可优先使用 `search-tools_search-and-read`。四个 raw provider 更适合作为高级/调试工具，用于 provider 差异对比、特定参数控制或统一入口不足时的手动兜底。
-
-这些工具更适合用于发现候选来源，而不是直接充当最终证据。对事实性问题、最新信息或文档查询，建议继续调用 `web-tools_fetch-markdown` 阅读 2 到 3 个高相关页面，并在必要时交叉验证多个来源。
-
-### terminal_tools
-
-终端工具用于执行本地命令并返回输出，适合网络诊断、环境检查等场景。
-
-```python
-"terminal-tools_execute-command"  # 执行终端命令
-```
-
-### todo_tools
-
-进程内待办工具，适合在单轮任务中维护简短的步骤状态。
-
-```python
-"todo-tools_init-todos"    # 初始化待办列表并返回 list_id
-"todo-tools_update-todos"  # 标记指定步骤为已完成
-"todo-tools_read-todos"    # 读取当前待办状态
-```
-
-### interaction_tools
-
-交互工具允许模型在工具执行阶段主动向用户提问，并等待用户返回一段文本答案。
-
-```python
-"interaction-tools_ask-user"  # 向用户提问并等待回答
-```
-
-说明：
-
-- `ask-user` 支持开放式、选项式和允许自定义输入的混合式提问。
-- 工具返回值始终为字符串；选项式场景下返回选中项原文，而不是编号。
-- 该工具依赖前端注册交互处理器，通常在 GUI 或交互式 CLI 中可用。
-- 在无人值守脚本或无交互终端环境中，不建议为 Profile 启用该工具。
+| 工具名称 | 类型 | 说明 |
+|---|---|---|
+| `read` | 只读并发 | 按行范围分页读取文本文件（带行号） |
+| `write` | 串行写入 | 新建或覆写工作区内的文本文件 |
+| `edit` | 串行写入 | 严格唯一片段替换（0 命中显式报错） |
+| `apply_patch` | 串行写入 | 多文件统一补丁（全量预检、原子落盘与失败回滚） |
+| `glob` | 只读并发 | 按通配符列出匹配文件（优先使用 `rg`） |
+| `grep` | 只读并发 | 正则搜索文件内容（优先使用 `rg`） |
+| `read_image` | 只读并发 | 读取本地图片为 `ToolOutput` 附件供多模态模型查看 |
+| `run_shell` | 串行执行 | 在受 `PathPolicy` 保护的工作目录内执行本地终端命令 |
+| `web_search` | 只读并发 | 统一联网搜索入口（按可用 provider 自动回退，配置位于 `.vnag/tool_search.json`） |
+| `web_fetch` | 只读并发 | 抓取指定 URL 正文并转换为适合模型阅读的文本/Markdown |
+| `write_todos` | 串行声明 | 声明式维护当前轮次的任务待办清单 |
+| `ask_user` | 串行交互 | 向用户发起开放式/选项式提问并等待纯文本回答（依赖前端处理器） |
+| `subagent` | 默认只读并发 | 派生受深度与白名单约束的同/异构模型子代理（默认 `read_only=True`） |
+| `list_subagent_models` | 只读并发 | 查询当前引擎所有已注册网关的可用模型列表 |
 
 ## 工具权限与路径安全（`PathPolicy`）
 
@@ -366,7 +286,7 @@ engine = AgentEngine(gateway, path_policy=policy)
 
 - 基于 `realpath` 校验归属，写入严格限定在 `cwd`，读取限定在 `cwd`、`read_allowlist` 及当前会话只读 `spill_dir`；
 - 硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎 `home_dir`、任意位置的 `connect_*.json` 凭据文件、越界符号链接/Windows junction、UNC/ADS/保留设备名及 `.git/hooks` 写入；
-- 内置文件工具同时提供窗口化读取 `file-tools_read`、严格唯一替换 `file-tools_edit`、全量预检与逐文件原子写入（失败尽力回滚）补丁 `file-tools_apply-patch` 及 `rg` 优先搜索 `file-tools_glob`/`file-tools_grep`，并兼容保留既有 `read-file`/`read-file-snippet`/`replace-content`/`replace-line-block` 工具名；
+- 内置文件工具采用扁平核心集：`read`、`write`、`edit`、`apply_patch`、`glob`、`grep`、`read_image`；
 - 超长工具输出会自动溢写（Spill）到会话私有目录并返回首尾预览与只读回看路径；工具执行失败或坏参数会以 `is_error=True` 明确回传模型自纠。
 
 ## 最佳实践

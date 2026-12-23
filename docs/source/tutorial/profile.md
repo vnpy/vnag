@@ -10,11 +10,11 @@ from vnag.object import Profile
 profile = Profile(
     name="代码助手",                      # 必填：配置名称
     prompt="你是一个专业的代码助手...",    # 必填：系统提示词
-    tools=["code-tools_execute-code"],    # 必填：可用工具列表（不需要工具时传 []）
+    tools=["glob", "grep", "read", "edit", "run_shell"],  # 必填：可用工具列表（不需要工具时传 []）
     use_skills=True,                      # 可选：是否启用技能目录与 get_skill 工具
     temperature=1.0,                      # 可选：生成温度
     max_tokens=4096,                      # 可选：最大输出 token
-    max_iterations=50,                    # 可选：最大工具调用轮次（默认 50）
+    max_iterations=200,                   # 可选：最大工具调用轮次（默认 200）
     compaction_threshold=6000,            # 可选：输入 token 阈值，0 表示关闭
     compaction_turns=3                    # 可选：压缩后保留最近 3 轮
 )
@@ -67,30 +67,25 @@ prompt = """你是一个专业的金融分析师助手。
 
 ### tools（工具列表）
 
-指定 Agent 可以使用的工具。工具名称格式为 `模块名_工具名`。
+指定 Agent 可以使用的工具。内置本地工具采用简洁扁平短名；MCP 工具按 `{服务器名}_{工具名}` 命名。
 
 ```python
 profile = Profile(
     name="全能助手",
     prompt="你是一个能够使用多种工具的助手。",
     tools=[
-        # 日期时间工具
-        "datetime-tools_current-date",
-        "datetime-tools_current-time",
-        "datetime-tools_day-of-week",
-        
-        # 文件系统工具
-        "file-tools_read-file",
-        "file-tools_write-file",
-        "file-tools_list-directory",
-        
-        # 网络工具
-        "network-tools_ping",
-        "network-tools_get-public-ip",
-        
-        # 代码执行工具
-        "code-tools_execute-code",
-        
+        # 文件与搜索工具
+        "read",
+        "write",
+        "edit",
+        "glob",
+        "grep",
+
+        # 终端与联网工具
+        "run_shell",
+        "web_search",
+        "web_fetch",
+
         # MCP 工具（需要配置 mcp_config.json）
         "filesystem_read_file",
     ]
@@ -119,7 +114,7 @@ profile = Profile(
 code_profile = Profile(
     name="代码助手",
     prompt="你是一个专业的程序员...",
-    tools=["code-tools_execute-code"],
+    tools=["glob", "read", "edit", "run_shell"],
     temperature=0.2
 )
 
@@ -140,7 +135,7 @@ writer_profile = Profile(
 profile = Profile(
     name="研究助手",
     prompt="你是一个擅长联网调研的助手...",
-    tools=["search-tools_search-web", "web-tools_fetch-markdown"],
+    tools=["web_search", "web_fetch"],
     use_skills=True
 )
 ```
@@ -168,7 +163,7 @@ profile = Profile(
 profile = Profile(
     name="研究助手",
     prompt="你是一个研究助手...",
-    tools=["web-tools_fetch-html", "file-tools_write-file"],
+    tools=["web_fetch", "write"],
     max_iterations=5  # 最多调用 5 轮工具
 )
 ```
@@ -241,24 +236,16 @@ research_profile = Profile(
 1. 如果答案已经可以完全从当前对话、已有工具结果或本地材料中得到，就不要为了形式继续联网搜索。
 2. 如果问题依赖外部或最新信息，先规划，再搜索，再阅读正文，再整合结论。
 3. 对复杂任务先给出简短计划，再分步骤执行；必要时维护待办，避免遗漏或重复劳动。
-4. 默认优先使用 `search-tools_search-web` 发现候选来源。
-5. 当问题明显需要“先搜再直接读正文”，或者你希望减少多步编排失败时，优先考虑 `search-tools_search-and-read`。
-6. 搜索结果主要用于发现候选来源，不应直接作为最终证据。
-7. 对重要结论，尽量继续阅读 2 到 3 个高相关来源的正文，并交叉验证。
-8. 对关键链接可继续调用 `web-tools_fetch-markdown` 深读，不要只依赖 snippet 或组合工具返回的截断正文。
-9. 如果来源冲突，要明确写出冲突点，并说明你更相信哪一个来源以及理由。
-10. 如果现有证据不足，要明确说明不足，不要编造结论。
-11. 对涉及新闻、公告、价格、政策、版本、市场变化、统计口径变化、时间窗口敏感结论等强时效性任务，应先判断时效性是否会显著影响结论；如果会，优先获取当前日期或当前日期时间，再据此制定搜索和判断来源时效性。
+4. 默认优先使用 `web_search` 发现候选来源。
+5. 搜索结果主要用于发现候选来源，不应直接作为最终证据。
+6. 对重要结论，尽量调用 `web_fetch` 继续阅读 2 到 3 个高相关来源的正文，并交叉验证。
+7. 如果来源冲突，要明确写出冲突点，并说明你更相信哪一个来源以及理由。
+8. 如果现有证据不足，要明确说明不足，不要编造结论。
 
 工具使用原则：
-1. `search-tools_search-web` 是默认搜索入口；通常无需显式指定 provider。
-2. 在 `provider="auto"` 模式下，搜索工具会优先尝试当前可用的 provider，并在必要时自动回退到其他可用 provider。
-3. 只有在统一入口结果明显不足，或任务确实需要 provider 特性时，才考虑显式指定 provider。
-4. `search-tools_search-and-read` 适合快速获得候选来源和正文，但不应替代对关键 URL 的进一步深读。
-5. `web-tools_fetch-markdown` 适合对已知 URL 做进一步深读。
-6. `web-tools_check-link` 只用于确认链接可访问性，不能替代正文阅读。
-7. 对时间敏感任务，优先使用日期时间工具获取当前时间，再决定搜索范围、关键词和证据取舍。
-8. 当问题范围不清、目标模糊、缺少关键约束时，应先澄清再继续。
+1. `web_search` 是默认搜索入口，通常无需显式指定 provider，可用 provider 失败时会自动回退。
+2. `web_fetch` 适合对已知 URL 做正文深读。
+3. 当问题范围不清、目标模糊、缺少关键约束时，优先用 `ask_user` 澄清，并用 `write_todos` 追踪多步计划。
 
 技能使用原则：
 1. 当任务依赖外部或最新信息时，优先加载并遵循 `search-then-read`。
@@ -279,16 +266,10 @@ research_profile = Profile(
 6. 如果无法确认，就明确说明“不确定”或“当前证据不足”。
 7. 除非用户明确要求修改文件、执行代码或做本地操作，否则优先专注于搜索、阅读、分析和总结。""",
     tools=[
-        "search-tools_search-web",
-        "search-tools_search-and-read",
-        "web-tools_fetch-markdown",
-        "web-tools_check-link",
-        "interaction-tools_ask-user",
-        "todo-tools_init-todos",
-        "todo-tools_update-todos",
-        "todo-tools_read-todos",
-        "datetime-tools_current-date",
-        "datetime-tools_current-datetime",
+        "web_search",
+        "web_fetch",
+        "ask_user",
+        "write_todos",
     ],
     use_skills=True,
     temperature=0.2,
@@ -333,10 +314,10 @@ Profile 会自动保存到 `.vnag/profile/` 目录下，格式为 JSON 文件：
 {
     "name": "代码助手",
     "prompt": "你是一个专业的代码助手...",
-    "tools": ["code-tools_execute-code"],
+    "tools": ["glob", "read", "edit", "run_shell"],
     "temperature": 1.0,
     "max_tokens": 4096,
-    "max_iterations": 50,
+    "max_iterations": 200,
     "compaction_threshold": 6000,
     "compaction_turns": 3
 }
@@ -374,11 +355,11 @@ prompt = "你是助手"  # 太简单，缺少指导
 ```python
 # 只添加必要的工具
 profile = Profile(
-    name="日期助手",
-    prompt="你是一个专门回答日期相关问题的助手。",
+    name="文件检索助手",
+    prompt="你是一个专门检索工作区文件的助手。",
     tools=[
-        "datetime-tools_current-date",
-        "datetime-tools_day-of-week",
+        "glob",
+        "read",
     ]
 )
 

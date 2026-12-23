@@ -10,33 +10,21 @@ import secrets
 import sys
 from typing import Final
 
-DEFAULT_MAX_INLINE_TOKENS: Final[int] = 12_500
-DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "read",
-        "run_shell",
-    }
-)
-_SPILL_GAP: Final[str] = "\n\n[...]\n\n"
-_MAX_SEGMENT_LEN: Final[int] = 64
-_WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "CON",
-        "CONIN$",
-        "CONOUT$",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
-_logger: logging.Logger = logging.getLogger(__name__)
+# 溢写触发阈值与豁免工具
+DEFAULT_MAX_INLINE_TOKENS: Final[int] = 12_500  # 超过此估算 token 数触发落盘溢写
+DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read", "run_shell"})  # read 须直读溢写文件、run_shell 自带截断，故跳过
 
-_active_spill_dir: ContextVar[Path | None] = ContextVar(
-    "vnag_active_spill_dir",
-    default=None,
-)
+# 预览分隔符、文件名安全约束与上下文状态
+_SPILL_GAP: Final[str] = "\n\n[...]\n\n"
+_MAX_SEGMENT_LEN: Final[int] = 64  # 编码后溢写文件名片段最大字符数
+_WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({
+    "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+_logger: logging.Logger = logging.getLogger(__name__)
+_active_spill_dir: ContextVar[Path | None] = ContextVar("vnag_active_spill_dir", default=None)  # 当前会话绑定的私有溢写目录
 
 
 def _is_safe_segment(session_id: str) -> bool:
@@ -71,11 +59,11 @@ def resolve_session_spill_dir(home_dir: object, session_id: str) -> Path | None:
     session_dir: Path = spill_root / session_id
 
     for candidate in (spill_root, session_dir):
-        if candidate.is_symlink() or os.path.isjunction(candidate):
+        if candidate.is_symlink() or os.path.isjunction(candidate):  # 拒绝符号链接与 junction，防只读白名单逃逸
             return None
 
     resolved: Path = Path(os.path.realpath(str(session_dir), strict=False))
-    if os.path.normcase(str(resolved)) != os.path.normcase(str(session_dir)):
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(session_dir)):  # 二次核验真实路径未偏离预期目录
         return None
     return resolved
 
@@ -88,11 +76,7 @@ def get_active_spill_dir() -> Path | None:
 @contextmanager
 def use_spill_dir(spill_dir: str | Path | None) -> Iterator[None]:
     """在当前调用上下文临时绑定会话 spill_dir，退出时自动恢复。"""
-    resolved: Path | None = (
-        Path(spill_dir).expanduser().resolve()
-        if spill_dir is not None
-        else None
-    )
+    resolved: Path | None = Path(spill_dir).expanduser().resolve() if spill_dir is not None else None
     token: Token[Path | None] = _active_spill_dir.set(resolved)
     try:
         yield
@@ -104,7 +88,7 @@ def estimate_tokens(text: str) -> int:
     """按 UTF-8 字节数执行轻量单调 Token 估算（约 4 字节/token）。"""
     if not text:
         return 0
-    return (len(text.encode("utf-8")) + 3) // 4
+    return (len(text.encode("utf-8")) + 3) // 4  # 向上取整，按每 4 字节约 1 token 估算
 
 
 def slice_utf8_head(text: str, max_bytes: int) -> str:
@@ -114,7 +98,7 @@ def slice_utf8_head(text: str, max_bytes: int) -> str:
     raw: bytes = text.encode("utf-8")
     if len(raw) <= max_bytes:
         return text
-    return raw[:max_bytes].decode("utf-8", errors="ignore")
+    return raw[:max_bytes].decode("utf-8", errors="ignore")  # 丢弃末尾被截断的不完整多字节字符
 
 
 def slice_utf8_tail(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -138,11 +122,10 @@ def _encode_segment(raw: str) -> str:
     if not raw or raw in (".", ".."):
         return "output.txt"
 
-    out: list[str] = [
+    cleaned: str = "".join(
         ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
         for ch in raw
-    ]
-    cleaned: str = "".join(out).strip(" .")
+    ).strip(" .")
     if not cleaned:
         return "output.txt"
     if len(cleaned) > _MAX_SEGMENT_LEN:
@@ -150,31 +133,23 @@ def _encode_segment(raw: str) -> str:
     return cleaned or "output.txt"
 
 
-def save_spill_text(
-    spill_dir: Path,
-    suggested_name: str,
-    content: str,
-) -> tuple[Path, int]:
+def save_spill_text(spill_dir: Path, suggested_name: str, content: str) -> tuple[Path, int]:
     """将完整工具输出独占落盘至会话 spill_dir，返回 `(落盘路径, UTF-8 字节数)`。"""
     resolved_dir: Path = spill_dir.expanduser().resolve()
     resolved_dir.mkdir(parents=True, exist_ok=True)
     safe_name: str = _encode_segment(suggested_name)
-    token: str = secrets.token_hex(6)
-    target: Path = (resolved_dir / f"{token}-{safe_name}").resolve()
+    target: Path = (resolved_dir / f"{secrets.token_hex(6)}-{safe_name}").resolve()
     encoded: bytes = content.encode("utf-8")
 
     # 独占创建避免并发只读工具写入覆盖同名溢写文件
-    with target.open("xb") as f:
-        f.write(encoded)
+    with target.open("xb") as file:
+        file.write(encoded)
     return target, len(encoded)
 
 
 def _format_notice(omitted_bytes: int, saved_path: Path) -> str:
     """生成面向模型的溢写省略提示与只读回看指引。"""
-    return (
-        f"(Omitted {omitted_bytes} bytes. Full output stored at: "
-        f"{saved_path}. Use read or grep to inspect it.)"
-    )
+    return f"(Omitted {omitted_bytes} bytes. Full output stored at: {saved_path}. Use read or grep to inspect it.)"
 
 
 def spill_tool_output(
@@ -191,46 +166,26 @@ def spill_tool_output(
     落盘失败时仅记录告警并降级原样返回原文，不抛出异常也不标错。
     """
     if isinstance(max_inline_tokens, bool) or max_inline_tokens < 0:
-        raise ValueError(
-            f"max_inline_tokens 必须为非负整数，实际为 {max_inline_tokens!r}"
-        )
-    skip_set: frozenset[str] | set[str] = (
-        skip_tools if isinstance(skip_tools, (frozenset, set)) else set(skip_tools)
-    )
-    if spill_dir is None or tool_name in skip_set:
-        return content
-    if estimate_tokens(content) <= max_inline_tokens:
+        raise ValueError(f"max_inline_tokens 必须为非负整数，实际为 {max_inline_tokens!r}")
+
+    skip_set: frozenset[str] | set[str] = skip_tools if isinstance(skip_tools, frozenset | set) else set(skip_tools)
+    if spill_dir is None or tool_name in skip_set or estimate_tokens(content) <= max_inline_tokens:
         return content
 
     try:
-        saved_path, total_bytes = save_spill_text(
-            spill_dir,
-            f"{tool_name}.txt",
-            content,
-        )
+        saved_path, total_bytes = save_spill_text(spill_dir, f"{tool_name}.txt", content)
     except OSError as exc:
-        _logger.warning(
-            "溢写工具 [%s] 输出到 [%s] 失败，降级保留原文: %s",
-            tool_name,
-            spill_dir,
-            exc,
-        )
+        _logger.warning("溢写工具 [%s] 输出到 [%s] 失败，降级保留原文: %s", tool_name, spill_dir, exc)
         return content
 
     # 预留分隔符与提示文本的 Token 预算，剩余预算按首尾均分截取预览
-    worst_notice: str = _format_notice(total_bytes, saved_path)
-    reserved_tokens: int = (
-        estimate_tokens(_SPILL_GAP)
-        + estimate_tokens(f"\n\n{worst_notice}")
-    )
+    worst_notice: str = _format_notice(total_bytes, saved_path)  # 按最大省略字节数预估提示开销，防预算倒挂
+    reserved_tokens: int = estimate_tokens(_SPILL_GAP) + estimate_tokens(f"\n\n{worst_notice}")
     content_budget: int = max(0, max_inline_tokens - reserved_tokens)
 
-    head: str = slice_utf8_head(content, ((content_budget + 1) // 2) * 4)
-    remainder: str = content[len(head) :]
-    tail, _ = slice_utf8_tail(remainder, (content_budget // 2) * 4)
+    head: str = slice_utf8_head(content, ((content_budget + 1) // 2) * 4)  # 奇数预算优先多分 1 token 给头部
+    tail, _ = slice_utf8_tail(content[len(head) :], (content_budget // 2) * 4)  # 从头部剩余部分取尾，避免首尾重叠
 
     kept_bytes: int = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
-    omitted_bytes: int = max(0, total_bytes - kept_bytes)
-    notice: str = _format_notice(omitted_bytes, saved_path)
-
+    notice: str = _format_notice(max(0, total_bytes - kept_bytes), saved_path)
     return f"{head}{_SPILL_GAP}{tail}\n\n{notice}" if (head or tail) else notice

@@ -2,10 +2,11 @@
 
 from collections import defaultdict
 from collections.abc import Mapping
+from typing import Final
 
 from ..object import ToolSchema
 
-_UNGROUPED_MCP_LABEL: str = "未分组"
+_UNGROUPED_MCP_LABEL: Final[str] = "未分组"
 
 
 def sort_local_tool_schemas(

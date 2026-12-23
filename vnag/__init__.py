@@ -20,5 +20,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""VNAG（VeighNa Agent）核心框架包；推荐按 vnag.object → vnag.gateway → vnag.engine → vnag.agent 顺序阅读核心源码。"""
 
 __version__ = "0.9.1"

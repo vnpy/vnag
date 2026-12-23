@@ -12,22 +12,26 @@ import threading
 from typing import Final
 import zlib
 
-from vnag.constant import AttachmentKind
-from vnag.object import Attachment, ToolError, ToolOutput
-from vnag.path_policy import PathAccessError, PathPolicy, resolve_path_policy
-from vnag.tools._patch import ensure_regular_file
+from ..constant import AttachmentKind
+from ..object import Attachment, ToolError, ToolOutput
+from ..path_policy import PathAccessError, PathPolicy, resolve_path_policy
+from ._patch import ensure_regular_file
 
-IMAGE_MAX_BYTES: Final[int] = 5 * 1024 * 1024
-IMAGE_CACHE_MAX_ITEMS: Final[int] = 32
-IMAGE_CACHE_MAX_BYTES: Final[int] = 64 * 1024 * 1024
+# 单图上限、进程内 LRU 缓存容量与失效占位标记
+IMAGE_MAX_BYTES: Final[int] = 5 * 1024 * 1024  # 单位：字节（5 MiB）
+IMAGE_CACHE_MAX_ITEMS: Final[int] = 32  # 单位：条目数
+IMAGE_CACHE_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 单位：字节（64 MiB）
 UNAVAILABLE_IMAGE_MARKER: Final[str] = "[historical image attachment unavailable:"
 
+# PNG/JPEG 文件头魔数与段标记集合
 _PNG_MAGIC: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 _PNG_BIT_DEPTHS: Final[frozenset[int]] = frozenset({1, 2, 4, 8, 16})
 _PNG_COLOR_TYPES: Final[frozenset[int]] = frozenset({0, 2, 3, 4, 6})
+# JPEG Start Of Frame 标记（排除 0xC4 DHT、0xC8 保留、0xCC DAC）
 _JPEG_SOF_MARKERS: Final[frozenset[int]] = frozenset(
     {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 )
+# JPEG 无长度载荷的独立标记：0x01 TEM 及 0xD0-0xD8（RST0-RST7 与 SOI）
 _JPEG_STANDALONE_MARKERS: Final[frozenset[int]] = frozenset(
     {0x01, *range(0xD0, 0xD9)}
 )
@@ -81,24 +85,25 @@ def _parse_webp(data: bytes) -> tuple[int, int]:
     if chunk_size == 0 or 20 + chunk_size > len(data):
         raise ToolError("WebP 块长度声明无效或文件截断。")
 
-    if chunk_type == b"VP8 ":
-        if chunk_size < 10 or data[23:26] != b"\x9d\x01\x2a":
-            raise ToolError("WebP (VP8) 文件头损坏。")
-        raw_w, raw_h = struct.unpack("<HH", data[26:30])
-        width, height = raw_w & 0x3FFF, raw_h & 0x3FFF
-    elif chunk_type == b"VP8L":
-        if chunk_size < 5 or data[20] != 0x2F:
-            raise ToolError("WebP (VP8L) 文件头损坏。")
-        bits: int = struct.unpack("<I", data[21:25])[0]
-        width = (bits & 0x3FFF) + 1
-        height = ((bits >> 14) & 0x3FFF) + 1
-    elif chunk_type == b"VP8X":
-        if chunk_size < 10:
-            raise ToolError("WebP (VP8X) 文件头损坏。")
-        width = int.from_bytes(data[24:27], "little") + 1
-        height = int.from_bytes(data[27:30], "little") + 1
-    else:
-        raise ToolError("WebP 文件头损坏或包含不支持的块格式。")
+    match chunk_type:
+        case b"VP8 ":  # 有损格式
+            if chunk_size < 10 or data[23:26] != b"\x9d\x01\x2a":
+                raise ToolError("WebP (VP8) 文件头损坏。")
+            raw_width, raw_height = struct.unpack("<HH", data[26:30])
+            width, height = raw_width & 0x3FFF, raw_height & 0x3FFF
+        case b"VP8L":  # 无损格式
+            if chunk_size < 5 or data[20] != 0x2F:
+                raise ToolError("WebP (VP8L) 文件头损坏。")
+            bits: int = struct.unpack("<I", data[21:25])[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+        case b"VP8X":  # 扩展格式（透明/动画/元数据）
+            if chunk_size < 10:
+                raise ToolError("WebP (VP8X) 文件头损坏。")
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+        case _:
+            raise ToolError("WebP 文件头损坏或包含不支持的块格式。")
 
     if width <= 0 or height <= 0:
         raise ToolError("WebP 图片尺寸无效。")
@@ -107,6 +112,7 @@ def _parse_webp(data: bytes) -> tuple[int, int]:
 
 def _parse_jpeg(data: bytes) -> tuple[int, int]:
     """扫描 JPEG 段头定位 SOF 帧（校验组件段长）并返回 `(width, height)`。"""
+    # 跳过开头 2 字节 SOI 魔数（0xFF 0xD8）
     pos: int = 2
     length: int = len(data)
 
@@ -122,26 +128,29 @@ def _parse_jpeg(data: bytes) -> tuple[int, int]:
         pos += 1
         if marker == 0x00 or marker in _JPEG_STANDALONE_MARKERS:
             continue
+        # 遇到 0xD9 EOI（流结束）或 0xDA SOS（熵编码扫描开始）时停止寻帧
         if marker in (0xD9, 0xDA):
             break
 
         if pos + 2 > length:
             raise ToolError("JPEG 段头截断。")
-        seg_len: int = struct.unpack(">H", data[pos : pos + 2])[0]
-        if seg_len < 2 or pos + seg_len > length:
+        segment_length: int = struct.unpack(">H", data[pos : pos + 2])[0]
+        if segment_length < 2 or pos + segment_length > length:
             raise ToolError("JPEG 段长度无效或文件截断。")
 
         if marker in _JPEG_SOF_MARKERS:
-            if seg_len < 11:
+            if segment_length < 11:
                 raise ToolError("JPEG SOF 帧头损坏。")
+            # SOF 偏移：+0..+1 段长、+2 精度、+3..+4 高、+5..+6 宽、+7 分量数（共 8 字节固定头）
             height, width, components = struct.unpack(">HHB", data[pos + 3 : pos + 8])
-            if components < 1 or seg_len != 8 + 3 * components:
+            # 每个色彩分量占 3 字节，校验段总长防止伪造或截断帧头
+            if components < 1 or segment_length != 8 + 3 * components:
                 raise ToolError("JPEG SOF 帧头组件结构无效。")
             if width <= 0 or height <= 0:
                 raise ToolError("JPEG 图片尺寸无效。")
             return width, height
 
-        pos += seg_len
+        pos += segment_length
 
     raise ToolError("JPEG 文件头损坏或缺少有效帧头。")
 
@@ -202,6 +211,7 @@ class _ToolImageCache:
         """命中时刷新 LRU 顺序并返回不可变快照；未命中返回 None。"""
         if not sha256:
             return None
+
         key: tuple[str, str] = self._make_key(abs_path, sha256)
         with self._lock:
             snapshot: ToolImageSnapshot | None = self._entries.get(key)
@@ -214,11 +224,13 @@ class _ToolImageCache:
         size: int = len(snapshot.data)
         if not snapshot.sha256 or self._max_items <= 0 or size > self._max_bytes:
             return
+
         key: tuple[str, str] = self._make_key(abs_path, snapshot.sha256)
         with self._lock:
             existing: ToolImageSnapshot | None = self._entries.pop(key, None)
             if existing is not None:
                 self._total_bytes -= len(existing.data)
+
             while self._entries and (
                 len(self._entries) >= self._max_items
                 or self._total_bytes + size > self._max_bytes
@@ -278,7 +290,7 @@ def load_tool_image_bytes(
     active_policy: PathPolicy = resolve_path_policy(policy)
     abs_path: Path = active_policy.resolve(path, "read")
     display_path: str = str(abs_path)
-    st: os.stat_result = ensure_regular_file(abs_path, display_path)
+    path_stat: os.stat_result = ensure_regular_file(abs_path, display_path)
 
     # 打开阶段防符号链接跟随与 FIFO 阻塞，并基于实际 fd 核验身份与大小上限
     open_flags: int = (
@@ -293,18 +305,24 @@ def load_tool_image_bytes(
         fd_stat: os.stat_result = os.fstat(fd)
         if not stat.S_ISREG(fd_stat.st_mode):
             raise ToolError(f'路径 "{display_path}" 不是普通文件。')
+
+        # 核验打开前后 (st_dev, st_ino) 一致，防止路径校验后到 open 之间的 TOCTOU 文件替换
         if (
-            st.st_ino
+            path_stat.st_ino
             and fd_stat.st_ino
-            and (fd_stat.st_dev, fd_stat.st_ino) != (st.st_dev, st.st_ino)
+            and (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
         ):
             raise ToolError(f'图片文件在读取期间发生变化: "{display_path}"')
+
+        # 读入内存前按 fd 大小预检，拒绝空文件与超限大文件
         if fd_stat.st_size == 0:
             raise ToolError(f'图片文件为空: "{display_path}"')
         if fd_stat.st_size > max_bytes:
             raise ToolError(
                 f'图片文件过大: "{display_path}" ({fd_stat.st_size} bytes，上限 {max_bytes} bytes)。'
             )
+
+        # 移交 fd 所有权给文件对象（立即置 -1 避免 finally 重复关闭），限长多读 1 字节兜底检测并发增长
         with os.fdopen(fd, "rb") as f:
             fd = -1
             raw: bytes = f.read(max_bytes + 1)
@@ -321,11 +339,16 @@ def load_tool_image_bytes(
             f'图片文件过大: "{display_path}" (超过上限 {max_bytes} bytes)。'
         )
 
+    # 解析真实魔数与像素头并复核字节数与单边尺寸上限
     mime, width, height = inspect_image_bytes(raw)
-    if max_dimension is not None and (width > max_dimension or height > max_dimension):
-        raise ToolError(
-            f'图片尺寸超出限制: "{display_path}" ({width}x{height}，单边上限 {max_dimension} px)。'
-        )
+    _validate_image_limits(
+        display_path,
+        len(raw),
+        width,
+        height,
+        max_bytes=max_bytes,
+        max_dimension=max_dimension,
+    )
     return abs_path, raw, mime, width, height
 
 
@@ -346,12 +369,14 @@ def resolve_tool_image_bytes(
     if not attachment.path:
         raise ValueError("附件必须设置 path")
 
+    # 阶段 1：按 PathPolicy 鉴权并解析规范路径
     active_policy: PathPolicy = resolve_path_policy(policy)
     try:
         abs_path: Path = active_policy.resolve(attachment.path, "read")
     except PathAccessError:
         return None
 
+    # 阶段 2：优先查进程内不可变快照缓存，命中时直接复核网关专属限制并返回
     expected_sha256: str = attachment.sha256.strip().lower()
     if expected_sha256:
         cached: ToolImageSnapshot | None = _TOOL_IMAGE_CACHE.get(abs_path, expected_sha256)
@@ -376,6 +401,7 @@ def resolve_tool_image_bytes(
     except (ToolError, PathAccessError):
         return None
 
+    # 阶段 3：校验磁盘摘要防篡改、复核网关上限并回填缓存
     actual_sha256: str = hashlib.sha256(raw).hexdigest()
     if expected_sha256 and actual_sha256 != expected_sha256:
         return None
@@ -434,6 +460,7 @@ def read_image(
         policy=policy,
         max_bytes=max_bytes,
     )
+
     digest: str = hashlib.sha256(raw).hexdigest()
     _TOOL_IMAGE_CACHE.put(
         abs_path,
@@ -445,6 +472,7 @@ def read_image(
             sha256=digest,
         ),
     )
+
     display_path: str = str(abs_path)
     return ToolOutput(
         content=f"已读取图片: {display_path}\n格式: {mime} ({width}x{height}, {len(raw)} bytes)",

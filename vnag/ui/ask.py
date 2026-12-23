@@ -42,8 +42,12 @@ class AskDialogManager(QtCore.QObject):
     ) -> None:
         """初始化提问管理器并连接主线程队列槽函数。"""
         super().__init__(parent)
+
+        # 宿主窗口与会话元数据查询回调
         self._parent_widget: QtWidgets.QWidget | None = parent
         self._get_session_meta: Callable[[str], SessionMeta | None] | None = get_session_meta
+
+        # 跨线程请求状态表、FIFO 展示队列与在途弹窗引用
         self._lock: threading.Lock = threading.Lock()
         self._pending: dict[str, _PendingAsk] = {}
         self._queue: deque[str] = deque()
@@ -51,6 +55,7 @@ class AskDialogManager(QtCore.QObject):
         self._active_dialog: QtWidgets.QInputDialog | None = None
         self._closed: bool = False
 
+        # 强制使用 QueuedConnection，确保工作线程发射的信号始终投递到主线程事件循环再建框
         self.ask_requested.connect(
             self._on_ask_requested,
             QtCore.Qt.ConnectionType.QueuedConnection,
@@ -76,13 +81,14 @@ class AskDialogManager(QtCore.QObject):
         is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
         """提交一次提问并阻塞等待用户输入；若已关闭或本轮已取消则立即返回空串。"""
-        # 主线程直接调用时走同步安全兜底，避免在同一线程等待 Event 造成自锁
+        # 1. 主线程直接调用时走同步安全兜底，避免在同一线程等待 Event 造成自锁
         if QtCore.QThread.currentThread() == self.thread():
             with self._lock:
                 if self._closed or (is_cancelled is not None and is_cancelled()):
                     return ""
             return self._ask_on_main_thread(session_id, payload)
 
+        # 2. 工作线程路径：分配唯一 request_id 并在锁内登记，拦截已关闭或已中止的迟到提问
         request_id: str = uuid4().hex
         pending: _PendingAsk = _PendingAsk(
             request_id=request_id,
@@ -94,6 +100,7 @@ class AskDialogManager(QtCore.QObject):
                 return ""
             self._pending[request_id] = pending
 
+        # 3. 异步投递主线程建框信号并阻塞等待唤醒；宿主已销毁时立即回滚清理
         try:
             self.ask_requested.emit(request_id)
         except RuntimeError:
@@ -113,7 +120,7 @@ class AskDialogManager(QtCore.QObject):
             dialog.deleteLater()
 
     def _build_dialog(self, session_id: str, payload: AskPayload) -> QtWidgets.QInputDialog:
-        """显示提问来源，避免切换会话后误答后台请求。"""
+        """构造窗口级模态提问对话框，并在标题栏标明提问来源以防切换会话后误答后台请求。"""
         dialog: QtWidgets.QInputDialog = QtWidgets.QInputDialog(self._parent_widget)
         meta = self._get_session_meta(session_id) if self._get_session_meta else None
         metrics = dialog.fontMetrics()
@@ -123,11 +130,13 @@ class AskDialogManager(QtCore.QObject):
         dialog.setWindowTitle(title)
         dialog.setLabelText(payload.question)
         dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+
         if payload.choices:
             dialog.setComboBoxItems(list(payload.choices))
             dialog.setComboBoxEditable(payload.allow_other)
         else:
             dialog.setInputMode(QtWidgets.QInputDialog.InputMode.TextInput)
+
         # 为系统标题栏按钮留出空间，避免同名会话的编号被截断。
         size = dialog.sizeHint()
         dialog.resize(max(size.width(), metrics.horizontalAdvance(title) + 100), size.height())
@@ -167,6 +176,7 @@ class AskDialogManager(QtCore.QObject):
             if pending is None:
                 return
 
+            # 锁外建框避免持锁调用 Qt 控件构造；随后二次加锁复检，拦截建框期间发生的取消或退出
             dialog: QtWidgets.QInputDialog = self._build_dialog(pending.session_id, pending.payload)
             with self._lock:
                 if self._closed or pending.cancelled:
@@ -181,6 +191,7 @@ class AskDialogManager(QtCore.QObject):
                     req_id, dlg, result
                 )
             )
+            # 使用非阻塞 open() 而非嵌套 exec()，避免重入事件循环导致多会话信号或退出清理交错
             dialog.open()
             return
 
@@ -235,6 +246,8 @@ class AskDialogManager(QtCore.QObject):
                 if self._active_request_id == req_id:
                     active_dialog = self._active_dialog
 
+        # 不变量：必须在释放 self._lock 后再唤醒线程并调用 reject()，
+        # 因为 reject() 会同步发射 finished 并回调 _on_dialog_finished() 重入获取 self._lock，持锁调用会自死锁
         for item in to_wake:
             item.event.set()
 
@@ -256,6 +269,7 @@ class AskDialogManager(QtCore.QObject):
             self._pending.clear()
             active_dialog = self._active_dialog
 
+        # 同 cancel_session：锁外唤醒并调用 reject()，防止同步触发 _on_dialog_finished() 重入 self._lock 导致自死锁
         for item in to_wake:
             item.event.set()
 

@@ -13,7 +13,7 @@ class AskPayload:
 
     question: str
     choices: list[str] | None = None
-    allow_other: bool = False
+    allow_other: bool = False  # 仅在提供 choices 时生效，允许用户输入选项外自定义回复
 
     def to_dict(self) -> dict[str, Any]:
         """转换为可放入 Delta 的字典。"""
@@ -24,10 +24,10 @@ class AskPayload:
         }
 
 
-AskHandler = Callable[[AskPayload], str]
+AskHandler = Callable[[AskPayload], str]  # 同步交互回调契约：接收提问载荷并返回用户文本答复
 
-_UNSET: object = object()
-_ask_handler: AskHandler | None = None
+_UNSET: object = object()  # 哨兵值，区分上下文未绑定与显式绑定 None（屏蔽进程级默认回调）
+_ask_handler: AskHandler | None = None  # 进程级回退处理器，供未绑定上下文的旧宿主使用
 _active_ask_handler: ContextVar[AskHandler | None | object] = ContextVar(
     "vnag_active_ask_handler",
     default=_UNSET,

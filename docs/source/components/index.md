@@ -61,7 +61,6 @@ VNAG 采用模块化的分层架构：
 | **ToolCall** | `vnag.object` | 工具调用请求 |
 | **ToolResult** | `vnag.object` | 工具执行结果 |
 | **Usage** | `vnag.object` | Token 用量统计 |
-| **Segment** | `vnag.object` | 文档片段（用于 RAG） |
 
 ## 常量定义
 

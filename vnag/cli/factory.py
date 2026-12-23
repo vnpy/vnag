@@ -1,4 +1,4 @@
-"""CLI 配置管理与 Gateway 创建（不依赖 Qt/UI 模块）"""
+"""CLI 配置管理与 Gateway 创建（不依赖 Qt/UI 模块）。"""
 
 from typing import Any
 
@@ -11,23 +11,23 @@ CLI_SETTING_FILENAME: str = "cli_setting.json"
 
 
 def load_cli_setting() -> dict[str, str]:
-    """加载 CLI 配置"""
+    """从 ~/.vnag/cli_setting.json 加载 CLI 配置。"""
     return load_json(CLI_SETTING_FILENAME)
 
 
 def save_cli_setting(setting: dict[str, str]) -> None:
-    """保存 CLI 配置"""
+    """将 CLI 配置保存到 ~/.vnag/cli_setting.json。"""
     save_json(CLI_SETTING_FILENAME, setting)
 
 
 def get_cli_value(key: str, default: str = "") -> str:
-    """获取 CLI 配置项"""
+    """获取单个 CLI 配置项，缺失时返回默认值。"""
     setting: dict[str, str] = load_cli_setting()
     return setting.get(key, default)
 
 
 def set_cli_value(key: str, value: str) -> None:
-    """设置 CLI 配置项并持久化"""
+    """设置单个 CLI 配置项并持久化。"""
     setting: dict[str, str] = load_cli_setting()
     setting[key] = value
     save_cli_setting(setting)
@@ -35,7 +35,7 @@ def set_cli_value(key: str, value: str) -> None:
 
 def create_gateway() -> BaseGateway:
     """
-    根据 cli_setting.json 中的 gateway_name 创建 Gateway 实例
+    根据 cli_setting.json 中的 gateway_name 创建 Gateway 实例。
 
     连接参数从 .vnag/connect_{type}.json 加载（与 GUI 共用）。
     """

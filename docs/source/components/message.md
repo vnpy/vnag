@@ -149,8 +149,8 @@ assistant_msg = Message(
     tool_calls=[
         ToolCall(
             id="call_123",
-            name="datetime-tools_current-time",
-            arguments={}
+            name="glob",
+            arguments={"pattern": "*.py"}
         )
     ]
 )
