@@ -537,19 +537,10 @@ def test_generate_title_strips_tool_blocks_from_history() -> None:
     ]
 
 
-def test_generate_summary_strips_tool_blocks_from_compacted_history() -> None:
+def test_summarize_context_strips_tool_blocks_from_compacted_history() -> None:
     engine: Any = FakeEngine(summary_text="新的历史摘要")
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
-    session = Session(
-        id="session-12",
-        profile="助手",
-        name="默认会话",
-        model="test-model",
-        messages=[Message(role=Role.SYSTEM, content="系统提示词")],
-    )
-    agent = TaskAgent(engine, profile, session, save=False)
-
-    summary: str = agent._generate_summary([
+    history_messages: list[Message] = [
         Message(role=Role.USER, content="用户先提了一个问题"),
         Message(
             role=Role.ASSISTANT,
@@ -572,9 +563,26 @@ def test_generate_summary_strips_tool_blocks_from_compacted_history() -> None:
                 )
             ],
         ),
-    ])
+    ]
+    session = Session(
+        id="session-12",
+        profile="助手",
+        name="默认会话",
+        model="test-model",
+        messages=[
+            Message(role=Role.SYSTEM, content="系统提示词"),
+            *history_messages,
+            Message(role=Role.USER, content="当前新问题"),
+        ],
+    )
+    agent = TaskAgent(engine, profile, session, save=False)
 
-    assert summary == "新的历史摘要"
+    compacted, warning = agent._summarize_context(history_messages, preserve_start=4)
+
+    assert compacted is True
+    assert warning is None
+    assert agent.session.summary == "新的历史摘要"
+    assert agent.session.offset == 4
     assert len(engine.requests) == 1
     assert all(
         not message.tool_calls and not message.tool_results

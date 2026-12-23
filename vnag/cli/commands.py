@@ -4,10 +4,32 @@ from prompt_toolkit import PromptSession
 
 from ..agent import TaskAgent
 from ..engine import AgentEngine
-from ..object import Profile
+from ..gateway import sanitize_diagnostic
+from ..object import ModelInfo, Profile
 from .bridge import StreamBridge
 from .factory import set_cli_value
 from .renderer import Renderer
+
+
+def _is_valid_reasoning_effort(
+    engine: AgentEngine,
+    gateway_name: str,
+    model: str,
+    effort: str,
+) -> bool:
+    """校验推理强度档位在目标网关与模型下是否有效。"""
+    cleaned: str = effort.strip()
+    if not cleaned:
+        return False
+    if not model:
+        return True
+    try:
+        info: ModelInfo | None = engine.get_gateway(gateway_name or None).get_model_info(model)
+    except Exception:
+        return True
+    if info is not None and info.reasoning_efforts:
+        return cleaned in info.reasoning_efforts
+    return True
 
 
 def handle_command(
@@ -59,10 +81,20 @@ def handle_command(
         else:
             profile: Profile | None = engine.get_profile(arg)
             if profile:
+                current_gateway: str = agent.gateway_name
                 current_model: str = agent.model
-                agent = engine.create_agent(profile, save=True)
+                current_effort: str | None = agent.session.reasoning_effort
+                agent = engine.create_agent(
+                    profile,
+                    save=True,
+                    gateway_name=current_gateway or None,
+                )
                 if current_model:
                     agent.set_model(current_model)
+                if current_effort and _is_valid_reasoning_effort(
+                    engine, current_gateway, current_model, current_effort
+                ):
+                    agent.set_reasoning_effort(current_effort)
                 bridge = StreamBridge(agent, renderer)
                 set_cli_value("profile_name", arg)
                 renderer.show_info(f"已切换到 Profile: {arg}")
@@ -90,7 +122,7 @@ def handle_command(
                 agent.rename(title)
                 renderer.show_info(f"标题已更新: {title}")
         except Exception as e:
-            renderer.show_error(f"生成标题失败: {e}")
+            renderer.show_error(sanitize_diagnostic(f"生成标题失败: {type(e).__name__}: {e}"))
 
     elif cmd == "/stats":
         msg_count: int = len(agent.messages)

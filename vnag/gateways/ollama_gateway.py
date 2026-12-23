@@ -1,12 +1,12 @@
 from typing import Any
 from pathlib import Path
 from uuid import uuid4
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 
 from ollama import Client
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
 from vnag.gateways.catalog import merge_model_infos
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, ModelInfo
 
@@ -204,35 +204,36 @@ class OllamaGateway(BaseGateway):
 
         return options if options else None
 
-    def _parse_tool_calls(self, message: Any, response_id: str) -> list[ToolCall]:
-        """从 Ollama message 中提取工具调用"""
+    def _parse_tool_calls(
+        self,
+        message: Any,
+        response_id: str,
+        *,
+        start_index: int = 0,
+    ) -> list[ToolCall]:
+        """从 Ollama message 中提取工具调用，统一经 build_tool_call 校验参数。"""
         raw_tool_calls: Any = getattr(message, "tool_calls", None)
         if not raw_tool_calls:
             return []
 
         tool_calls: list[ToolCall] = []
-        for index, raw_tool_call in enumerate(raw_tool_calls):
+        for raw_tool_call in raw_tool_calls:
             function: Any = getattr(raw_tool_call, "function", None)
             if not function:
                 continue
 
             name: str = getattr(function, "name", "") or ""
             raw_arguments: Any = getattr(function, "arguments", None)
-
-            arguments: dict[str, Any] = {}
-            if isinstance(raw_arguments, dict):
-                arguments = raw_arguments
-            elif raw_arguments:
-                try:
-                    arguments = dict(raw_arguments)
-                except (TypeError, ValueError):
-                    arguments = {}
-
-            tool_calls.append(ToolCall(
-                id=f"ollama-call-{response_id}-{index}",
-                name=name,
-                arguments=arguments,
-            ))
+            if isinstance(raw_arguments, Mapping) and not isinstance(raw_arguments, dict):
+                raw_arguments = dict(raw_arguments)
+            call_index: int = start_index + len(tool_calls)
+            tool_calls.append(
+                build_tool_call(
+                    f"ollama-call-{response_id}-{call_index}",
+                    name,
+                    raw_arguments,
+                )
+            )
 
         return tool_calls
 
@@ -273,7 +274,7 @@ class OllamaGateway(BaseGateway):
         try:
             self.client = Client(**client_kwargs)
         except Exception as e:
-            self.write_log(f"创建 Ollama 客户端失败: {e}")
+            self.write_log(sanitize_diagnostic(f"创建 Ollama 客户端失败: {e}"))
             return False
 
         return True
@@ -317,8 +318,8 @@ class OllamaGateway(BaseGateway):
         try:
             response: Any = self.client.chat(**chat_params)
         except Exception as e:
-            self.write_log(f"Ollama 调用失败: {e}")
-            return Response(id=response_id, content="", usage=Usage())
+            self.write_log(sanitize_diagnostic(f"Ollama 调用失败: {e}"))
+            return Response(id=response_id, content="", usage=Usage(), finish_reason=FinishReason.ERROR)
 
         message: Any = getattr(response, "message", None)
         content: str = getattr(message, "content", "") or ""
@@ -361,12 +362,7 @@ class OllamaGateway(BaseGateway):
 
         response_id: str = str(uuid4())
         chat_params: dict[str, Any] = self._build_chat_params(request, stream=True)
-
-        try:
-            stream: Any = self.client.chat(**chat_params)
-        except Exception as e:
-            self.write_log(f"Ollama 流式调用失败: {e}")
-            return
+        stream: Any = self.client.chat(**chat_params)
 
         accumulated_tool_calls: list[ToolCall] = []
 
@@ -388,8 +384,12 @@ class OllamaGateway(BaseGateway):
                     should_yield = True
 
                 if getattr(message, "tool_calls", None):
-                    accumulated_tool_calls = self._parse_tool_calls(
-                        message, response_id
+                    accumulated_tool_calls.extend(
+                        self._parse_tool_calls(
+                            message,
+                            response_id,
+                            start_index=len(accumulated_tool_calls),
+                        )
                     )
 
             if getattr(chunk, "done", False):
@@ -417,7 +417,7 @@ class OllamaGateway(BaseGateway):
         try:
             response: Any = self.client.list()
         except Exception as e:
-            self.write_log(f"查询 Ollama 模型列表失败: {e}")
+            self.write_log(sanitize_diagnostic(f"查询 Ollama 模型列表失败: {e}"))
             return []
 
         model_names: set[str] = set()

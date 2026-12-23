@@ -10,7 +10,7 @@ from openai import OpenAI
 from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
-from vnag.gateway import BaseGateway, build_tool_call, non_neg_int
+from vnag.gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
 from vnag.gateways.catalog import merge_model_infos
 from vnag.object import (
     FinishReason,
@@ -23,7 +23,7 @@ from vnag.object import (
     Attachment,
     ModelInfo,
 )
-from vnag.constant import Role, AttachmentKind
+from vnag.constant import Role, AttachmentKind, DeltaEvent
 from vnag.tools._image import (
     ToolImageSnapshot,
     append_tool_image_notes,
@@ -51,6 +51,57 @@ def _extract_responses_usage(raw_usage: Any) -> Usage:
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
     )
+
+
+def _resolve_incomplete_finish_reason(oai_resp: Any) -> FinishReason:
+    """按 Responses API 的 incomplete_details.reason 分流 incomplete 结束原因。"""
+    details: Any = getattr(oai_resp, "incomplete_details", None)
+    if details is None:
+        return FinishReason.LENGTH
+    reason: Any = (
+        details.get("reason")
+        if isinstance(details, dict)
+        else getattr(details, "reason", None)
+    )
+    if isinstance(reason, str) and reason.strip().lower() == "max_output_tokens":
+        return FinishReason.LENGTH
+    return FinishReason.UNKNOWN
+
+
+def _format_failed_response_error(oai_resp: Any) -> str:
+    """从 Responses API 的 response.failed 载荷中提取并脱敏错误诊断说明。"""
+    err: Any = getattr(oai_resp, "error", None)
+    if isinstance(err, dict):
+        code: Any = err.get("code")
+        message: Any = err.get("message")
+    elif err is not None:
+        code = getattr(err, "code", None)
+        message = getattr(err, "message", None)
+    else:
+        code, message = None, None
+
+    parts: list[str] = [str(p) for p in (code, message) if p]
+    raw: str = ": ".join(parts) if parts else (str(err) if err else "OpenAI 响应失败 (response.failed)")
+    return sanitize_diagnostic(raw)
+
+
+def _build_responses_tool_call(item: Any) -> ToolCall:
+    """将 Responses API function_call 项转换为 ToolCall，显式拦截未完成状态。"""
+    tc: ToolCall = build_tool_call(item.call_id, item.name, item.arguments)
+    item_status: Any = getattr(item, "status", None)
+    if isinstance(item_status, str) and item_status.strip().lower() == "incomplete":
+        if tc.parse_error:
+            return tc
+        return ToolCall(
+            id=tc.id,
+            name=tc.name,
+            arguments={},
+            raw_arguments=tc.raw_arguments,
+            parse_error=sanitize_diagnostic(
+                f"工具 [{tc.name}] 参数未完成 (status=incomplete)，已拒绝执行"
+            ),
+        )
+    return tc
 
 
 class OpenaiGateway(BaseGateway):
@@ -272,16 +323,14 @@ class OpenaiGateway(BaseGateway):
         thinking: str = ""
         tool_calls: list[ToolCall] = []
 
-        for item in oai_resp.output:
+        for item in oai_resp.output or []:
             if item.type == "message":
                 for part in item.content:
                     if part.type == "output_text":
                         content += part.text
 
             elif item.type == "function_call":
-                tool_calls.append(
-                    build_tool_call(item.call_id, item.name, item.arguments)
-                )
+                tool_calls.append(_build_responses_tool_call(item))
 
             elif item.type == "reasoning":
                 parts: list[str] = [s.text for s in (item.summary or item.content or []) if s.text]
@@ -289,8 +338,10 @@ class OpenaiGateway(BaseGateway):
                     thinking = "\n".join(parts)
 
         status = oai_resp.status or ""
-        if status == "incomplete":
-            finish_reason: FinishReason = FinishReason.LENGTH
+        if status == "failed":
+            finish_reason: FinishReason = FinishReason.ERROR
+        elif status == "incomplete":
+            finish_reason = _resolve_incomplete_finish_reason(oai_resp)
         elif tool_calls:
             finish_reason = FinishReason.TOOL_CALLS
         elif status == "completed":
@@ -421,26 +472,39 @@ class OpenaiGateway(BaseGateway):
                 elif event.type == "response.output_item.done":
                     item = event.item
                     if item.type == "function_call":
-                        tc: ToolCall = build_tool_call(
-                            item.call_id,
-                            item.name,
-                            item.arguments,
-                        )
+                        tc: ToolCall = _build_responses_tool_call(item)
                         yield Delta(
                             id=response_id,
                             tool_calls=[tc],
                             finish_reason=FinishReason.TOOL_CALLS,
                         )
 
+                elif event.type == "response.failed":
+                    failed_resp: Any = getattr(event, "response", None)
+                    failed_id: str = response_id or str(getattr(failed_resp, "id", "") or "")
+                    failed_raw_usage: Any = getattr(failed_resp, "usage", None)
+                    yield Delta(
+                        id=failed_id,
+                        event=DeltaEvent.ERROR,
+                        payload={"message": _format_failed_response_error(failed_resp)},
+                        finish_reason=FinishReason.ERROR,
+                        usage=(
+                            _extract_responses_usage(failed_raw_usage)
+                            if failed_raw_usage is not None
+                            else None
+                        ),
+                    )
+                    return
+
                 elif event.type == "response.completed" or event.type == "response.incomplete":
                     oai_resp: OAIResponse = event.response
                     status: str = oai_resp.status or ""
                     has_function_calls: bool = any(
-                        item.type == "function_call" for item in oai_resp.output
+                        item.type == "function_call" for item in (oai_resp.output or [])
                     )
 
                     if event.type == "response.incomplete" or status == "incomplete":
-                        finish_reason: FinishReason = FinishReason.LENGTH
+                        finish_reason: FinishReason = _resolve_incomplete_finish_reason(oai_resp)
                     elif has_function_calls:
                         finish_reason = FinishReason.TOOL_CALLS
                     else:

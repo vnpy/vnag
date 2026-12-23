@@ -10,7 +10,7 @@ import google.genai as genai
 from google.genai import types
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateway import BaseGateway, non_neg_int, sanitize_diagnostic
 from vnag.gateways.catalog import merge_model_infos
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Attachment, ModelInfo
 
@@ -18,8 +18,8 @@ from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, Atta
 GEMINI_FINISH_REASON_MAP: dict[str, FinishReason] = {
     "STOP": FinishReason.STOP,
     "MAX_TOKENS": FinishReason.LENGTH,
-    "SAFETY": FinishReason.STOP,
-    "RECITATION": FinishReason.STOP,
+    "SAFETY": FinishReason.UNKNOWN,
+    "RECITATION": FinishReason.UNKNOWN,
 }
 
 
@@ -152,6 +152,17 @@ class GeminiGateway(BaseGateway):
         system_parts: list[str] = []
         contents: list[Any] = []
 
+        def _append_user_parts(parts: list[types.Part]) -> None:
+            """追加 user parts，紧邻前一条 user 消息时合并以保证严格角色交替。"""
+            if not parts:
+                return
+            if contents and contents[-1].role == "user":
+                merged_parts: list[types.Part] = list(contents[-1].parts or [])
+                merged_parts.extend(parts)
+                contents[-1] = types.Content(role="user", parts=merged_parts)
+            else:
+                contents.append(types.Content(role="user", parts=parts))
+
         for msg in messages:
             if msg.role == Role.SYSTEM:
                 if msg.content:
@@ -173,7 +184,7 @@ class GeminiGateway(BaseGateway):
                         name=tr.name,
                         response=response_data,
                     ))
-                contents.append(types.Content(role="user", parts=parts))
+                _append_user_parts(parts)
                 continue
 
             # assistant 消息：两级恢复策略
@@ -186,12 +197,7 @@ class GeminiGateway(BaseGateway):
                 continue
 
             # user 消息
-            parts = self._build_user_parts(msg)
-            if parts:
-                contents.append(types.Content(
-                    role="user",
-                    parts=parts,
-                ))
+            _append_user_parts(self._build_user_parts(msg))
 
         system_instruction: str = "\n\n".join(system_parts)
         return system_instruction, contents
@@ -322,6 +328,17 @@ class GeminiGateway(BaseGateway):
 
         return types.GenerateContentConfig(**config_params)
 
+    def resolve_thinking_budget(
+        self,
+        model: str,
+        reasoning_effort: str | None = None,
+    ) -> int | None:
+        """返回 Gemini 指定推理档位对应的固定思考预算；off 或未显式固定档位时返回 None。"""
+        effort: str = (reasoning_effort or "").strip().lower()
+        if not effort or effort == "off":
+            return None
+        return _GEMINI_EFFORT_BUDGETS.get(effort)
+
     def _extract_response_parts(
         self, response: types.GenerateContentResponse
     ) -> tuple[
@@ -433,7 +450,7 @@ class GeminiGateway(BaseGateway):
                     ),
                 )
         except Exception as e:
-            self.write_log(f"创建 Gemini 客户端失败: {e}")
+            self.write_log(sanitize_diagnostic(f"创建 Gemini 客户端失败: {e}"))
             return False
 
         return True
@@ -676,13 +693,13 @@ class GeminiGateway(BaseGateway):
         for chunk in stream_iter:
             yield from _process_chunk(chunk)
 
-        # 尾事件：工具调用、结束原因与最终一次性 usage 快照
+        # 尾事件：工具调用、结束原因与最终一次性 usage 快照（无有效终态回退 UNKNOWN，不伪造 STOP）
         yield Delta(
             id=response_id,
             finish_reason=(
                 FinishReason.TOOL_CALLS
                 if accumulated_tool_calls
-                else last_finish_reason or FinishReason.STOP
+                else last_finish_reason or FinishReason.UNKNOWN
             ),
             tool_calls=accumulated_tool_calls or None,
             usage=last_usage,
@@ -718,5 +735,5 @@ class GeminiGateway(BaseGateway):
                 return []
             return self._to_model_infos(sorted(model_names))
         except Exception as e:
-            self.write_log(f"查询模型列表失败: {e}")
+            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {e}"))
             return []

@@ -12,7 +12,7 @@ from anthropic import Anthropic, Stream
 from anthropic.types import Message as AnthropicMessage, MessageStreamEvent
 
 from vnag.constant import AttachmentKind, FinishReason, Role
-from vnag.gateway import BaseGateway, build_tool_call
+from vnag.gateway import BaseGateway, build_tool_call, sanitize_diagnostic
 from vnag.gateways.catalog import get_model_info, list_static_models, merge_model_infos
 from vnag.object import (
     Attachment,
@@ -430,6 +430,22 @@ class AnthropicGateway(BaseGateway):
         system_prompt: str = ""
         anthropic_messages: list[dict[str, Any]] = []
 
+        def _to_blocks(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+            """将 Anthropic 消息内容统一规范化为内容块列表。"""
+            if isinstance(content, list):
+                return list(content)
+            return [{"type": "text", "text": content}] if content else []
+
+        def _append_user(content: str | list[dict[str, Any]]) -> None:
+            """追加 user 消息，紧邻前一条 user 消息时规范化为块数组并合并。"""
+            if anthropic_messages and anthropic_messages[-1]["role"] == "user":
+                merged: list[dict[str, Any]] = _to_blocks(anthropic_messages[-1]["content"])
+                merged.extend(_to_blocks(content))
+                if merged:
+                    anthropic_messages[-1]["content"] = merged
+            else:
+                anthropic_messages.append({"role": "user", "content": content})
+
         for msg in messages:
             if msg.role == Role.SYSTEM:
                 system_prompt = msg.content
@@ -445,10 +461,7 @@ class AnthropicGateway(BaseGateway):
                     }
                     for tr in msg.tool_results
                 ]
-                anthropic_messages.append({
-                    "role": "user",
-                    "content": content_blocks,
-                })
+                _append_user(content_blocks)
                 continue
 
             if msg.role == Role.ASSISTANT:
@@ -481,10 +494,7 @@ class AnthropicGateway(BaseGateway):
                 })
                 continue
 
-            anthropic_messages.append({
-                "role": msg.role.value,
-                "content": self._build_user_content(msg),
-            })
+            _append_user(self._build_user_content(msg))
 
         return system_prompt, anthropic_messages
 
@@ -872,7 +882,7 @@ class AnthropicGateway(BaseGateway):
                 for model in self.client.models.list(limit=1000)
             ]
         except Exception as e:
-            self.write_log(f"查询模型列表失败: {e}")
+            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {e}"))
             infos = []
 
         if infos:

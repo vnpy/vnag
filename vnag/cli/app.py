@@ -86,53 +86,56 @@ def main() -> None:
     engine: AgentEngine = AgentEngine(gateway)
     engine.init()
 
-    # 创建智能体
-    agent: TaskAgent = _create_agent(engine)
+    try:
+        # 创建智能体
+        agent: TaskAgent = _create_agent(engine)
 
-    # 初始化渲染器和桥接
-    renderer: Renderer = Renderer()
-    bridge: StreamBridge = StreamBridge(agent, renderer)
+        # 初始化渲染器和桥接
+        renderer: Renderer = Renderer()
+        bridge: StreamBridge = StreamBridge(agent, renderer)
 
-    # 用 list 包装 agent 引用，使 toolbar 和主循环能同步更新
-    agent_ref: list[TaskAgent] = [agent]
+        # 非交互模式：执行单次任务后直接退出，不初始化交互 PromptSession
+        if args.task:
+            bridge.run(args.task, None)
+            return
 
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    session: PromptSession = PromptSession(
-        history=FileHistory(str(HISTORY_FILE)),
-        completer=CliCompleter(),
-        bottom_toolbar=_make_toolbar(agent_ref),
-    )
+        # 用 list 包装 agent 引用，使 toolbar 和主循环能同步更新
+        agent_ref: list[TaskAgent] = [agent]
 
-    # 非交互模式：执行单次任务后退出
-    if args.task:
-        bridge.run(args.task, session)
-        return
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        session: PromptSession = PromptSession(
+            history=FileHistory(str(HISTORY_FILE)),
+            completer=CliCompleter(),
+            bottom_toolbar=_make_toolbar(agent_ref),
+        )
 
-    renderer.show_welcome(agent)
+        renderer.show_welcome(agent)
 
-    while True:
-        try:
-            user_input: str = session.prompt(
-                HTML("<ansigreen><b>You › </b></ansigreen>")
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-
-        if not user_input:
-            continue
-
-        # 斜杠命令
-        if user_input.startswith("/"):
+        while True:
             try:
-                agent, bridge = handle_command(
-                    user_input, engine, agent, bridge, renderer, session,
-                )
-                agent_ref[0] = agent
-            except EOFError:
+                user_input: str = session.prompt(
+                    HTML("<ansigreen><b>You › </b></ansigreen>")
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
                 break
-            continue
 
-        # 普通对话
-        bridge.run(user_input, session)
+            if not user_input:
+                continue
 
-    renderer.show_goodbye()
+            # 斜杠命令
+            if user_input.startswith("/"):
+                try:
+                    agent, bridge = handle_command(
+                        user_input, engine, agent, bridge, renderer, session,
+                    )
+                    agent_ref[0] = agent
+                except EOFError:
+                    break
+                continue
+
+            # 普通对话
+            bridge.run(user_input, session)
+
+        renderer.show_goodbye()
+    finally:
+        engine.close()

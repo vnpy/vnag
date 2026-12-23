@@ -10,10 +10,16 @@ from prompt_toolkit.formatted_text import HTML
 
 from ..agent import TaskAgent
 from ..constant import DeltaEvent
-from ..interaction import use_ask_handler
-from ..object import Attachment, Delta
+from ..gateway import sanitize_diagnostic
+from ..interaction import AskPayload, use_ask_handler
+from ..object import Attachment, Delta, ToolError
 from .ask import AskCoordinator
 from .renderer import Renderer
+
+
+def _reject_non_interactive_ask(_payload: AskPayload) -> str:
+    """非交互模式下拒绝 ask_user 提问，避免阻塞等待用户输入。"""
+    raise ToolError("ask_user 在非交互模式下不可用，无法等待用户输入")
 
 
 class StreamBridge:
@@ -27,29 +33,33 @@ class StreamBridge:
     def run(
         self,
         prompt: str,
-        session: PromptSession,
+        session: PromptSession | None = None,
         attachments: list[Attachment] | None = None,
     ) -> None:
         """
         阻塞式运行一轮对话
 
         在子线程中消费 stream()，主线程从队列取出 Delta 并渲染。
-        Ctrl+C 时调用 agent.abort_stream() 中止。
+        非交互模式（session=None）下不等待用户输入，对 ask_user 返回受控错误；
+        交互模式下 Ctrl+C / EOF 时中止流并取消挂起提问。
         """
         event_queue: queue.Queue[Delta | None] = queue.Queue()
-        answer_queue: queue.Queue[str] = queue.Queue()
-        coordinator: AskCoordinator = AskCoordinator(event_queue, answer_queue)
+        coordinator: AskCoordinator | None = None
+        if session is not None:
+            answer_queue: queue.Queue[str] = queue.Queue()
+            coordinator = AskCoordinator(event_queue, answer_queue)
+        ask_handler = coordinator if coordinator is not None else _reject_non_interactive_ask
 
         def worker() -> None:
             try:
-                with use_ask_handler(coordinator):
+                with use_ask_handler(ask_handler):
                     for delta in self.agent.stream(prompt, attachments=attachments):
                         event_queue.put(delta)
             except Exception as e:
                 event_queue.put(Delta(
                     id=str(uuid4()),
                     event=DeltaEvent.ERROR,
-                    payload={"message": str(e)},
+                    payload={"message": sanitize_diagnostic(f"{type(e).__name__}: {e}")},
                 ))
             finally:
                 event_queue.put(None)
@@ -65,10 +75,14 @@ class StreamBridge:
                 if delta is None:
                     break
                 if delta.event == DeltaEvent.ASK_USER:
+                    if session is None or coordinator is None:
+                        if coordinator is not None:
+                            coordinator.cancel()
+                        continue
                     self.renderer.render_ask_prompt(delta.payload)
                     try:
                         answer: str = self._prompt_ask(session, delta.payload)
-                    except KeyboardInterrupt:
+                    except (KeyboardInterrupt, EOFError):
                         self._abort_run(coordinator, event_queue)
                         break
 
@@ -83,12 +97,12 @@ class StreamBridge:
 
     def _abort_run(
         self,
-        coordinator: AskCoordinator,
+        coordinator: AskCoordinator | None,
         event_queue: queue.Queue[Delta | None],
     ) -> None:
         """中止当前轮次，并清理等待中的 ask 状态。"""
         self.agent.abort_stream()
-        if coordinator.is_waiting():
+        if coordinator is not None and coordinator.is_waiting():
             coordinator.cancel()
         self._drain_queue(event_queue)
         self.renderer.show_info("\n[已中止]")

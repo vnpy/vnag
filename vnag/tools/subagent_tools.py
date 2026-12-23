@@ -24,6 +24,13 @@ if TYPE_CHECKING:
 SUBAGENT_TOOL_NAME: Final[str] = "subagent"
 LIST_SUBAGENT_MODELS_TOOL_NAME: Final[str] = "list_subagent_models"
 DEFAULT_MAX_SUBAGENT_DEPTH: Final[int] = 3
+FATAL_WARNING_CODES: Final[frozenset[str]] = frozenset({
+    "max_iterations",
+    "protocol_error_limit",
+    "empty_tool_calls",
+    "unexpected_finish_reason",
+})
+_FATAL_WARNING_CODES: Final[frozenset[str]] = FATAL_WARNING_CODES
 
 _READ_ONLY_CONSTRAINT: Final[str] = (
     "\n\n[只读子代理约束] 你当前处于只读隔离模式，仅可读取与分析信息，"
@@ -381,19 +388,24 @@ def _collect_subagent_output(
         if delta.event == DeltaEvent.ERROR:
             fatal_errors.append(str(delta.payload.get("message") or "子代理流式响应报错"))
         elif delta.event == DeltaEvent.WARNING:
+            warn_code: Any = delta.payload.get("code")
             warn_msg: Any = delta.payload.get("message")
-            if isinstance(warn_msg, str) and warn_msg:
-                if "最大迭代次数" in warn_msg:
-                    fatal_errors.append(warn_msg)
-                else:
-                    warnings.append(warn_msg)
+            text_msg: str = warn_msg if isinstance(warn_msg, str) and warn_msg else ""
+            if isinstance(warn_code, str) and warn_code in _FATAL_WARNING_CODES:
+                fatal_errors.append(text_msg or f"子代理触发告警 {warn_code}")
+            elif text_msg:
+                warnings.append(text_msg)
 
     if aborted_by_parent or (aborted_check is not None and aborted_check()):
         raise ToolError("子代理任务已随父会话中止")
 
     result_text: str = "".join(content_parts).strip()
-    if fatal_errors or last_finish_reason == FinishReason.ERROR:
-        reason: str = "; ".join(fatal_errors) if fatal_errors else "模型以 ERROR 状态结束"
+    if fatal_errors or last_finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
+        reason: str = (
+            "; ".join(fatal_errors)
+            if fatal_errors
+            else f"模型以 {last_finish_reason} 状态结束"
+        )
         detail: str = f"子代理异常未完成: {reason}"
         if result_text:
             detail += f"\n部分输出: {sanitize_diagnostic(result_text, max_len=256)}"

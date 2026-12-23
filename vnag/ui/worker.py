@@ -1,10 +1,10 @@
 """PySide6 后台流式对话工作线程（StreamWorker）与信号定义。"""
 
-import traceback
 from typing import Any
 
 from ..agent import TaskAgent
-from ..constant import Role, DeltaEvent
+from ..constant import Role, DeltaEvent, FinishReason
+from ..gateway import sanitize_diagnostic
 from ..object import Attachment
 from .qt import QtCore
 
@@ -96,6 +96,9 @@ class StreamWorker(QtCore.QRunnable):
                     total_input += delta.usage.total_input_tokens
                     total_output += delta.usage.output_tokens
 
+                if delta.finish_reason == FinishReason.ERROR:
+                    failed = True
+
                 match delta.event:
                     case DeltaEvent.TOOL_START:
                         self._safe_emit(self.signals.tool_start, delta.payload["name"])
@@ -107,11 +110,17 @@ class StreamWorker(QtCore.QRunnable):
                         )
                     case DeltaEvent.WARNING:
                         self._safe_emit(self.signals.warning, delta.payload["message"])
+                    case DeltaEvent.ERROR:
+                        failed = True
+                        error_text: str = sanitize_diagnostic(
+                            str(delta.payload.get("message") or "流式响应发生错误")
+                        )
+                        self._safe_emit(self.signals.error, error_text)
 
-        except Exception:
+        except Exception as e:
             failed = True
             self.agent.abort_stream()
-            error_msg: str = traceback.format_exc()
+            error_msg: str = sanitize_diagnostic(f"{type(e).__name__}: {e}")
             self._safe_emit(self.signals.error, error_msg)
         finally:
             self._safe_emit(self.signals.usage, total_input, total_output)

@@ -1,5 +1,4 @@
 import os
-import json
 import base64
 import re
 from typing import Any, Final
@@ -11,7 +10,7 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 from vnag.constant import FinishReason, Role, AttachmentKind
-from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
 from vnag.gateways.catalog import merge_model_infos
 from vnag.object import Request, Response, Delta, Usage, Message, ToolCall, ToolResult, Attachment, ModelInfo
 from vnag.tools._image import (
@@ -240,6 +239,15 @@ class BedrockGateway(BaseGateway):
         system_prompts: list[dict[str, Any]] = []
         bedrock_messages: list[dict[str, Any]] = []
 
+        def _append_user_blocks(blocks: list[dict[str, Any]]) -> None:
+            """追加 user 内容块，紧邻前一条 user 消息时合并以保证严格角色交替。"""
+            if not blocks:
+                return
+            if bedrock_messages and bedrock_messages[-1]["role"] == "user":
+                bedrock_messages[-1]["content"].extend(blocks)
+            else:
+                bedrock_messages.append({"role": "user", "content": blocks})
+
         for msg in messages:
             if msg.role == Role.SYSTEM:
                 system_prompts.append({"text": msg.content})
@@ -257,10 +265,7 @@ class BedrockGateway(BaseGateway):
                         tool_result_block["status"] = "error"
                     content_blocks.append({"toolResult": tool_result_block})
 
-                bedrock_messages.append({
-                    "role": "user",
-                    "content": content_blocks,
-                })
+                _append_user_blocks(content_blocks)
                 continue
 
             # assistant 消息（可能同时包含 reasoning、text、toolUse）
@@ -296,10 +301,7 @@ class BedrockGateway(BaseGateway):
                 continue
 
             # user 消息
-            bedrock_messages.append({
-                "role": msg.role.value,
-                "content": self._build_user_content(msg),
-            })
+            _append_user_blocks(self._build_user_content(msg))
 
         return system_prompts, bedrock_messages
 
@@ -489,6 +491,28 @@ class BedrockGateway(BaseGateway):
             }
         }
 
+    def resolve_thinking_budget(
+        self,
+        model: str,
+        reasoning_effort: str | None = None,
+    ) -> int | None:
+        """返回旧代际 Bedrock Claude 启用的固定思考预算；非 Anthropic、adaptive 或关闭时返回 None。"""
+        normalized_model_id: str = model.lower()
+        if (
+            "anthropic" not in normalized_model_id
+            or self._adaptive_only_thinking(normalized_model_id)
+            or self._supports_adaptive_thinking(normalized_model_id)
+        ):
+            return None
+
+        req_effort: str = (reasoning_effort or "").strip().lower()
+        if req_effort == "off" or (
+            not req_effort and self.thinking_mode == "disabled"
+        ):
+            return None
+
+        return self.thinking_budget_tokens if self.thinking_budget_tokens > 0 else None
+
     def init(self, setting: dict[str, Any]) -> bool:
         """初始化连接和内部服务组件，返回是否成功。"""
         region_name: str = setting.get("region_name", "us-east-1")
@@ -528,7 +552,7 @@ class BedrockGateway(BaseGateway):
                 config=boto_config,
             )
         except Exception as e:
-            self.write_log(f"创建 Bedrock 客户端失败: {e}")
+            self.write_log(sanitize_diagnostic(f"创建 Bedrock 客户端失败: {e}"))
             return False
 
         return True
@@ -617,11 +641,13 @@ class BedrockGateway(BaseGateway):
                 content += block["text"]
             elif "toolUse" in block:
                 tu: dict[str, Any] = block["toolUse"]
-                tool_calls.append(ToolCall(
-                    id=tu.get("toolUseId", ""),
-                    name=tu.get("name", ""),
-                    arguments=tu.get("input", {}),
-                ))
+                tool_calls.append(
+                    build_tool_call(
+                        tu.get("toolUseId", ""),
+                        tu.get("name", ""),
+                        tu.get("input", {}),
+                    )
+                )
 
         # 构建消息对象
         response_id: str = response.get(
@@ -738,26 +764,18 @@ class BedrockGateway(BaseGateway):
                     finish_reason=finish_reason,
                 )
 
-                # 如果是工具调用结束，转换累积的工具调用
-                if (
-                    finish_reason == FinishReason.TOOL_CALLS
-                    and accumulated_tool_calls
-                ):
+                # 只要累积了工具调用就按 block_index 排序输出，绝不静默吞掉坏 JSON 或截断参数
+                if accumulated_tool_calls:
                     tool_calls: list[ToolCall] = []
-                    for tc_data in accumulated_tool_calls.values():
-                        try:
-                            arguments: dict[str, Any] = json.loads(
-                                tc_data["input"]
-                            )
-                        except json.JSONDecodeError:
-                            arguments = {}
-
-                        tool_calls.append(ToolCall(
-                            id=tc_data["id"],
-                            name=tc_data["name"],
-                            arguments=arguments,
-                        ))
-
+                    for block_idx in sorted(accumulated_tool_calls):
+                        tc_data: dict[str, Any] = accumulated_tool_calls[block_idx]
+                        raw_input: str = tc_data["input"]
+                        if finish_reason == FinishReason.TOOL_CALLS and raw_input == "":
+                            raw_input = "{}"
+                        tool_calls.append(
+                            build_tool_call(tc_data["id"], tc_data["name"], raw_input)
+                        )
+                    accumulated_tool_calls.clear()
                     delta.tool_calls = tool_calls
 
                 yield delta
@@ -781,7 +799,7 @@ class BedrockGateway(BaseGateway):
                 byOutputModality="TEXT",
             )
         except Exception as e:
-            self.write_log(f"查询模型列表失败: {e}")
+            self.write_log(sanitize_diagnostic(f"查询模型列表失败: {e}"))
             return []
 
         summaries: list[dict[str, Any]] = response.get("modelSummaries", [])

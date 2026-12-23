@@ -20,6 +20,21 @@ from vnag.spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
 
 _MAX_OUTPUT_DEFAULT: Final[int] = 50_000
 _MIN_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024
+_NON_INTERACTIVE_ENV: Final[dict[str, str]] = {
+    "PAGER": "cat",
+    "GIT_PAGER": "cat",
+    "MANPAGER": "cat",
+    "LESS": "-R",
+    "PIP_PROGRESS_BAR": "off",
+    "TQDM_DISABLE": "1",
+}
+
+
+def _build_shell_env() -> dict[str, str]:
+    """构造子进程环境变量副本，注入非交互默认值且不修改父进程环境。"""
+    env: dict[str, str] = os.environ.copy()
+    env.update(_NON_INTERACTIVE_ENV)
+    return env
 
 
 class _TailPipeCapture:
@@ -267,6 +282,7 @@ def run_shell(
     argv: list[str] = _resolve_shell_argv(command)
     popen_kwargs: dict[str, Any] = {
         "cwd": str(workdir),
+        "env": _build_shell_env(),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,

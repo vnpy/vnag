@@ -59,6 +59,7 @@ from .profile import default_profile as default_profile, is_dynamic_prompt_profi
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .tools.subagent_tools import (
     DEFAULT_MAX_SUBAGENT_DEPTH,
+    FATAL_WARNING_CODES,
     SUBAGENT_TOOL_NAME,
     SubagentContext,
     get_active_subagent_context,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
 type ToolApproveCallback = Callable[[ToolCall], bool]
 
 MAX_TOOL_CONCURRENCY: int = 8
+MAX_PROTOCOL_ERROR_STREAK: Final[int] = 3
 MAX_ALLOWED_TOOLS_HINT: Final[int] = 20
 MAX_DENIED_TOOL_HINT_CHARS: Final[int] = 512
 MAX_TOOL_NAME_HINT_CHARS: Final[int] = 64
@@ -108,9 +110,19 @@ def _format_tool_denied_message(reason: str, allowed: tuple[str, ...]) -> str:
     return best
 
 
-def _warning_delta(response_id: str, message: str) -> Delta:
-    """构造统一的 WARNING 结构化事件 Delta。"""
-    return Delta(id=response_id or str(uuid4()), event=DeltaEvent.WARNING, payload={"message": message})
+def _warning_delta(response_id: str, message: str, *, code: str) -> Delta:
+    """构造带稳定告警码的 WARNING 结构化事件 Delta。"""
+    return Delta(id=response_id or str(uuid4()), event=DeltaEvent.WARNING, payload={"code": code, "message": message})
+
+
+def _compaction_deltas(response_id: str, usage: Usage, warning: str | None) -> list[Delta]:
+    """按非零摘要用量与失败告警构造压缩阶段待发送的 Delta 列表。"""
+    deltas: list[Delta] = []
+    if usage.total_input_tokens > 0 or usage.output_tokens > 0:
+        deltas.append(Delta(id=response_id or str(uuid4()), usage=usage))
+    if warning:
+        deltas.append(_warning_delta(response_id, warning, code="compaction_failed"))
+    return deltas
 
 
 @dataclass
@@ -241,8 +253,8 @@ class TaskAgent:
         policy: PathPolicy | None = self.path_policy or get_active_path_policy()
         session_cwd: Path | None = policy.cwd if policy is not None else None
         if self.session.messages and self.session.messages[0].role == Role.SYSTEM:
-            if session_cwd is not None and is_dynamic_prompt_profile(self.profile):
-                self.session.messages[0].content = sync_runtime_context(self.session.messages[0].content, session_cwd)
+            if is_dynamic_prompt_profile(self.profile):
+                self.session.messages[0].content = sync_runtime_context(self.session.messages[0].content, session_cwd or Path.cwd())
             return
 
         system_content: str = resolve_session_prompt(self.profile, session_cwd)
@@ -513,8 +525,8 @@ class TaskAgent:
             reasoning_effort=self._resolve_reasoning_effort(),
         )
 
-    def _stream_summary_text(self, request: Request) -> tuple[str | None, str | None]:
-        """流式聚合摘要正文，校验中止标志、LENGTH 截断、ERROR 终态与错误事件，返回 `(正文, 告警)`。"""
+    def _stream_summary_text(self, request: Request, *, usage: Usage | None = None) -> tuple[str | None, str | None]:
+        """流式聚合摘要正文并累加用量，校验中止、截断与错误终态，返回 `(正文, 告警)`。"""
         if self.aborted:
             return None, None
 
@@ -526,6 +538,8 @@ class TaskAgent:
             for delta in delta_stream:
                 if self.aborted:
                     return None, None
+                if delta.usage and usage is not None:
+                    _add_usage(usage, delta.usage)
                 if delta.event == DeltaEvent.ERROR:
                     raw_msg: Any = delta.payload.get("message")
                     error_message = str(raw_msg) if raw_msg else "摘要流式请求报错"
@@ -545,7 +559,7 @@ class TaskAgent:
             return None, sanitize_diagnostic(f"上下文压缩摘要生成失败: {error_message}")
         if last_finish_reason == FinishReason.LENGTH:
             return None, "上下文压缩摘要因长度限制被截断，已跳过压缩"
-        if last_finish_reason == FinishReason.ERROR:
+        if last_finish_reason != FinishReason.STOP:
             return None, "上下文压缩摘要生成异常结束，已跳过压缩"
 
         text: str = "".join(parts).strip()
@@ -553,22 +567,9 @@ class TaskAgent:
             return None, "上下文压缩摘要返回空内容，已跳过压缩"
         return text, None
 
-    def _generate_summary(
-        self,
-        messages_to_compact: list[Message],
-        *,
-        previous_summary: str | None = None,
-    ) -> str:
-        """为待压缩的旧消息生成滚动摘要。"""
-        request: Request = self._build_summary_request(
-            messages_to_compact,
-            previous_summary=previous_summary,
-        )
-        return self._request_text(request)
-
     def _summarize_context(
         self, messages_to_compact: list[Message], preserve_start: int,
-        *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
+        *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None, usage: Usage | None = None,
     ) -> tuple[bool, str | None]:
         """执行纯文本滚动摘要（已知窗口超限时按平衡边界分批）并写回会话；失败返回告警。"""
         if self.aborted:
@@ -600,7 +601,7 @@ class TaskAgent:
                 req: Request = self._build_summary_request(
                     chunk, previous_summary=rolling_summary, model_info_cache=model_info_cache
                 )
-                chunk_summary, summary_warning = self._stream_summary_text(req)
+                chunk_summary, summary_warning = self._stream_summary_text(req, usage=usage)
                 if self.aborted:
                     return False, None
                 if chunk_summary is None:
@@ -638,6 +639,7 @@ class TaskAgent:
         *,
         in_active_round: bool = False,
         model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None,
+        usage: Usage | None = None,
     ) -> str | None:
         """按窗口预算或固定阈值执行剪枝与摘要压缩（支持轮前与单轮步间），摘要失败返回告警文本。"""
         budget: CompactionBudget | None = None
@@ -701,11 +703,11 @@ class TaskAgent:
         if not target:
             return None
 
-        _, warning = self._summarize_context(*target, model_info_cache=model_info_cache)
+        _, warning = self._summarize_context(*target, model_info_cache=model_info_cache, usage=usage)
         return warning
 
     def _compact_for_overflow(
-        self, *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None
+        self, *, model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] | None = None, usage: Usage | None = None,
     ) -> tuple[bool, str | None]:
         """遭遇上下文溢出时执行被动剪枝与滚动摘要（优先压历史轮，否则按需压本轮早期步与最新超长输出），产生有效缩减返回 True。"""
         estimated_before: int = estimate_request_tokens(self._get_request_messages())
@@ -729,7 +731,7 @@ class TaskAgent:
         compacted: bool = False
         warning: str | None = None
         if target:
-            compacted, warning = self._summarize_context(*target, model_info_cache=model_info_cache)
+            compacted, warning = self._summarize_context(*target, model_info_cache=model_info_cache, usage=usage)
             if self.aborted:
                 return False, None
 
@@ -1106,6 +1108,8 @@ class TaskAgent:
         循环在以下任一条件满足时退出：
         - LLM 返回 finish_reason=STOP（正常结束）
         - 无工具调用返回 finish_reason=LENGTH 且有界自动续写（默认最多 2 次）耗尽或已达迭代上限（发出 WARNING 事件）
+        - 无工具调用返回 finish_reason=TOOL_CALLS / UNKNOWN / ERROR / None（发出带稳定 code 的 WARNING 事件）
+        - 连续多步整批工具调用全部为协议错误（解析失败或未授权/未知工具）触发熔断（发出 WARNING 事件）
         - 达到 max_iterations 上限（发出 WARNING 事件）
         - 外部调用 abort_stream()（中止）
         - 发生异常（标记中止后重新抛出）
@@ -1144,6 +1148,7 @@ class TaskAgent:
         repeat_count: int = 0
         wrap_up_reminded: bool = False
         length_continuations: int = 0
+        protocol_error_streak: int = 0
         model_info_cache: dict[tuple[str, str, bool], ModelInfo | None] = {}
 
         tool_schemas: list[ToolSchema] = self._get_tool_schemas()
@@ -1151,14 +1156,16 @@ class TaskAgent:
 
         try:
             # 新用户轮次开始前按需执行主动两级压缩
+            compaction_usage: Usage = Usage()
             compaction_warning: str | None = self._maybe_compact_session(
-                tool_schemas,
-                model_info_cache=model_info_cache,
+                tool_schemas, model_info_cache=model_info_cache, usage=compaction_usage
             )
             if self.aborted:
                 return
-            if compaction_warning:
-                yield _warning_delta(response_id, compaction_warning)
+            for event_delta in _compaction_deltas(response_id, compaction_usage, compaction_warning):
+                yield event_delta
+                if self.aborted:
+                    return
 
             while iteration < self.profile.max_iterations:
                 if self.aborted:
@@ -1166,23 +1173,23 @@ class TaskAgent:
 
                 iteration += 1
                 if iteration > 1:
-                    step_compaction_warning: str | None = self._maybe_compact_session(
-                        tool_schemas,
-                        in_active_round=True,
-                        model_info_cache=model_info_cache,
+                    step_usage: Usage = Usage()
+                    step_warning: str | None = self._maybe_compact_session(
+                        tool_schemas, in_active_round=True, model_info_cache=model_info_cache, usage=step_usage
                     )
                     if self.aborted:
-                        break
-                    if step_compaction_warning:
-                        yield _warning_delta(response_id, step_compaction_warning)
+                        return
+                    for event_delta in _compaction_deltas(response_id, step_usage, step_warning):
+                        yield event_delta
                         if self.aborted:
-                            break
+                            return
 
                 checkpoint = len(self.session.messages)
 
                 # Thought：执行单步模型流式推理，首帧前遇上下文溢出则被动自愈重试至多 1 次
                 overflow_retried: bool = False
                 step: StepResult | None = None
+                step_has_error: bool = False
                 while True:
                     if self.aborted:
                         break
@@ -1209,6 +1216,7 @@ class TaskAgent:
                     )
                     self.current_step = step
                     emitted_delta: bool = False
+                    step_has_error = False
 
                     try:
                         delta_stream: Generator[Delta] = self._stream_request(
@@ -1219,6 +1227,8 @@ class TaskAgent:
                                 if self.aborted:
                                     break
                                 self._apply_delta(step, delta)
+                                if delta.event == DeltaEvent.ERROR:
+                                    step_has_error = True
                                 self.tracer.on_llm_delta(delta)
                                 emitted_delta = True
                                 yield delta
@@ -1238,13 +1248,16 @@ class TaskAgent:
                             raise
 
                         self.current_step = None
-                        healed, overflow_warning = self._compact_for_overflow(model_info_cache=model_info_cache)
+                        overflow_usage: Usage = Usage()
+                        healed, overflow_warning = self._compact_for_overflow(
+                            model_info_cache=model_info_cache, usage=overflow_usage
+                        )
                         if self.aborted:
-                            break
-                        if overflow_warning:
-                            yield _warning_delta(response_id, overflow_warning)
+                            return
+                        for event_delta in _compaction_deltas(response_id, overflow_usage, overflow_warning):
+                            yield event_delta
                             if self.aborted:
-                                break
+                                return
                         if not healed:
                             raise
                         overflow_retried = True
@@ -1254,6 +1267,21 @@ class TaskAgent:
 
                 if not response_id and step.id:
                     response_id = step.id
+
+                if step_has_error or step.finish_reason == FinishReason.ERROR:
+                    self.current_step = None
+                    if step.content or step.thinking:
+                        err_msg: Message = Message(
+                            role=Role.ASSISTANT, content=step.content, thinking=step.thinking,
+                            usage=step.usage, source_gateway=step.source_gateway,
+                            source_model=step.source_model, history_epoch=step.history_epoch,
+                        )
+                        self.session.messages.append(err_msg)
+                        self.tracer.on_llm_end(err_msg)
+                    elif self.session.messages and is_continuation_message(self.session.messages[-1]):
+                        self.session.messages.pop()
+                    checkpoint = len(self.session.messages)
+                    break
 
                 assistant_msg: Message = Message(
                     role=Role.ASSISTANT,
@@ -1274,6 +1302,7 @@ class TaskAgent:
                 if step.tool_calls:
                     rid: str = response_id or str(uuid4())
                     truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
+                    batch_all_protocol_errors: bool = True
                     pending_tools = _PendingToolBatch(
                         calls=[tc.model_copy(deep=True) for tc in step.tool_calls]
                     )
@@ -1292,10 +1321,13 @@ class TaskAgent:
                                 break
 
                             self.tracer.on_tool_start(tool_call)
-                            denied: ToolResult | None = (
-                                self._deny_tool_call(tool_call, allowed_tools=allowed_tools)
-                                or self._check_approval(tool_call)
-                            )
+                            policy_denied: ToolResult | None = self._deny_tool_call(tool_call, allowed_tools=allowed_tools)
+                            if not tool_call.parse_error and (
+                                policy_denied is None
+                                or (tool_call.name in allowed_tools and validate_subagent_tool_call(self.engine, tool_call) is None)
+                            ):
+                                batch_all_protocol_errors = False
+                            denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
                             if denied is not None:
                                 pending_tools.results[idx] = denied
                             elif not self.aborted:
@@ -1357,10 +1389,16 @@ class TaskAgent:
                     )
                     pending_tools = None
                     checkpoint = len(self.session.messages)
+                    self._save_session()
+                    protocol_error_streak = protocol_error_streak + 1 if batch_all_protocol_errors else 0
+                    if protocol_error_streak >= MAX_PROTOCOL_ERROR_STREAK:
+                        yield _warning_delta(response_id, "连续多次工具调用均出现协议错误，已中止本轮执行", code="protocol_error_limit")
+                        break
                     continue
 
                 # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
                 checkpoint = len(self.session.messages)
+                protocol_error_streak = 0
 
                 # 无工具调用时按结束原因收尾；LENGTH 在有界续写预算与剩余迭代内自动续写
                 match step.finish_reason:
@@ -1378,14 +1416,16 @@ class TaskAgent:
                             )
                             checkpoint = len(self.session.messages)
                             continue
-                        yield _warning_delta(response_id, "模型输出因长度限制被截断")
+                        yield _warning_delta(response_id, "模型输出因长度限制被截断", code="length_truncation")
+                    case FinishReason.TOOL_CALLS:
+                        yield _warning_delta(response_id, "模型返回了工具调用结束状态但未提供任何工具调用", code="empty_tool_calls")
                     case FinishReason.UNKNOWN | FinishReason.ERROR | None:
-                        yield _warning_delta(response_id, "模型以非预期结束原因结束")
+                        yield _warning_delta(response_id, "模型以非预期结束原因结束", code="unexpected_finish_reason")
 
                 break
             else:
                 # 仅当循环自然耗尽迭代上限退出时才发出警告
-                yield _warning_delta(response_id, "达到最大迭代次数限制")
+                yield _warning_delta(response_id, "达到最大迭代次数限制", code="max_iterations")
 
         except BaseException:
             # 异常、KeyboardInterrupt 或生成器被关闭引发 GeneratorExit 时统一标记中止并结算
@@ -1409,25 +1449,34 @@ class TaskAgent:
         self.aborted = True
         self._cancel_event.set()
 
-    def invoke(
-        self,
-        prompt: str,
-        attachments: list[Attachment] | None = None,
-    ) -> Response:
-        """阻塞式生成"""
-        full_content: str = ""
-        response_id: str = ""
+    def invoke(self, prompt: str, attachments: list[Attachment] | None = None) -> Response:
+        """阻塞式生成，聚合正文、用量、有效响应 ID 与最终结束状态。"""
+        full_content, response_id, fallback_id = "", "", ""
         total_usage: Usage = Usage()
+        last_finish_reason: FinishReason | None = None
+        has_fatal_error: bool = False
 
         for delta in self.stream(prompt, attachments=attachments):
             if delta.id:
-                response_id = delta.id
+                fallback_id = fallback_id or delta.id
+                if delta.event == DeltaEvent.ERROR or (
+                    delta.event is None
+                    and (delta.content or delta.thinking or delta.reasoning or delta.tool_calls or delta.finish_reason is not None)
+                ):
+                    response_id = delta.id
             if delta.content:
                 full_content += delta.content
             if delta.usage:
                 _add_usage(total_usage, delta.usage)
+            if delta.finish_reason is not None:
+                last_finish_reason = delta.finish_reason
+            if delta.event == DeltaEvent.ERROR or (
+                delta.event == DeltaEvent.WARNING and delta.payload.get("code") in FATAL_WARNING_CODES
+            ):
+                has_fatal_error = True
 
-        return Response(id=response_id, content=full_content, usage=total_usage)
+        finish_reason: FinishReason | None = FinishReason.ERROR if has_fatal_error else last_finish_reason
+        return Response(id=response_id or fallback_id, content=full_content, usage=total_usage, finish_reason=finish_reason)
 
     def rename(self, name: str) -> None:
         """重命名任务"""
@@ -1633,9 +1682,23 @@ class AgentTool:
         agent: TaskAgent = self.engine.create_agent(self.profile, save=False, **kwargs)
         try:
             agent.set_model(self.model)
+            parts: list[str] = []
+            fatal_errors: list[str] = []
+            last_finish_reason: FinishReason | None = None
             with use_spill_dir(None):
-                response: Response = agent.invoke(prompt)
-            return response.content
+                for delta in agent.stream(prompt):
+                    if delta.content:
+                        parts.append(delta.content)
+                    if delta.finish_reason is not None:
+                        last_finish_reason = delta.finish_reason
+                    if delta.event == DeltaEvent.ERROR:
+                        fatal_errors.append(str(delta.payload.get("message") or "子智能体流式响应报错"))
+                    elif delta.event == DeltaEvent.WARNING and delta.payload.get("code") in FATAL_WARNING_CODES:
+                        fatal_errors.append(str(delta.payload.get("message") or f"子智能体触发告警 {delta.payload.get('code')}"))
+            if fatal_errors or last_finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
+                reason: str = "; ".join(fatal_errors) if fatal_errors else f"模型以 {last_finish_reason} 状态结束"
+                raise ToolError(sanitize_diagnostic(f"智能体工具 [{self.name}] 执行异常: {reason}"))
+            return "".join(parts)
         finally:
             if not accepts_register:
                 agents_map: Any = getattr(self.engine, "_agents", None)

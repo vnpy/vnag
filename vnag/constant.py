@@ -1,14 +1,14 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class Role(str, Enum):
+class Role(StrEnum):
     """消息角色"""
     SYSTEM = "system"
     USER = "user"
     ASSISTANT = "assistant"
 
 
-class FinishReason(str, Enum):
+class FinishReason(StrEnum):
     """流式响应结束原因"""
     STOP = "stop"
     LENGTH = "length"
@@ -17,7 +17,7 @@ class FinishReason(str, Enum):
     ERROR = "error"
 
 
-class DeltaEvent(str, Enum):
+class DeltaEvent(StrEnum):
     """流式响应结构化事件"""
     TOOL_START = "tool_start"
     TOOL_END = "tool_end"
@@ -26,7 +26,7 @@ class DeltaEvent(str, Enum):
     ERROR = "error"
 
 
-class AttachmentKind(str, Enum):
+class AttachmentKind(StrEnum):
     """附件类型"""
     IMAGE = "image"
     FILE = "file"
