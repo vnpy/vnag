@@ -1,143 +1,107 @@
-# 命令行界面
+# 命令行与现代终端界面（CLI / TUI）
 
-VNAG 提供了基于终端的命令行界面（CLI），让您无需图形环境也能完整使用 Agent 的所有功能。CLI 模式适合服务器、SSH 远程连接以及需要与脚本集成的场景。
+VNAG 提供分层设计的命令行体系：
+
+- **无头单次 / 管道 CLI（`vnag cli --task` / `vnag --task` / stdin 管道）**：纯标准库零重依赖，stdout 保持绝对纯净，适合脚本自动化与 CI 流水线。
+- **现代全屏 TUI（`vnag cli` / `vnag tui`，需 `pip install "vnag[tui]"`）**：基于 Textual 8.x Alternate Screen，跨 Windows Terminal、Linux 与 macOS 提供一致体验。
 
 ## 启动方式
 
-### 交互模式
+### 交互式现代 TUI
 
 ```bash
+vnag cli
+# 或显式进入 TUI
+vnag tui
+# 续接当前目录（或全局）最近一次会话 / 指定 ID 恢复
+vnag tui --continue
+vnag tui --resume <session_id>
+# 或通过模块入口
 python -m vnag.cli
 ```
 
-启动后进入持续交互的终端界面，可以多轮对话、切换 Profile 和模型、管理会话。
-
-### 非交互模式
+### 无头单次与管道模式（零 TUI 依赖）
 
 ```bash
-python -m vnag.cli --task "你的问题或任务"
+vnag --task "总结 README.md 的核心模块"
+vnag cli --task "分析当前目录结构" --output json
+echo "检查代码风格" | vnag cli --output text
+vnag cli --task "继续分析" --continue
+vnag cli --task "补充细节" --session-id <session_id>
+vnag cli --task "重构 foo.py" --permission-mode full_auto   # 或使用 -y 别名
 ```
 
-执行单次任务后自动退出，适合脚本集成和批量处理。
+## 运行目录与配置
 
-## CLI 配置
+CLI / TUI 与 ACP 共用无头引导（`vnag/cli/bootstrap.py`），运行数据目录默认固定为 `~/.vnag`（可通过 `--home-dir` 显式覆盖），防止在任意代码仓库执行时被局部 `.vnag/` 劫持配置与自定义 `tools/`/`skills/`。
 
-CLI 通过 `.vnag/cli_setting.json` 读取独立配置，网关连接参数则与图形界面共用同一套 `connect_*.json` 文件。
-
-**文件**：`.vnag/cli_setting.json`
+**文件**：`~/.vnag/cli_setting.json`
 
 ```json
 {
-    "gateway_name": "OpenAI",
-    "profile_name": "助手",
-    "model_name": "gpt-4o"
+    "gateway_name": "DeepSeek",
+    "profile_name": "开发助手",
+    "model_name": "deepseek-chat"
 }
 ```
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `gateway_name` | str | 网关类型，如 `OpenAI`、`Anthropic`、`DeepSeek` 等（默认 `OpenAI`） |
-| `profile_name` | str | 启动时默认加载的 Profile 名称；未配置时自动使用第一个 Profile |
-| `model_name` | str | 启动时默认使用的模型名称；未配置时沿用 Profile 默认值 |
+| `gateway_name` | str | 默认主网关名称；未设时依次回退 `ui_setting.json`、首个已配置网关、`OpenAI` |
+| `profile_name` | str | 默认 Profile 名称；未设时默认加载内置 `开发助手`（另有 `全能助手`、`聊天助手`） |
+| `model_name` | str | 同网关下保存的默认模型；未设时按网关模型列表与静态目录首项解析 |
 
-网关连接参数（API Key、Base URL 等）的配置方式与图形界面完全相同，请参阅 [配置指南](../configuration/index.md#网关配置)。
+## 现代 TUI 交互与快捷键
 
-## 界面说明
+- **极简首屏欢迎头**：空会话顶部展示小巧清晰的 `24×10` 官方 VeighNa 骏马 Braille 剪影（深浅主题自适应微光渐变，`< 80` 列自动隐藏以保文字整洁）与纯文字 `VeighNa Agent` 标题、工作区/分支、Profile、模型、已加载技能及快捷提示，随对话自然滚走，零运行期图像库依赖。
+- **底部双行状态栏与动态活动/待办条**：收起冗余顶栏，在底部集中展示 `StatusBar`（第 1 行为绿/黄/红阈值变色上下文进度条，第 2 行按语义分色展示模型/推理档位、`↑入 ↓出` 分桶 Token、Prompt 缓存命中率、工作区/分支/会话名、Profile 与权限模式）；输入框上方在生成/压缩/起名期间以 10Hz 渲染 `ActivityBar`（阶段、已耗时、实时 tok/s 与 `Esc 中止`），模型调用 `write_todos` 时自动渲染 `TodoBar`（全部完成后自动隐藏）。
+- **结构化流式渲染与卡片细节**：流式 Markdown + Pygments 语法高亮；默认折叠的 `ThinkingCard`（含流式耗时）与 `ToolCard`（含耗时、`edit` `(+N -M)` 增删统计、拟议 Diff 高亮与 `run_shell` 退出码；工具执行失败时自动展开便于即时排障）。
+- **无左右框极简输入区与 `@image` 附件**：仅保留上下横线的自适应多行输入区（带静默占位提示并按推理强度档位动态切换边框色）；光标在首行/末行按 `↑`/`↓` 翻阅持久化历史（`~/.vnag/cli_history.txt`）或按 `Ctrl+R` 模糊检索；输入 `/` 支持运行中不可用命令沉底置灰与 `/permission` `/reasoning` `/gateway` `/profile` 空格后二级参数补全；输入 `@` 补全工作区相对路径，提及工作区内图片路径（支持 `@chart.png` 与 `@"sub dir/pic 1.png"`）将经 `PathPolicy` 与魔数头校验后自动转为多模态图片附件。
+- **非阻塞交互弹窗**：写文件、Shell、MCP 与可写子代理在 `ask` 模式下弹出审批窗（允许本次 / 本会话始终允许 / 拒绝 / 始终拒绝）；`ask_user` 弹出单选/自由输入窗。
 
-启动交互模式后，终端界面包含以下元素：
-
-```
-  ✻ VeighNa Agent
-  Profile: 助手
-  Model:   gpt-4o
-  Session: 20240115_103000_123456
-  输入 /help 查看命令
-
-You › _                                    [底部状态栏]
-  助手  │  gpt-4o  │  msgs: 0
-```
-
-| 元素 | 说明 |
-|------|------|
-| 欢迎信息 | 显示当前 Profile、模型、会话 ID |
-| `You › ` | 输入提示符，绿色加粗 |
-| 底部状态栏 | 实时显示当前 Profile、模型名称和消息轮数 |
-
-## 对话交互
-
-在 `You › ` 提示符后直接输入内容并按 `Enter` 发送。AI 响应以流式方式实时输出：
-
-- **思考链**：显示 `⏵ Thinking…` 后跟随灰色思考内容（若模型支持）
-- **正文内容**：直接输出 AI 回答
-- **工具调用**：显示 `⟡ 执行工具: <名称>` 及执行结果（`✓` 成功 / `✗` 失败）
-- **警告/错误**：以黄色 `⚠` 或红色 `✗` 前缀显示
-
-每轮结束后输出分隔线。按 `Ctrl+C` 可中止当前生成。
-
-## 输入增强功能
-
-### 历史记录
-
-使用 `↑` / `↓` 方向键翻阅历史输入记录，历史保存在临时目录的 `cli_history.txt` 文件中，跨会话持久保留。
-
-### 自动补全
-
-按 `Tab` 键触发补全：
-
-- **斜杠命令补全**：输入 `/` 后按 `Tab`，列出所有可用命令
-- **文件路径补全**：输入 `@` 后按 `Tab`，补全当前工作目录下的文件/目录路径（目录以 `/` 结尾）
+| 快捷键 | 行为 |
+|--------|------|
+| `Enter` | 发送消息（补全面板展开时确认选中命令、参数或路径） |
+| `Shift+Enter` / `Ctrl+J` / `Alt+Enter` | 输入框内换行 |
+| `↑` / `↓` | 首行/末行翻阅持久化历史输入（并暂存/还原当前草稿） |
+| `Ctrl+R` | 弹出可过滤历史输入检索窗并回填编辑区 |
+| `?` / `Ctrl+D` | 输入框为空时：`?` 快速展示帮助，`Ctrl+D` 优雅退出（非空时保持常规字符输入/向右删字） |
+| `/` 与 `@` | 输入 `/` 补全斜杠命令及固定枚举二级参数；输入 `@` 补全工作区相对路径或挂载图片附件 |
+| `Shift+Tab` | 一键循环切换当前模型的推理强度档位（同步刷新输入框边框色） |
+| `Ctrl+C` | 复制编辑区/屏幕选区 > 中止生成 > 清空输入框 > 1.5s 内连按退出 |
+| `Esc` | 关闭模态弹窗 > 关闭补全面板 > 中止生成 > 清除选区 |
+| `Ctrl+O` / `Ctrl+T` | 一键展开/折叠全部工具卡片 / 思考过程块 |
+| `Ctrl+L` / `Ctrl+Q` | 清空屏幕视图 / 优雅退出 |
 
 ## 斜杠命令参考
 
-以 `/` 开头的输入会被识别为命令，不会发送给 AI。
+在输入框键入 `/` 将弹出可过滤补全面板（`↑`/`↓` 选择，`Tab` 补全，`Enter` 执行）：
 
 | 命令 | 说明 |
 |------|------|
-| `/help` | 显示所有可用命令列表 |
-| `/clear` | 清空终端屏幕 |
-| `/model` | 查看当前模型名称 |
-| `/model <name>` | 切换到指定模型，并持久化到 `cli_setting.json` |
-| `/profile` | 查看当前 Profile 名称 |
-| `/profile <name>` | 切换到指定 Profile（创建新会话），并持久化到 `cli_setting.json` |
-| `/retry` | 重发上一轮用户输入（弹出最近一轮消息后重新提交） |
-| `/sessions` | 列出所有会话，当前会话以 `→` 标记 |
-| `/title` | 调用 AI 自动为当前会话生成标题并重命名 |
-| `/stats` | 显示当前会话的消息数和会话 ID |
-| `/exit` | 退出 CLI（等同于 `Ctrl+D`） |
+| `/new` | 新建会话（继承当前 Profile、网关、模型与推理档位） |
+| `/sessions [id]` | 打开可搜索历史会话选择器或按 ID 切换并回放活跃历史 |
+| `/model [id]` | 打开当前网关模型选择器或直接切换模型 |
+| `/gateway [name]` | 切换已注册的多厂商网关并联动解析默认模型 |
+| `/reasoning [effort\|default]` | 设置或重置当前会话的推理强度档位 |
+| `/permission [mode]` | 实时切换权限模式（`ask` / `read_only` / `full_auto`） |
+| `/profile [name]` | 切换内置或自定义 Profile |
+| `/fork [name]` | 基于当前会话平衡前缀创建分支会话并切换 |
+| `/compact` | 后台触发手动上下文滚动摘要压缩 |
+| `/reload [mcp <server>]` | 热刷新 Skills 目录或重连单个 MCP 服务 |
+| `/export [path]` | 经 `PathPolicy` 校验后将当前会话导出为工作区 Markdown 文件 |
+| `/clear` | 清空当前屏幕对话视图（保留底层会话历史） |
+| `/copy [n]` | 复制最近一条助手正文（传正整数复制第 `n` 个代码块） |
+| `/retry` | 撤回并重发上一轮对话（完整保留原附件） |
+| `/title` | 后台自动生成并更新会话标题 |
+| `/stats` | 查看会话 ID、Git 分支、消息数、压缩偏移、累计 Token、缓存命中率与窗口占用 |
+| `/help` / `/exit` | 显示帮助 / 优雅退出 |
 
-## 非交互模式详解
+## 无头模式权限策略、输出与退出码
 
-```bash
-python -m vnag.cli --task "用一句话介绍 Python"
-```
-
-- 使用 `cli_setting.json` 中配置的 Profile 和模型
-- 执行完任务后自动退出，退出码为 0
-- 输出内容与交互模式相同（支持流式渲染）
-- 适合在 Shell 脚本或 CI/CD 流程中调用
-
-**示例：将输出重定向到文件**
-
-```bash
-python -m vnag.cli --task "总结以下内容：$(cat report.txt)" > summary.txt
-```
-
-## 故障排除
-
-### 终端显示乱码
-
-确认终端编码为 UTF-8，并使用支持 Rich 样式的终端（如 Windows Terminal、iTerm2、常见 Linux 终端）。
-
-### 启动时提示"未找到 Profile"
-
-`.vnag/profile/` 目录下需至少存在一个 Profile 配置文件，可通过图形界面创建，或手动创建 JSON 文件，格式参阅 [配置指南](../configuration/index.md#profile-配置)。
-
-### `--task` 模式无输出
-
-检查 `cli_setting.json` 中的网关配置是否正确，以及对应的 `connect_*.json` 是否填写了有效的 API Key。
-
-## 下一步
-
-- [CLI 使用教程](../tutorial/cli.md) - 从零开始的实操教程
-- [配置指南](../configuration/index.md) - 完整的配置文件说明
-- [图形界面](../ui/index.md) - 了解 GUI 模式的功能
+- **权限模式（`--permission-mode`）**：
+  - 无头模式默认 `read_only`：仅自动放行本地只读并发安全工具（`read`/`glob`/`grep`/`read_image`/`web_search`/`web_fetch`/`list_subagent_models` 与只读 `subagent`）及 `write_todos`；写文件、执行 Shell、外部 MCP 与可写子代理将被拒绝并向 stderr 输出提示。
+  - 确认风险后传入 `--permission-mode full_auto`（或 `-y`/`--yes`）放行全部 Profile 白名单工具（`PathPolicy` 仍硬拒绝越界路径与 `connect_*.json` 凭据）。
+  - 无头模式不支持交互式 `ask`（显式传入将返回退出码 `2`），`ask_user` 工具也会返回受控 `ToolError` 而不阻塞。
+- **输出与管道隔离**：stdout 仅写最终正文或单行 JSON（`--output json`），网关/工具进度与脱敏告警统一落入 stderr。
+- **退出码**：`0` 成功、`1` 模型/运行错误、`2` 参数或环境错误、`130` 信号中断。

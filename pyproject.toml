@@ -54,8 +54,7 @@ gateways = [
     "vnag[anthropic,bedrock,gemini,ollama]",
 ]
 tui = [
-    "prompt_toolkit",
-    "rich",
+    "textual>=8.0.0",
 ]
 acp = [
     "vnag[mcp]",

@@ -1,11 +1,9 @@
-import threading
 from collections.abc import Iterator
-from queue import Queue
-from unittest.mock import MagicMock
+from pathlib import Path
+import threading
 
 import pytest
 
-from vnag.constant import DeltaEvent
 from vnag.interaction import (
     AskPayload,
     get_ask_handler,
@@ -76,72 +74,67 @@ def test_ask_user_treats_empty_choices_as_open_prompt(
     assert captured["payload"].choices is None
 
 
-def test_coordinator_emits_delta_and_returns_answer() -> None:
-    from vnag.cli.ask import AskCoordinator
+def test_tui_interaction_gate_emits_ask_and_returns_answer(tmp_path: Path) -> None:
+    from vnag.tui.worker import AskUserRequested, InteractionGate
 
-    out_queue: Queue = Queue()
-    answer_queue: Queue = Queue()
-    coordinator = AskCoordinator(out_queue, answer_queue)
+    events: list[object] = []
+    ready = threading.Event()
+
+    def _post(event: object) -> None:
+        events.append(event)
+        ready.set()
+
+    gate = InteractionGate(cwd=tmp_path, permission_mode="ask", post_event=_post)
+    gate.begin_turn(1)
     result: list[str] = []
 
     def worker() -> None:
-        answer: str = coordinator(AskPayload("请选择", ["继续", "退出"]))
-        result.append(answer)
+        result.append(gate.ask_user(AskPayload("请选择", ["继续", "退出"])))
 
     thread = threading.Thread(target=worker)
     thread.start()
 
-    delta = out_queue.get(timeout=1)
-    assert delta.event == DeltaEvent.ASK_USER
-    assert delta.payload["question"] == "请选择"
-    assert delta.payload["choices"] == ["继续", "退出"]
-    assert coordinator.is_waiting() is True
+    assert ready.wait(timeout=1.0) is True
+    assert len(events) == 1
+    req = events[0]
+    assert isinstance(req, AskUserRequested)
+    assert req.payload.question == "请选择"
+    assert req.payload.choices == ["继续", "退出"]
 
-    coordinator.submit("继续")
+    gate.resolve_ask(req.request_id, "继续")
 
-    thread.join(timeout=1)
+    thread.join(timeout=1.0)
     assert not thread.is_alive()
     assert result == ["继续"]
-    assert coordinator.is_waiting() is False
 
 
-def test_cancel_pending_only_sends_one_answer() -> None:
-    from vnag.cli.ask import AskCoordinator
+def test_tui_interaction_gate_cancel_all_resolves_once(tmp_path: Path) -> None:
+    from vnag.tui.worker import AskUserRequested, InteractionGate
 
-    out_queue: Queue = Queue()
-    answer_queue: Queue = Queue()
-    coordinator = AskCoordinator(out_queue, answer_queue)
+    events: list[object] = []
+    ready = threading.Event()
+
+    def _post(event: object) -> None:
+        events.append(event)
+        ready.set()
+
+    gate = InteractionGate(cwd=tmp_path, permission_mode="ask", post_event=_post)
+    gate.begin_turn(1)
     result: list[str] = []
 
     def worker() -> None:
-        answer: str = coordinator(AskPayload("请选择", ["继续", "退出"]))
-        result.append(answer)
+        result.append(gate.ask_user(AskPayload("请选择", ["继续", "退出"])))
 
     thread = threading.Thread(target=worker)
     thread.start()
 
-    out_queue.get(timeout=1)
-    coordinator.cancel()
-    coordinator.submit("继续")
+    assert ready.wait(timeout=1.0) is True
+    req = events[0]
+    assert isinstance(req, AskUserRequested)
 
-    thread.join(timeout=1)
+    gate.cancel_all()
+    gate.resolve_ask(req.request_id, "继续")
+
+    thread.join(timeout=1.0)
     assert not thread.is_alive()
     assert result == [""]
-    assert answer_queue.empty() is True
-
-
-def test_resolve_choice_accepts_other_text() -> None:
-    pytest.importorskip("prompt_toolkit")
-    pytest.importorskip("rich")
-    from vnag.cli.bridge import StreamBridge
-
-    bridge = StreamBridge(MagicMock(), MagicMock())
-
-    success, answer = bridge._resolve_choice(
-        "稍后再说",
-        ["继续", "退出"],
-        True,
-    )
-
-    assert success is True
-    assert answer == "稍后再说"

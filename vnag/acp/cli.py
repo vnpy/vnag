@@ -10,11 +10,16 @@ import sys
 from typing import Any, BinaryIO
 
 from .. import __version__
+from ..cli.bootstrap import (
+    bootstrap_engine as _shared_bootstrap_engine,
+    canonical_gateway_name as _canonical_gateway_name,
+    load_saved_cli_model as _load_saved_cli_model,
+    resolve_home_dir_arg,
+    resolve_primary_gateway_name as _resolve_primary_gateway_name,
+)
 from ..engine import AgentEngine
-from ..gateway import BaseGateway, sanitize_diagnostic
-from ..gateways import get_gateway_class, get_gateway_names
+from ..gateway import sanitize_diagnostic
 from ..tracer import setup_logging
-from ..utility import get_default_home_dir, load_json
 from .config import DEFAULT_PROFILE_NAME, PermissionMode
 from .server import AcpServer
 from .transport import StdioJsonRpcTransport
@@ -25,12 +30,7 @@ def main(argv: list[str] | None = None) -> None:
     args: argparse.Namespace = parse_args(argv)
     read_stream, write_stream = isolate_stdio()
 
-    home_dir: Path = (
-        Path(args.home_dir).expanduser().resolve()
-        if args.home_dir
-        else get_default_home_dir().resolve()
-    )
-
+    home_dir: Path = resolve_home_dir_arg(args.home_dir)
     engine, primary_gateway = bootstrap_engine(home_dir=home_dir, gateway_name=args.gateway)
     default_model: str = str(args.model or "").strip() or _load_saved_cli_model(
         home_dir,
@@ -123,41 +123,16 @@ def bootstrap_engine(
     gateway_name: str = "",
 ) -> tuple[AgentEngine, str]:
     """
-    以固定可信 `home_dir` 无头初始化 `AgentEngine` 并自动注册所有已配置厂商网关。
+    以固定可信 `home_dir` 无头初始化 ACP `AgentEngine` 并自动注册所有已配置厂商网关。
 
-    显式传入 `home_dir` 可防止进程落在含 `.vnag/` 或 `tools/*.py` 的仓库目录时被劫持运行目录。
+    ACP 显式传 `mcp_configs={}` 避免全局 MCP 跨会话泄漏，仅由各会话挂载客户端 `mcpServers`。
     """
-    primary_name: str = _resolve_primary_gateway_name(home_dir, gateway_name)
-    primary_gateway: BaseGateway | None = _try_init_gateway(
-        primary_name, home_dir=home_dir, require_init=False
-    )
-    if primary_gateway is None:
-        fallback_cls: type[BaseGateway] = get_gateway_class("OpenAI")
-        primary_gateway = fallback_cls()
-        primary_gateway.init({})
-        primary_name = "OpenAI"
-
-    # 全局 MCP 留空（mcp_configs={}），避免全局 MCP 跨会话泄漏，仅由各会话挂载客户端 mcpServers
-    engine: AgentEngine = AgentEngine(
-        primary_gateway,
-        gateway_name=primary_name,
+    return _shared_bootstrap_engine(
         home_dir=home_dir,
+        gateway_name=gateway_name,
         mcp_configs={},
+        on_warning=_write_stderr,
     )
-
-    for candidate in get_gateway_names():
-        if candidate == primary_name:
-            continue
-
-        extra_gateway: BaseGateway | None = _try_init_gateway(
-            candidate, home_dir=home_dir, require_init=True
-        )
-        if extra_gateway is not None:
-            with suppress(Exception):
-                engine.add_gateway(candidate, extra_gateway)
-
-    engine.init()
-    return engine, primary_name
 
 
 def isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
@@ -196,96 +171,11 @@ def isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
     return read_stream, write_stream
 
 
-# --- 私有启动与配置辅助 ---
+# --- 私有启动与诊断辅助 ---
 
 
 class _SignalShutdown(BaseException):
     """进程信号触发的受控退出异常（避免在信号处理器内直接重入锁执行关闭）。"""
-
-
-def _load_saved_cli_model(
-    home_dir: Path,
-    *,
-    explicit_gateway: str,
-    primary_gateway: str,
-) -> str:
-    """在未显式传 `--model` 时从 `cli_setting.json` 读取默认模型（显式指定 `--gateway` 时仅在网关一致时采用）。"""
-    with suppress(Exception):
-        cli_setting = load_json("cli_setting.json", home_dir=home_dir)
-        saved_gateway: Any = cli_setting.get("gateway_name")
-        saved_model: Any = cli_setting.get("model_name")
-        gateway_matches: bool = not explicit_gateway.strip() or (
-            isinstance(saved_gateway, str)
-            and _canonical_gateway_name(saved_gateway) == primary_gateway
-        )
-        if gateway_matches and isinstance(saved_model, str) and saved_model.strip():
-            return saved_model.strip()
-
-    return ""
-
-
-def _resolve_primary_gateway_name(home_dir: Path, explicit_gateway: str) -> str:
-    """按 显式参数 > cli_setting > ui_setting > 首个已配置网关 > OpenAI 解析主网关名。"""
-    if explicit_gateway.strip():
-        return _canonical_gateway_name(explicit_gateway)
-
-    with suppress(Exception):
-        cli_setting = load_json("cli_setting.json", home_dir=home_dir)
-        gateway_name: Any = cli_setting.get("gateway_name")
-        if isinstance(gateway_name, str) and gateway_name.strip():
-            return _canonical_gateway_name(gateway_name)
-
-    with suppress(Exception):
-        ui_setting = load_json("ui_setting.json", home_dir=home_dir)
-        gateway_type: Any = ui_setting.get("gateway_type")
-        if isinstance(gateway_type, str) and gateway_type.strip():
-            return _canonical_gateway_name(gateway_type)
-
-    for candidate in get_gateway_names():
-        with suppress(Exception):
-            config = load_json(f"connect_{candidate.lower()}.json", home_dir=home_dir)
-            if isinstance(config, dict) and config:
-                return candidate
-
-    return "OpenAI"
-
-
-def _try_init_gateway(
-    gateway_name: str,
-    *,
-    home_dir: Path,
-    require_init: bool,
-) -> BaseGateway | None:
-    """按指定运行目录加载 `connect_<gw>.json` 并初始化单个网关，失败返回 None 并写脱敏 stderr。"""
-    try:
-        setting: dict[str, Any] = load_json(f"connect_{gateway_name.lower()}.json", home_dir=home_dir)
-    except Exception as exc:
-        _write_stderr(f"读取网关 [{gateway_name}] 配置失败: {type(exc).__name__}: {exc}")
-        return None
-
-    if require_init and (not isinstance(setting, dict) or not setting):
-        return None
-
-    try:
-        gateway_cls: type[BaseGateway] = get_gateway_class(gateway_name)
-        gateway: BaseGateway = gateway_cls()
-        initialized: bool = bool(gateway.init(setting if isinstance(setting, dict) else {}))
-        if require_init and not initialized:
-            return None
-        return gateway
-    except Exception as exc:
-        _write_stderr(f"跳过网关 [{gateway_name}]: {type(exc).__name__}: {exc}")
-        return None
-
-
-def _canonical_gateway_name(raw: str) -> str:
-    """按大小写无关匹配规范化网关名称，未匹配时原样返回。"""
-    stripped: str = raw.strip()
-    lowered: str = stripped.lower()
-    for name in get_gateway_names():
-        if name.lower() == lowered:
-            return name
-    return stripped
 
 
 def _write_stderr(message: str) -> None:
@@ -293,3 +183,14 @@ def _write_stderr(message: str) -> None:
     with suppress(OSError, ValueError):
         sys.stderr.write(f"[vnag-acp] {sanitize_diagnostic(message)}\n")
         sys.stderr.flush()
+
+
+__all__ = [
+    "bootstrap_engine",
+    "isolate_stdio",
+    "main",
+    "parse_args",
+    "_canonical_gateway_name",
+    "_load_saved_cli_model",
+    "_resolve_primary_gateway_name",
+]

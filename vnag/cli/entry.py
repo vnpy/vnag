@@ -1,14 +1,16 @@
-"""VNAG 统一命令行分发入口（`vnag acp` / `vnag cli` / `vnag ui`），保持零重依赖导入副作用。"""
+"""VNAG 统一命令行分发入口（`vnag acp` / `vnag cli` / `vnag tui` / `vnag ui` / `vnag --task`），保持零重依赖导入副作用。"""
 
 import sys
 
 from .. import __version__
 
 _USAGE: str = (
-    "用法: vnag <命令> [选项]\n\n"
+    "用法: vnag <命令> [选项]\n"
+    "      vnag --task <任务内容> [选项]\n\n"
     "可用命令:\n"
     "  acp   启动标准 ACP v1 stdio 服务端（接入 T3 Code、Zed 等客户端）\n"
-    "  cli   启动终端交互界面或执行单次任务（需安装 vnag[tui]）\n"
+    "  cli   启动现代终端交互界面或执行无头单次/管道任务（交互模式需安装 vnag[tui]）\n"
+    "  tui   启动现代 Textual 全屏终端交互界面（需安装 vnag[tui]）\n"
     "  ui    启动 PySide6 桌面图形界面（需安装 vnag[ui]）\n\n"
     "选项:\n"
     "  -h, --help     显示本帮助信息\n"
@@ -31,6 +33,13 @@ def main(argv: list[str] | None = None) -> None:
     command: str = args[0]
     rest: list[str] = args[1:]
 
+    # 顶层快捷无头任务：vnag --task "..." / vnag -t "..." 直接分发至零重依赖 CLI
+    if command.startswith("-"):
+        from .app import main as cli_main
+
+        cli_main(args)
+        return
+
     match command:
         case "acp":
             from ..acp.cli import main as acp_main
@@ -39,12 +48,11 @@ def main(argv: list[str] | None = None) -> None:
         case "cli":
             from .app import main as cli_main
 
-            old_argv: list[str] = sys.argv
-            sys.argv = ["vnag cli", *rest]
-            try:
-                cli_main()
-            finally:
-                sys.argv = old_argv
+            cli_main(rest)
+        case "tui":
+            from .app import main as cli_main
+
+            cli_main(rest, force_tui=True)
         case "ui" | "gui":
             from ..__main__ import main as ui_main
 

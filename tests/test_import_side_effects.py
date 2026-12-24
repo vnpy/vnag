@@ -161,6 +161,7 @@ heavy_modules = [
     "ollama",
     "prompt_toolkit",
     "rich",
+    "textual",
 ]
 loaded_heavy = [name for name in heavy_modules if name in sys.modules]
 
@@ -794,7 +795,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "gemini": ["google-genai"],
         "ollama": ["ollama"],
         "gateways": ["vnag[anthropic,bedrock,gemini,ollama]"],
-        "tui": ["prompt_toolkit", "rich"],
+        "tui": ["textual>=8.0.0"],
         "acp": ["vnag[mcp]"],
         "all": ["vnag[ui,mcp,tui,acp,gateways]"],
     }

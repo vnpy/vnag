@@ -249,6 +249,7 @@ class TaskAgent:
         self.current_step: StepResult | None = None  # 当前流式推理步聚合态，供异常或中止时保留正文
         self.aborted: bool = False
         self._cancel_event: threading.Event = threading.Event()  # 本轮取消信号，透传给并发工具与子代理
+        self._busy_lock: threading.Lock = threading.Lock()  # 覆盖 stream() 与 compact() 全生命周期的会话级互斥锁
 
         # 轮次锚点与出站剪枝水位
         self.round_prompt: str = ""
@@ -335,9 +336,16 @@ class TaskAgent:
 
         `stream()` 是唯一的 yield 源，不使用子生成器，确保异常与中止状态下的回滚和持久化闭合。
         """
-        # 轮前准备：校验显式绑定网关并清理异常崩溃后可能悬挂于末尾的内部续写提示
-        if self.session.gateway_name:
-            self.engine.get_gateway(self.session.gateway_name)
+        # 轮前准备：占用会话级独占执行权、校验显式绑定网关并清理悬挂的内部续写提示
+        if not self._busy_lock.acquire(blocking=False):
+            raise RuntimeError("当前会话已有任务正在执行")
+        acquired_busy: bool = True
+        try:
+            if self.session.gateway_name:
+                self.engine.get_gateway(self.session.gateway_name)
+        except BaseException:
+            self._busy_lock.release()
+            raise
 
         if self.session.messages and is_continuation_message(self.session.messages[-1]):
             self.session.messages.pop()
@@ -605,7 +613,11 @@ class TaskAgent:
             self._cancel_event.set()
             raise
         finally:
-            self._finalize_stream(checkpoint, pending_tools)
+            try:
+                self._finalize_stream(checkpoint, pending_tools)
+            finally:
+                if acquired_busy:
+                    self._busy_lock.release()
 
     def invoke(self, prompt: str, attachments: list[Attachment] | None = None) -> Response:
         """同步执行完整 ReAct 对话，聚合正文、用量、有效响应 ID 与最终结束状态。"""
@@ -784,6 +796,26 @@ class TaskAgent:
         else:
             self.engine._agents[new_session.id] = child
         return child
+
+    def compact(self, *, usage: Usage | None = None) -> tuple[bool, str | None]:
+        """空闲态手动触发上下文滚动摘要压缩，返回 `(是否已压缩, 失败告警)`。"""
+        if not self._busy_lock.acquire(blocking=False):
+            raise RuntimeError("当前轮次正在执行，无法手动压缩上下文")
+        try:
+            if self.session.gateway_name:
+                self.engine.get_gateway(self.session.gateway_name)
+
+            self.aborted = False
+            self._cancel_event = threading.Event()
+            target = self._get_compaction_target(max_preserve_start=None) or self._get_compaction_target(
+                retain_tokens=0, max_preserve_start=None
+            )
+            if not target:
+                return False, None
+
+            return self._summarize_context(*target, usage=usage)
+        finally:
+            self._busy_lock.release()
 
     def generate_title(self, max_length: int = 20) -> str:
         """基于当前纯文本会话上下文生成简短会话标题并去除外层引号。"""

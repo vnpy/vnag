@@ -72,7 +72,7 @@ VNAG 按功能拆分了可选依赖组（extras），您可以按需组合安装
 | 依赖组 | 安装命令 | 包含能力 |
 |---|---|---|
 | `ui` | `pip install -e ".[ui]"` | PySide6 桌面图形界面（`PySide6`、`PySide6-Addons`、`QDarkStyle`） |
-| `tui` | `pip install -e ".[tui]"` | Prompt Toolkit + Rich 交互式命令行界面 |
+| `tui` | `pip install -e ".[tui]"` | Textual 现代全屏终端交互界面（无头 `--task` / 管道模式零额外依赖） |
 | `mcp` | `pip install -e ".[mcp]"` | 官方 `mcp>=1.24` SDK 远程工具支持 |
 | `gateways` | `pip install -e ".[gateways]"` | Anthropic、Bedrock、Gemini、Ollama 厂商 SDK（也可单独安装对应子项） |
 | `all` | `pip install -e ".[all]"` | 以上全部可选依赖 |

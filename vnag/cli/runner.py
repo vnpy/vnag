@@ -1,0 +1,445 @@
+"""无头单次/管道 CLI 执行器：零 TUI 重依赖，fd 级 stdout 纯净输出，默认只读安全策略。"""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stdout, suppress
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+from typing import Any, Literal, TextIO
+
+from ..agent import TaskAgent
+from ..constant import DeltaEvent, FinishReason
+from ..engine import AgentEngine
+from ..gateway import sanitize_diagnostic
+from ..interaction import AskPayload
+from ..object import Profile, ToolCall, ToolError, Usage
+from ..path_policy import PathPolicy
+from ..tools.subagent_tools import FATAL_WARNING_CODES
+from ..tracer import setup_logging
+from .bootstrap import (
+    apply_agent_overrides,
+    bootstrap_engine,
+    is_read_only_tool_call,
+    resolve_home_dir_arg,
+    resolve_initial_model,
+    resolve_initial_profile,
+    resolve_resumed_agent,
+)
+
+PermissionMode = Literal["ask", "read_only", "full_auto"]
+OutputFormat = Literal["text", "json"]
+
+EXIT_OK: int = 0
+EXIT_ERROR: int = 1
+EXIT_USAGE: int = 2
+EXIT_INTERRUPTED: int = 130
+
+
+@dataclass
+class HeadlessResult:
+    """无头单次执行的聚合结果。"""
+
+    ok: bool
+    status: Literal["completed", "error", "aborted"]
+    exit_code: int
+    session_id: str = ""
+    profile: str = ""
+    gateway: str = ""
+    model: str = ""
+    content: str = ""
+    thinking: str = ""
+    usage: Usage = field(default_factory=Usage)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None
+
+    def to_json_dict(self) -> dict[str, Any]:
+        """导出面向脚本与 CI 消费的稳定 JSON 字典。"""
+        return {
+            "ok": self.ok,
+            "status": self.status,
+            "session_id": self.session_id,
+            "profile": self.profile,
+            "gateway": self.gateway,
+            "model": self.model,
+            "content": self.content,
+            "thinking": self.thinking,
+            "usage": {
+                "input_tokens": self.usage.input_tokens,
+                "output_tokens": self.usage.output_tokens,
+                "cache_read_tokens": self.usage.cache_read_tokens,
+                "cache_write_tokens": self.usage.cache_write_tokens,
+                "total_input_tokens": self.usage.total_input_tokens,
+            },
+            "warnings": self.warnings,
+            "error": self.error,
+        }
+
+
+def _reject_headless_ask(_payload: AskPayload) -> str:
+    """无头模式下拒绝 ask_user 交互提问，避免阻塞等待用户输入。"""
+    raise ToolError("ask_user 在无头/非交互模式下不可用，无法等待用户输入")
+
+
+def build_headless_approve(
+    engine: AgentEngine,
+    *,
+    permission_mode: Literal["read_only", "full_auto"],
+    stderr: TextIO,
+) -> Callable[[ToolCall], bool]:
+    """构造无头模式的同步工具审批回调：full_auto 全放行，read_only 仅放行只读工具与待办。"""
+    def _approve(tool_call: ToolCall) -> bool:
+        if tool_call.name == "ask_user":
+            return True
+        if permission_mode == "full_auto" or is_read_only_tool_call(engine, tool_call):
+            return True
+
+        _write_stderr(
+            stderr,
+            f"无头模式已拒绝工具 [{tool_call.name}]：确认副作用后请追加 --permission-mode full_auto（或 -y）",
+        )
+        raise ToolError(
+            f"工具 [{tool_call.name}] 需要写入或执行权限；"
+            "当前处于无头只读模式，确认副作用后请使用 --permission-mode full_auto 或 -y"
+        )
+
+    return _approve
+
+
+@contextmanager
+def _isolated_stdout_channel(
+    stdout: TextIO | None,
+    stderr: TextIO,
+) -> Iterator[TextIO]:
+    """
+    为无头进程隔离原始 stdout 通道：将引导、执行与关闭期间的杂项输出全部导向 stderr。
+
+    真实 CLI 进程（`stdout is None` 且具备真实 fd）使用 fd 级 dup/dup2 隔离，防止 C 扩展、
+    子进程或直接写 fd 1 的诊断污染 `--output json`；测试注入内存 `StringIO` 时保持轻量重定向。
+    """
+    if stdout is not None:
+        with redirect_stdout(stderr):
+            yield stdout
+        return
+
+    try:
+        out_fd: int = sys.stdout.fileno()
+        err_fd: int = stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        original_stdout: TextIO = sys.stdout
+        with redirect_stdout(stderr):
+            yield original_stdout
+        return
+
+    with suppress(Exception):
+        sys.stdout.flush()
+    with suppress(Exception):
+        stderr.flush()
+
+    saved_out_fd: int = os.dup(out_fd)
+    os.set_inheritable(saved_out_fd, False)
+    result_stream: TextIO = os.fdopen(
+        saved_out_fd,
+        "w",
+        encoding=getattr(sys.stdout, "encoding", None) or "utf-8",
+        errors="replace",
+        closefd=False,
+    )
+    os.dup2(err_fd, out_fd)
+    old_py_stdout: TextIO = sys.stdout
+    sys.stdout = stderr
+    try:
+        yield result_stream
+    finally:
+        with suppress(Exception):
+            result_stream.flush()
+        with suppress(Exception):
+            stderr.flush()
+        sys.stdout = old_py_stdout
+        with suppress(OSError):
+            os.dup2(saved_out_fd, out_fd)
+        with suppress(OSError):
+            result_stream.close()
+        with suppress(OSError):
+            os.close(saved_out_fd)
+
+
+def run_headless_agent(
+    agent: TaskAgent,
+    prompt: str,
+    *,
+    output_format: OutputFormat = "text",
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    install_signal_handlers: bool = True,
+) -> HeadlessResult:
+    """
+    在非 daemon 工作线程中消费同步 `TaskAgent.stream()` 并输出纯 stdout 结果。
+
+    按「显式信号中断 > 运行错误 > 其他中止 > 成功」判定终态与退出码，确保普通异常稳定返回 1。
+    """
+    out_stream: TextIO = sys.stdout if stdout is None else stdout
+    err_stream: TextIO = sys.stderr if stderr is None else stderr
+
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    warnings: list[dict[str, Any]] = []
+    total_usage: Usage = Usage()
+    error_message: str | None = None
+    interrupted: threading.Event = threading.Event()
+    has_streamed_text: bool = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        interrupted.set()
+        agent.abort_stream()
+
+    old_handlers: dict[int, Any] = {}
+    if install_signal_handlers and threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is not None:
+                with suppress(OSError, ValueError):
+                    old_handlers[sig_num] = signal.getsignal(sig_num)
+                    signal.signal(sig_num, _on_signal)
+
+    def _worker() -> None:
+        nonlocal error_message, has_streamed_text
+        try:
+            with redirect_stdout(err_stream):
+                for delta in agent.stream(prompt):
+                    if delta.thinking:
+                        thinking_parts.append(delta.thinking)
+
+                    if delta.content:
+                        content_parts.append(delta.content)
+                        if output_format == "text":
+                            out_stream.write(delta.content)
+                            out_stream.flush()
+                            has_streamed_text = True
+
+                    if delta.usage is not None:
+                        total_usage.input_tokens += delta.usage.input_tokens
+                        total_usage.output_tokens += delta.usage.output_tokens
+                        total_usage.cache_read_tokens += delta.usage.cache_read_tokens
+                        total_usage.cache_write_tokens += delta.usage.cache_write_tokens
+
+                    if delta.event == DeltaEvent.TOOL_START:
+                        tool_name: str = str(delta.payload.get("name", ""))
+                        _write_stderr(err_stream, f"⟡ 执行工具: {tool_name}")
+                    elif delta.event == DeltaEvent.TOOL_END:
+                        tool_name = str(delta.payload.get("name", ""))
+                        ok_flag: bool = bool(delta.payload.get("success", False))
+                        mark: str = "✓" if ok_flag else "✗"
+                        _write_stderr(err_stream, f"  {mark} {tool_name}")
+                    elif delta.event == DeltaEvent.WARNING:
+                        code: str = str(delta.payload.get("code", ""))
+                        msg: str = sanitize_diagnostic(str(delta.payload.get("message", "")))
+                        warnings.append({"code": code, "message": msg})
+                        _write_stderr(err_stream, f"⚠ {msg}")
+                        if code in FATAL_WARNING_CODES and error_message is None:
+                            error_message = msg
+                    elif delta.event == DeltaEvent.ERROR:
+                        msg = sanitize_diagnostic(str(delta.payload.get("message") or "流式响应发生错误"))
+                        error_message = msg
+                        _write_stderr(err_stream, f"✗ {msg}")
+                    elif delta.finish_reason == FinishReason.ERROR and error_message is None:
+                        error_message = "模型响应异常终止"
+        except Exception as exc:
+            error_message = sanitize_diagnostic(f"{type(exc).__name__}: {exc}")
+            _write_stderr(err_stream, f"✗ {error_message}")
+
+    # 使用非 daemon 线程并在主线程短间隔轮询 join，确保信号及时响应且会话原子落盘完整收尾
+    worker: threading.Thread = threading.Thread(target=_worker, name="vnag-cli-headless")
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(timeout=0.1)
+    except KeyboardInterrupt:
+        interrupted.set()
+        agent.abort_stream()
+        worker.join(timeout=5.0)
+    finally:
+        for sig_num, old_handler in old_handlers.items():
+            with suppress(OSError, ValueError):
+                signal.signal(sig_num, old_handler)
+
+    content_text: str = "".join(content_parts)
+    thinking_text: str = "".join(thinking_parts)
+
+    # 显式信号中断优先；否则普通异常归类为 error(1)，避免核心异常收尾置 aborted 遮蔽真实错误
+    if interrupted.is_set():
+        status: Literal["completed", "error", "aborted"] = "aborted"
+        exit_code: int = EXIT_INTERRUPTED
+        ok = False
+    elif error_message is not None:
+        status = "error"
+        exit_code = EXIT_ERROR
+        ok = False
+    elif agent.aborted:
+        status = "aborted"
+        exit_code = EXIT_INTERRUPTED
+        ok = False
+    else:
+        status = "completed"
+        exit_code = EXIT_OK
+        ok = True
+
+    result = HeadlessResult(
+        ok=ok,
+        status=status,
+        exit_code=exit_code,
+        session_id=agent.id,
+        profile=agent.profile.name,
+        gateway=agent.gateway_name or agent.engine.default_gateway_name,
+        model=agent.model,
+        content=content_text,
+        thinking=thinking_text,
+        usage=total_usage,
+        warnings=warnings,
+        error=error_message,
+    )
+
+    if output_format == "json":
+        out_stream.write(json.dumps(result.to_json_dict(), ensure_ascii=False) + "\n")
+        out_stream.flush()
+    elif has_streamed_text and not content_text.endswith("\n"):
+        out_stream.write("\n")
+        out_stream.flush()
+
+    return result
+
+
+def run_headless_cli(
+    *,
+    prompt: str,
+    home_dir: str = "",
+    cwd: str = "",
+    gateway: str = "",
+    model: str = "",
+    profile: str = "",
+    reasoning: str = "",
+    session_id: str = "",
+    continue_last: bool = False,
+    permission_mode: PermissionMode = "read_only",
+    output_format: OutputFormat = "text",
+    save: bool = True,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """无头单次任务全流程：校验参数、隔离 stdout、引导引擎（支持会话续接）、执行任务并释放资源。"""
+    err_stream: TextIO = sys.stderr if stderr is None else stderr
+
+    if permission_mode == "ask":
+        _write_stderr(
+            err_stream,
+            "无头模式不支持 --permission-mode ask；请使用 read_only（默认）或 full_auto（或 -y）",
+        )
+        return EXIT_USAGE
+
+    cleaned_prompt: str = prompt.strip()
+    if not cleaned_prompt:
+        _write_stderr(err_stream, "无头模式任务内容不能为空")
+        return EXIT_USAGE
+
+    setup_logging(enable_console=False)
+    resolved_home: Path = resolve_home_dir_arg(home_dir)
+    resolved_cwd: Path = Path(cwd).expanduser().resolve() if cwd.strip() else Path.cwd().resolve()
+    if not resolved_cwd.is_dir():
+        _write_stderr(err_stream, f"工作目录不存在或不是目录: {resolved_cwd}")
+        return EXIT_USAGE
+
+    policy = PathPolicy(cwd=resolved_cwd, home_dir=resolved_home)
+    engine: AgentEngine | None = None
+    with _isolated_stdout_channel(stdout, err_stream) as pure_stdout:
+        try:
+            engine, primary_gateway = bootstrap_engine(
+                home_dir=resolved_home,
+                gateway_name=gateway,
+                path_policy=policy,
+                on_warning=lambda msg: _write_stderr(err_stream, msg),
+            )
+            approve_fn = build_headless_approve(
+                engine,
+                permission_mode=permission_mode,
+                stderr=err_stream,
+            )
+            resumed_agent: TaskAgent | None = resolve_resumed_agent(
+                engine,
+                session_id=session_id,
+                continue_last=continue_last,
+                path_policy=policy,
+                cwd=resolved_cwd,
+            )
+            if resumed_agent is not None:
+                agent: TaskAgent = resumed_agent
+                agent.save = save
+                agent.approve = approve_fn
+                agent.ask_handler = _reject_headless_ask
+                apply_agent_overrides(
+                    engine,
+                    agent,
+                    home_dir=resolved_home,
+                    explicit_gateway=gateway,
+                    explicit_model=model,
+                    explicit_reasoning=reasoning,
+                    primary_gateway=primary_gateway,
+                )
+            else:
+                selected_profile: Profile = resolve_initial_profile(
+                    engine,
+                    home_dir=resolved_home,
+                    explicit_profile=profile,
+                )
+                selected_model: str = resolve_initial_model(
+                    engine,
+                    home_dir=resolved_home,
+                    explicit_gateway=gateway,
+                    explicit_model=model,
+                    primary_gateway=primary_gateway,
+                )
+                agent = engine.create_agent(
+                    selected_profile,
+                    save=save,
+                    gateway_name=primary_gateway,
+                    approve=approve_fn,
+                    ask_handler=_reject_headless_ask,
+                    path_policy=policy,
+                )
+                agent.session.cwd = str(resolved_cwd)
+                apply_agent_overrides(
+                    engine,
+                    agent,
+                    home_dir=resolved_home,
+                    explicit_model=selected_model,
+                    explicit_reasoning=reasoning,
+                    primary_gateway=primary_gateway,
+                )
+
+            result: HeadlessResult = run_headless_agent(
+                agent,
+                cleaned_prompt,
+                output_format=output_format,
+                stdout=pure_stdout,
+                stderr=err_stream,
+            )
+            return result.exit_code
+        except ValueError as exc:
+            _write_stderr(err_stream, sanitize_diagnostic(str(exc)))
+            return EXIT_USAGE
+        except Exception as exc:
+            _write_stderr(err_stream, sanitize_diagnostic(f"{type(exc).__name__}: {exc}"))
+            return EXIT_ERROR
+        finally:
+            if engine is not None:
+                with suppress(Exception):
+                    engine.close()
+
+
+def _write_stderr(stream: TextIO, message: str) -> None:
+    """将脱敏诊断信息写入 stderr。"""
+    with suppress(OSError, ValueError):
+        stream.write(f"[vnag] {sanitize_diagnostic(message)}\n")
+        stream.flush()

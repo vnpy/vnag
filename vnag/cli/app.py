@@ -1,131 +1,200 @@
-"""CLI 入口与交互/非交互主循环。"""
+"""`vnag cli` / `vnag tui` 参数解析与无头/交互分流入口（纯标准库，零 TUI 重依赖）。"""
 
 import argparse
-from collections.abc import Callable
 from pathlib import Path
+import sys
+from typing import cast
 
-from prompt_toolkit import PromptSession
-from prompt_toolkit.formatted_text import HTML
-from prompt_toolkit.history import FileHistory
-
-from ..agent import TaskAgent
-from ..engine import AgentEngine
-from ..object import Profile
-from ..tracer import setup_logging
-from ..utility import TEMP_DIR
-from .bridge import StreamBridge
-from .commands import handle_command
-from .completer import CliCompleter
-from .factory import create_gateway, get_cli_value
-from .renderer import Renderer
-
-HISTORY_FILE: Path = TEMP_DIR / "cli_history.txt"
+from .. import __version__
+from .runner import EXIT_USAGE, OutputFormat, PermissionMode, run_headless_cli
 
 
-def _parse_args() -> argparse.Namespace:
-    """解析命令行参数。"""
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """解析 `vnag cli` 命令行参数。"""
     parser = argparse.ArgumentParser(
-        prog="vnag-cli",
-        description="vnag CLI 终端交互界面",
+        prog="vnag cli",
+        description="VNAG 命令行工具：交互式现代 TUI 与无头单次/管道执行器",
     )
-    parser.add_argument("--task", default="", help="执行单次任务后退出")
-    return parser.parse_args()
+    parser.add_argument(
+        "-t",
+        "--task",
+        default=None,
+        help="无头单次执行任务文本；传 '-' 从标准输入读取任务",
+    )
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_last",
+        action="store_true",
+        help="续接当前工作区（或全局）最近一次持久化会话",
+    )
+    parser.add_argument(
+        "-r",
+        "--resume",
+        default="",
+        help="按会话 ID 恢复已有会话",
+    )
+    parser.add_argument(
+        "--session-id",
+        default="",
+        help="按会话 ID 恢复已有会话（等价于 --resume，便于脚本化多轮续接）",
+    )
+    parser.add_argument(
+        "--home-dir",
+        default="",
+        help="VNAG 运行数据目录（默认固定为 ~/.vnag，避免受工作区 .vnag 影响）",
+    )
+    parser.add_argument(
+        "--cwd",
+        default="",
+        help="会话工作区目录（默认当前进程目录）",
+    )
+    parser.add_argument(
+        "--gateway",
+        default="",
+        help="默认主网关名称（如 DeepSeek、OpenAI、Anthropic）",
+    )
+    parser.add_argument(
+        "--model",
+        default="",
+        help="默认模型 ID（留空时从 cli_setting.json 或网关目录解析）",
+    )
+    parser.add_argument(
+        "--profile",
+        default="",
+        help="默认 Profile 名称（如 开发助手、全能助手、聊天助手）",
+    )
+    parser.add_argument(
+        "--reasoning",
+        default="",
+        help="会话推理强度档位（如 low/medium/high/default）",
+    )
+    parser.add_argument(
+        "--permission-mode",
+        choices=("ask", "read_only", "full_auto"),
+        default=None,
+        help="工具权限模式（交互 TUI 默认 ask；无头模式默认 read_only，写/Shell 需 full_auto）",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="等价于 --permission-mode full_auto（自动放行全部已授权工具）",
+    )
+    parser.add_argument(
+        "--output",
+        choices=("text", "json"),
+        default="text",
+        help="无头模式输出格式（text 或 json，默认 text）",
+    )
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help="无头模式下不落盘保存会话文件",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"vnag {__version__}",
+    )
+    return parser.parse_args(argv)
 
 
-def _create_agent(engine: AgentEngine) -> TaskAgent:
-    """根据 cli_setting.json 创建 TaskAgent 实例；目标 Profile 缺失时回退首个可用配置。"""
-    profile_name: str = get_cli_value("profile_name")
-    model_name: str = get_cli_value("model_name")
+def _resolve_session_resume_args(args: argparse.Namespace) -> tuple[str, bool]:
+    """校验并返回 `(session_id, continue_last)`；互斥或冲突参数时显式报错退出。"""
+    resume_id: str = str(args.resume or "").strip()
+    explicit_id: str = str(args.session_id or "").strip()
+    continue_last: bool = bool(args.continue_last)
 
-    profile: Profile | None = engine.get_profile(profile_name) if profile_name else None
-    if profile is None:
-        profile = engine.get_all_profiles()[0]
+    if resume_id and explicit_id and resume_id != explicit_id:
+        sys.stderr.write("[vnag] --resume 与 --session-id 指定了不同会话 ID，请仅保留其一\n")
+        raise SystemExit(EXIT_USAGE)
 
-    agent: TaskAgent = engine.create_agent(profile, save=True)
-    if model_name:
-        agent.set_model(model_name)
-    return agent
+    session_id: str = resume_id or explicit_id
+    if continue_last and session_id:
+        sys.stderr.write("[vnag] --continue 不能与 --resume / --session-id 同时使用\n")
+        raise SystemExit(EXIT_USAGE)
+
+    return session_id, continue_last
 
 
-def _make_toolbar(agent_ref: list[TaskAgent]) -> Callable[[], HTML]:
-    """创建底部状态栏，通过单元素列表引用在切换会话后自动刷新显示。"""
-    def toolbar() -> HTML:
-        agent: TaskAgent = agent_ref[0]
-        return HTML(
-            f"  <b>{agent.profile.name}</b>"
-            f"  │  {agent.model or '未设置'}"
-            f"  │  msgs: {len(agent.messages)}"
+def _resolve_headless_prompt(args: argparse.Namespace) -> tuple[bool, str]:
+    """判断是否进入无头模式并返回任务提示词（支持 --task、--task - 与管道 stdin）。"""
+    if args.task is not None:
+        if args.task == "-":
+            return True, sys.stdin.read()
+        return True, str(args.task)
+
+    if not sys.stdin.isatty():
+        return True, sys.stdin.read()
+
+    return False, ""
+
+
+def main(argv: list[str] | None = None, *, force_tui: bool = False) -> None:
+    """CLI 主入口：无头单次/管道直接运行纯标准库 runner，交互模式按需延迟导入 Textual TUI。"""
+    args: argparse.Namespace = parse_args(argv)
+    session_id, continue_last = _resolve_session_resume_args(args)
+
+    permission_mode: PermissionMode | None = cast(PermissionMode | None, args.permission_mode)
+    if args.yes:
+        if permission_mode is not None and permission_mode != "full_auto":
+            sys.stderr.write(
+                f"[vnag] --yes 与 --permission-mode {permission_mode} 冲突，请勿同时指定\n"
+            )
+            raise SystemExit(EXIT_USAGE)
+        permission_mode = "full_auto"
+
+    if force_tui:
+        if args.task is not None:
+            sys.stderr.write("[vnag] vnag tui 为交互模式，不支持 --task；无头任务请使用 vnag cli --task\n")
+            raise SystemExit(EXIT_USAGE)
+        is_headless, prompt_text = False, ""
+    else:
+        is_headless, prompt_text = _resolve_headless_prompt(args)
+
+    if is_headless:
+        effective_headless_mode: PermissionMode = permission_mode or "read_only"
+        exit_code: int = run_headless_cli(
+            prompt=prompt_text,
+            home_dir=str(args.home_dir or ""),
+            cwd=str(args.cwd or ""),
+            gateway=str(args.gateway or ""),
+            model=str(args.model or ""),
+            profile=str(args.profile or ""),
+            reasoning=str(args.reasoning or ""),
+            session_id=session_id,
+            continue_last=continue_last,
+            permission_mode=effective_headless_mode,
+            output_format=cast(OutputFormat, args.output),
+            save=not bool(args.no_save),
         )
+        if exit_code != 0:
+            raise SystemExit(exit_code)
+        return
 
-    return toolbar
-
-
-def _run_interactive_loop(
-    engine: AgentEngine,
-    agent: TaskAgent,
-    bridge: StreamBridge,
-    renderer: Renderer,
-) -> None:
-    """运行交互式 REPL，支持斜杠命令与会话切换。"""
-    agent_ref: list[TaskAgent] = [agent]
-
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    session: PromptSession[str] = PromptSession(
-        history=FileHistory(str(HISTORY_FILE)),
-        completer=CliCompleter(),
-        bottom_toolbar=_make_toolbar(agent_ref),
-    )
-
-    renderer.show_welcome(agent)
-
-    while True:
-        try:
-            user_input: str = session.prompt(
-                HTML("<ansigreen><b>You › </b></ansigreen>")
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-
-        if not user_input:
-            continue
-
-        if user_input.startswith("/"):
-            try:
-                agent, bridge = handle_command(
-                    user_input, engine, agent, bridge, renderer, session,
-                )
-                # /profile 会创建新 TaskAgent，需同步更新状态栏闭包持有的引用槽位
-                agent_ref[0] = agent
-            except EOFError:
-                # /exit 统一抛出 EOFError 复用循环退出路径，确保外层 finally 释放引擎资源
-                break
-            continue
-
-        bridge.run(user_input, session)
-
-    renderer.show_goodbye()
-
-
-def main() -> None:
-    """CLI 主入口：统一管理引擎生命周期并按 `--task` 分流非交互与交互模式。"""
-    # 禁用控制台日志输出，避免后台日志打断 prompt_toolkit 提示符与 rich 流式渲染
-    setup_logging(enable_console=False)
-    args: argparse.Namespace = _parse_args()
-
-    gateway = create_gateway()
-    engine: AgentEngine = AgentEngine(gateway)
-
+    # 交互模式延迟导入 vnag.tui，确保无头管道与核心导入零 Textual 依赖
     try:
-        engine.init()
-        agent: TaskAgent = _create_agent(engine)
-        renderer: Renderer = Renderer()
-        bridge: StreamBridge = StreamBridge(agent, renderer)
+        from ..tui.app import run_tui
+    except ImportError as exc:
+        if exc.name and exc.name.split(".", 1)[0] in ("textual", "rich"):
+            sys.stderr.write(
+                "[vnag] 未安装 TUI 可选依赖，请先运行: pip install \"vnag[tui]\"\n"
+            )
+            raise SystemExit(EXIT_USAGE) from None
+        raise
 
-        # 非交互模式：执行单次任务后直接退出，不初始化交互 PromptSession
-        if args.task:
-            bridge.run(args.task, None)
-            return
-
-        _run_interactive_loop(engine, agent, bridge, renderer)
-    finally:
-        engine.close()
+    resolved_cwd: Path | None = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    effective_tui_mode: PermissionMode = permission_mode or "ask"
+    run_tui(
+        home_dir=str(args.home_dir or ""),
+        cwd=resolved_cwd,
+        gateway=str(args.gateway or ""),
+        model=str(args.model or ""),
+        profile=str(args.profile or ""),
+        reasoning=str(args.reasoning or ""),
+        session_id=session_id,
+        continue_last=continue_last,
+        permission_mode=effective_tui_mode,
+    )

@@ -1,13 +1,12 @@
 from collections.abc import Generator
 import ctypes
-import importlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -736,91 +735,37 @@ def test_zero_import_side_effects_and_late_cwd_binding(
         ag_late.close()
 
 
-def test_cli_profile_switch_preserves_model_and_updates_bridge(
+def test_cli_initial_profile_and_reasoning_validation(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 轻量补齐缺失的可选 TUI 依赖，保证无 prompt_toolkit/rich 环境仍实跑真实 CLI 逻辑
-    stubbed: bool = False
-    for pkg, attrs in (
-        ("prompt_toolkit", {"PromptSession": object}),
-        ("prompt_toolkit.formatted_text", {"HTML": lambda s: s}),
-        ("prompt_toolkit.history", {"FileHistory": object}),
-        ("prompt_toolkit.completion", {"CompleteEvent": object, "Completer": object, "Completion": object}),
-        ("prompt_toolkit.document", {"Document": object}),
-        ("rich", {}),
-        ("rich.console", {"Console": object}),
-        ("rich.rule", {"Rule": object}),
-    ):
-        try:
-            importlib.import_module(pkg)
-        except ImportError:
-            stubbed = True
-            mod: Any = ModuleType(pkg)
-            for k, v in attrs.items():
-                setattr(mod, k, v)
-            monkeypatch.setitem(sys.modules, pkg, mod)
+    from vnag.cli.bootstrap import (
+        is_valid_reasoning_effort,
+        resolve_initial_profile,
+        set_cli_value,
+    )
 
-    before_cli: set[str] = {k for k in sys.modules if k.startswith("vnag.cli")}
+    home_dir: Path = tmp_path / "cli_home"
+    engine = AgentEngine(_MockGateway(), home_dir=home_dir)
+    engine.init()
     try:
-        cli_app: Any = importlib.import_module("vnag.cli.app")
-        cli_commands: Any = importlib.import_module("vnag.cli.commands")
+        # 未保存偏好时默认命中开发助手
+        default_profile_resolved = resolve_initial_profile(engine, home_dir=home_dir)
+        assert default_profile_resolved.name == "开发助手"
 
-        ws: Path = (tmp_path / "cli_ws").resolve()
-        ws.mkdir()
-        monkeypatch.chdir(ws)
+        # 持久化偏好后自动按 cli_setting.json 解析
+        set_cli_value("profile_name", "全能助手", home_dir=home_dir)
+        assert resolve_initial_profile(engine, home_dir=home_dir).name == "全能助手"
 
-        engine = AgentEngine(_MockGateway(), home_dir=tmp_path / "cli_home")
-        engine.init()
-        monkeypatch.setattr(cli_app, "get_cli_value", lambda _k, default="": default)
-        default_agent = cli_app._create_agent(engine)
-        default_agent.set_model("deepseek-chat")
-        assert default_agent.profile.name == "聊天助手"
+        # 显式指定优先于已保存配置，不存在时显式报错
+        assert resolve_initial_profile(engine, home_dir=home_dir, explicit_profile="聊天助手").name == "聊天助手"
+        with pytest.raises(ValueError, match="未找到 Profile"):
+            resolve_initial_profile(engine, home_dir=home_dir, explicit_profile="不存在")
 
-        info_msgs: list[str] = []
-        err_msgs: list[str] = []
-        welcomed: list[tuple[str, str]] = []
-
-        class _StubRenderer:
-            def show_info(self, text: str) -> None:
-                info_msgs.append(text)
-
-            def show_error(self, text: str) -> None:
-                err_msgs.append(text)
-
-            def show_welcome(self, ag: Any) -> None:
-                welcomed.append((ag.profile.name, ag.model))
-
-        saved_cli: dict[str, str] = {}
-        monkeypatch.setattr(cli_commands, "set_cli_value", lambda k, v: saved_cli.__setitem__(k, v))
-
-        renderer: Any = _StubRenderer()
-        bridge: Any = SimpleNamespace(agent=default_agent)
-        session: Any = object()
-
-        ag_cur, bridge = cli_commands.handle_command("/profile", engine, default_agent, bridge, renderer, session)
-        assert "聊天助手" in info_msgs[-1] and "开发助手" in info_msgs[-1] and "全能助手" in info_msgs[-1]
-
-        ag_cur, bridge = cli_commands.handle_command("/profile 开发助手", engine, ag_cur, bridge, renderer, session)
-        assert ag_cur.profile.name == "开发助手"
-        assert ag_cur.model == "deepseek-chat"
-        assert bridge.agent is ag_cur and bridge.agent.model == "deepseek-chat"
-        assert f"- cwd: {ws}" in ag_cur.messages[0].content
-        assert saved_cli["profile_name"] == "开发助手"
-
-        ag_cur, bridge = cli_commands.handle_command("/profile 全能助手", engine, ag_cur, bridge, renderer, session)
-        assert ag_cur.profile.name == "全能助手"
-        assert ag_cur.model == "deepseek-chat"
-        assert bridge.agent is ag_cur and bridge.agent.model == "deepseek-chat"
-        assert welcomed == [("开发助手", "deepseek-chat"), ("全能助手", "deepseek-chat")]
-
-        ag_cur, bridge = cli_commands.handle_command("/profile 不存在", engine, ag_cur, bridge, renderer, session)
-        assert "未找到 Profile" in err_msgs[-1] and "开发助手" in err_msgs[-1]
-        engine.close()
+        # 推理强度对未知模型宽松放行，拒绝空白值
+        assert is_valid_reasoning_effort(engine, "", "deepseek-chat", "high") is True
+        assert is_valid_reasoning_effort(engine, "", "deepseek-chat", "   ") is False
     finally:
-        if stubbed:
-            for mod_name in [k for k in sys.modules if k.startswith("vnag.cli") and k not in before_cli]:
-                sys.modules.pop(mod_name, None)
+        engine.close()
 
 
 def test_gui_builtin_profile_order_protection_and_override_edit(

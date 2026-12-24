@@ -2,7 +2,6 @@ from collections.abc import Generator
 from pathlib import Path
 import threading
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -348,16 +347,20 @@ def test_task_agent_ask_handler_validation_fork_and_concurrent_isolation(
         engine.close()
 
 
-def test_cli_stream_bridge_uses_context_without_mutating_global_handler(
+def test_tui_turn_runner_uses_session_ask_handler_without_mutating_global_handler(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("prompt_toolkit")
-    pytest.importorskip("rich")
-    from vnag.cli.bridge import StreamBridge
+    from vnag.tui.worker import (
+        AskUserRequested,
+        InteractionGate,
+        TuiTurnTracer,
+        TurnFinished,
+        TurnRunner,
+    )
 
     def _handler(request: Request) -> Generator[Delta]:
         if request.messages[-1].tool_results:
-            yield Delta(id="c2", content=f"CLI:{request.messages[-1].tool_results[0].content}")
+            yield Delta(id="c2", content=f"TUI:{request.messages[-1].tool_results[0].content}")
             yield Delta(id="c2", finish_reason=FinishReason.STOP)
             return
         yield Delta(
@@ -381,23 +384,40 @@ def test_cli_stream_bridge_uses_context_without_mutating_global_handler(
     old = get_ask_handler()
     set_ask_handler(sentinel_handler)
     try:
-        observed_global_during_prompt: list[Any] = []
-        fake_session = MagicMock()
+        ask_ready = threading.Event()
+        ask_id_holder: list[str] = []
+        done = threading.Event()
 
-        def _fake_prompt(_msg: Any) -> str:
-            observed_global_during_prompt.append(get_ask_handler())
-            return "确认"
+        def _post(event: Any) -> None:
+            if isinstance(event, AskUserRequested):
+                ask_id_holder.append(event.request_id)
+                ask_ready.set()
+            elif isinstance(event, TurnFinished):
+                done.set()
 
-        fake_session.prompt.side_effect = _fake_prompt
-        fake_renderer = MagicMock()
+        gate = InteractionGate(cwd=tmp_path, permission_mode="ask", post_event=_post)
+        tracer = TuiTurnTracer(
+            session_id=agent.id,
+            profile_name=agent.profile.name,
+            cwd=tmp_path,
+            log_dir=engine.log_dir,
+            post_event=_post,
+        )
+        agent.tracer = tracer
+        agent.approve = gate.make_approve_callback(agent)
+        agent.ask_handler = gate.ask_user
 
-        bridge = StreamBridge(agent, fake_renderer)
-        bridge.run("开始", fake_session)
-
-        # CLI 主线程期间进程级全局 handler 未被篡改
-        assert observed_global_during_prompt == [sentinel_handler]
+        runner = TurnRunner(_post)
+        runner.start_chat_turn(agent, "开始", tracer=tracer, gate=gate)
+        assert ask_ready.wait(timeout=3.0) is True
+        # 主线程在工具线程挂起 ask_user 期间，进程级全局 handler 未被篡改
         assert get_ask_handler() is sentinel_handler
-        assert agent.messages[-1].content == "CLI:确认"
+        gate.resolve_ask(ask_id_holder[0], "确认")
+        assert done.wait(timeout=3.0) is True
+        assert runner.wait_idle(timeout=2.0) is True
+
+        assert get_ask_handler() is sentinel_handler
+        assert agent.messages[-1].content == "TUI:确认"
     finally:
         set_ask_handler(old)
         engine.close()

@@ -1,1 +1,1 @@
-"""CLI 终端交互界面包：基于 prompt_toolkit 与 rich，独立于 Qt/GUI 运行（入口：`python -m vnag.cli`）。"""
+"""VNAG 命令行入口与无头执行包（纯标准库，零 TUI/GUI 重依赖；入口：`vnag cli` / `python -m vnag.cli`）。"""

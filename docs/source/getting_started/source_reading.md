@@ -47,7 +47,7 @@ python examples/agent/run_minimal_offline.py
      - **懒加载机制**：`GATEWAY_CLASSES` 由只读 `Mapping` 实现 `_LazyGatewayRegistry` 承载，遍历名称、查长度或调用 `get_gateway_names()` 仅读取静态 `_GATEWAY_SPECS`，不触发任何厂商子模块或可选 SDK 导入；仅在按名称或类名（经模块 `__getattr__`）首次取类时执行 `importlib.import_module()`，缺失可选依赖时抛出带 `pip install vnag[<extra>]` 提示的 `ImportError`。
 
 > **第二遍再读的模块**：`vnag/compaction.py`（两级上下文压缩）、`vnag/path_policy.py`（路径与凭据边界）、`vnag/spill.py`（超长输出溢写）、`vnag/mcp.py`（唯一封闭在后台线程中的 `asyncio` 岛）以及其余原生厂商网关与 `vnag/tools/`。
-> - **CLI 前端桥接路径**：`vnag/cli/app.py`（REPL 与 `--task` 入口）→ `vnag/cli/bridge.py`（后台线程 + 队列消费 `TaskAgent.stream()`）→ `vnag/cli/ask.py`（双队列 `ASK_USER` 握手）与 `vnag/cli/renderer.py`（`rich` 终端渲染）。
+> - **CLI / TUI 前端桥接路径**：`vnag/cli/entry.py`（零重依赖统一入口）→ `vnag/cli/bootstrap.py`（CLI/TUI/ACP 共享无头引导）→ `vnag/cli/runner.py`（纯标准库无头 `--task` / 管道执行器）或按需懒加载 `vnag/tui/app.py`（Textual 全屏 `VnagApp`）→ `vnag/tui/worker.py`（`TurnRunner`、`TuiTurnTracer` 与 `InteractionGate` Future 握手）。
 > - **PySide6 GUI 前端桥接路径**：`vnag/ui/window.py`（惰性会话列表与退出清理）→ `vnag/ui/widget.py`（`AgentWidget` 与 WebEngine `HistoryWidget` 16ms 增量合并）→ `vnag/ui/worker.py`（`StreamWorker` 9 路 Qt 信号回传）与 `vnag/ui/ask.py`（非阻塞会话级弹窗协调器）。
 
 ## 四个最易卡壳的设计要点
@@ -88,11 +88,11 @@ TaskAgent.stream()        # ReAct 多轮循环、压缩、工具调度、告警�
 
 | 事件 | 生产者 | `payload` 载荷 | 消费者 |
 | :--- | :--- | :--- | :--- |
-| `TOOL_START` | `TaskAgent.stream()`（单工具执行前） | `{"name": str}` | CLI `Renderer` 打印执行提示；GUI `StreamWorker` 转 `tool_start` 信号刷新 `AgentWidget.tool_label`；`TaskAgent.invoke()` 忽略 |
-| `TOOL_END` | `TaskAgent.stream()`（单工具结算后） | `{"name": str, "success": bool}` | CLI `Renderer` 打印 `✓`/`✗`；GUI `StreamWorker` 转 `tool_end` 信号更新提示条并追加状态行；`TaskAgent.invoke()` 忽略 |
-| `ASK_USER` | CLI 专用 `AskCoordinator`（`vnag/cli/ask.py`）写入桥接事件队列；**`TaskAgent.stream()` 本身不直接产出** | `AskPayload.to_dict()`（`question`、`choices`、`allow_other`） | CLI `StreamBridge` 在主线程独占 `PromptSession` 采集回答并回传（中止排空期则取消）。**GUI 的 `vnag/ui/ask.py` 不走 `DeltaEvent.ASK_USER`**，而是通过会话级 `ask_handler` 经异步 Qt `Signal` + `threading.Event` 在主线程 FIFO 弹出非阻塞 `QInputDialog` |
-| `WARNING` | `TaskAgent.stream()`（截断、上下文压缩告警、协议熔断、迭代上限等） | `{"code": str, "message": str}` | CLI `Renderer` 与 GUI `AgentWidget.on_warning()` 展示告警；`TaskAgent.invoke()` 与 `subagent` 工具对 `FATAL_WARNING_CODES` 判定为失败 |
-| `ERROR` | 原生网关错误帧（如 `OpenaiGateway` 的 `response.failed`）及桥接层异常兜底（如 CLI `StreamBridge`） | `{"message": str}`（脱敏限长诊断文本） | `TaskAgent.stream()` 终止本轮并保留已产出文本；`TaskAgent.invoke()` 标为 `FinishReason.ERROR`；CLI 打印错误；GUI 弹窗展示 `ErrorDialog` |
+| `TOOL_START` | `TaskAgent.stream()`（单工具执行前） | `{"name": str}` | 无头 CLI `runner` 打印 stderr 进度；TUI 通过 `TuiTurnTracer.on_tool_start()` 获取完整 `ToolCall` 渲染拟议 Diff 卡片；GUI `StreamWorker` 转 `tool_start` 信号刷新 `AgentWidget.tool_label`；`TaskAgent.invoke()` 忽略 |
+| `TOOL_END` | `TaskAgent.stream()`（单工具结算后） | `{"name": str, "success": bool}` | 无头 CLI `runner` 打印 stderr 状态；TUI 通过 `TuiTurnTracer.on_tool_end()` 获取完整 `ToolResult` 闭合卡片；GUI `StreamWorker` 转 `tool_end` 信号更新提示条；`TaskAgent.invoke()` 忽略 |
+| `ASK_USER` | 保留给自定义事件队列桥接的兼容枚举；**`TaskAgent.stream()` 本身不直接产出** | `AskPayload.to_dict()`（`question`、`choices`、`allow_other`） | 新版 TUI（`vnag/tui/worker.py` 的 `InteractionGate`）与 GUI（`vnag/ui/ask.py`）均不走 `DeltaEvent.ASK_USER`，而是直接绑定会话级 `ask_handler` 经 Future / Qt Signal 弹出非阻塞模态窗；无头 CLI 显式拒绝 `ask_user` 并返回受控 `ToolError` |
+| `WARNING` | `TaskAgent.stream()`（截断、上下文压缩告警、协议熔断、迭代上限等） | `{"code": str, "message": str}` | 无头 CLI `runner`、TUI `TurnRunner` 与 GUI `AgentWidget.on_warning()` 展示告警；`TaskAgent.invoke()` 与 `subagent` 工具对 `FATAL_WARNING_CODES` 判定为失败 |
+| `ERROR` | 原生网关错误帧（如 `OpenaiGateway` 的 `response.failed`）及桥接层异常兜底 | `{"message": str}`（脱敏限长诊断文本） | `TaskAgent.stream()` 终止本轮并保留已产出文本；`TaskAgent.invoke()` 标为 `FinishReason.ERROR`；无头 CLI 返回退出码 `1`；TUI 展示脱敏错误提示；GUI 弹窗展示 `ErrorDialog` |
 
 ## 延伸阅读：推荐先看的离线测试
 

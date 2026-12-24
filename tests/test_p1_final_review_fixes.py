@@ -1164,199 +1164,166 @@ def test_cold_reload_without_path_policy_syncs_cwd_and_recovers_closed_tool_snap
     engine_c.close()
 
 
-def test_cli_non_interactive_task_eof_cancel_sanitization_and_profile_route_preservation(
+def test_cli_non_interactive_task_cancel_sanitization_and_profile_route_preservation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cli_stubs: dict[str, dict[str, Any]] = {
-        "prompt_toolkit": {"PromptSession": object},
-        "prompt_toolkit.formatted_text": {"HTML": lambda s: s},
-        "prompt_toolkit.history": {"FileHistory": object},
-        "prompt_toolkit.completion": {"CompleteEvent": object, "Completer": object, "Completion": object},
-        "prompt_toolkit.document": {"Document": object},
-        "rich": {},
-        "rich.console": {"Console": object},
-        "rich.rule": {"Rule": object},
-    }
-    with _import_with_stubs(monkeypatch, "vnag.cli.app", cli_stubs, ("vnag.cli",)) as cli_app:
-        cli_bridge: Any = importlib.import_module("vnag.cli.bridge")
-        cli_commands: Any = importlib.import_module("vnag.cli.commands")
+    import io
 
-        # 1. --task 非交互模式：不初始化 PromptSession、ask_user 返回受控错误不阻塞、退出必调 engine.close()
-        closed_flags: list[bool] = []
-        gw_task = _ScriptedGateway(
-            steps=[
-                [
-                    Delta(
-                        id="t1",
-                        tool_calls=[ToolCall(id="ask-1", name="ask_user", arguments={"question": "请确认"})],
-                        finish_reason=FinishReason.TOOL_CALLS,
-                    )
-                ],
-                [Delta(id="t2", content="已处理非交互提问", finish_reason=FinishReason.STOP)],
-            ]
-        )
+    from vnag.cli import bootstrap as cli_bootstrap
+    from vnag.cli import runner as cli_runner
+    from vnag.tui.worker import (
+        AskUserRequested,
+        InteractionGate,
+        TuiTurnTracer,
+        TurnFinished,
+        TurnNotice,
+        TurnRunner,
+    )
 
-        class _TrackedEngine(AgentEngine):
-            def __init__(self, gateway: BaseGateway) -> None:
-                super().__init__(gateway, home_dir=tmp_path / "cli_task_home")
+    # 1. 无头 --task 非交互模式：ask_user 返回受控错误不阻塞、纯 stdout、退出必调 engine.close()
+    closed_flags: list[bool] = []
+    gw_task = _ScriptedGateway(
+        steps=[
+            [
+                Delta(
+                    id="t1",
+                    tool_calls=[ToolCall(id="ask-1", name="ask_user", arguments={"question": "请确认"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="t2", content="已处理非交互提问", finish_reason=FinishReason.STOP)],
+        ]
+    )
 
-            def close(self) -> None:
-                closed_flags.append(True)
-                super().close()
+    class _TrackedEngine(AgentEngine):
+        def close(self) -> None:
+            closed_flags.append(True)
+            super().close()
 
-        class _CaptureRenderer:
-            def __init__(self) -> None:
-                self.deltas: list[Delta] = []
-                self.infos: list[str] = []
-                self.errors: list[str] = []
+    def _fake_bootstrap(**kwargs: Any) -> tuple[AgentEngine, str]:
+        eng = _TrackedEngine(gw_task, home_dir=kwargs["home_dir"], path_policy=kwargs.get("path_policy"))
+        eng.init()
+        return eng, eng.default_gateway_name
 
-            def start_stream(self) -> None:
-                return
+    monkeypatch.setattr(cli_runner, "bootstrap_engine", _fake_bootstrap)
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    exit_code: int = cli_runner.run_headless_cli(
+        prompt="自动任务",
+        home_dir=str(tmp_path / "cli_task_home"),
+        cwd=str(tmp_path),
+        profile="全能助手",
+        model="mock-model",
+        save=False,
+        stdout=out_buf,
+        stderr=err_buf,
+    )
+    assert exit_code == 0
+    assert closed_flags == [True]
+    assert len(gw_task.requests) == 2
+    ask_result: ToolResult = gw_task.requests[1].messages[-1].tool_results[0]
+    assert ask_result.is_error is True
+    assert "非交互" in ask_result.content
+    assert out_buf.getvalue().strip() == "已处理非交互提问"
 
-            def render_delta(self, delta: Delta) -> None:
-                self.deltas.append(delta)
+    # 2. TUI TurnRunner 中止挂起提问不死锁 + 异常脱敏
+    gw_abort = _ScriptedGateway(
+        steps=[
+            [
+                Delta(
+                    id="e1",
+                    tool_calls=[ToolCall(id="ask-abort", name="ask_user", arguments={"question": "继续吗"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="e2", content="不应到达", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    eng_abort = AgentEngine(gw_abort, home_dir=tmp_path / "cli_abort_home")
+    eng_abort.init()
+    ag_abort = eng_abort.create_agent(Profile(name="abort测试", prompt="系统", tools=["ask_user"]), save=False)
+    ag_abort.set_model("mock")
+    ask_seen: list[str] = []
+    done_evt = threading.Event()
+    runner_holder: list[TurnRunner] = []
 
-            def render_ask_prompt(self, payload: dict[str, Any]) -> None:
-                raise AssertionError("非交互模式不应渲染交互提问")
-
-            def finish_stream(self) -> None:
-                return
-
-            def show_info(self, text: str) -> None:
-                self.infos.append(text)
-
-            def show_error(self, text: str) -> None:
-                self.errors.append(text)
-
-            def show_welcome(self, _ag: Any) -> None:
-                return
-
-        renderer_holder: list[_CaptureRenderer] = []
-
-        def _make_renderer() -> _CaptureRenderer:
-            r = _CaptureRenderer()
-            renderer_holder.append(r)
-            return r
-
-        def _forbid_prompt_session(*_a: Any, **_kw: Any) -> Any:
-            raise AssertionError("--task 非交互模式不得初始化 PromptSession")
-
-        monkeypatch.setattr(cli_app, "setup_logging", lambda **_kw: None)
-        monkeypatch.setattr(cli_app, "_parse_args", lambda: SimpleNamespace(task="自动任务"))
-        monkeypatch.setattr(cli_app, "create_gateway", lambda: gw_task)
-        monkeypatch.setattr(cli_app, "AgentEngine", _TrackedEngine)
-        monkeypatch.setattr(cli_app, "Renderer", _make_renderer)
-        monkeypatch.setattr(cli_app, "PromptSession", _forbid_prompt_session)
-        monkeypatch.setattr(cli_app, "get_cli_value", lambda k, default="": "全能助手" if k == "profile_name" else "mock-model")
-
-        cli_app.main()
-        assert closed_flags == [True]
-        assert len(gw_task.requests) == 2
-        ask_result: ToolResult = gw_task.requests[1].messages[-1].tool_results[0]
-        assert ask_result.is_error is True
-        assert "非交互" in ask_result.content
-        assert "".join(d.content or "" for d in renderer_holder[0].deltas) == "已处理非交互提问"
-
-        # 2. 交互模式 EOFError 取消挂起提问不死锁 + StreamBridge 异常脱敏
-        gw_eof = _ScriptedGateway(
-            steps=[
-                [
-                    Delta(
-                        id="e1",
-                        tool_calls=[ToolCall(id="ask-eof", name="ask_user", arguments={"question": "继续吗"})],
-                        finish_reason=FinishReason.TOOL_CALLS,
-                    )
-                ],
-                [Delta(id="e2", content="不应到达", finish_reason=FinishReason.STOP)],
-            ]
-        )
-        eng_eof = AgentEngine(gw_eof, home_dir=tmp_path / "cli_eof_home")
-        eng_eof.init()
-        ag_eof = eng_eof.create_agent(Profile(name="eof测试", prompt="系统", tools=["ask_user"]), save=False)
-        ag_eof.set_model("mock")
-        eof_renderer = _CaptureRenderer()
-        eof_prompts: list[str] = []
-        eof_renderer.render_ask_prompt = lambda payload: eof_prompts.append(payload["question"])  # type: ignore[method-assign]
-        eof_session: Any = SimpleNamespace(prompt=lambda *_a, **_kw: (_ for _ in ()).throw(EOFError()))
-        bridge_eof = cli_bridge.StreamBridge(ag_eof, eof_renderer)
-        done_evt = threading.Event()
-
-        def _run_eof() -> None:
-            bridge_eof.run("触发提问", eof_session)
+    def _on_abort_event(event: Any) -> None:
+        if isinstance(event, AskUserRequested):
+            ask_seen.append(event.payload.question)
+            runner_holder[0].abort_current()
+        elif isinstance(event, TurnFinished):
             done_evt.set()
 
-        th = threading.Thread(target=_run_eof)
-        th.start()
-        assert done_evt.wait(timeout=3.0) is True
-        th.join(timeout=1.0)
-        assert eof_prompts == ["继续吗"]
-        assert any("已中止" in msg for msg in eof_renderer.infos)
-        eng_eof.close()
+    gate_abort = InteractionGate(cwd=tmp_path, permission_mode="ask", post_event=_on_abort_event)
+    tracer_abort = TuiTurnTracer(
+        session_id=ag_abort.id,
+        profile_name=ag_abort.profile.name,
+        cwd=tmp_path,
+        log_dir=eng_abort.log_dir,
+        post_event=_on_abort_event,
+    )
+    ag_abort.tracer = tracer_abort
+    ag_abort.approve = gate_abort.make_approve_callback(ag_abort)
+    ag_abort.ask_handler = gate_abort.ask_user
+    runner_abort = TurnRunner(_on_abort_event)
+    runner_holder.append(runner_abort)
+    runner_abort.start_chat_turn(ag_abort, "触发提问", tracer=tracer_abort, gate=gate_abort)
+    assert done_evt.wait(timeout=3.0) is True
+    assert runner_abort.wait_idle(timeout=2.0) is True
+    assert ask_seen == ["继续吗"]
+    assert ag_abort.aborted is True
+    eng_abort.close()
 
-        # StreamBridge 异常脱敏
-        gw_secret = _ScriptedGateway(steps=[RuntimeError("bridge fail sk-cli987654 Bearer secret-cli-tok")])
-        eng_sec = AgentEngine(gw_secret, home_dir=tmp_path / "cli_sec")
-        eng_sec.init()
-        ag_sec = eng_sec.create_agent(Profile(name="sec", prompt="系统", tools=[]), save=False)
-        ag_sec.set_model("mock")
-        sec_renderer = _CaptureRenderer()
-        cli_bridge.StreamBridge(ag_sec, sec_renderer).run("触发报错", None)
-        err_deltas = [d for d in sec_renderer.deltas if d.event == DeltaEvent.ERROR]
-        assert len(err_deltas) == 1
-        assert "sk-cli987654" not in err_deltas[0].payload["message"]
-        assert "secret-cli-tok" not in err_deltas[0].payload["message"]
-        eng_sec.close()
+    # TurnRunner 异常脱敏
+    gw_secret = _ScriptedGateway(steps=[RuntimeError("bridge fail sk-cli987654 Bearer secret-cli-tok")])
+    eng_sec = AgentEngine(gw_secret, home_dir=tmp_path / "cli_sec")
+    eng_sec.init()
+    ag_sec = eng_sec.create_agent(Profile(name="sec", prompt="系统", tools=[]), save=False)
+    ag_sec.set_model("mock")
+    sec_notices: list[TurnNotice] = []
+    sec_done = threading.Event()
 
-        # 3. /profile 切换保留 gateway_name / model / 有效 reasoning_effort，过滤无效档位；/title 报错脱敏
-        gw_main = _ScriptedGateway(gateway_name="MainGW")
-        gw_alt = _ScriptedGateway(
-            gateway_name="AltGW",
-            static_models={
-                "alt-reasoner": ModelInfo(
-                    id="alt-reasoner",
-                    provider="alt",
-                    reasoning_efforts=["off", "low", "high"],
-                )
-            },
-        )
-        eng_cmd = AgentEngine(gw_main, gateway_name="MainGW", home_dir=tmp_path / "cli_cmd")
-        eng_cmd.add_gateway("AltGW", gw_alt)
-        eng_cmd.init()
-        ag_cmd = eng_cmd.create_agent(Profile(name="聊天助手", prompt="系统", tools=[]), save=True, gateway_name="AltGW")
-        ag_cmd.set_model("alt-reasoner")
-        ag_cmd.set_reasoning_effort("high")
+    def _on_sec_event(event: Any) -> None:
+        if isinstance(event, TurnNotice):
+            sec_notices.append(event)
+        elif isinstance(event, TurnFinished):
+            sec_done.set()
 
-        cmd_renderer = _CaptureRenderer()
-        saved_cli: dict[str, str] = {}
-        monkeypatch.setattr(cli_commands, "set_cli_value", lambda k, v: saved_cli.__setitem__(k, v))
-        bridge_cmd: Any = SimpleNamespace(agent=ag_cmd)
+    gate_sec = InteractionGate(cwd=tmp_path, permission_mode="ask", post_event=_on_sec_event)
+    tracer_sec = TuiTurnTracer(
+        session_id=ag_sec.id,
+        profile_name=ag_sec.profile.name,
+        cwd=tmp_path,
+        log_dir=eng_sec.log_dir,
+        post_event=_on_sec_event,
+    )
+    ag_sec.tracer = tracer_sec
+    runner_sec = TurnRunner(_on_sec_event)
+    runner_sec.start_chat_turn(ag_sec, "触发报错", tracer=tracer_sec, gate=gate_sec)
+    assert sec_done.wait(timeout=3.0) is True
+    assert runner_sec.wait_idle(timeout=2.0) is True
+    assert len(sec_notices) == 1
+    assert sec_notices[0].level == "error"
+    assert "sk-cli987654" not in sec_notices[0].message
+    assert "secret-cli-tok" not in sec_notices[0].message
+    eng_sec.close()
 
-        ag_next, bridge_cmd = cli_commands.handle_command(
-            "/profile 开发助手", eng_cmd, ag_cmd, bridge_cmd, cmd_renderer, object()
-        )
-        assert ag_next.gateway_name == "AltGW"
-        assert ag_next.model == "alt-reasoner"
-        assert ag_next.session.reasoning_effort == "high"
-        assert bridge_cmd.agent is ag_next
-
-        # 无效 reasoning_effort 不应被保留到新会话
-        ag_next.set_reasoning_effort("ultra")
-        ag_next2, bridge_cmd = cli_commands.handle_command(
-            "/profile 全能助手", eng_cmd, ag_next, bridge_cmd, cmd_renderer, object()
-        )
-        assert ag_next2.gateway_name == "AltGW"
-        assert ag_next2.model == "alt-reasoner"
-        assert ag_next2.session.reasoning_effort is None
-
-        # /title 异常脱敏
-        monkeypatch.setattr(
-            ag_next2,
-            "generate_title",
-            lambda **_kw: (_ for _ in ()).throw(RuntimeError("title err api_key=raw-title-key sk-title123456")),
-        )
-        cli_commands.handle_command("/title", eng_cmd, ag_next2, bridge_cmd, cmd_renderer, object())
-        assert cmd_renderer.errors
-        assert "raw-title-key" not in cmd_renderer.errors[-1]
-        assert "sk-title123456" not in cmd_renderer.errors[-1]
-        eng_cmd.close()
+    # 3. 多网关 reasoning_effort 有效档位校验
+    gw_main = _ScriptedGateway(gateway_name="MainGW")
+    gw_alt = _ScriptedGateway(
+        gateway_name="AltGW",
+        static_models={
+            "alt-reasoner": ModelInfo(
+                id="alt-reasoner",
+                provider="alt",
+                reasoning_efforts=["off", "low", "high"],
+            )
+        },
+    )
+    eng_cmd = AgentEngine(gw_main, gateway_name="MainGW", home_dir=tmp_path / "cli_cmd")
+    eng_cmd.add_gateway("AltGW", gw_alt)
+    eng_cmd.init()
+    assert cli_bootstrap.is_valid_reasoning_effort(eng_cmd, "AltGW", "alt-reasoner", "high") is True
+    assert cli_bootstrap.is_valid_reasoning_effort(eng_cmd, "AltGW", "alt-reasoner", "ultra") is False
+    eng_cmd.close()

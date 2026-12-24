@@ -1,0 +1,329 @@
+/* VNAG 现代全屏 TUI 主题样式表（极简克制布局，自适应深浅主题） */
+
+Screen {
+    layout: vertical;
+    background: $surface;
+    color: $text;
+}
+
+#chat-scroll {
+    height: 1fr;
+    padding: 1 2;
+    scrollbar-gutter: stable;
+}
+
+/* 首屏极简欢迎头（24x10 清晰官方骏马剪影 + 纯文字摘要，窄屏自动隐藏左侧图形） */
+
+#welcome-banner {
+    height: auto;
+    margin: 0 0 1 0;
+    padding: 1 1;
+}
+
+#welcome-art {
+    width: auto;
+    padding: 0 3 0 0;
+}
+
+#welcome-art.-hidden {
+    display: none;
+}
+
+#welcome-info {
+    width: 1fr;
+    height: auto;
+}
+
+#welcome-title {
+    color: $text;
+}
+
+#welcome-rule {
+    color: $text-muted;
+}
+
+#welcome-meta {
+    margin: 0 0 1 0;
+    color: $text;
+}
+
+#welcome-hint {
+    color: $text-muted;
+}
+
+#jump-bottom {
+    display: none;
+    height: 1;
+    padding: 0 2;
+    background: $panel;
+    color: $accent;
+    text-align: right;
+}
+
+#jump-bottom.-visible {
+    display: block;
+}
+
+#todo-bar {
+    display: none;
+    height: 1;
+    padding: 0 2;
+    background: $panel;
+    color: $accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#todo-bar.-visible {
+    display: block;
+}
+
+#activity-bar {
+    display: none;
+    height: 1;
+    padding: 0 2;
+    background: $surface;
+    color: $accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#activity-bar.-visible {
+    display: block;
+}
+
+#slash-popup {
+    display: none;
+    max-height: 9;
+    margin: 0 2;
+    border: round $primary;
+    background: $panel;
+}
+
+#slash-popup.-visible {
+    display: block;
+}
+
+/* 极简上下横线输入区（去左右框，附占位提示与推理档位动态边框色） */
+
+#composer-bar {
+    height: auto;
+    max-height: 10;
+    padding: 0 2;
+    background: $surface;
+}
+
+#composer {
+    height: auto;
+    min-height: 3;
+    max-height: 8;
+    border-top: solid $primary;
+    border-bottom: solid $primary;
+    border-left: none;
+    border-right: none;
+    background: $surface;
+    padding: 0 1;
+}
+
+#composer:focus {
+    border-top: solid $accent;
+    border-bottom: solid $accent;
+}
+
+#composer.-effort-off {
+    border-top: solid $primary-muted;
+    border-bottom: solid $primary-muted;
+}
+
+#composer.-effort-low {
+    border-top: solid $primary;
+    border-bottom: solid $primary;
+}
+
+#composer.-effort-medium,
+#composer.-effort-high {
+    border-top: solid $accent;
+    border-bottom: solid $accent;
+}
+
+#composer.-effort-max,
+#composer.-effort-xhigh {
+    border-top: solid $warning;
+    border-bottom: solid $warning;
+}
+
+/* 底部双行遥测状态栏（上下文进度条 + 语义分色指标摘要） */
+
+#status-bar {
+    height: auto;
+    padding: 0 2;
+    background: $surface;
+}
+
+#context-bar {
+    display: none;
+    height: 1;
+    text-wrap: nowrap;
+}
+
+#context-bar.-visible {
+    display: block;
+}
+
+#status-metrics {
+    height: 1;
+    color: $text-muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* 对话内容块样式 */
+
+UserMessageWidget {
+    margin: 1 0 0 0;
+    padding: 0 1;
+    border-left: thick $primary;
+    background: $panel;
+}
+
+ThinkingCard {
+    margin: 1 0 0 0;
+    border: none;
+    border-left: solid $secondary;
+    background: $surface;
+    padding: 0 0 0 1;
+}
+
+ThinkingCard > CollapsibleTitle {
+    color: $text-muted;
+}
+
+.thinking-body {
+    color: $text-muted;
+    padding: 0 1;
+}
+
+ToolCard {
+    margin: 1 0 0 0;
+    border: none;
+    border-left: solid $warning;
+    background: $panel;
+    padding: 0 1;
+}
+
+ToolCard.-ok {
+    border-left: solid $success;
+}
+
+ToolCard.-err {
+    border-left: solid $error;
+}
+
+.tool-section-label {
+    color: $text-muted;
+    text-style: bold;
+    margin: 0;
+}
+
+.tool-code-block {
+    padding: 0 1;
+    margin: 0 0 1 0;
+    background: $surface;
+}
+
+AssistantMessageWidget {
+    height: auto;
+    margin: 1 0 0 0;
+    padding: 0 1;
+}
+
+AssistantMessageWidget Markdown {
+    margin: 0;
+    padding: 0;
+}
+
+NoticeWidget {
+    margin: 1 0 0 0;
+    padding: 0 1;
+    color: $text-muted;
+}
+
+NoticeWidget.-warning {
+    color: $warning;
+}
+
+NoticeWidget.-error {
+    color: $error;
+    text-style: bold;
+}
+
+NoticeWidget.-summary {
+    border-left: solid $accent;
+    background: $panel;
+    color: $text;
+}
+
+/* 模态弹窗样式 */
+
+ModalScreen {
+    align: center middle;
+    background: $background 60%;
+}
+
+.modal-card {
+    width: 80%;
+    max-width: 96;
+    max-height: 80%;
+    padding: 1 2;
+    border: round $accent;
+    background: $panel;
+}
+
+.modal-title {
+    text-style: bold;
+    color: $accent;
+    margin: 0 0 1 0;
+}
+
+.modal-subtitle {
+    color: $text-muted;
+    margin: 0 0 1 0;
+}
+
+.modal-preview {
+    height: auto;
+    max-height: 16;
+    margin: 0 0 1 0;
+    padding: 1;
+    border: solid $primary;
+    background: $surface;
+}
+
+.modal-actions {
+    height: auto;
+    align-horizontal: right;
+    margin-top: 1;
+}
+
+.modal-actions Button {
+    margin-left: 1;
+}
+
+#picker-filter {
+    margin: 0 0 1 0;
+}
+
+#picker-list {
+    height: 1fr;
+    max-height: 18;
+}
+
+#ask-choices {
+    height: auto;
+    max-height: 12;
+    margin: 0 0 1 0;
+}
+
+#ask-input {
+    margin: 0 0 1 0;
+}
