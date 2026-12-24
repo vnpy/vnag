@@ -1,0 +1,406 @@
+"""
+ACP `configOptions` 模型目录映射、推理档位联动与会话 Profile 派生。
+
+初读建议先看 `derive_session_profile`（能力与 plan 模式派生）与 `build_config_options`（四大选项组装）。
+"""
+
+from collections.abc import Sequence
+import hashlib
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from ..compaction import resolve_model_info
+from ..engine import AgentEngine
+from ..gateways.catalog import list_static_models
+from ..object import ModelInfo, Profile
+from ..profile import (
+    build_system_prompt,
+    is_dynamic_prompt_profile,
+    mark_dynamic_profile,
+    resolve_session_prompt,
+)
+
+# ACP configOptions 标准配置项 ID
+MODEL_CONFIG_ID: Final[str] = "model"
+REASONING_CONFIG_ID: Final[str] = "reasoning_effort"
+MODE_CONFIG_ID: Final[str] = "mode"
+PROFILE_CONFIG_ID: Final[str] = "profile"
+
+DEFAULT_REASONING_VALUE: Final[str] = "default"  # 未指定推理强度档位时的哨兵值
+DEFAULT_PROFILE_NAME: Final[str] = "开发助手"  # ACP 默认编程预设
+
+# T3 Code ACP 探测与 UI 兼容上限
+MAX_CATALOG_MODELS: Final[int] = 256  # 单次返回的模型选项最大数量
+MAX_OPTION_VALUE_LEN: Final[int] = 128  # 单个选项 value 字符串最大长度
+
+SessionMode = Literal["default", "plan"]
+PermissionMode = Literal["ask", "full_auto"]
+
+type _ConfigOption = dict[str, Any]
+type _ModelChoiceMap = dict[str, tuple[str, str]]  # option value -> (gateway_name, model_id)
+
+# Plan 只读规划模式下允许保留的本地只读与规划工具集合
+_PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
+    "read",
+    "read_image",
+    "glob",
+    "grep",
+    "web_search",
+    "web_fetch",
+    "list_subagent_models",
+    "write_todos",
+    "search_history",
+})
+
+PLAN_MODE_SUFFIX: Final[str] = (
+    "\n\n[Plan 只读规划模式]\n"
+    "当前处于只读规划模式：仅允许检索、阅读与分析，禁止修改工作区文件、执行 Shell 命令、调用外部写工具或派发可写子代理。"
+    "请先形成清晰、可验证的实施计划并征求用户确认。"
+)
+
+
+def encode_model_value(gateway_name: str, model_id: str) -> str:
+    """生成不歧义且长度 ≤ 128 字符的模型选项值（网关不含斜杠且不超长时采用 `gateway/model`）。"""
+    if "/" not in gateway_name:
+        candidate: str = f"{gateway_name}/{model_id}"
+        if len(candidate) <= MAX_OPTION_VALUE_LEN:
+            return candidate
+
+    digest: str = hashlib.sha256(f"{gateway_name}\x00{model_id}".encode()).hexdigest()[:16]
+    return f"m:{digest}"
+
+
+def discover_gateway_models(
+    engine: AgentEngine,
+    gateway_name: str,
+    *,
+    cache: dict[str, list[ModelInfo]] | None = None,
+) -> list[ModelInfo]:
+    """发现单个网关的可用模型列表（优先命中连接级缓存，在线列表为空时回退静态目录）。"""
+    if cache is not None and gateway_name in cache:
+        return list(cache[gateway_name])
+
+    models: list[ModelInfo] = engine.list_models(gateway_name)
+    if not models:
+        gateway = engine.get_gateway(gateway_name)
+        provider: str = str(getattr(gateway, "gateway_name", "") or gateway.default_name or gateway_name)
+        models = list_static_models(provider=provider)
+
+    if cache is not None:
+        cache[gateway_name] = list(models)
+
+    return list(models)
+
+
+def resolve_default_model(
+    engine: AgentEngine,
+    gateway_name: str,
+    *,
+    preferred_model: str = "",
+    cache: dict[str, list[ModelInfo]] | None = None,
+) -> str:
+    """解析新建会话的初始模型 ID：显式指定优先，否则取该网关首个发现模型。"""
+    if preferred_model.strip():
+        return preferred_model.strip()
+
+    models: list[ModelInfo] = discover_gateway_models(engine, gateway_name, cache=cache)
+    return models[0].id if models else ""
+
+
+def derive_session_profile(
+    base_profile: Profile,
+    *,
+    cwd: Path,
+    allow_ask_user: bool,
+    mcp_tool_names: Sequence[str],
+    plan_mode: bool,
+) -> Profile:
+    """
+    基于基础 Profile 派生当前 ACP 会话生效的独立 Profile 副本（绝不修改注册表或内置预设）。
+
+    依次应用：① 无 `elicitation.form` 能力时剔除 `ask_user`；② 非空工具预设追加本会话客户端 MCP 工具；
+    ③ `plan` 模式强制收窄为只读工具子集并附加只读规划约束提示；④ 动态预设同步重建工具契约与 cwd 环境块。
+    """
+    effective_tools: list[str] = list(base_profile.tools)
+
+    if not allow_ask_user:
+        effective_tools = [name for name in effective_tools if name != "ask_user"]
+
+    # 仅对原本启用工具的 Profile 挂载会话 MCP，保持 `聊天助手(tools=[])` 零工具安全边界
+    if base_profile.tools and mcp_tool_names and not plan_mode:
+        for tool_name in mcp_tool_names:
+            if tool_name not in effective_tools:
+                effective_tools.append(tool_name)
+
+    if plan_mode:
+        allowed_plan: set[str] = set(_PLAN_READ_ONLY_TOOLS)
+        if allow_ask_user:
+            allowed_plan.add("ask_user")
+        effective_tools = [name for name in effective_tools if name in allowed_plan]
+
+    # 动态预设重算完整提示词；静态自定义预设保留用户正文，仅在 plan 模式追加约束后缀
+    is_dynamic: bool = is_dynamic_prompt_profile(base_profile)
+    if is_dynamic:
+        prompt_text: str = build_system_prompt(effective_tools, cwd=cwd)
+        if plan_mode:
+            prompt_text += PLAN_MODE_SUFFIX
+    else:
+        prompt_text = resolve_session_prompt(base_profile, cwd)
+        if plan_mode and PLAN_MODE_SUFFIX.strip() not in prompt_text:
+            prompt_text += PLAN_MODE_SUFFIX
+
+    derived: Profile = base_profile.model_copy(
+        update={
+            "tools": effective_tools,
+            "prompt": prompt_text,
+            "use_skills": base_profile.use_skills and not plan_mode,
+        },
+        deep=True,
+    )
+    if is_dynamic:
+        mark_dynamic_profile(derived, suffix=PLAN_MODE_SUFFIX if plan_mode else "")
+
+    return derived
+
+
+def build_config_options(
+    *,
+    engine: AgentEngine,
+    current_gateway: str,
+    current_model: str,
+    current_effort: str | None,
+    current_mode: SessionMode,
+    current_profile_name: str,
+    profile_locked: bool,
+    model_cache: dict[str, list[ModelInfo]] | None = None,
+) -> tuple[list[_ConfigOption], _ModelChoiceMap, list[str]]:
+    """
+    构造完整标准 ACP `configOptions` 列表及模型选项路由反查表。
+
+    返回 `(config_options, model_choice_map, valid_efforts)`：
+    - `model` 按网关分组（`SessionConfigSelectGroup`），展示名包含网关信息且总数 ≤ 256；
+    - `reasoning_effort` 按当前模型静态/缓存能力动态生成，不支持推理档位时省略；
+    - `mode` 提供 `default` / `plan` 供 T3 Code 计划模式自动联动；
+    - `profile` 在首轮对话前可切换，进入对话后锁定当前项以保持系统提示词一致。
+    """
+    options: list[_ConfigOption] = []
+
+    model_option, choice_map = _build_model_option(
+        engine=engine,
+        current_gateway=current_gateway,
+        current_model=current_model,
+        model_cache=model_cache,
+    )
+    if model_option is not None:
+        options.append(model_option)
+
+    reasoning_option, valid_efforts = _build_reasoning_option(
+        engine=engine,
+        current_gateway=current_gateway,
+        current_model=current_model,
+        current_effort=current_effort,
+    )
+    if reasoning_option is not None:
+        options.append(reasoning_option)
+
+    options.append(_build_mode_option(current_mode))
+    options.append(
+        _build_profile_option(engine, current_profile_name, profile_locked=profile_locked)
+    )
+    return options, choice_map, valid_efforts
+
+
+def find_profile(engine: AgentEngine, preferred_name: str = "") -> Profile:
+    """按优先级解析 Profile：显式指定 > 内置开发助手 > 引擎首个可用 Profile。"""
+    if preferred_name:
+        found: Profile | None = engine.get_profile(preferred_name)
+        if found is not None:
+            return found
+
+    default_coding: Profile | None = engine.get_profile(DEFAULT_PROFILE_NAME)
+    if default_coding is not None:
+        return default_coding
+
+    profiles: list[Profile] = engine.get_all_profiles()
+    if not profiles:
+        raise RuntimeError("引擎未加载任何可用 Profile")
+
+    return profiles[0]
+
+
+# --- 私有选项构造辅助 ---
+
+
+def _build_model_option(
+    *,
+    engine: AgentEngine,
+    current_gateway: str,
+    current_model: str,
+    model_cache: dict[str, list[ModelInfo]] | None,
+) -> tuple[_ConfigOption | None, _ModelChoiceMap]:
+    """按网关分组收集可用模型并确保当前模型可见，总量严格截断至 `MAX_CATALOG_MODELS`。"""
+    choice_map: _ModelChoiceMap = {}
+    groups: list[dict[str, Any]] = []
+    total_models: int = 0
+
+    for gateway_name in engine.list_gateways():
+        if total_models >= MAX_CATALOG_MODELS:
+            break
+
+        models: list[ModelInfo] = discover_gateway_models(engine, gateway_name, cache=model_cache)
+        entries: list[dict[str, Any]] = []
+        for item in models:
+            if total_models >= MAX_CATALOG_MODELS:
+                break
+
+            value: str = encode_model_value(gateway_name, item.id)
+            if value in choice_map:
+                continue
+
+            choice_map[value] = (gateway_name, item.id)
+            label: str = item.name or item.id
+            entries.append({"value": value, "name": f"{gateway_name} / {label}"})
+            total_models += 1
+
+        if entries:
+            groups.append({"group": gateway_name, "name": gateway_name, "options": entries})
+
+    current_model_value: str = encode_model_value(current_gateway, current_model)
+    if current_model and current_model_value not in choice_map:
+        # 补入当前模型前先淘汰尾部一条，确保总条目数严格不超过 MAX_CATALOG_MODELS（256）
+        if total_models >= MAX_CATALOG_MODELS and groups:
+            for group in reversed(groups):
+                if group["options"]:
+                    evicted: dict[str, Any] = group["options"].pop()
+                    choice_map.pop(evicted["value"], None)
+                    total_models -= 1
+                    break
+            groups = [group for group in groups if group["options"]]
+
+        choice_map[current_model_value] = (current_gateway, current_model)
+        current_entry: dict[str, Any] = {
+            "value": current_model_value,
+            "name": f"{current_gateway} / {current_model}",
+        }
+        target_group: dict[str, Any] | None = next(
+            (group for group in groups if group["group"] == current_gateway),
+            None,
+        )
+        if target_group is None:
+            groups.insert(0, {"group": current_gateway, "name": current_gateway, "options": [current_entry]})
+        else:
+            target_group["options"].insert(0, current_entry)
+
+    if not groups:
+        return None, choice_map
+
+    return (
+        {
+            "id": MODEL_CONFIG_ID,
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current_model_value,
+            "options": groups,
+        },
+        choice_map,
+    )
+
+
+def _build_reasoning_option(
+    *,
+    engine: AgentEngine,
+    current_gateway: str,
+    current_model: str,
+    current_effort: str | None,
+) -> tuple[_ConfigOption | None, list[str]]:
+    """按当前模型能力（零网络静态优先）动态构造 `reasoning_effort` 选项。"""
+    model_info: ModelInfo | None = (
+        resolve_model_info(engine, current_gateway, current_model, allow_list_models=False)
+        if current_model
+        else None
+    )
+    valid_efforts: list[str] = list(model_info.reasoning_efforts) if model_info else []
+    if not valid_efforts:
+        return None, []
+
+    effort_options: list[dict[str, Any]] = [
+        {"value": DEFAULT_REASONING_VALUE, "name": "Default"},
+        *({"value": effort, "name": _format_effort_label(effort)} for effort in valid_efforts),
+    ]
+    effective_effort_value: str = (
+        current_effort if current_effort in valid_efforts else DEFAULT_REASONING_VALUE
+    )
+    return (
+        {
+            "id": REASONING_CONFIG_ID,
+            "name": "Reasoning Effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": effective_effort_value,
+            "options": effort_options,
+        },
+        valid_efforts,
+    )
+
+
+def _build_mode_option(current_mode: SessionMode) -> _ConfigOption:
+    """构造 `mode` 选项（仅提供 `default` / `plan`，不绕过宿主审批策略）。"""
+    return {
+        "id": MODE_CONFIG_ID,
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": current_mode,
+        "options": [
+            {
+                "value": "default",
+                "name": "Default",
+                "description": "标准执行模式，写文件与命令执行遵循宿主审批策略",
+            },
+            {
+                "value": "plan",
+                "name": "Plan",
+                "description": "只读规划模式，执行层强制禁止写文件、Shell 与外部写操作",
+            },
+        ],
+    }
+
+
+def _build_profile_option(
+    engine: AgentEngine,
+    current_profile_name: str,
+    *,
+    profile_locked: bool,
+) -> _ConfigOption:
+    """构造 `profile` 选项（不设 category 避免与 mode 抢快捷键，首轮后仅保留当前项）。"""
+    profile_choices: list[dict[str, Any]] = [
+        {"value": profile.name, "name": profile.name}
+        for profile in engine.get_all_profiles()
+        if not profile_locked or profile.name == current_profile_name
+    ]
+    if not any(item["value"] == current_profile_name for item in profile_choices):
+        profile_choices.insert(0, {"value": current_profile_name, "name": current_profile_name})
+
+    return {
+        "id": PROFILE_CONFIG_ID,
+        "name": "Profile",
+        "type": "select",
+        "currentValue": current_profile_name,
+        "options": profile_choices,
+    }
+
+
+def _format_effort_label(effort: str) -> str:
+    """将推理强度档位格式化为易读展示名。"""
+    labels: dict[str, str] = {
+        "off": "Off",
+        "on": "On",
+        "minimal": "Minimal",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High",
+        "xhigh": "XHigh",
+        "max": "Max",
+    }
+    return labels.get(effort, effort.capitalize())

@@ -6,7 +6,7 @@ MCP 客户端桥接管理器，基于官方 mcp SDK 并在单一后台线程运�
 """
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError, Future, TimeoutError as FutureTimeoutError
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
@@ -122,13 +122,15 @@ class McpManager:
         self,
         *,
         home_dir: str | Path | None = None,
+        configs: Mapping[str, McpServerConfig] | None = None,
         start_timeout: float = DEFAULT_START_TIMEOUT,
         call_timeout: float = DEFAULT_CALL_TIMEOUT,
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
     ) -> None:
-        """初始化 MCP 管理器；仅当配置非空时延迟导入官方 mcp SDK 并启动后台循环线程。"""
+        """初始化 MCP 管理器；传入 configs 时直接内存注入（不读磁盘），仅配置非空时启动后台循环线程。"""
         # 1. 基础路径与超时配置
         self._home_dir: str | Path | None = home_dir
+        self._in_memory_configs: bool = configs is not None
         self._start_timeout: float = _validate_timeout(start_timeout, "start_timeout")
         self._call_timeout: float = _validate_timeout(call_timeout, "call_timeout")
         self._close_timeout: float = _validate_timeout(close_timeout, "close_timeout")
@@ -145,8 +147,10 @@ class McpManager:
         self._startup_error: BaseException | None = None
 
         # 3. 后台事件循环独占运行态（_snapshot/_server_errors 整表替换供无锁读取）
-        self._configs: dict[str, McpServerConfig] = parse_mcp_config(
-            load_json(self.config_path, home_dir=self._home_dir)
+        self._configs: dict[str, McpServerConfig] = (
+            dict(configs)
+            if configs is not None
+            else parse_mcp_config(load_json(self.config_path, home_dir=self._home_dir))
         )
         self._runtimes: dict[str, _ServerRuntime] = {}
         self._server_errors: dict[str, str] = {}
@@ -178,6 +182,16 @@ class McpManager:
     def get_server_errors(self) -> dict[str, str]:
         """返回各 MCP 服务器最近一次启动或连接错误摘要快照。"""
         return dict(self._server_errors)
+
+    def wait_until_ready(self, *, timeout: float | None = None) -> bool:
+        """等待初始 MCP 连接阶段完成，返回是否在超时前就绪且无致命启动异常。"""
+        if not self._configs:
+            return not self._closed
+        if self._closed:
+            return False
+        effective_timeout: float = _resolve_timeout(timeout, self._start_timeout)
+        ready: bool = self.started_event.wait(timeout=effective_timeout)
+        return ready and not self._closed and self._startup_error is None
 
     def list_tools(self) -> list[ToolSchema]:
         """返回当前所有已就绪 MCP 服务的工具 Schema 快照；慢服务超时时仍保留健康服务目录。"""
@@ -237,8 +251,12 @@ class McpManager:
 
         async def _run() -> list[ToolSchema]:
             async with self._reconnect_locks.setdefault(name, asyncio.Lock()):
-                target_config: McpServerConfig = await asyncio.to_thread(
-                    _load_server_config, self.config_path, self._home_dir, name, self._configs[name]
+                target_config: McpServerConfig = (
+                    self._configs[name]
+                    if self._in_memory_configs
+                    else await asyncio.to_thread(
+                        _load_server_config, self.config_path, self._home_dir, name, self._configs[name]
+                    )
                 )
 
                 try:

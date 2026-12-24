@@ -2,16 +2,17 @@
 
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import nullcontext
+import copy
 from datetime import datetime
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Self
 
 from .agent import AgentTool, TaskAgent, ToolApproveCallback
 from .gateway import BaseGateway, sanitize_diagnostic
 from .interaction import AskHandler
 from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
-from .mcp import McpManager
+from .mcp import McpManager, McpServerConfig
 from .object import (
     Attachment, Delta, ModelInfo, Profile, Request, Response, Session, SessionMeta,
     ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
@@ -43,6 +44,7 @@ class AgentEngine:
         gateway_name: str | None = None,
         home_dir: str | Path | None = None,
         path_policy: PathPolicy | None = None,
+        mcp_configs: Mapping[str, McpServerConfig] | None = None,
     ) -> None:
         """初始化引擎、注册默认主网关并配置隔离路径，不在构造期创建目录。"""
         _validate_gateway_instance(gateway)
@@ -70,7 +72,7 @@ class AgentEngine:
         skills_dir: Path | None = self.home_dir / "skills" if self._explicit_home_dir else None
 
         self._local_manager: LocalManager = LocalManager(tools_dir=tools_dir)
-        self._mcp_manager: McpManager = McpManager(home_dir=self.home_dir)
+        self._mcp_manager: McpManager = McpManager(home_dir=self.home_dir, configs=mcp_configs)
         self._skill_manager: SkillManager = SkillManager(skills_dir=skills_dir)
 
         # 工具 Schema、配置与会话缓存
@@ -184,6 +186,15 @@ class AgentEngine:
         schemas: list[ToolSchema] = self._mcp_manager.reconnect_server(name, timeout=timeout)
         self._load_mcp_schemas()
         return schemas
+
+    def with_mcp(self, manager: McpManager) -> Self:
+        """派生共享网关、配置与会话索引、但绑定独立 MCP 管理器与工具目录的轻量引擎视图。"""
+        view: Self = copy.copy(self)
+        view._mcp_manager = manager
+        view._mcp_schema_lock = threading.Lock()
+        view._mcp_schemas = {}
+        view._load_mcp_schemas()
+        return view
 
     def register_tool(self, tool: LocalTool | AgentTool) -> None:
         """注册本地工具或智能体工具，阻止与保留名或其他工具来源重名。"""
@@ -334,6 +345,31 @@ class AgentEngine:
         else:
             remove_file_sink(session_id, log_dir=self.log_dir)
         return True
+
+    def release_agent(self, session_id: str, *, disable_save: bool = False) -> bool:
+        """仅从内存活跃表卸载指定智能体并释放日志句柄，保留磁盘持久化会话文件。"""
+        with self._session_lock:
+            agent: TaskAgent | None = self._agents.pop(session_id, None)
+            if agent is not None and disable_save:
+                agent.save = False
+        if agent is None:
+            return False
+        agent.close()
+        return True
+
+    def sync_sessions(self) -> None:
+        """重新校准磁盘会话元数据索引，使多进程并发写入的新会话立即可见。"""
+        self._load_agents()
+
+    def list_persisted_sessions(self, *, sync: bool = False) -> list[tuple[SessionMeta, int]]:
+        """返回已持久化到磁盘的可见会话 `(SessionMeta, mtime_ns)`（排除未落盘内存会话）。"""
+        if sync:
+            self.sync_sessions()
+        return sorted(
+            self._session_store.snapshot_entries(),
+            key=lambda item: (item[1], item[0].id),
+            reverse=True,
+        )
 
     def get_session_meta(self, session_id: str) -> SessionMeta | None:
         """返回指定会话的轻量元数据（不触发未加载会话的磁盘正文反序列化）。"""

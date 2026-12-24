@@ -17,6 +17,7 @@ from ..local import LocalTool
 from ..object import ToolError
 from ..path_policy import PathPolicy, resolve_path_policy
 from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
+from .subagent_tools import get_active_subagent_context
 
 # 输出截断与后台环形缓冲上限
 _MAX_OUTPUT_DEFAULT: Final[int] = 50_000  # 单位：字节
@@ -326,20 +327,34 @@ def run_shell(
     stderr_thread.start()
     readers: tuple[threading.Thread, threading.Thread] = (stdout_thread, stderr_thread)
 
-    # 统一 deadline 下等待退出与管道收敛；超时或派生子进程占管道时强杀进程树
+    # 统一 deadline 下等待退出与管道收敛；超时、外部中止或派生子进程占管道时强杀进程树
     deadline: float = time.monotonic() + timeout
     timed_out: bool = False
+    cancelled: bool = False
+    sub_ctx = get_active_subagent_context()
+    aborted_check = sub_ctx.aborted_check if sub_ctx is not None else None
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_process_tree(proc)
+        while True:
+            if aborted_check is not None and aborted_check():
+                cancelled = True
+                _terminate_process_tree(proc)
+                break
+            remaining: float = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_process_tree(proc)
+                break
+            try:
+                proc.wait(timeout=min(0.05, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     except BaseException:
         _terminate_process_tree(proc)
         raise
 
     lingering_pipe_notice: str = ""
-    if timed_out:
+    if timed_out or cancelled:
         # 强杀后仅短暂等待读线程收敛，不向仍阻塞读取的 BufferedReader 同步调用 close()
         _join_readers_until(readers, time.monotonic() + 0.5)
     else:
@@ -367,6 +382,9 @@ def run_shell(
         max_output=max_output,
         ring_dropped=stdout_dropped or stderr_dropped,
     )
+
+    if cancelled:
+        return _append_line(body, "[cancelled; process tree terminated]")
 
     if timed_out:
         return _append_line(

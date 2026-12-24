@@ -52,6 +52,7 @@ def session_to_meta(session: Session) -> SessionMeta:
         gateway_name=session.gateway_name,
         model=session.model,
         parent_id=session.parent_id,
+        cwd=session.cwd,
     )
 
 
@@ -246,6 +247,17 @@ class SessionIndexStore:
         """返回全部索引元数据的深拷贝快照。"""
         with self._lock:
             return {session_id: meta.model_copy(deep=True) for session_id, meta in self._metas.items()}
+
+    def snapshot_entries(self) -> list[tuple[SessionMeta, int]]:
+        """返回全部持久化可见会话的 `(SessionMeta, mtime_ns)` 快照。"""
+        with self._lock:
+            result: list[tuple[SessionMeta, int]] = []
+            for session_id, meta in self._metas.items():
+                path: Path | None = self._paths.get(session_id)
+                entry: _SessionIndexEntry | None = self._index.sessions.get(path.name) if path is not None else None
+                mtime_ns: int = entry.mtime_ns if entry is not None else 0
+                result.append((meta.model_copy(deep=True), mtime_ns))
+            return result
 
     def session_ids(self) -> list[str]:
         """返回索引中全部已知可见会话 ID 列表。"""

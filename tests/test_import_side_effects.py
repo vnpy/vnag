@@ -795,6 +795,11 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "ollama": ["ollama"],
         "gateways": ["vnag[anthropic,bedrock,gemini,ollama]"],
         "tui": ["prompt_toolkit", "rich"],
-        "all": ["vnag[ui,mcp,tui,gateways]"],
+        "acp": ["vnag[mcp]"],
+        "all": ["vnag[ui,mcp,tui,acp,gateways]"],
     }
     assert extras == expected_extras
+    assert project["scripts"] == {
+        "vnag": "vnag.cli.entry:main",
+        "vnag-acp": "vnag.acp.cli:main",
+    }

@@ -184,6 +184,7 @@ class SessionMeta(BaseModel):
     gateway_name: str = ""
     model: str = ""
     parent_id: str | None = None
+    cwd: str = ""
 
 
 class Session(BaseModel):
@@ -202,6 +203,7 @@ class Session(BaseModel):
     reasoning_effort: str | None = None
     history_epoch: int = 0  # 模型/网关切换、摘要压缩或删轮时递增，阻止跨代回放旧推理签名
     parent_id: str | None = None  # 分叉来源父会话 ID，普通根会话为 None
+    cwd: str = ""  # 可选绑定的规范工作区目录路径（ACP 等多工作区宿主用于恢复校验与列表过滤）
 
 
 class Attachment(BaseModel):

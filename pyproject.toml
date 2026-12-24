@@ -57,9 +57,16 @@ tui = [
     "prompt_toolkit",
     "rich",
 ]
-all = [
-    "vnag[ui,mcp,tui,gateways]",
+acp = [
+    "vnag[mcp]",
 ]
+all = [
+    "vnag[ui,mcp,tui,acp,gateways]",
+]
+
+[project.scripts]
+vnag = "vnag.cli.entry:main"
+vnag-acp = "vnag.acp.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.27.0"]

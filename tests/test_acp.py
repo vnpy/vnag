@@ -1,0 +1,1650 @@
+# VNAG ACP v1 stdio 服务端离线 L1 单元测试
+
+import base64
+from collections.abc import Callable, Generator
+import io
+import json
+import os
+from pathlib import Path
+import queue
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import zlib
+
+import pytest
+
+from vnag.acp.config import MAX_CATALOG_MODELS, build_config_options
+from vnag.acp.mcp_bridge import normalize_server_name, parse_acp_mcp_servers
+from vnag.acp.protocol import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    PROTOCOL_VERSION,
+    RESOURCE_NOT_FOUND,
+    AcpRpcError,
+)
+from vnag.acp.server import AcpServer
+from vnag.acp.transport import StdioJsonRpcTransport
+from vnag.acp.updates import AcpTurnTracer, sanitize_tool_input
+from vnag.compaction import LENGTH_CONTINUATION_PROMPT
+from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
+from vnag.engine import AgentEngine
+from vnag.gateway import BaseGateway
+from vnag.mcp import McpManager
+from vnag.object import (
+    Attachment,
+    Delta,
+    Message,
+    ModelInfo,
+    Request,
+    Response,
+    ToolCall,
+    ToolResult,
+    ToolSchema,
+    Usage,
+)
+
+
+class _ScriptGateway(BaseGateway):
+    def __init__(
+        self,
+        name: str,
+        models: list[ModelInfo],
+        scripts: list[list[Delta] | Callable[[Request], Generator[Delta]]] | None = None,
+    ) -> None:
+        self.default_name = name
+        self.gateway_name = name
+        self._models = list(models)
+        self._scripts = list(scripts or [])
+        self.requests: list[Request] = []
+        self.logs: list[str] = []
+
+    def init(self, setting: dict[str, Any]) -> bool:
+        return True
+
+    def invoke(self, request: Request) -> Response:
+        return Response(id="inv", content="ok", usage=Usage(), finish_reason=FinishReason.STOP)
+
+    def stream(self, request: Request) -> Generator[Delta]:
+        self.requests.append(request)
+        if not self._scripts:
+            yield Delta(
+                id="d-default",
+                content="done",
+                finish_reason=FinishReason.STOP,
+                usage=Usage(input_tokens=10, output_tokens=5),
+            )
+            return
+        nxt = self._scripts.pop(0)
+        if callable(nxt):
+            yield from nxt(request)
+        else:
+            yield from nxt
+
+    def list_models(self) -> list[ModelInfo]:
+        return list(self._models)
+
+    def write_log(self, text: str) -> None:
+        self.logs.append(text)
+
+
+class _ByteQueueStream:
+    def __init__(self) -> None:
+        self._queue: queue.Queue[bytes | None] = queue.Queue()
+        self._buf: bytearray = bytearray()
+        self._eof: bool = False
+
+    def write(self, data: bytes) -> int:
+        self._queue.put(bytes(data))
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+    def close_write(self) -> None:
+        self._queue.put(None)
+
+    def readline(self, limit: int = -1) -> bytes:
+        while True:
+            nl_idx: int = self._buf.find(b"\n")
+            if nl_idx != -1:
+                end: int = nl_idx + 1
+                if limit > 0:
+                    end = min(end, limit)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if limit > 0 and len(self._buf) >= limit:
+                out = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                return out
+            if self._eof:
+                if self._buf:
+                    out = bytes(self._buf)
+                    self._buf.clear()
+                    return out
+                return b""
+            item = self._queue.get()
+            if item is None:
+                self._eof = True
+            else:
+                self._buf.extend(item)
+
+
+class _AcpTestHarness:
+    def __init__(
+        self,
+        engine: AgentEngine,
+        *,
+        default_profile: str = "开发助手",
+        permission_mode: str = "ask",
+        enable_image: bool = False,
+        list_page_size: int = 100,
+    ) -> None:
+        self._c2s = _ByteQueueStream()
+        self._s2c = _ByteQueueStream()
+        # 内存测试流仅实现测试所需的 readline/write/flush 鸭子类型接口
+        self._transport = StdioJsonRpcTransport(self._c2s, self._s2c)  # type: ignore[arg-type]
+        self.server = AcpServer(
+            engine,
+            self._transport,
+            default_profile=default_profile,
+            permission_mode="full_auto" if permission_mode == "full_auto" else "ask",
+            enable_image=enable_image,
+            list_page_size=list_page_size,
+        )
+        self._req_seq: int = 0
+        self.updates: list[dict[str, Any]] = []
+        self.permission_requests: list[dict[str, Any]] = []
+        self.elicitation_requests: list[dict[str, Any]] = []
+        self.on_permission: Callable[[dict[str, Any]], dict[str, Any] | None] = lambda _p: {
+            "outcome": {"outcome": "selected", "optionId": "allow_once"}
+        }
+        self.on_elicitation: Callable[[dict[str, Any]], dict[str, Any]] = lambda _p: {
+            "action": "accept",
+            "content": {"answer": "ok"},
+        }
+        self._responses: dict[int | str, dict[str, Any]] = {}
+        self._resp_cond = threading.Condition()
+        self._server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._server_thread.start()
+        self._reader_thread.start()
+
+    def _read_loop(self) -> None:
+        while True:
+            line = self._s2c.readline()
+            if not line:
+                with self._resp_cond:
+                    self._resp_cond.notify_all()
+                return
+            frame: dict[str, Any] = json.loads(line.decode("utf-8"))
+            if "method" in frame and "id" not in frame:
+                if frame["method"] == "session/update":
+                    self.updates.append(frame["params"])
+                continue
+            if "method" in frame and "id" in frame:
+                req_id = frame["id"]
+                method = frame["method"]
+                params = frame.get("params", {})
+                if method == "session/request_permission":
+                    self.permission_requests.append(params)
+                    reply = self.on_permission(params)
+                elif method == "elicitation/create":
+                    self.elicitation_requests.append(params)
+                    reply = self.on_elicitation(params)
+                else:
+                    reply = {}
+                # 回调返回 None 表示模拟客户端暂不回包（例如测试审批等待期间取消）
+                if reply is None:
+                    continue
+                if "__error__" in reply:
+                    self._send_raw({"jsonrpc": "2.0", "id": req_id, "error": reply["__error__"]})
+                else:
+                    self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": reply})
+                continue
+            if "id" in frame:
+                with self._resp_cond:
+                    self._responses[frame["id"]] = frame
+                    self._resp_cond.notify_all()
+
+    def _send_raw(self, payload: dict[str, Any]) -> None:
+        self._c2s.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    def send_request_async(self, method: str, params: dict[str, Any] | None = None) -> int:
+        self._req_seq += 1
+        req_id = self._req_seq
+        self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
+        return req_id
+
+    def wait_response(self, req_id: int, *, timeout: float = 10.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        with self._resp_cond:
+            while req_id not in self._responses:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"等待 JSON-RPC 响应超时: id={req_id}")
+                self._resp_cond.wait(timeout=remaining)
+            return self._responses.pop(req_id)
+
+    def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 10.0) -> dict[str, Any]:
+        req_id = self.send_request_async(method, params)
+        frame = self.wait_response(req_id, timeout=timeout)
+        if "error" in frame:
+            raise AssertionError(f"RPC {method} 返回错误: {frame['error']}")
+        return frame["result"]
+
+    def request_expect_error(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_id = self.send_request_async(method, params)
+        frame = self.wait_response(req_id)
+        assert "error" in frame, f"期望 {method} 报错，实际返回: {frame}"
+        return frame["error"]
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        self._send_raw({"jsonrpc": "2.0", "method": method, "params": params or {}})
+
+    def close(self) -> None:
+        self._c2s.close_write()
+        self._server_thread.join(timeout=5.0)
+        self._s2c.close_write()
+        self._reader_thread.join(timeout=2.0)
+
+
+def _make_png_1x1() -> bytes:
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\xff\x00\x00")
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _build_engine(
+    tmp_path: Path,
+    scripts_a: list[Any] | None = None,
+    scripts_b: list[Any] | None = None,
+) -> tuple[AgentEngine, _ScriptGateway, _ScriptGateway]:
+    gw_a = _ScriptGateway(
+        "DeepSeek",
+        [
+            ModelInfo(
+                id="deepseek-v4-pro",
+                provider="deepseek",
+                name="DeepSeek-V4-Pro",
+                context_window=128_000,
+                max_output_tokens=16_000,
+                reasoning_efforts=["off", "low", "high", "max"],
+                default_reasoning_effort="high",
+            ),
+            ModelInfo(
+                id="plain-chat",
+                provider="deepseek",
+                name="Plain Chat",
+                context_window=64_000,
+                max_output_tokens=8_000,
+                reasoning_efforts=[],
+            ),
+        ],
+        scripts=scripts_a,
+    )
+    gw_b = _ScriptGateway(
+        "Ollama",
+        [
+            ModelInfo(
+                id="qwen3:32b",
+                provider="ollama",
+                name="Qwen3 32B",
+                context_window=64_000,
+                max_output_tokens=8_000,
+                reasoning_efforts=["low", "high"],
+            ),
+        ],
+        scripts=scripts_b,
+    )
+    home_dir = tmp_path / "vnag_home"
+    engine = AgentEngine(gw_a, gateway_name="DeepSeek", home_dir=home_dir, mcp_configs={})
+    engine.add_gateway("Ollama", gw_b)
+    engine.init()
+    return engine, gw_a, gw_b
+
+
+# 1. T3 Code 混合握手、模型切换与探测期零残留
+def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    engine, _, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine)
+    try:
+        init_res = harness.request(
+            "initialize",
+            {
+                "protocolVersion": 2,
+                "clientCapabilities": {"elicitation": {"url": {}}},
+                "extraV2Field": True,
+            },
+        )
+        assert init_res["protocolVersion"] == PROTOCOL_VERSION
+        assert "info" not in init_res
+        assert init_res["agentInfo"]["name"] == "vnag"
+        assert init_res["agentCapabilities"]["loadSession"] is True
+        assert set(init_res["agentCapabilities"]["sessionCapabilities"]) >= {"list", "resume", "close", "delete"}
+        assert harness.request("authenticate", {}) == {}
+
+        # 模拟 T3 Code AcpRegistryProbe：new -> 切模型扫选项 -> close
+        new_res = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})
+        sid = new_res["sessionId"]
+        opts = {opt["id"]: opt for opt in new_res["configOptions"]}
+        assert opts["model"]["category"] == "model"
+        assert opts["reasoning_effort"]["category"] == "thought_level"
+        assert opts["mode"]["category"] == "mode"
+        assert [o["value"] for o in opts["mode"]["options"]] == ["default", "plan"]
+        assert opts["profile"]["currentValue"] == "开发助手"
+
+        # 切换到含冒号的 Ollama/qwen3:32b 模型，并再切到无推理档位的 plain-chat
+        set_ollama = harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "model", "value": "Ollama/qwen3:32b"},
+        )
+        opts_ollama = {opt["id"]: opt for opt in set_ollama["configOptions"]}
+        assert opts_ollama["model"]["currentValue"] == "Ollama/qwen3:32b"
+        assert "reasoning_effort" in opts_ollama
+
+        set_plain = harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "model", "value": "DeepSeek/plain-chat"},
+        )
+        opts_plain = {opt["id"]: opt for opt in set_plain["configOptions"]}
+        assert "reasoning_effort" not in opts_plain
+
+        # 同值重设保持幂等
+        agent = engine.get_agent(sid)
+        assert agent is not None
+        epoch_before = agent.session.history_epoch
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "model", "value": "DeepSeek/plain-chat"},
+        )
+        assert agent.session.history_epoch == epoch_before
+
+        # 探测期 list 不暴露未落盘会话，close 后 session/ 与 log/ 均零残留
+        assert harness.request("session/list", {})["sessions"] == []
+        assert harness.request("session/close", {"sessionId": sid}) == {}
+        assert not (engine.session_dir.exists() and list(engine.session_dir.glob("*.json")))
+        assert not (engine.log_dir.exists() and list(engine.log_dir.glob("*.log")))
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 2. 流式思考/正文、工具审批、空 toolCallId 保护、plan 与用量更新
+def test_prompt_streaming_permissions_plan_and_empty_tool_id(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "hello.txt"
+
+    scripts = [
+        [
+            Delta(id="s1", thinking="先规划并写入文件"),
+            Delta(
+                id="s1",
+                tool_calls=[
+                    ToolCall(id="", name="write", arguments={"path": "hello.txt", "content": "hi acp"}),
+                    ToolCall(
+                        id="todo-1",
+                        name="write_todos",
+                        arguments={"todos": [{"content": "写文件", "status": "completed"}]},
+                    ),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+                usage=Usage(input_tokens=100, output_tokens=30),
+            ),
+        ],
+        [
+            Delta(
+                id="s2",
+                tool_calls=[
+                    ToolCall(id="w-2", name="write", arguments={"path": "second.txt", "content": "ok"}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+                usage=Usage(input_tokens=150, output_tokens=20),
+            ),
+        ],
+        [
+            Delta(
+                id="s3",
+                content="全部完成",
+                finish_reason=FinishReason.STOP,
+                usage=Usage(input_tokens=200, output_tokens=10),
+            ),
+        ],
+    ]
+    engine, _, _ = _build_engine(tmp_path, scripts_a=scripts)
+    harness = _AcpTestHarness(engine, default_profile="全能助手")
+    harness.on_permission = lambda _p: {"outcome": {"outcome": "selected", "optionId": "allow_always"}}
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+
+        res = harness.request(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "创建文件"}]},
+        )
+        assert res["stopReason"] == "end_turn"
+        assert res["usage"]["totalTokens"] == 510
+        assert target.read_text(encoding="utf-8") == "hi acp"
+        assert (workspace / "second.txt").read_text(encoding="utf-8") == "ok"
+
+        # write 首次审批选 allow_always，第二次 write 免弹窗；write_todos 无副作用直接放行
+        assert len(harness.permission_requests) == 1
+        assert harness.permission_requests[0]["toolCall"]["kind"] == "edit"
+        assert harness.permission_requests[0]["toolCall"]["toolCallId"] != ""
+        assert harness.permission_requests[0]["toolCall"]["locations"] == [{"path": str(target.resolve())}]
+        assert "副作用" in harness.permission_requests[0]["toolCall"]["title"]
+
+        update_types = [u["update"]["sessionUpdate"] for u in harness.updates]
+        assert "agent_thought_chunk" in update_types
+        assert "tool_call" in update_types
+        assert "tool_call_update" in update_types
+        assert "plan" in update_types
+        assert "agent_message_chunk" in update_types
+        assert "usage_update" in update_types
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 3. 审批四档选项与 Fail-Closed 参数化矩阵
+@pytest.mark.parametrize(
+    ("reply", "expect_written", "expect_second_prompt"),
+    [
+        ({"outcome": {"outcome": "selected", "optionId": "allow_once"}}, True, True),
+        ({"outcome": {"outcome": "selected", "optionId": "allow_always"}}, True, False),
+        ({"outcome": {"outcome": "selected", "optionId": "reject_once"}}, False, True),
+        ({"outcome": {"outcome": "selected", "optionId": "reject_always"}}, False, False),
+        ({"outcome": {"outcome": "cancelled"}}, False, True),
+        ({"outcome": {"outcome": "selected", "optionId": "unknown_opt"}}, False, True),
+        ({"unexpected": True}, False, True),
+    ],
+)
+def test_permission_options_matrix_and_fail_closed(
+    tmp_path: Path,
+    reply: dict[str, Any],
+    expect_written: bool,
+    expect_second_prompt: bool,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    scripts = [
+        [
+            Delta(
+                id="m1",
+                tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "f1.txt", "content": "v1"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [
+            Delta(
+                id="m2",
+                tool_calls=[ToolCall(id="w2", name="write", arguments={"path": "f2.txt", "content": "v2"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="m3", content="done", finish_reason=FinishReason.STOP)],
+    ]
+    engine, _, _ = _build_engine(tmp_path, scripts_a=scripts)
+    harness = _AcpTestHarness(engine)
+    harness.on_permission = lambda _p: reply
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        res = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "写两次"}]})
+        assert res["stopReason"] == "end_turn"
+        assert (workspace / "f1.txt").exists() is expect_written
+        assert (workspace / "f2.txt").exists() is expect_written
+        expected_calls = 2 if expect_second_prompt else 1
+        assert len(harness.permission_requests) == expected_calls
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 4. ask_user elicitation.form 桥接、mode=form 校验、拒答/越界与能力剔除
+def test_ask_user_elicitation_form_and_capability_gating(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    # 1. 支持 elicitation.form（传空对象 {} 必须被识别为 True）
+    scripts_form = [
+        [
+            Delta(
+                id="a1",
+                tool_calls=[
+                    ToolCall(
+                        id="ask-1",
+                        name="ask_user",
+                        arguments={"question": "选择方案？", "choices": ["方案A", "方案B"], "allow_other": True},
+                    )
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="a2", content="已按自定义方案继续", finish_reason=FinishReason.STOP)],
+    ]
+    engine1, gw1, _ = _build_engine(tmp_path / "e1", scripts_a=scripts_form)
+    h1 = _AcpTestHarness(engine1, default_profile="全能助手")
+    h1.on_elicitation = lambda _p: {"action": "accept", "content": {"answer_other": "方案C"}}
+    try:
+        h1.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
+        sid = h1.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        res = h1.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "开始"}]})
+        assert res["stopReason"] == "end_turn"
+        assert h1.permission_requests == []
+        assert len(h1.elicitation_requests) == 1
+        assert h1.elicitation_requests[0]["mode"] == "form"
+        req_schema = h1.elicitation_requests[0]["requestedSchema"]
+        assert "answer_other" in req_schema["properties"]
+        assert "required" not in req_schema
+        last_tool_res = gw1.requests[-1].messages[-1].tool_results[0]
+        assert not last_tool_res.is_error
+        assert last_tool_res.content == "方案C"
+    finally:
+        h1.close()
+        engine1.close()
+
+    # 2. 不支持 elicitation.form（如 T3 探针仅声明 url 或布尔值假对象）-> 剔除 ask_user
+    engine2, gw2, _ = _build_engine(tmp_path / "e2")
+    h2 = _AcpTestHarness(engine2, default_profile="全能助手")
+    try:
+        h2.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"url": {}}}})
+        sid2 = h2.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        h2.request("session/prompt", {"sessionId": sid2, "prompt": [{"type": "text", "text": "你好"}]})
+        sent_req = gw2.requests[0]
+        tool_names = [s.name for s in sent_req.tool_schemas]
+        assert "ask_user" not in tool_names
+        assert "`ask_user`" not in sent_req.messages[0].content
+    finally:
+        h2.close()
+        engine2.close()
+
+    # 3. decline / cancel 与 allow_other=False 越界选项必须回传 ToolError
+    scripts_neg = [
+        [
+            Delta(
+                id="n1",
+                tool_calls=[
+                    ToolCall(
+                        id="ask-decline",
+                        name="ask_user",
+                        arguments={"question": "确认？", "choices": ["是", "否"], "allow_other": False},
+                    )
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [
+            Delta(
+                id="n2",
+                tool_calls=[
+                    ToolCall(
+                        id="ask-bad-choice",
+                        name="ask_user",
+                        arguments={"question": "选择？", "choices": ["是", "否"], "allow_other": False},
+                    )
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="n3", content="已处理", finish_reason=FinishReason.STOP)],
+    ]
+    replies = [
+        {"action": "decline"},
+        {"action": "accept", "content": {"answer": "越界答案"}},
+    ]
+    engine3, gw3, _ = _build_engine(tmp_path / "e3", scripts_a=scripts_neg)
+    h3 = _AcpTestHarness(engine3, default_profile="全能助手")
+    h3.on_elicitation = lambda _p: replies.pop(0)
+    try:
+        h3.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
+        sid3 = h3.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        res3 = h3.request("session/prompt", {"sessionId": sid3, "prompt": [{"type": "text", "text": "测试"}]})
+        assert res3["stopReason"] == "end_turn"
+        res_decline = gw3.requests[1].messages[-1].tool_results[0]
+        res_bad = gw3.requests[2].messages[-1].tool_results[0]
+        assert res_decline.is_error is True
+        assert res_bad.is_error is True
+        assert "不在允许列表" in res_bad.content
+    finally:
+        h3.close()
+        engine3.close()
+
+
+# 5. Plan 模式允许 read + write_todos、硬拒绝 write/run_shell，且支持对话后切入切出同步系统提示词
+def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "note.txt").write_text("hello", encoding="utf-8")
+
+    scripts = [
+        [Delta(id="t0", content="首轮默认回复", finish_reason=FinishReason.STOP)],
+        [
+            Delta(
+                id="p1",
+                tool_calls=[
+                    ToolCall(id="c1", name="read", arguments={"path": "note.txt"}),
+                    ToolCall(
+                        id="c-todo",
+                        name="write_todos",
+                        arguments={"todos": [{"content": "调研模块", "status": "in_progress"}]},
+                    ),
+                    ToolCall(id="c2", name="write", arguments={"path": "hack.txt", "content": "bad"}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="p2", content="已制定计划", finish_reason=FinishReason.STOP)],
+        [Delta(id="t3", content="回到默认模式", finish_reason=FinishReason.STOP)],
+    ]
+    engine, gw, _ = _build_engine(tmp_path, scripts_a=scripts)
+    harness = _AcpTestHarness(engine, default_profile="全能助手")
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+
+        # 首轮 default 模式
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "先聊聊"}]})
+        assert "[Plan 只读规划模式]" not in gw.requests[0].messages[0].content
+
+        # 对话后切入 plan 模式：系统提示词应立即包含 Plan 约束
+        harness.request("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": "plan"})
+        res = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "做计划"}]})
+        assert res["stopReason"] == "end_turn"
+        assert not (workspace / "hack.txt").exists()
+        assert "[Plan 只读规划模式]" in gw.requests[1].messages[0].content
+        sent_tools = {s.name for s in gw.requests[1].tool_schemas}
+        assert "read" in sent_tools
+        assert "write_todos" in sent_tools
+        assert "write" not in sent_tools
+        assert "run_shell" not in sent_tools
+        # write_todos 在 plan 模式成功执行并发出 plan 更新，write 被硬拒
+        tool_results = gw.requests[2].messages[-1].tool_results
+        by_name = {r.name: r for r in tool_results}
+        assert by_name["read"].is_error is False
+        assert by_name["write_todos"].is_error is False
+        assert by_name["write"].is_error is True
+        assert any(u["update"]["sessionUpdate"] == "plan" for u in harness.updates)
+
+        # 切回 default 模式：系统提示词移除 Plan 约束
+        harness.request("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": "default"})
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "继续实施"}]})
+        assert "[Plan 只读规划模式]" not in gw.requests[3].messages[0].content
+        assert "write" in {s.name for s in gw.requests[3].tool_schemas}
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 6. session/cancel 中断长耗时 run_shell 进程树及阻塞中的 ask 审批请求
+def test_cancel_aborts_long_shell_command_and_blocked_permission(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    ready_file = workspace / "shell_ready.flag"
+    sleep_cmd = (
+        f'"{sys.executable}" -c '
+        f'"from pathlib import Path; import time; Path({str(ready_file)!r}).write_text(\'1\'); time.sleep(15)"'
+    )
+
+    # 场景 A：真正启动后的长命令被 session/cancel 迅速终止
+    engine_a, _, _ = _build_engine(
+        tmp_path / "a",
+        scripts_a=[
+            [
+                Delta(
+                    id="sh1",
+                    tool_calls=[ToolCall(id="sh-call", name="run_shell", arguments={"command": sleep_cmd})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ]
+        ],
+    )
+    h_a = _AcpTestHarness(engine_a, permission_mode="full_auto")
+    try:
+        h_a.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid_a = h_a.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+
+        req_id = h_a.send_request_async(
+            "session/prompt",
+            {"sessionId": sid_a, "prompt": [{"type": "text", "text": "跑一个慢命令"}]},
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not ready_file.exists():
+            time.sleep(0.02)
+        assert ready_file.exists(), "子进程未在预期时间内启动"
+
+        t_cancel = time.monotonic()
+        h_a.notify("session/cancel", {"sessionId": sid_a})
+        resp = h_a.wait_response(req_id, timeout=5.0)
+        assert resp["result"]["stopReason"] == "cancelled"
+        assert time.monotonic() - t_cancel < 4.0
+    finally:
+        h_a.close()
+        engine_a.close()
+
+    # 场景 B：ask 模式下阻塞在 session/request_permission 时通过 $/cancel_request 立即取消
+    perm_seen = threading.Event()
+    engine_b, _, _ = _build_engine(
+        tmp_path / "b",
+        scripts_a=[
+            [
+                Delta(
+                    id="perm1",
+                    tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "x.txt", "content": "x"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ]
+        ],
+    )
+    h_b = _AcpTestHarness(engine_b, permission_mode="ask")
+
+    def _hold_permission(_p: dict[str, Any]) -> None:
+        perm_seen.set()
+        return None  # 不回包，模拟客户端一直等待用户点击
+
+    h_b.on_permission = _hold_permission
+    try:
+        h_b.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid_b = h_b.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        req_b = h_b.send_request_async(
+            "session/prompt",
+            {"sessionId": sid_b, "prompt": [{"type": "text", "text": "写文件"}]},
+        )
+        assert perm_seen.wait(timeout=5.0)
+        h_b.notify("$/cancel_request", {"requestId": req_b})
+        resp_b = h_b.wait_response(req_b, timeout=5.0)
+        assert resp_b["result"]["stopReason"] == "cancelled"
+        assert not (workspace / "x.txt").exists()
+    finally:
+        h_b.close()
+        engine_b.close()
+
+
+# 7. P0-1：session/delete 在阻塞 prompt 期间调用后，即使轮次稍后解除阻塞也绝不复活已删文件
+def test_delete_while_prompt_blocked_never_resurrects_session(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_stream(_req: Request) -> Generator[Delta]:
+        started.set()
+        release.wait(timeout=5.0)
+        yield Delta(id="late", content="late text", finish_reason=FinishReason.STOP)
+
+    engine, _, _ = _build_engine(tmp_path, scripts_a=[_blocking_stream])
+    harness = _AcpTestHarness(engine)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        req_id = harness.send_request_async(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "长任务"}]},
+        )
+        assert started.wait(timeout=5.0)
+
+        # 发起 session/delete；稍微晚一点释放阻塞流模拟超时或迟到收尾
+        def _release_soon() -> None:
+            time.sleep(0.15)
+            release.set()
+
+        threading.Thread(target=_release_soon, daemon=True).start()
+        assert harness.request("session/delete", {"sessionId": sid}) == {}
+        harness.wait_response(req_id, timeout=5.0)
+        time.sleep(0.1)
+
+        assert not (engine.session_dir / f"{sid}.json").exists()
+        assert harness.request("session/list", {})["sessions"] == []
+    finally:
+        release.set()
+        harness.close()
+        engine.close()
+
+
+# 8. P0-2：轮次执行期间拒绝并发修改会话配置，防中途切换 mode/model 产生竞态
+def test_mid_turn_config_change_rejected_while_turn_active(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    perm_entered = threading.Event()
+    perm_release = threading.Event()
+
+    engine, _, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            [
+                Delta(
+                    id="c1",
+                    tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "ok.txt", "content": "v"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="c2", content="done", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    harness = _AcpTestHarness(engine)
+
+    def _pause_permission(_p: dict[str, Any]) -> dict[str, Any]:
+        perm_entered.set()
+        perm_release.wait(timeout=5.0)
+        return {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+
+    harness.on_permission = _pause_permission
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        prompt_req = harness.send_request_async(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "写文件"}]},
+        )
+        assert perm_entered.wait(timeout=5.0)
+
+        err = harness.request_expect_error(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "mode", "value": "plan"},
+        )
+        assert err["code"] == INVALID_PARAMS
+
+        perm_release.set()
+        resp = harness.wait_response(prompt_req, timeout=5.0)
+        assert resp["result"]["stopReason"] == "end_turn"
+    finally:
+        perm_release.set()
+        harness.close()
+        engine.close()
+
+
+# 9. P1-1：网关异常与致命告警码必须返回 INTERNAL_ERROR，不得伪装为 cancelled 或 end_turn
+def test_gateway_exception_and_fatal_warning_return_internal_error(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    def _boom_stream(_req: Request) -> Generator[Delta]:
+        if False:
+            yield
+        raise RuntimeError("upstream 502 bad gateway")
+
+    engine, _, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            _boom_stream,
+            [
+                Delta(
+                    id="warn-fatal",
+                    event=DeltaEvent.WARNING,
+                    payload={"code": "protocol_error_limit", "message": "连续协议错误熔断"},
+                )
+            ],
+        ],
+    )
+    harness = _AcpTestHarness(engine)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+
+        err1 = harness.request_expect_error(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "触发异常"}]},
+        )
+        assert err1["code"] == INTERNAL_ERROR
+
+        err2 = harness.request_expect_error(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "触发熔断"}]},
+        )
+        assert err2["code"] == INTERNAL_ERROR
+        assert "熔断" in err2["message"]
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 10. 会话生命周期：close 保留、list 过滤分页、load 回放与冷审批、resume 静默、delete 删盘
+def test_session_lifecycle_list_load_resume_delete_and_cold_approval(tmp_path: Path) -> None:
+    ws_a = tmp_path / "worktree_a"
+    ws_b = tmp_path / "worktree_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    engine, _, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            [Delta(id="m1", thinking="思考A", content="回答A", finish_reason=FinishReason.STOP)],
+            [Delta(id="m2", content="回答B", finish_reason=FinishReason.STOP)],
+            [
+                Delta(
+                    id="m3",
+                    tool_calls=[ToolCall(id="w-cold", name="write", arguments={"path": "cold.txt", "content": "x"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="m4", content="拒绝后结束", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    harness = _AcpTestHarness(engine, list_page_size=1)
+    harness.on_permission = lambda _p: {"outcome": {"outcome": "selected", "optionId": "reject_once"}}
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid_a = harness.request("session/new", {"cwd": str(ws_a), "mcpServers": []})["sessionId"]
+        sid_b = harness.request("session/new", {"cwd": str(ws_b), "mcpServers": []})["sessionId"]
+
+        harness.request(
+            "session/prompt",
+            {
+                "sessionId": sid_a,
+                "prompt": [
+                    {
+                        "type": "text",
+                        "text": "<t3_code_instructions>meta</t3_code_instructions>\n\n<user_request>问题A</user_request>",
+                    }
+                ],
+            },
+        )
+        harness.request("session/prompt", {"sessionId": sid_b, "prompt": [{"type": "text", "text": "问题B"}]})
+
+        harness.request("session/close", {"sessionId": sid_a})
+        harness.request("session/close", {"sessionId": sid_b})
+        assert (engine.session_dir / f"{sid_a}.json").is_file()
+
+        page1 = harness.request("session/list", {})
+        assert len(page1["sessions"]) == 1
+        assert "nextCursor" in page1
+        page2 = harness.request("session/list", {"cursor": page1["nextCursor"]})
+        assert len(page2["sessions"]) == 1
+        assert {page1["sessions"][0]["sessionId"], page2["sessions"][0]["sessionId"]} == {sid_a, sid_b}
+
+        only_a = harness.request("session/list", {"cwd": str(ws_a)})
+        assert [s["sessionId"] for s in only_a["sessions"]] == [sid_a]
+        assert only_a["sessions"][0]["title"] == "问题A"
+
+        err = harness.request_expect_error("session/load", {"sessionId": sid_a, "cwd": str(ws_b), "mcpServers": []})
+        assert err["code"] == INVALID_PARAMS
+
+        harness.updates.clear()
+        harness.permission_requests.clear()
+        harness.request("session/load", {"sessionId": sid_a, "cwd": str(ws_a), "mcpServers": []})
+        replayed = [u["update"]["sessionUpdate"] for u in harness.updates]
+        assert "user_message_chunk" in replayed
+        assert "agent_thought_chunk" in replayed
+        assert "agent_message_chunk" in replayed
+
+        harness.request("session/prompt", {"sessionId": sid_a, "prompt": [{"type": "text", "text": "写文件"}]})
+        assert len(harness.permission_requests) == 1
+        assert not (ws_a / "cold.txt").exists()
+
+        harness.updates.clear()
+        harness.request("session/resume", {"sessionId": sid_b, "cwd": str(ws_b), "mcpServers": []})
+        resumed_types = [u["update"]["sessionUpdate"] for u in harness.updates]
+        assert "user_message_chunk" not in resumed_types
+        assert "agent_message_chunk" not in resumed_types
+
+        harness.request("session/delete", {"sessionId": sid_b})
+        assert not (engine.session_dir / f"{sid_b}.json").exists()
+        not_found = harness.request_expect_error("session/load", {"sessionId": sid_b, "cwd": str(ws_b), "mcpServers": []})
+        assert not_found["code"] == RESOURCE_NOT_FOUND
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 11. P1-8 & P1-13：子代理内部审批分配独立 ID 且敏感参数键脱敏为 ***
+def test_subagent_approval_isolated_tool_call_id_and_secret_redaction(tmp_path: Path) -> None:
+    updates: list[dict[str, Any]] = []
+    tracer = AcpTurnTracer(
+        session_id="s-sub",
+        profile_name="全能助手",
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs",
+        emit_update=updates.append,
+        context_window_getter=lambda: 0,
+        on_transport_error=lambda: None,
+    )
+    tracer.begin_turn()
+    parent_call = ToolCall(id="parent-1", name="subagent", arguments={"task": "改文件", "read_only": False})
+    tracer.on_tool_start(parent_call)
+    parent_id = tracer.current_tool_call_id(parent_call)
+
+    # 子代理内部发起的 write 不在父 _active_ids 中，必须分配独立 sub ID 而不复用父 subagent ID
+    child_write = ToolCall(id="child-w1", name="write", arguments={"path": "a.py", "content": "x"})
+    child_id = tracer.current_tool_call_id(child_write)
+    assert child_id != parent_id
+    assert "-sub" in child_id
+
+    # 即使父子均为同名空 ID subagent，在 depth >= 1 的子代理上下文中也必须分配独立 sub ID
+    from vnag.tools.subagent_tools import SubagentContext, use_subagent_context
+
+    empty_parent = ToolCall(id="", name="subagent", arguments={"task": "outer"})
+    tracer.on_tool_start(empty_parent)
+    empty_parent_id = tracer.current_tool_call_id(empty_parent)
+    engine, _, _ = _build_engine(tmp_path / "sub_iso")
+    try:
+        profile = engine.get_all_profiles()[0]
+        nested_ctx = SubagentContext(
+            engine=engine,
+            parent_profile=profile,
+            parent_gateway_name="DeepSeek",
+            parent_model="deepseek-v4-pro",
+            depth=1,
+        )
+        with use_subagent_context(nested_ctx):
+            empty_child = ToolCall(id="", name="subagent", arguments={"task": "inner"})
+            empty_child_id = tracer.current_tool_call_id(empty_child)
+        assert empty_child_id != empty_parent_id
+        assert "-sub" in empty_child_id
+    finally:
+        engine.close()
+
+    redacted = sanitize_tool_input({
+        "url": "https://api.example.com",
+        "headers": {"Authorization": "Bearer raw-jwt", "X-Api-Key": "k-123"},
+        "nested": {"db_password": "p@ss", "access_token": "tok-xyz", "safe": "ok"},
+    })
+    assert redacted["headers"]["Authorization"] == "***"
+    assert redacted["headers"]["X-Api-Key"] == "***"
+    assert redacted["nested"]["db_password"] == "***"
+    assert redacted["nested"]["access_token"] == "***"
+    assert redacted["nested"]["safe"] == "ok"
+
+
+# 12. P1-9 & P1-10：session/load 回放空 ID 多工具配对、跳过内部续写消息、回放图片附件与跨能力恢复
+def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    engine, gw, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine, default_profile="全能助手", enable_image=True)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+
+        png_b64 = base64.b64encode(_make_png_1x1()).decode("ascii")
+        harness.request(
+            "session/prompt",
+            {
+                "sessionId": sid,
+                "prompt": [
+                    {"type": "text", "text": "带图消息"},
+                    {"type": "image", "mimeType": "image/png", "data": png_b64},
+                ],
+            },
+        )
+        # 往持久化会话注入两个空 ID 工具调用 + 内部 [vnag:continue] 续写消息 + 失效附件
+        agent = engine.get_agent(sid)
+        assert agent is not None
+        agent.session.messages.extend([
+            Message(
+                role=Role.ASSISTANT,
+                content="",
+                tool_calls=[
+                    ToolCall(id="", name="read", arguments={"path": "a.txt"}),
+                    ToolCall(id="", name="read", arguments={"path": "b.txt"}),
+                ],
+            ),
+            Message(
+                role=Role.USER,
+                content="",
+                tool_results=[
+                    ToolResult(id="", name="read", content="content A"),
+                    ToolResult(id="", name="read", content="content B"),
+                ],
+            ),
+            Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
+            Message(
+                role=Role.USER,
+                content="缺图消息",
+                attachments=[
+                    Attachment(
+                        kind=AttachmentKind.IMAGE,
+                        name="gone.png",
+                        mime="image/png",
+                        path=str(tmp_path / "outside.png"),
+                    )
+                ],
+            ),
+        ])
+        agent._save_session()
+        harness.request("session/close", {"sessionId": sid})
+    finally:
+        harness.close()
+
+    # 换用不支持 elicitation.form 的新连接恢复会话
+    harness2 = _AcpTestHarness(engine, default_profile="全能助手", enable_image=True)
+    try:
+        harness2.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        harness2.request("session/load", {"sessionId": sid, "cwd": str(workspace), "mcpServers": []})
+
+        tool_starts = [u["update"] for u in harness2.updates if u["update"]["sessionUpdate"] == "tool_call"]
+        tool_ends = [u["update"] for u in harness2.updates if u["update"]["sessionUpdate"] == "tool_call_update"]
+        assert len(tool_starts) == 2
+        assert len(tool_ends) == 2
+        assert {e["toolCallId"] for e in tool_ends} == {s["toolCallId"] for s in tool_starts}
+
+        user_chunks = [u["update"]["content"] for u in harness2.updates if u["update"]["sessionUpdate"] == "user_message_chunk"]
+        texts = [c["text"] for c in user_chunks if c.get("type") == "text"]
+        images = [c for c in user_chunks if c.get("type") == "image"]
+        assert not any("[vnag:continue]" in t for t in texts)
+        assert len(images) == 1 and images[0]["data"] == png_b64
+        assert any("图片附件不可用" in t for t in texts)
+
+        # 跨客户端恢复后，动态系统提示与工具集应同步去掉 ask_user
+        harness2.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "继续"}]})
+        sent = gw.requests[-1]
+        assert "ask_user" not in [s.name for s in sent.tool_schemas]
+        assert "`ask_user`" not in sent.messages[0].content
+    finally:
+        harness2.close()
+        engine.close()
+
+
+# 13. P1-11：短写传输循环与 BrokenPipe 自动触发取消
+def test_short_write_transport_and_broken_pipe_triggers_cancel() -> None:
+    class _ShortWriter:
+        def __init__(self, fail: bool = False) -> None:
+            self.chunks: list[bytes] = []
+            self.fail = fail
+
+        def write(self, data: bytes | memoryview) -> int:
+            if self.fail:
+                raise BrokenPipeError("broken pipe")
+            raw = bytes(data)
+            n = min(3, len(raw))
+            self.chunks.append(raw[:n])
+            return n
+
+        def flush(self) -> None:
+            return None
+
+    short_writer = _ShortWriter(fail=False)
+    # 模拟仅接收 3 字节短写的最小写出对象
+    transport = StdioJsonRpcTransport(io.BytesIO(b""), short_writer)  # type: ignore[arg-type]
+    assert transport.send_notification("session/update", {"hello": "world"}) is True
+    full_line = b"".join(short_writer.chunks)
+    assert full_line.endswith(b"\n")
+    assert json.loads(full_line.decode("utf-8"))["params"] == {"hello": "world"}
+
+    broken_writer = _ShortWriter(fail=True)
+    # 模拟写出时抛出 BrokenPipeError 的最小写出对象
+    broken_transport = StdioJsonRpcTransport(io.BytesIO(b""), broken_writer)  # type: ignore[arg-type]
+    assert broken_transport.send_notification("session/update", {"x": 1}) is False
+
+
+# 14. P1-14 & P1-12：模型目录严格 256 上限与真实子进程 SIGTERM 优雅退出
+def test_catalog_cap_256_models_and_sigterm_clean_exit(tmp_path: Path) -> None:
+    many_models = [
+        ModelInfo(id=f"model-{i}", provider="deepseek", name=f"Model {i}")
+        for i in range(300)
+    ]
+    gw = _ScriptGateway("DeepSeek", many_models)
+    engine = AgentEngine(gw, gateway_name="DeepSeek", home_dir=tmp_path / "home", mcp_configs={})
+    engine.init()
+    try:
+        options, choice_map, _ = build_config_options(
+            engine=engine,
+            current_gateway="DeepSeek",
+            current_model="custom-unlisted-model",
+            current_effort=None,
+            current_mode="default",
+            current_profile_name="开发助手",
+            profile_locked=False,
+        )
+        model_opt = next(opt for opt in options if opt["id"] == "model")
+        total = sum(len(group["options"]) for group in model_opt["options"])
+        assert total == MAX_CATALOG_MODELS
+        assert len(choice_map) == MAX_CATALOG_MODELS
+        assert "DeepSeek/custom-unlisted-model" in choice_map
+    finally:
+        engine.close()
+
+    if os.name == "posix":
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        iso_home = tmp_path / "sig_home"
+        env = os.environ.copy()
+        pkg_root = str(Path(__file__).resolve().parents[1])
+        env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "vnag.acp", "--home-dir", str(iso_home)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(workspace),
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(
+                (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n").encode()
+            )
+            proc.stdin.flush()
+            first_line = proc.stdout.readline()
+            assert json.loads(first_line.decode("utf-8"))["id"] == 1
+            # 保持 stdin 打开，直接发送 SIGTERM 验证主循环迅速优雅退出而非死锁
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5.0)
+            assert rc == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+# 15. MCP 解析校验、会话隔离、端到端 stub 挂载与启动失败回滚
+def test_mcp_bridge_validation_and_session_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert normalize_server_name("My MCP Server (中文)") != ""
+    parsed = parse_acp_mcp_servers(
+        [
+            {
+                "name": "local-tool",
+                "command": sys.executable,
+                "args": ["-c", "pass"],
+                "env": [{"name": "API_TOKEN", "value": "secret_val"}],
+            },
+            {
+                "type": "http",
+                "name": "remote-api",
+                "url": "https://example.com/mcp",
+                "headers": [{"name": "Authorization", "value": "Bearer tok"}],
+            },
+        ],
+        session_cwd=str(tmp_path),
+    )
+    assert set(parsed) == {"local-tool", "remote-api"}
+    assert parsed["local-tool"].env == {"API_TOKEN": "secret_val"}
+    assert parsed["remote-api"].headers == {"Authorization": "Bearer tok"}
+
+    with pytest.raises(AcpRpcError) as exc_info:
+        parse_acp_mcp_servers([{"name": "bad", "command": "python"}], session_cwd=str(tmp_path))
+    assert exc_info.value.code == INVALID_PARAMS
+
+    with pytest.raises(AcpRpcError):
+        parse_acp_mcp_servers(
+            [
+                {
+                    "name": "dup",
+                    "command": sys.executable,
+                    "env": [{"name": "K", "value": "1"}, {"name": "K", "value": "2"}],
+                }
+            ],
+            session_cwd=str(tmp_path),
+        )
+
+    # McpManager(configs={}) 绝不读取磁盘 mcp_config.json
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "mcp_config.json").write_text('{"mcpServers": "INVALID"}', encoding="utf-8")
+    empty_mgr = McpManager(home_dir=home, configs={})
+    assert empty_mgr.list_servers() == []
+    assert empty_mgr.list_tools() == []
+
+    class _StubMcpManager(McpManager):
+        def __init__(self, tool_name: str) -> None:
+            super().__init__(configs={})
+            self._schema = ToolSchema(
+                name=tool_name,
+                description="stub",
+                parameters={"type": "object", "properties": {}},
+            )
+            self.closed = False
+
+        def wait_until_ready(self, timeout: float = 30.0) -> bool:
+            return True
+
+        def list_tools(self) -> list[ToolSchema]:
+            return [self._schema]
+
+        def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
+            return f"ran:{tool_name}"
+
+        def close(self) -> None:
+            self.closed = True
+
+    engine, gw, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            [
+                Delta(
+                    id="mcp1",
+                    tool_calls=[ToolCall(id="mc-1", name="srv_alpha", arguments={})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="mcp2", content="mcp done", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    stub_mgr = _StubMcpManager("srv_alpha")
+
+    def _fake_mount(
+        base_engine: AgentEngine,
+        raw_servers: Any,
+        *,
+        session_cwd: str,
+    ) -> tuple[AgentEngine, McpManager | None, tuple[str, ...]]:
+        if not raw_servers:
+            return base_engine, None, ()
+        view = base_engine.with_mcp(stub_mgr)
+        return view, stub_mgr, ("srv_alpha",)
+
+    import vnag.acp.session as session_mod
+
+    monkeypatch.setattr(session_mod, "mount_session_mcp", _fake_mount)
+    harness = _AcpTestHarness(engine, permission_mode="full_auto")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request(
+            "session/new",
+            {"cwd": str(workspace), "mcpServers": [{"name": "alpha", "command": sys.executable}]},
+        )["sessionId"]
+        res = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "调 MCP"}]})
+        assert res["stopReason"] == "end_turn"
+        assert "srv_alpha" in [s.name for s in gw.requests[0].tool_schemas]
+        assert gw.requests[1].messages[-1].tool_results[0].content == "ran:srv_alpha"
+        assert not engine.has_tool("srv_alpha")
+
+        harness.request("session/close", {"sessionId": sid})
+        assert stub_mgr.closed is True
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 16. 内联图片校验（正反例）与真实 python -m vnag.acp 子进程 stdout 绝对纯净
+def test_inline_image_validation_and_subprocess_stdout_purity(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    png_b64 = base64.b64encode(_make_png_1x1()).decode("ascii")
+
+    # 未开启 enable_image 时拒绝 image 块
+    engine_off, _, _ = _build_engine(tmp_path / "off")
+    h_off = _AcpTestHarness(engine_off, enable_image=False)
+    try:
+        h_off.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = h_off.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        err = h_off.request_expect_error(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "image", "mimeType": "image/png", "data": png_b64}]},
+        )
+        assert err["code"] == INVALID_PARAMS
+    finally:
+        h_off.close()
+        engine_off.close()
+
+    # 开启 enable_image：正例落盘 + 魔数不符/非规范 base64 拒绝
+    engine_on, gw_on, _ = _build_engine(tmp_path / "on")
+    h_on = _AcpTestHarness(engine_on, enable_image=True)
+    try:
+        h_on.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = h_on.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+
+        # 魔数与 mimeType 不符
+        bad_mime = h_on.request_expect_error(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "image", "mimeType": "image/jpeg", "data": png_b64}]},
+        )
+        assert bad_mime["code"] == INVALID_PARAMS
+
+        # 非规范 base64
+        bad_b64 = h_on.request_expect_error(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "image", "mimeType": "image/png", "data": "not*valid*b64"}]},
+        )
+        assert bad_b64["code"] == INVALID_PARAMS
+
+        res = h_on.request(
+            "session/prompt",
+            {
+                "sessionId": sid,
+                "prompt": [
+                    {"type": "text", "text": "看图"},
+                    {"type": "image", "mimeType": "image/png", "data": png_b64},
+                ],
+            },
+        )
+        assert res["stopReason"] == "end_turn"
+        user_msg = gw_on.requests[0].messages[1]
+        assert len(user_msg.attachments) == 1
+        assert Path(user_msg.attachments[0].path).is_file()
+    finally:
+        h_on.close()
+        engine_on.close()
+
+    # 真实子进程冒烟测试：stdout 仅包含严格 NDJSON 协议帧
+    iso_home = tmp_path / "subproc_home"
+    env = os.environ.copy()
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "vnag.acp", "--home-dir", str(iso_home)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(workspace),
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2, "clientCapabilities": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(workspace), "mcpServers": []}},
+    ]
+    payload = "".join(json.dumps(r) + "\n" for r in requests).encode("utf-8")
+    stdout_bytes, _stderr_bytes = proc.communicate(payload, timeout=15)
+    assert proc.returncode == 0
+    lines = [line for line in stdout_bytes.decode("utf-8").splitlines() if line.strip()]
+    assert len(lines) == 2
+    parsed_frames = [json.loads(line) for line in lines]
+    assert parsed_frames[0]["id"] == 1 and parsed_frames[0]["result"]["protocolVersion"] == 1
+    assert parsed_frames[1]["id"] == 2 and "sessionId" in parsed_frames[1]["result"]
+
+
+# 17. session/delete 附件目录安全清理：拒绝路径穿越、符号链接别名与 Fail-Loud 删盘报错
+def test_session_delete_cleans_attachments_and_rejects_symlink_or_traversal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag.acp.session import session_attachment_dir
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    png_b64 = base64.b64encode(_make_png_1x1()).decode("ascii")
+
+    # 校验 session_attachment_dir 拒绝越界、非法字符、符号链接根/会话别名
+    iso_home = tmp_path / "iso_home"
+    iso_home.mkdir()
+    assert session_attachment_dir(iso_home, "../escape") is None
+    assert session_attachment_dir(iso_home, "a/b") is None
+    assert session_attachment_dir(iso_home, "a\\b") is None
+    assert session_attachment_dir(iso_home, "bad:") is None
+    assert session_attachment_dir(iso_home, "trailing.") is None
+    assert session_attachment_dir(iso_home, "CON") is None
+
+    att_root = iso_home / "acp_attachments"
+    att_root.mkdir()
+    victim = tmp_path / "victim_dir"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("safe", encoding="utf-8")
+    alias_link = att_root / "alias_sid"
+    alias_link.symlink_to(victim, target_is_directory=True)
+    assert session_attachment_dir(iso_home, "alias_sid") is None
+
+    # 正常会话传图后 delete 应同步清除附件目录；若 rmtree 失败则显式返回 INTERNAL_ERROR
+    engine, _, _ = _build_engine(tmp_path / "att")
+    harness = _AcpTestHarness(engine, enable_image=True)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        harness.request(
+            "session/prompt",
+            {
+                "sessionId": sid,
+                "prompt": [
+                    {"type": "text", "text": "传图"},
+                    {"type": "image", "mimeType": "image/png", "data": png_b64},
+                ],
+            },
+        )
+        attach_dir = engine.home_dir / "acp_attachments" / sid
+        assert attach_dir.is_dir() and list(attach_dir.glob("*.png"))
+
+        # 模拟删除失败必须 Fail-Loud，再恢复后可成功重试清理
+        import vnag.acp.server as server_mod
+
+        orig_rmtree = server_mod.shutil.rmtree
+
+        def _fail_rmtree(_path: Any) -> None:
+            raise PermissionError("busy attachment")
+
+        monkeypatch.setattr(server_mod.shutil, "rmtree", _fail_rmtree)
+        err = harness.request_expect_error("session/delete", {"sessionId": sid})
+        assert err["code"] == INTERNAL_ERROR
+        assert attach_dir.exists()
+
+        monkeypatch.setattr(server_mod.shutil, "rmtree", orig_rmtree)
+        assert harness.request("session/delete", {"sessionId": sid}) == {}
+        assert not attach_dir.exists()
+        assert (victim / "keep.txt").read_text(encoding="utf-8") == "safe"
+    finally:
+        harness.close()
+        engine.close()
+
+
+# 18. session/load 与 session/resume 在回放/同步期间保持 _busy_sessions 独占，失败时先关旧会话再释放
+def test_restore_exclusivity_during_replay_and_failure_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag.acp.session import AcpSession
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    engine, _, _ = _build_engine(tmp_path / "res")
+    harness = _AcpTestHarness(engine)
+    replay_entered = threading.Event()
+    replay_release = threading.Event()
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "首轮"}]})
+        harness.request("session/close", {"sessionId": sid})
+
+        orig_replay = AcpSession.replay_history
+
+        def _paused_replay(self: AcpSession) -> None:
+            replay_entered.set()
+            assert replay_release.wait(timeout=5.0)
+            orig_replay(self)
+
+        monkeypatch.setattr(AcpSession, "replay_history", _paused_replay)
+        load_req = harness.send_request_async(
+            "session/load",
+            {"sessionId": sid, "cwd": str(workspace), "mcpServers": []},
+        )
+        assert replay_entered.wait(timeout=5.0)
+
+        err_del = harness.request_expect_error("session/delete", {"sessionId": sid})
+        assert err_del["code"] == INVALID_PARAMS
+        err_prompt = harness.request_expect_error(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "抢跑"}]},
+        )
+        assert err_prompt["code"] == RESOURCE_NOT_FOUND
+
+        replay_release.set()
+        load_resp = harness.wait_response(load_req, timeout=5.0)
+        assert "result" in load_resp
+
+        # 验证 session/resume 失败时：先关闭未发布会话并卸载引擎实例，再释放 _busy_sessions 使后续恢复成功
+        harness.request("session/close", {"sessionId": sid})
+        orig_sync = AcpSession.sync_resume_state
+
+        def _boom_sync(_self: AcpSession) -> None:
+            raise RuntimeError("sync failed")
+
+        monkeypatch.setattr(AcpSession, "sync_resume_state", _boom_sync)
+        err_resume = harness.request_expect_error(
+            "session/resume",
+            {"sessionId": sid, "cwd": str(workspace), "mcpServers": []},
+        )
+        assert err_resume["code"] == INTERNAL_ERROR
+
+        monkeypatch.setattr(AcpSession, "sync_resume_state", orig_sync)
+        resumed = harness.request("session/resume", {"sessionId": sid, "cwd": str(workspace), "mcpServers": []})
+        assert "configOptions" in resumed
+    finally:
+        replay_release.set()
+        harness.close()
+        engine.close()
+
+
+# 19. close 超时后迟到线程触发 tracer 收尾更新必须被 _silence_updates 静默，且 prompt 返回 cancelled
+def test_close_timeout_silences_late_tracer_updates_and_returns_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag.acp.session import AcpSession
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tool_started = threading.Event()
+    tool_release = threading.Event()
+
+    # 让工具执行阻塞，保证 close(wait_timeout=0.05) 超时时有一个已打开但未闭合的 tool_call 卡片；
+    # 解除阻塞后 execute_reserved_turn.finally 会真实调用 flush_unclosed_as_cancelled() -> _emit_update()
+    def _blocking_write(_self: AgentEngine, tool_call: ToolCall, **_kwargs: Any) -> ToolResult:
+        tool_started.set()
+        tool_release.wait(timeout=5.0)
+        return ToolResult(id=tool_call.id, name=tool_call.name, content="late result", is_error=False)
+
+    engine, _, _ = _build_engine(
+        tmp_path / "late",
+        scripts_a=[
+            [
+                Delta(
+                    id="s1",
+                    tool_calls=[ToolCall(id="tc-1", name="write", arguments={"path": "x.txt", "content": "x"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ]
+        ],
+    )
+    monkeypatch.setattr(engine, "execute_tool", _blocking_write.__get__(engine, AgentEngine))
+
+    orig_close = AcpSession.close
+
+    def _short_close(self: AcpSession, *, wait_timeout: float = 5.0, disable_save: bool = False) -> None:
+        orig_close(self, wait_timeout=min(wait_timeout, 0.05), disable_save=disable_save)
+
+    monkeypatch.setattr(AcpSession, "close", _short_close)
+    harness = _AcpTestHarness(engine, permission_mode="full_auto")
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        prompt_req = harness.send_request_async(
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "阻塞工具"}]},
+        )
+        assert tool_started.wait(timeout=5.0)
+
+        # 经标准 session/close 生命周期入口触发短超时关闭
+        assert harness.request("session/close", {"sessionId": sid}) == {}
+        harness.updates.clear()
+
+        # 解除阻塞后，tracer.flush_unclosed_as_cancelled() 会触发 _emit_update，但必须被完全静默
+        tool_release.set()
+        prompt_resp = harness.wait_response(prompt_req, timeout=5.0)
+        assert prompt_resp["result"]["stopReason"] == "cancelled"
+        assert harness.updates == []
+    finally:
+        tool_release.set()
+        harness.close()
+        engine.close()
