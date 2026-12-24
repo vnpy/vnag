@@ -66,14 +66,19 @@ def non_neg_int(value: Any) -> int:
     return 0
 
 
-def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_LEN) -> str:
-    """脱敏并截断错误诊断文本，确保合法 UTF-8 且避免凭据泄露或日志膨胀。"""
+def redact_diagnostic_text(text: str) -> str:
+    """清理控制字符并对常见认证头与凭据键值执行脱敏（不截断长度）。"""
     # 替换孤立代理码位，保证后续 Pydantic JSON 序列化不会因非法 UTF-8 失败
     safe_text: str = text.encode("utf-8", errors="replace").decode("utf-8")
     cleaned: str = _CONTROL_CHAR_PATTERN.sub(" ", safe_text).strip()
     cleaned = _AUTH_SCHEME_PATTERN.sub(r"\1***", cleaned)
     cleaned = _CREDENTIAL_KV_PATTERN.sub(r"\1***", cleaned)
-    cleaned = _SK_TOKEN_PATTERN.sub(r"\1***", cleaned)
+    return _SK_TOKEN_PATTERN.sub(r"\1***", cleaned)
+
+
+def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_LEN) -> str:
+    """脱敏并截断错误诊断文本，确保合法 UTF-8 且避免凭据泄露或日志膨胀。"""
+    cleaned: str = redact_diagnostic_text(text)
 
     if len(cleaned) <= max_len:
         return cleaned

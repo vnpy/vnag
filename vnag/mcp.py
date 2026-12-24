@@ -429,7 +429,9 @@ class McpManager:
         task.add_done_callback(self._retiring_tasks.discard)
 
     async def _startup_servers(self) -> None:
-        """并发连接全部配置的服务；每成功一个即增量发布快照，单服务失败或取消均隔离。"""
+        """并发连接全部配置的服务；增量发布健康快照，暴露名冲突按配置顺序确定性裁决。"""
+        config_order: dict[str, int] = {server_name: idx for idx, server_name in enumerate(self._configs)}
+
         async def _try_connect(name: str, config: McpServerConfig) -> None:
             try:
                 runtime: _ServerRuntime = await self._connect_server(config, self._start_timeout)
@@ -449,8 +451,36 @@ class McpManager:
             try:
                 candidate: ToolSnapshot = self._build_candidate_snapshot({name: runtime})
             except ValueError as exc:
-                await runtime.aclose()
-                self._set_server_error(name, sanitize_diagnostic(str(exc)))
+                # 暴露名冲突时按 mcp_config.json 配置顺序裁决，避免并发连接完成竞态改变最终路由
+                incoming_names: set[str] = {schema.name for schema in runtime.schemas}
+                colliding_servers: list[str] = [
+                    other_name
+                    for other_name, other_runtime in self._runtimes.items()
+                    if any(schema.name in incoming_names for schema in other_runtime.schemas)
+                ]
+                my_rank: int = config_order.get(name, len(config_order))
+                if not colliding_servers or any(config_order.get(other, -1) <= my_rank for other in colliding_servers):
+                    await runtime.aclose()
+                    self._set_server_error(name, sanitize_diagnostic(str(exc)))
+                    return
+
+                evicted: list[tuple[str, _ServerRuntime]] = [
+                    (other_name, self._runtimes.pop(other_name)) for other_name in colliding_servers
+                ]
+                try:
+                    candidate = self._build_candidate_snapshot({name: runtime})
+                except ValueError as retry_exc:
+                    for other_name, other_runtime in evicted:
+                        self._runtimes[other_name] = other_runtime
+                    await runtime.aclose()
+                    self._set_server_error(name, sanitize_diagnostic(str(retry_exc)))
+                    return
+
+                self._runtimes[name], self._snapshot = runtime, candidate
+                self._clear_server_error(name)
+                for other_name, other_runtime in evicted:
+                    self._set_server_error(other_name, sanitize_diagnostic(str(exc)))
+                    self._schedule_retire(other_name, other_runtime)
                 return
 
             self._runtimes[name], self._snapshot = runtime, candidate
@@ -612,30 +642,34 @@ def format_mcp_tool_result(result: Any) -> str:
 
 
 def build_server_schemas(server_name: str, mcp_tools: list[Any]) -> tuple[tuple[ToolSchema, ...], tuple[str, ...]]:
-    """将单个 MCP 服务返回的原始工具列表转换为带服务前缀的 ToolSchema 与原始名元组。"""
-    schemas: list[ToolSchema] = []
-    raw_names: list[str] = []
+    """将单个 MCP 服务返回的原始工具列表转换为按工具名排序的带服务前缀 ToolSchema 与原始名元组。"""
+    pairs: list[tuple[ToolSchema, str]] = []
     for mcp_tool in mcp_tools:
         raw_name: str = str(mcp_tool.name)
-        schemas.append(
+        pairs.append((
             ToolSchema(
                 name=f"{server_name}_{raw_name}",
                 description=mcp_tool.description or "",
                 parameters=getattr(mcp_tool, "inputSchema", None) or {"type": "object", "properties": {}},
-            )
-        )
-        raw_names.append(raw_name)
-    return tuple(schemas), tuple(raw_names)
+            ),
+            raw_name,
+        ))
+    pairs.sort(key=lambda item: item[0].name)
+    return tuple(schema for schema, _ in pairs), tuple(raw_name for _, raw_name in pairs)
 
 
 def build_tool_snapshot(server_tools: dict[str, tuple[tuple[ToolSchema, ...], tuple[str, ...]]]) -> ToolSnapshot:
-    """根据活跃服务工具清单构建整表替换快照；发现重复暴露名时显式抛出 ValueError。"""
+    """根据活跃服务工具清单按确定顺序构建整表替换快照；发现重复暴露名时显式抛出 ValueError。"""
     schemas: dict[str, ToolSchema] = {}
     routes: dict[str, tuple[str, str]] = {}
     raw_candidates: dict[str, list[tuple[str, str]]] = {}
 
-    for server_name, (server_schemas, raw_names) in server_tools.items():
-        for schema, raw_name in zip(server_schemas, raw_names, strict=True):
+    for server_name in sorted(server_tools):
+        server_schemas, raw_names = server_tools[server_name]
+        for schema, raw_name in sorted(
+            zip(server_schemas, raw_names, strict=True),
+            key=lambda item: item[0].name,
+        ):
             if schema.name in routes:
                 prev_server, _ = routes[schema.name]
                 raise ValueError(f"MCP 工具暴露名 [{schema.name}] 冲突：同时来自服务 [{prev_server}] 与 [{server_name}]")

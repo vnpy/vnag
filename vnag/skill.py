@@ -4,6 +4,7 @@
 Level 1 将精简技能目录注入系统提示词，Level 2 由模型按需调用 get_skill 加载完整操作指南。
 """
 
+from collections.abc import Mapping
 import re
 import traceback
 from dataclasses import dataclass, field
@@ -25,6 +26,10 @@ _PATTERN_MARKDOWN: re.Pattern[str] = re.compile(
     r"(?:(Read|See|Check|Refer to|Load|View)\s+)?\[(`?[^`\]]+`?)\]\(((?:\./)?[^)]+\.(?:md|txt|json|yaml|js|py|html))\)",
     re.IGNORECASE,
 )
+
+_CATALOG_HEADING: str = "## 可用技能"
+_CATALOG_ITEM_PATTERN: re.Pattern[str] = re.compile(r"^- `([^`]+)`:\s*(.+)$")
+_SKILL_TOOL_DESCRIPTION: str = "加载指定技能的完整操作指南。执行技能任务前必须先调用。"
 
 
 @dataclass
@@ -62,7 +67,7 @@ class SkillManager:
         for skill_file in sorted(skills_dir.rglob("SKILL.md")):
             if skill := self._parse_skill_file(skill_file):
                 loaded[skill.name] = skill
-        return loaded
+        return dict(sorted(loaded.items()))
 
     def load_skills(self) -> None:
         """扫描 skills/ 目录并原子替换已加载技能缓存。"""
@@ -148,9 +153,9 @@ class SkillManager:
             return ""
 
         lines: list[str] = [
-            "## 可用技能\n",
+            f"{_CATALOG_HEADING}\n",
             "你拥有以下专业技能，可在需要时通过 get_skill 工具加载完整操作指南：\n",
-            *(f"- `{skill.name}`: {skill.description}" for skill in skills.values()),
+            *(f"- `{skill.name}`: {_normalize_skill_description(skill.description)}" for skill in skills.values()),
             "",
             "使用方式：",
             "1. 判断用户需求是否匹配某个技能",
@@ -159,17 +164,26 @@ class SkillManager:
         ]
         return "\n".join(lines)
 
-    def get_tool_schema(self) -> ToolSchema | None:
-        """返回 get_skill 工具的 ToolSchema，动态携带当前可用技能清单供已有会话在下一轮发现。"""
+    def get_tool_schema(self, *, known_descriptions: Mapping[str, str] | None = None) -> ToolSchema | None:
+        """返回 get_skill 工具的 ToolSchema：默认仅含短说明与名称枚举，传入已知目录时仅补充新增或改简介项。"""
         skills: dict[str, Skill] = self._skills
         if not skills:
             return None
 
         names: list[str] = list(skills.keys())
-        summary: str = "; ".join(f"{s.name}({' '.join(s.description.split())})" for s in skills.values())
+        description: str = _SKILL_TOOL_DESCRIPTION
+        if known_descriptions is not None:
+            changed: list[str] = []
+            for skill in skills.values():
+                normalized: str = _normalize_skill_description(skill.description)
+                if known_descriptions.get(skill.name) != normalized:
+                    changed.append(f"{skill.name}({normalized})")
+            if changed:
+                description = f"{description} 新增或更新技能: {'; '.join(changed)}"
+
         return ToolSchema(
             name=self.TOOL_NAME,
-            description=f"加载指定技能的完整操作指南。执行技能任务前必须先调用。当前可用技能: {summary}",
+            description=description,
             parameters={
                 "type": "object",
                 "properties": {"skill_name": {"type": "string", "description": "要加载的技能名称", "enum": names}},
@@ -187,3 +201,30 @@ class SkillManager:
         if not skill:
             raise ToolError(f"技能 [{skill_name}] 不存在。可用技能: {', '.join(skills.keys())}")
         return skill.to_prompt()
+
+
+def parse_skill_catalog(text: str) -> dict[str, str]:
+    """从系统提示词的 Level 1 技能目录段提取 `{技能名: 规范化简介}` 映射。"""
+    if not text or _CATALOG_HEADING not in text:
+        return {}
+
+    parsed: dict[str, str] = {}
+    in_section: bool = False
+    for line in text.splitlines():
+        stripped: str = line.strip()
+        if stripped == _CATALOG_HEADING:
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if stripped.startswith("## ") or stripped == "使用方式：":
+            in_section = False
+            continue
+        if match := _CATALOG_ITEM_PATTERN.match(stripped):
+            parsed[match.group(1)] = _normalize_skill_description(match.group(2))
+    return parsed
+
+
+def _normalize_skill_description(description: str) -> str:
+    """折叠技能简介中的连续空白与换行，确保目录与增量说明比对一致。"""
+    return " ".join(description.split())

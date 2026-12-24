@@ -1,6 +1,6 @@
 """智能体引擎：协调网关、工具、技能、配置与会话生命周期。"""
 
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -171,9 +171,9 @@ class AgentEngine:
         """获取技能目录文本（Level 1 元数据）。"""
         return self._skill_manager.get_skill_catalog()
 
-    def get_skill_schema(self) -> ToolSchema | None:
-        """获取 get_skill 工具的 Schema。"""
-        return self._skill_manager.get_tool_schema()
+    def get_skill_schema(self, *, known_descriptions: Mapping[str, str] | None = None) -> ToolSchema | None:
+        """获取 get_skill 工具的 Schema；传入会话已知目录时仅补充新增或简介变更的技能。"""
+        return self._skill_manager.get_tool_schema(known_descriptions=known_descriptions)
 
     def reload_skills(self) -> list[str]:
         """显式原子重建技能缓存，下一轮开始生效，不影响在途轮次工具表。"""

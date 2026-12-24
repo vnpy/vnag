@@ -27,7 +27,7 @@ from vnag.object import (
     ToolError,
     Usage,
 )
-from vnag.skill import SkillManager
+from vnag.skill import SkillManager, parse_skill_catalog
 
 _DUMMY_SDK: mcp_mod.McpSdk = mcp_mod.McpSdk(None, None, None, None, None)
 
@@ -679,8 +679,24 @@ def test_skill_manager_reload_atomically_rebuilds_cache_and_updates_schema(tmp_p
     schema2 = mgr.get_tool_schema()
     assert schema2 is not None
     assert schema2.parameters["properties"]["skill_name"]["enum"] == ["alpha", "beta"]
-    assert "beta(新增 Beta)" in schema2.description
+    # 默认 Schema 去重，不重复整份技能简介
+    assert "升级 Alpha" not in schema2.description
+    assert "新增 Beta" not in schema2.description
+    # 传入旧目录时仅补充新增与改简介项
+    delta_schema = mgr.get_tool_schema(known_descriptions={"alpha": "初版 Alpha"})
+    assert delta_schema is not None
+    assert "alpha(升级 Alpha)" in delta_schema.description
+    assert "beta(新增 Beta)" in delta_schema.description
     assert "Alpha 正文 v2" in mgr.execute_tool("alpha")
+
+    # 目录名与 frontmatter 名称顺序相反时仍按技能名稳定排序
+    (skills_dir / "a_dir").mkdir(parents=True)
+    (skills_dir / "a_dir" / "SKILL.md").write_text(
+        "---\nname: zebra\ndescription: 末尾技能\n---\nZebra。\n",
+        encoding="utf-8",
+    )
+    assert mgr.reload() == ["alpha", "beta", "zebra"]
+    (skills_dir / "a_dir" / "SKILL.md").unlink()
 
     (skills_dir / "alpha" / "SKILL.md").unlink()
     assert mgr.reload() == ["beta"]
@@ -843,12 +859,13 @@ def test_engine_l1_refresh_drains_inflight_call_and_syncs_next_turn(
         assert turn1_results[0].is_error is False
         assert turn1_results[0].content == "ok:v1:tool_v1"
 
-        # 第二轮自动同步最新 MCP 工具目录与携带动态 enum 的 get_skill Schema
+        # 第二轮自动同步最新 MCP 工具目录与携带动态 enum 及新增技能增量简介的 get_skill Schema
         turn2_deltas = list(agent.stream("第二轮"))
         assert any(d.content == "turn2-done" for d in turn2_deltas)
         req3_schemas = {t.name: t for t in gateway.requests[2].tool_schemas}
         assert list(req3_schemas.keys()) == ["srv_tool_v2", "get_skill"]
         assert req3_schemas["get_skill"].parameters["properties"]["skill_name"]["enum"] == ["fresh-skill"]
+        assert "fresh-skill(动态新增技能)" in req3_schemas["get_skill"].description
         turn2_results = gateway.requests[3].messages[-1].tool_results
         assert turn2_results[0].is_error is False
         assert turn2_results[0].content == "ok:v2:tool_v2"
@@ -973,3 +990,254 @@ def test_engine_rejects_cross_source_tool_name_collisions(
         assert all_names.count("web_search") == 1
     finally:
         engine_reconn.close()
+
+
+def test_skill_catalog_dedup_and_request_prefix_stability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_stub_sdk(monkeypatch)
+    _write_mcp_config(
+        tmp_path,
+        {
+            "srv_b": {"command": "fake-b"},
+            "srv_a": {"command": "fake-a"},
+        },
+    )
+
+    skills_dir: Path = tmp_path / "skills"
+    (skills_dir / "z_alpha").mkdir(parents=True)
+    (skills_dir / "z_alpha" / "SKILL.md").write_text(
+        "---\nname: alpha\ndescription: |\n  初版 Alpha\n  多行简介\n---\nAlpha 正文。\n",
+        encoding="utf-8",
+    )
+    (skills_dir / "a_gamma").mkdir(parents=True)
+    (skills_dir / "a_gamma" / "SKILL.md").write_text(
+        "---\nname: gamma\ndescription: 常驻 Gamma\n---\nGamma 正文。\n",
+        encoding="utf-8",
+    )
+
+    # 非目录段的列表项不应被 parse_skill_catalog 误识别
+    custom_text: str = "常规说明：\n- `fake`: 不应解析\n\n## 可用技能\n\n- `real`: 真实简介\n\n使用方式：\n- `tail`: 不应解析\n"
+    assert parse_skill_catalog(custom_text) == {"real": "真实简介"}
+
+    tool_order_box: dict[str, list[str]] = {
+        "srv_a": ["z_tool", "a_tool"],
+        "srv_b": ["m_tool", "b_tool"],
+    }
+
+    class _RaceSession:
+        def __init__(self, server_name: str, tools: list[str]) -> None:
+            self._server_name: str = server_name
+            self._tools: list[str] = list(tools)
+
+        async def list_tools(self, cursor: str | None = None) -> Any:
+            return SimpleNamespace(
+                tools=[_make_tool_obj(name, desc=f"{self._server_name}:{name}") for name in self._tools],
+                nextCursor=None,
+            )
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            read_timeout_seconds: Any = None,
+        ) -> Any:
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="ok")])
+
+    async def _open_race(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
+        # 让字典序靠前的 srv_a 故意晚于 srv_b 完成连接，验证快照顺序不受并发完成竞态影响
+        if config.name == "srv_a":
+            await asyncio.sleep(0.04)
+        return _RaceSession(config.name, tool_order_box[config.name])
+
+    monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_race)
+
+    def _stop_turn(label: str) -> list[Delta]:
+        return [
+            Delta(
+                id=label,
+                content=label,
+                usage=Usage(input_tokens=10, output_tokens=5),
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+
+    def _dump_schemas(req: Request) -> str:
+        return json.dumps([s.model_dump() for s in req.tool_schemas], ensure_ascii=False, separators=(",", ":"))
+
+    gateway = _ScriptedGateway(
+        streams=[
+            _stop_turn("turn1"),
+            _stop_turn("turn2"),
+            _stop_turn("turn3"),
+            _stop_turn("turn4"),
+            _stop_turn("turn5"),
+            _stop_turn("fresh1"),
+        ]
+    )
+
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    agent = None
+    fresh_agent = None
+    try:
+        engine.init()
+        profile = Profile(
+            name="前缀稳定性测试",
+            prompt="你是稳定前缀测试助手。",
+            tools=["srv_b_m_tool", "srv_a_z_tool", "srv_a_a_tool", "srv_b_b_tool"],
+            use_skills=True,
+        )
+        assert engine.add_profile(profile) is True
+        agent = engine.create_agent(profile, save=True)
+        agent.set_model("scripted-1")
+
+        # 1. 配置不变连续两轮：系统提示词与序列化工具声明字节级一致，且 get_skill 不重复目录简介
+        list(agent.stream("第一轮"))
+        list(agent.stream("第二轮"))
+        req1, req2 = gateway.requests[0], gateway.requests[1]
+        assert req1.messages[0].content == req2.messages[0].content
+        assert _dump_schemas(req1) == _dump_schemas(req2)
+        assert [s.name for s in req1.tool_schemas] == [
+            "srv_a_a_tool",
+            "srv_a_z_tool",
+            "srv_b_b_tool",
+            "srv_b_m_tool",
+            "get_skill",
+        ]
+        assert "- `alpha`: 初版 Alpha 多行简介" in req1.messages[0].content
+        assert "- `gamma`: 常驻 Gamma" in req1.messages[0].content
+        skill_s1 = req1.tool_schemas[-1]
+        assert skill_s1.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert "初版 Alpha" not in skill_s1.description
+        assert "常驻 Gamma" not in skill_s1.description
+
+        # 2. MCP 单服务重连且服务端换序返回同类工具：请求前缀工具声明保持字节级一致
+        tool_order_box["srv_a"] = ["a_tool", "z_tool"]
+        engine.reconnect_mcp_server("srv_a")
+        list(agent.stream("第三轮"))
+        req3 = gateway.requests[2]
+        assert req3.messages[0].content == req1.messages[0].content
+        assert _dump_schemas(req3) == _dump_schemas(req1)
+
+        # 3. 技能刷新（同名改简介 + 新增 + 保留未变项）：系统消息不变，get_skill 仅补充变更项简介
+        (skills_dir / "z_alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: 升级 Alpha\n---\nAlpha v2。\n",
+            encoding="utf-8",
+        )
+        (skills_dir / "beta").mkdir(parents=True)
+        (skills_dir / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\ndescription: 新增 Beta\n---\nBeta。\n",
+            encoding="utf-8",
+        )
+        assert engine.reload_skills() == ["alpha", "beta", "gamma"]
+        list(agent.stream("第四轮"))
+        req4 = gateway.requests[3]
+        assert req4.messages[0].content == req1.messages[0].content
+        skill_s4 = req4.tool_schemas[-1]
+        assert skill_s4.parameters["properties"]["skill_name"]["enum"] == ["alpha", "beta", "gamma"]
+        assert "alpha(升级 Alpha)" in skill_s4.description
+        assert "beta(新增 Beta)" in skill_s4.description
+        assert "常驻 Gamma" not in skill_s4.description
+
+        # 4. 删除新增技能后再次刷新：enum 移除已删项，未变项仍不重复
+        (skills_dir / "beta" / "SKILL.md").unlink()
+        assert engine.reload_skills() == ["alpha", "gamma"]
+        list(agent.stream("第五轮"))
+        req5 = gateway.requests[4]
+        skill_s5 = req5.tool_schemas[-1]
+        assert skill_s5.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert "beta" not in skill_s5.description
+        assert "alpha(升级 Alpha)" in skill_s5.description
+        assert "常驻 Gamma" not in skill_s5.description
+
+        # 5. 刷新后新开会话：系统消息携带最新目录，get_skill 回到极简短说明、零重复
+        fresh_agent = engine.create_agent(profile, save=False)
+        fresh_agent.set_model("scripted-1")
+        list(fresh_agent.stream("新会话首轮"))
+        req_fresh = gateway.requests[5]
+        assert "- `alpha`: 升级 Alpha" in req_fresh.messages[0].content
+        skill_fresh = req_fresh.tool_schemas[-1]
+        assert skill_fresh.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert "升级 Alpha" not in skill_fresh.description
+        assert "常驻 Gamma" not in skill_fresh.description
+        saved_session_id: str = agent.id
+    finally:
+        if fresh_agent is not None:
+            fresh_agent.close()
+        if agent is not None:
+            agent.close()
+        engine.close()
+
+    # 6. 持久化旧会话在全新引擎进程加载后，依然能基于持久化 system 消息精确计算技能增量
+    reload_gateway = _ScriptedGateway(streams=[_stop_turn("reloaded1")])
+    engine2 = AgentEngine(reload_gateway, home_dir=tmp_path)
+    reloaded_agent = None
+    try:
+        engine2.init()
+        reloaded_agent = engine2.get_agent(saved_session_id)
+        assert reloaded_agent is not None
+        list(reloaded_agent.stream("冷恢复首轮"))
+        req_reloaded = reload_gateway.requests[0]
+        skill_reloaded = req_reloaded.tool_schemas[-1]
+        assert skill_reloaded.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert "alpha(升级 Alpha)" in skill_reloaded.description
+        assert "常驻 Gamma" not in skill_reloaded.description
+    finally:
+        if reloaded_agent is not None:
+            reloaded_agent.close()
+        engine2.close()
+
+
+def test_mcp_startup_collision_resolution_is_deterministic_across_completion_orders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_stub_sdk(monkeypatch)
+
+    class _CollideSession:
+        def __init__(self, server_name: str, tool_name: str) -> None:
+            self._server_name: str = server_name
+            self._tool_name: str = tool_name
+
+        async def list_tools(self, cursor: str | None = None) -> Any:
+            return SimpleNamespace(tools=[_make_tool_obj(self._tool_name)], nextCursor=None)
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            read_timeout_seconds: Any = None,
+        ) -> Any:
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text=f"{self._server_name}:{name}")])
+
+    # 无论 db 先完成还是 db_admin 先完成，配置靠前的 db 始终确定性胜出，db_admin 记冲突错误
+    for slow_server in ("db_admin", "db"):
+        run_home: Path = tmp_path / f"slow_{slow_server}"
+        _write_mcp_config(
+            run_home,
+            {
+                "db": {"command": "fake-db"},
+                "db_admin": {"command": "fake-db-admin"},
+            },
+        )
+
+        async def _open_colliding(
+            stack: AsyncExitStack,
+            config: mcp_mod.McpServerConfig,
+            sdk: Any,
+            delayed: str = slow_server,
+        ) -> Any:
+            if config.name == delayed:
+                await asyncio.sleep(0.04)
+            raw_tool: str = "admin_query" if config.name == "db" else "query"
+            return _CollideSession(config.name, raw_tool)
+
+        monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_colliding)
+        with McpManager(home_dir=run_home, start_timeout=5.0) as mgr:
+            assert mgr.started_event.wait(timeout=3.0) is True
+            assert [s.name for s in mgr.list_tools()] == ["db_admin_query"]
+            assert mgr.execute_tool("db_admin_query", {}) == "db:admin_query"
+            errors = mgr.get_server_errors()
+            assert "db_admin" in errors and "冲突" in errors["db_admin"]
+            assert "db" not in errors

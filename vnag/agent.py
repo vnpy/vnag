@@ -61,7 +61,14 @@ from .profile import (
     resolve_session_prompt,
     sync_runtime_context,
 )
+from .skill import parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
+from .tools._history import (
+    HistoryRecallContext,
+    build_history_recall_context,
+    is_history_recall_tool,
+    use_history_recall_context,
+)
 from .tools.subagent_tools import (
     DEFAULT_MAX_SUBAGENT_DEPTH,
     FATAL_WARNING_CODES,
@@ -1371,6 +1378,20 @@ class TaskAgent:
         """统一校验子代理边界、Profile 工具白名单与当前引擎目录可用性；拒绝时附带限长可用工具清单。"""
         return self._evaluate_tool_access(tool_call, allowed_tools)[0]
 
+    def _build_history_recall_context(self, tool_name: str) -> HistoryRecallContext | None:
+        """仅为已注册的历史回查工具构造不可变脱敏会话投影，普通工具执行期始终返回 None。"""
+        local_mgr: Any = getattr(self.engine, "_local_manager", None)
+        get_tool: Any = getattr(local_mgr, "get_tool", None)
+        if not callable(get_tool) or not is_history_recall_tool(get_tool(tool_name)):
+            return None
+        return build_history_recall_context(
+            self.session.messages,
+            offset=self.session.offset,
+            has_summary=bool(self.session.summary),
+            pruned_until_index=self._pruned_until_index,
+            exclude_tool_name=tool_name,
+        )
+
     def _execute_tool(
         self,
         tool_call: ToolCall,
@@ -1384,10 +1405,11 @@ class TaskAgent:
             return denied
 
         try:
-            # 通过 ContextVar 将会话溢写目录、子代理上下文与交互处理器隐式透传给本地工具
+            # 通过 ContextVar 透传溢写目录、子代理快照、受限历史投影（非回查工具显式清零）与交互处理器
             with (
                 use_spill_dir(self._get_spill_dir()),
                 use_subagent_context(self._build_subagent_context()),
+                use_history_recall_context(self._build_history_recall_context(tool_call.name)),
                 use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
             ):
                 kwargs: dict[str, Any] = {"path_policy": self._path_policy} if self._path_policy is not None else {}
@@ -1402,10 +1424,23 @@ class TaskAgent:
         return result
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
-        """查询当前 profile 声明的工具 Schema 列表（启用技能时追加 get_skill）。"""
+        """查询当前 profile 声明的工具 Schema 列表（启用技能时追加去重后的 get_skill）。"""
         schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
-        if self.profile.use_skills and (skill_schema := self.engine.get_skill_schema()):
-            schemas.append(skill_schema)
+        if self.profile.use_skills:
+            known: dict[str, str] = (
+                parse_skill_catalog(self.session.messages[0].content)
+                if self.session.messages and self.session.messages[0].role == Role.SYSTEM
+                else {}
+            )
+            # 探测参数签名以兼容 L1/L2 中仅实现零参 get_skill_schema() 的轻量引擎测试桩
+            get_skill_schema = self.engine.get_skill_schema
+            skill_schema: ToolSchema | None = (
+                get_skill_schema(known_descriptions=known)
+                if "known_descriptions" in inspect.signature(get_skill_schema).parameters
+                else get_skill_schema()
+            )
+            if skill_schema is not None:
+                schemas.append(skill_schema)
         return schemas
 
     def _is_concurrent_tool(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None) -> bool:
