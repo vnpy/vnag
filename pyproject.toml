@@ -33,7 +33,6 @@ keywords = ["ai", "agent"]
 ui = [
     "PySide6",
     "PySide6-Addons",
-    "QDarkStyle",
 ]
 mcp = [
     "mcp>=1.24",

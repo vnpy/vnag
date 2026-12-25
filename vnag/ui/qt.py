@@ -1,17 +1,16 @@
 """PySide6 模块聚合、无控制台标准流兜底与 QApplication 初始化辅助。"""
 
 import ctypes
-import platform
-import sys
 from datetime import datetime
 from pathlib import Path
+import platform
+import sys
 from typing import TextIO
 
-import qdarkstyle
-from PySide6 import QtGui, QtWidgets, QtCore, QtWebEngineWidgets, QtWebEngineCore
+from PySide6 import QtCore, QtGui, QtWebEngineCore, QtWebEngineWidgets, QtWidgets
 
 from ..utility import TEMP_DIR
-from .setting import load_font_family, load_font_size
+from .setting import load_font_family, load_ui_font_px
 
 
 # Windows 下通过 pythonw.exe 无控制台启动时 stdout/stderr 为 None，
@@ -29,16 +28,11 @@ if sys.executable.endswith("pythonw.exe"):
 
 
 def create_qapp() -> QtWidgets.QApplication:
-    """创建并配置全局 QApplication（深色样式表、持久化字体、应用图标与 Windows 任务栏标识）。"""
-    # 设置样式
-    qapp: QtWidgets.QApplication = QtWidgets.QApplication(sys.argv)
-    qapp.setStyleSheet(qdarkstyle.load_stylesheet(qt_api="pyside6"))
+    """创建并配置全局 QApplication（Fusion + 现代中性暗灰主题、像素字号与图标）。"""
+    from .style import apply_theme
 
-    # 设置字体
-    font_family: str = load_font_family()
-    font_size: int = load_font_size()
-    font: QtGui.QFont = QtGui.QFont(font_family, font_size)
-    qapp.setFont(font)
+    qapp: QtWidgets.QApplication = QtWidgets.QApplication(sys.argv)
+    apply_theme(qapp, font_family=load_font_family(), font_px=load_ui_font_px())
 
     # 设置图标
     icon_path: Path = Path(__file__).parent / "logo.ico"
@@ -47,7 +41,9 @@ def create_qapp() -> QtWidgets.QApplication:
 
     # Windows 下显式设置 AppUserModelID，使任务栏按独立应用分组并展示自定义图标而非归入 python.exe
     if "Windows" in platform.uname():
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vnag")
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            windll.shell32.SetCurrentProcessExplicitAppUserModelID("vnag")
 
     return qapp
 

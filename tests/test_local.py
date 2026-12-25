@@ -712,7 +712,7 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     browser_local_root = tool_dialog.tree_widget.topLevelItem(0)
     assert browser_local_root is not None
     browser_names = [
-        browser_local_root.child(i).text(2) for i in range(browser_local_root.childCount())
+        browser_local_root.child(i).text(0) for i in range(browser_local_root.childCount())
     ]
     assert "read" in browser_names
     assert "run_shell" in browser_names

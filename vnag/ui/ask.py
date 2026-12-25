@@ -2,6 +2,7 @@
 
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 import threading
 from uuid import uuid4
@@ -11,7 +12,7 @@ from ..object import SessionMeta
 from .qt import QtCore, QtWidgets
 
 
-@dataclass
+@dataclass(slots=True)
 class _PendingAsk:
     """单次挂起的交互提问请求及其唤醒事件。"""
 
@@ -29,10 +30,12 @@ class AskDialogManager(QtCore.QObject):
 
     - 工作线程通过会话级回调登记独立请求并发射异步信号，不再使用全局单槽或 BlockingQueuedConnection；
     - 主线程按 FIFO 串行展示非阻塞模态 QInputDialog（使用 open() 而非嵌套 exec()），杜绝多标签覆写与弹窗重入；
-    - 支持按会话或全局立即取消并自动关闭在途弹窗，消除停止流与退出应用时的死锁。
+    - 支持按会话或全局立即取消并自动关闭在途弹窗，消除停止流与退出应用时的死锁；
+    - 通过 session_asking_changed 信号通知界面更新各会话的「等待回答」状态。
     """
 
     ask_requested: QtCore.Signal = QtCore.Signal(str)
+    session_asking_changed: QtCore.Signal = QtCore.Signal(str, bool)
 
     def __init__(
         self,
@@ -86,7 +89,14 @@ class AskDialogManager(QtCore.QObject):
             with self._lock:
                 if self._closed or (is_cancelled is not None and is_cancelled()):
                     return ""
-            return self._ask_on_main_thread(session_id, payload)
+            self._emit_asking_changed(session_id, True)
+            try:
+                return self._ask_on_main_thread(session_id, payload)
+            finally:
+                with self._lock:
+                    still_asking: bool = self._has_pending_locked(session_id)
+                if not still_asking:
+                    self._emit_asking_changed(session_id, False)
 
         # 2. 工作线程路径：分配唯一 request_id 并在锁内登记，拦截已关闭或已中止的迟到提问
         request_id: str = uuid4().hex
@@ -100,7 +110,8 @@ class AskDialogManager(QtCore.QObject):
                 return ""
             self._pending[request_id] = pending
 
-        # 3. 异步投递主线程建框信号并阻塞等待唤醒；宿主已销毁时立即回滚清理
+        # 3. 异步投递主线程建框信号并阻塞等待唤醒；状态通知延后到主线程 _on_ask_requested 串行发射，
+        #    避免工作线程排队的 True 信号晚于主线程同步 cancel_session 的 False 信号造成顺序反转
         try:
             self.ask_requested.emit(request_id)
         except RuntimeError:
@@ -109,6 +120,74 @@ class AskDialogManager(QtCore.QObject):
 
         pending.event.wait()
         return "" if pending.cancelled else pending.answer
+
+    def cancel_session(self, session_id: str) -> None:
+        """取消指定会话的全部挂起提问，并关闭属于该会话的在途弹窗。"""
+        to_wake: list[_PendingAsk] = []
+        active_dialog: QtWidgets.QInputDialog | None = None
+        had_pending: bool = False
+
+        with self._lock:
+            matched_ids: list[str] = [
+                req_id
+                for req_id, item in self._pending.items()
+                if item.session_id == session_id
+            ]
+            had_pending = bool(matched_ids)
+            for req_id in matched_ids:
+                item = self._pending.pop(req_id)
+                item.cancelled = True
+                item.answer = ""
+                to_wake.append(item)
+                if self._active_request_id == req_id:
+                    active_dialog = self._active_dialog
+
+        # 不变量：必须在释放 self._lock 后再唤醒线程并调用 reject()，
+        # 因为 reject() 会同步发射 finished 并回调 _on_dialog_finished() 重入获取 self._lock，持锁调用会自死锁
+        for item in to_wake:
+            item.event.set()
+
+        if had_pending:
+            self._emit_asking_changed(session_id, False)
+
+        if active_dialog is not None:
+            active_dialog.reject()
+
+    def cancel_all(self) -> None:
+        """关闭管理器、取消全部挂起提问并自动关闭当前弹窗（用于应用退出清理）。"""
+        to_wake: list[_PendingAsk] = []
+        cleared_sessions: set[str] = set()
+        active_dialog: QtWidgets.QInputDialog | None = None
+
+        with self._lock:
+            self._closed = True
+            self._queue.clear()
+            for item in self._pending.values():
+                item.cancelled = True
+                item.answer = ""
+                cleared_sessions.add(item.session_id)
+                to_wake.append(item)
+            self._pending.clear()
+            active_dialog = self._active_dialog
+
+        # 同 cancel_session：锁外唤醒并调用 reject()，防止同步触发 _on_dialog_finished() 重入 self._lock 导致自死锁
+        for item in to_wake:
+            item.event.set()
+
+        for session_id in cleared_sessions:
+            self._emit_asking_changed(session_id, False)
+
+        if active_dialog is not None:
+            active_dialog.reject()
+
+    def _emit_asking_changed(self, session_id: str, asking: bool) -> None:
+        """安全通知宿主某会话的等待回答状态发生变更。"""
+        with suppress(RuntimeError):
+            self.session_asking_changed.emit(session_id, asking)
+
+    def _has_pending_locked(self, session_id: str) -> bool:
+        """在持锁前提下判断指定会话是否仍有挂起的提问请求。"""
+        return any(item.session_id == session_id for item in self._pending.values())
 
     def _ask_on_main_thread(self, session_id: str, payload: AskPayload) -> str:
         """在主线程直接调用时的安全同步兜底（绕开 FIFO 队列并立即释放对话框）。"""
@@ -145,14 +224,21 @@ class AskDialogManager(QtCore.QObject):
     @staticmethod
     def _extract_dialog_answer(dialog: QtWidgets.QInputDialog) -> str:
         """从已确认的对话框提取并规整用户回答文本。"""
-        return dialog.textValue().strip()
+        return str(dialog.textValue().strip())
 
     def _on_ask_requested(self, request_id: str) -> None:
-        """主线程接收异步提问请求并入队串行展示。"""
+        """主线程接收异步提问请求，确认未取消后先发射状态通知再入队串行展示。"""
+        session_id: str | None = None
         with self._lock:
             if self._closed or request_id not in self._pending:
                 return
+            pending: _PendingAsk = self._pending[request_id]
+            if pending.cancelled:
+                return
+            session_id = pending.session_id
             self._queue.append(request_id)
+        if session_id is not None:
+            self._emit_asking_changed(session_id, True)
         self._drain_next()
 
     def _drain_next(self) -> None:
@@ -202,11 +288,14 @@ class AskDialogManager(QtCore.QObject):
         result: int,
     ) -> None:
         """弹窗关闭后写回结果、唤醒等待中的工作线程并继续展示后续排队请求。"""
+        cleared_session_id: str | None = None
         with self._lock:
             pending: _PendingAsk | None = self._pending.pop(request_id, None)
             if self._active_request_id == request_id:
                 self._active_request_id = None
                 self._active_dialog = None
+            if pending is not None and not self._has_pending_locked(pending.session_id):
+                cleared_session_id = pending.session_id
 
         if pending is not None and not pending.cancelled:
             if result == int(QtWidgets.QDialog.DialogCode.Accepted):
@@ -215,63 +304,22 @@ class AskDialogManager(QtCore.QObject):
                 pending.answer = ""
             pending.event.set()
 
+        if cleared_session_id is not None:
+            self._emit_asking_changed(cleared_session_id, False)
+
         dialog.deleteLater()
         self._drain_next()
 
     def _cancel_request(self, request_id: str) -> None:
         """取消单个挂起请求并唤醒其等待线程。"""
+        cleared_session_id: str | None = None
         with self._lock:
             pending: _PendingAsk | None = self._pending.pop(request_id, None)
+            if pending is not None and not self._has_pending_locked(pending.session_id):
+                cleared_session_id = pending.session_id
         if pending is not None:
             pending.cancelled = True
             pending.answer = ""
             pending.event.set()
-
-    def cancel_session(self, session_id: str) -> None:
-        """取消指定会话的全部挂起提问，并关闭属于该会话的在途弹窗。"""
-        to_wake: list[_PendingAsk] = []
-        active_dialog: QtWidgets.QInputDialog | None = None
-
-        with self._lock:
-            matched_ids: list[str] = [
-                req_id
-                for req_id, item in self._pending.items()
-                if item.session_id == session_id
-            ]
-            for req_id in matched_ids:
-                item = self._pending.pop(req_id)
-                item.cancelled = True
-                item.answer = ""
-                to_wake.append(item)
-                if self._active_request_id == req_id:
-                    active_dialog = self._active_dialog
-
-        # 不变量：必须在释放 self._lock 后再唤醒线程并调用 reject()，
-        # 因为 reject() 会同步发射 finished 并回调 _on_dialog_finished() 重入获取 self._lock，持锁调用会自死锁
-        for item in to_wake:
-            item.event.set()
-
-        if active_dialog is not None:
-            active_dialog.reject()
-
-    def cancel_all(self) -> None:
-        """关闭管理器、取消全部挂起提问并自动关闭当前弹窗（用于应用退出清理）。"""
-        to_wake: list[_PendingAsk] = []
-        active_dialog: QtWidgets.QInputDialog | None = None
-
-        with self._lock:
-            self._closed = True
-            self._queue.clear()
-            for item in self._pending.values():
-                item.cancelled = True
-                item.answer = ""
-                to_wake.append(item)
-            self._pending.clear()
-            active_dialog = self._active_dialog
-
-        # 同 cancel_session：锁外唤醒并调用 reject()，防止同步触发 _on_dialog_finished() 重入 self._lock 导致自死锁
-        for item in to_wake:
-            item.event.set()
-
-        if active_dialog is not None:
-            active_dialog.reject()
+        if cleared_session_id is not None:
+            self._emit_asking_changed(cleared_session_id, False)

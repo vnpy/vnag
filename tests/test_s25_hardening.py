@@ -148,7 +148,7 @@ def test_profile_and_coding_preset_defaults_legacy_json_and_ui_spin_range(
     assert "read" in CODING_SYSTEM_PROMPT and "grep" in CODING_SYSTEM_PROMPT
     assert "针对性测试" in CODING_SYSTEM_PROMPT
 
-    widget_src: str = (_REPO_ROOT / "vnag" / "ui" / "widget.py").read_text(encoding="utf-8")
+    widget_src: str = (_REPO_ROOT / "vnag" / "ui" / "settings_dialog.py").read_text(encoding="utf-8")
     tree: ast.AST = ast.parse(widget_src)
     spin_ranges: list[tuple[int, int]] = []
     for node in ast.walk(tree):

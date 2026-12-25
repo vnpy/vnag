@@ -788,7 +788,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
 
     extras: dict[str, list[str]] = project["optional-dependencies"]
     expected_extras: dict[str, list[str]] = {
-        "ui": ["PySide6", "PySide6-Addons", "QDarkStyle"],
+        "ui": ["PySide6", "PySide6-Addons"],
         "mcp": ["mcp>=1.24"],
         "anthropic": ["anthropic"],
         "bedrock": ["boto3"],

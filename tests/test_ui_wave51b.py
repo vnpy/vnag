@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 
 PySide6 = pytest.importorskip("PySide6")
-pytest.importorskip("qdarkstyle")
 pytest.importorskip("pytestqt")
 
 from PySide6 import QtCore, QtWebEngineCore, QtWidgets  # noqa: E402
@@ -578,7 +577,7 @@ def test_main_window_lazy_v1_controls_prefix_fork_guards_and_cleanup(
         window = MainWindow(engine)
         qtbot.addWidget(window)
         try:
-            assert window.session_list.count() == 3
+            assert window.sidebar.session_count() == 3
             assert len(window.agent_widgets) == 1
             assert len(engine._agents) == 1
             newest_id: str = ids[-1]

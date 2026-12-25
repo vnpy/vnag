@@ -6,12 +6,33 @@
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
+    <nav id="turn-minimap" class="turn-minimap" aria-label="对话轮次导航"></nav>
     <div id="history"></div>
+    <div id="mermaid-lightbox" class="mermaid-lightbox" role="dialog" aria-modal="true" aria-label="Mermaid 图表放大预览" hidden>
+        <div class="mermaid-lightbox-bar">
+            <span class="mermaid-lightbox-title">Mermaid 图表预览</span>
+            <div class="mermaid-lightbox-actions">
+                <button type="button" class="mermaid-lb-btn" data-lb-action="zoom-out" title="缩小">−</button>
+                <span class="mermaid-lb-zoom" id="mermaid-lb-zoom">100%</span>
+                <button type="button" class="mermaid-lb-btn" data-lb-action="zoom-in" title="放大">+</button>
+                <button type="button" class="mermaid-lb-btn" data-lb-action="reset" title="重置视图">重置</button>
+                <button type="button" class="mermaid-lb-btn mermaid-lb-close" data-lb-action="close" title="关闭 (Esc)">×</button>
+            </div>
+        </div>
+        <div class="mermaid-lightbox-viewport" id="mermaid-lb-viewport">
+            <div class="mermaid-lightbox-canvas" id="mermaid-lb-canvas"></div>
+        </div>
+    </div>
 
     <script src="highlight.min.js"></script>
     <script src="markdown-it.min.js"></script>
+    <script src="mermaid.min.js"></script>
     <script>
         window.onload = function() {
+            const SVG_COPY = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"></rect><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"></path></svg>';
+            const SVG_CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"></path></svg>';
+            const SVG_FORK = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.5"></circle><circle cx="11.5" cy="3.5" r="1.5"></circle><circle cx="8" cy="12.5" r="1.5"></circle><path d="M4.5 5v2.2c0 1 .8 1.8 1.8 1.8H8v2M11.5 5v2.2c0 1-.8 1.8-1.8 1.8H8"></path></svg>';
+
             const md = window.markdownit({
                 html: false,
                 linkify: true,
@@ -29,8 +50,484 @@
                 }
             });
 
-            // 活跃流式消息的增量状态表（msgId -> state）
+            // 活跃流式消息的增量时间线状态表（msgId -> state）
             const streamStates = new Map();
+
+            // --- Mermaid 离线暗色主题初始化、串行渲染与全屏放大灯箱 ---
+            let mermaidInitialized = false;
+            let mermaidRenderSeq = 0;
+            let mermaidRenderEpoch = 0;
+            let mermaidQueue = Promise.resolve();
+
+            function ensureMermaidInit() {
+                if (mermaidInitialized || !window.mermaid) return Boolean(window.mermaid);
+                try {
+                    window.mermaid.initialize({
+                        startOnLoad: false,
+                        securityLevel: 'strict',
+                        suppressErrorRendering: true,
+                        theme: 'base',
+                        fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+                        themeVariables: {
+                            darkMode: true,
+                            background: '#1B1B1E',
+                            primaryColor: '#25272D',
+                            primaryTextColor: '#ECEEF2',
+                            primaryBorderColor: '#4A5060',
+                            secondaryColor: '#202227',
+                            secondaryTextColor: '#D6D9E0',
+                            secondaryBorderColor: '#3A3E4A',
+                            tertiaryColor: '#1E2433',
+                            tertiaryTextColor: '#DCE4FF',
+                            tertiaryBorderColor: '#4E6BC4',
+                            lineColor: '#7C879C',
+                            textColor: '#E6E7EB',
+                            mainBkg: '#25272D',
+                            nodeBorder: '#4A5060',
+                            clusterBkg: '#18191C',
+                            clusterBorder: '#34363E',
+                            edgeLabelBackground: '#1B1B1E',
+                            actorBkg: '#25272D',
+                            actorBorder: '#5686FE',
+                            actorTextColor: '#F3F4F6',
+                            actorLineColor: '#525866',
+                            signalColor: '#C5CAD6',
+                            signalTextColor: '#ECEEF2',
+                            labelBoxBkgColor: '#202124',
+                            labelBoxBorderColor: '#3A3E4A',
+                            labelTextColor: '#E6E7EB',
+                            noteBkgColor: '#232836',
+                            noteBorderColor: '#4E6BC4',
+                            noteTextColor: '#E6ECFF',
+                            activationBkgColor: '#2B3245',
+                            activationBorderColor: '#5686FE',
+                            titleColor: '#F3F4F6',
+                            pie1: '#5686FE',
+                            pie2: '#3DD68C',
+                            pie3: '#F5A524',
+                            pie4: '#C084FC',
+                            pie5: '#38BDF8',
+                            pie6: '#F87171',
+                            pieStrokeColor: '#1B1B1E',
+                            pieTitleTextColor: '#F3F4F6',
+                            pieSectionTextColor: '#111113',
+                            pieLegendTextColor: '#D1D5DB',
+                            xyChart: {
+                                backgroundColor: '#1B1B1E',
+                                titleColor: '#F3F4F6',
+                                xAxisLabelColor: '#A8ADB6',
+                                yAxisLabelColor: '#A8ADB6',
+                                xAxisLineColor: '#3A3E4A',
+                                yAxisLineColor: '#3A3E4A',
+                                plotColorPalette: '#5686FE,#3DD68C,#F5A524,#C084FC,#38BDF8,#F87171',
+                            },
+                        },
+                    });
+                    mermaidInitialized = true;
+                } catch (__) {
+                    return false;
+                }
+                return true;
+            }
+
+            const lbEl = document.getElementById('mermaid-lightbox');
+            const lbViewport = document.getElementById('mermaid-lb-viewport');
+            const lbCanvas = document.getElementById('mermaid-lb-canvas');
+            const lbZoomLabel = document.getElementById('mermaid-lb-zoom');
+            let lbScale = 1.0;
+            let lbTx = 0;
+            let lbTy = 0;
+            let lbDragging = false;
+            let lbDragged = false;
+            let lbDownX = 0;
+            let lbDownY = 0;
+            let lbDragStartX = 0;
+            let lbDragStartY = 0;
+
+            function applyLightboxTransform() {
+                if (!lbCanvas || !lbZoomLabel) return;
+                lbCanvas.style.transform = `translate(${lbTx}px, ${lbTy}px) scale(${lbScale})`;
+                lbZoomLabel.textContent = `${Math.round(lbScale * 100)}%`;
+            }
+
+            function closeMermaidLightbox() {
+                if (!lbEl || lbEl.hidden) return;
+                lbEl.hidden = true;
+                lbDragging = false;
+                if (lbCanvas) lbCanvas.innerHTML = '';
+                document.body.style.overflow = '';
+            }
+
+            function openMermaidLightbox(svgEl) {
+                if (!lbEl || !lbCanvas || !svgEl) return;
+                lbCanvas.innerHTML = '';
+                const clone = svgEl.cloneNode(true);
+                clone.removeAttribute('style');
+                const vb = svgEl.viewBox && svgEl.viewBox.baseVal;
+                let natW = vb && Number.isFinite(vb.width) && vb.width > 0 ? vb.width : 0;
+                let natH = vb && Number.isFinite(vb.height) && vb.height > 0 ? vb.height : 0;
+                if (!natW || !natH) {
+                    const box = svgEl.getBoundingClientRect();
+                    natW = box.width || 640;
+                    natH = box.height || 360;
+                }
+                clone.style.width = `${Math.ceil(natW)}px`;
+                clone.style.height = `${Math.ceil(natH)}px`;
+                clone.style.maxWidth = 'none';
+                lbCanvas.appendChild(clone);
+                const fitW = Math.max(320, window.innerWidth - 120) / (natW + 56);
+                const fitH = Math.max(240, window.innerHeight - 160) / (natH + 48);
+                lbScale = Math.max(0.35, Math.min(1.5, +Math.min(fitW, fitH, 1.25).toFixed(2)));
+                lbTx = 0;
+                lbTy = 0;
+                applyLightboxTransform();
+                lbEl.hidden = false;
+                document.body.style.overflow = 'hidden';
+            }
+
+            if (lbEl && lbViewport) {
+                lbEl.addEventListener('click', (ev) => {
+                    const btn = ev.target.closest('[data-lb-action]');
+                    if (btn) {
+                        const action = btn.getAttribute('data-lb-action');
+                        if (action === 'close') {
+                            closeMermaidLightbox();
+                        } else if (action === 'zoom-in') {
+                            lbScale = Math.min(4.0, +(lbScale * 1.25).toFixed(2));
+                            applyLightboxTransform();
+                        } else if (action === 'zoom-out') {
+                            lbScale = Math.max(0.35, +(lbScale / 1.25).toFixed(2));
+                            applyLightboxTransform();
+                        } else if (action === 'reset') {
+                            lbScale = 1.0;
+                            lbTx = 0;
+                            lbTy = 0;
+                            applyLightboxTransform();
+                        }
+                        return;
+                    }
+                    if (ev.target === lbEl || ev.target === lbViewport) {
+                        if (lbDragged) {
+                            lbDragged = false;
+                            return;
+                        }
+                        closeMermaidLightbox();
+                    }
+                });
+
+                lbViewport.addEventListener('wheel', (ev) => {
+                    if (lbEl.hidden) return;
+                    ev.preventDefault();
+                    const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
+                    lbScale = Math.max(0.35, Math.min(4.0, +(lbScale * factor).toFixed(2)));
+                    applyLightboxTransform();
+                }, { passive: false });
+
+                lbViewport.addEventListener('mousedown', (ev) => {
+                    if (ev.button !== 0) return;
+                    lbDragging = true;
+                    lbDragged = false;
+                    lbDownX = ev.clientX;
+                    lbDownY = ev.clientY;
+                    lbDragStartX = ev.clientX - lbTx;
+                    lbDragStartY = ev.clientY - lbTy;
+                    lbViewport.classList.add('dragging');
+                });
+
+                window.addEventListener('mousemove', (ev) => {
+                    if (!lbDragging) return;
+                    if (!lbDragged && Math.hypot(ev.clientX - lbDownX, ev.clientY - lbDownY) > 4) {
+                        lbDragged = true;
+                    }
+                    lbTx = ev.clientX - lbDragStartX;
+                    lbTy = ev.clientY - lbDragStartY;
+                    applyLightboxTransform();
+                });
+
+                window.addEventListener('mouseup', () => {
+                    if (!lbDragging) return;
+                    lbDragging = false;
+                    lbViewport.classList.remove('dragging');
+                });
+
+                window.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Escape' && !lbEl.hidden) {
+                        closeMermaidLightbox();
+                    }
+                });
+            }
+
+            // 将已闭合的 ```mermaid 代码块增强为暗色 SVG 图表卡（含图表/源码切换、放大与语法错误优雅降级）
+            function renderMermaidBlocks(root) {
+                if (!root || !ensureMermaidInit()) return;
+                const pres = Array.from(root.querySelectorAll('pre[data-lang]')).filter((pre) => {
+                    if (pre.classList.contains('mermaid-source') || pre.classList.contains('tool-arg-detail')) {
+                        return false;
+                    }
+                    return String(pre.dataset.lang || '').trim().toLowerCase() === 'mermaid';
+                });
+                if (!pres.length) return;
+
+                const epoch = mermaidRenderEpoch;
+                for (const pre of pres) {
+                    const codeEl = pre.querySelector('code');
+                    if (!codeEl) continue;
+                    const source = (codeEl.textContent || '').trim();
+                    if (!source) continue;
+
+                    const card = document.createElement('div');
+                    card.className = 'mermaid-card mermaid-loading';
+                    card.dataset.mermaidState = 'loading';
+
+                    const header = document.createElement('div');
+                    header.className = 'mermaid-header';
+
+                    const leftGroup = document.createElement('div');
+                    leftGroup.className = 'mermaid-header-left';
+                    const langLabel = document.createElement('span');
+                    langLabel.className = 'code-lang';
+                    langLabel.textContent = 'Mermaid';
+                    leftGroup.appendChild(langLabel);
+
+                    const errBadge = document.createElement('span');
+                    errBadge.className = 'mermaid-error-badge';
+                    errBadge.hidden = true;
+                    leftGroup.appendChild(errBadge);
+
+                    const actions = document.createElement('div');
+                    actions.className = 'mermaid-actions';
+
+                    const tabGroup = document.createElement('div');
+                    tabGroup.className = 'mermaid-tabs';
+                    const diagramTab = document.createElement('button');
+                    diagramTab.type = 'button';
+                    diagramTab.className = 'mermaid-tab active';
+                    diagramTab.textContent = '图表';
+                    const sourceTab = document.createElement('button');
+                    sourceTab.type = 'button';
+                    sourceTab.className = 'mermaid-tab';
+                    sourceTab.textContent = '源码';
+                    tabGroup.appendChild(diagramTab);
+                    tabGroup.appendChild(sourceTab);
+
+                    const zoomBtn = document.createElement('button');
+                    zoomBtn.type = 'button';
+                    zoomBtn.className = 'copy-button mermaid-zoom-btn';
+                    zoomBtn.textContent = '放大';
+                    zoomBtn.title = '全屏查看与缩放图表';
+                    zoomBtn.disabled = true;
+
+                    const copyBtn = document.createElement('button');
+                    copyBtn.type = 'button';
+                    copyBtn.className = 'copy-button';
+                    copyBtn.textContent = '复制';
+                    copyBtn.title = '复制 Mermaid 源码';
+                    copyBtn.addEventListener('click', () => {
+                        copyText(source, copyBtn, '已复制');
+                    });
+
+                    actions.appendChild(tabGroup);
+                    actions.appendChild(zoomBtn);
+                    actions.appendChild(copyBtn);
+                    header.appendChild(leftGroup);
+                    header.appendChild(actions);
+
+                    const stage = document.createElement('div');
+                    stage.className = 'mermaid-stage';
+                    stage.textContent = '正在渲染 Mermaid 图表...';
+
+                    const errorBanner = document.createElement('div');
+                    errorBanner.className = 'mermaid-error-banner';
+                    errorBanner.hidden = true;
+
+                    const sourcePre = document.createElement('pre');
+                    sourcePre.className = 'mermaid-source';
+                    const sourceCode = document.createElement('code');
+                    sourceCode.textContent = source;
+                    sourcePre.appendChild(sourceCode);
+
+                    const setMode = (showSource) => {
+                        card.classList.toggle('show-source', showSource);
+                        diagramTab.classList.toggle('active', !showSource);
+                        sourceTab.classList.toggle('active', showSource);
+                    };
+
+                    diagramTab.addEventListener('click', () => {
+                        if (!diagramTab.disabled) setMode(false);
+                    });
+                    sourceTab.addEventListener('click', () => setMode(true));
+
+                    zoomBtn.addEventListener('click', () => {
+                        const svg = stage.querySelector('svg');
+                        if (svg) openMermaidLightbox(svg);
+                    });
+
+                    stage.addEventListener('click', (ev) => {
+                        if (ev.target.closest('a')) return;
+                        const svg = stage.querySelector('svg');
+                        if (svg && card.dataset.mermaidState === 'rendered') {
+                            openMermaidLightbox(svg);
+                        }
+                    });
+
+                    card.appendChild(header);
+                    card.appendChild(errorBanner);
+                    card.appendChild(stage);
+                    card.appendChild(sourcePre);
+
+                    pre.replaceWith(card);
+
+                    const renderId = `vnag-mermaid-${++mermaidRenderSeq}`;
+                    mermaidQueue = mermaidQueue.then(async () => {
+                        if (epoch !== mermaidRenderEpoch || !card.isConnected) return;
+                        try {
+                            const result = await window.mermaid.render(renderId, source);
+                            if (epoch !== mermaidRenderEpoch || !card.isConnected) return;
+                            const docEl = document.documentElement;
+                            const wasAtBottom = docEl.scrollHeight - docEl.scrollTop - docEl.clientHeight < 24;
+                            stage.innerHTML = result.svg;
+                            const svg = stage.querySelector('svg');
+                            if (svg) {
+                                const vb = svg.viewBox && svg.viewBox.baseVal;
+                                if (vb && Number.isFinite(vb.width) && vb.width > 0) {
+                                    svg.style.width = `${Math.ceil(vb.width)}px`;
+                                }
+                                svg.style.maxWidth = '100%';
+                                svg.style.height = 'auto';
+                                if (typeof result.bindFunctions === 'function') {
+                                    result.bindFunctions(stage);
+                                }
+                            }
+                            card.classList.remove('mermaid-loading');
+                            card.dataset.mermaidState = 'rendered';
+                            zoomBtn.disabled = false;
+                            stage.title = '点击全屏放大查看';
+                            if (wasAtBottom) {
+                                window.scrollTo(0, document.body.scrollHeight);
+                            }
+                        } catch (err) {
+                            const orphan = document.getElementById(`d${renderId}`) || document.getElementById(renderId);
+                            if (orphan && !card.contains(orphan)) {
+                                orphan.remove();
+                            }
+                            if (epoch !== mermaidRenderEpoch || !card.isConnected) return;
+                            const detail = String((err && err.message) || err || '语法错误')
+                                .replace(/\s+/g, ' ')
+                                .trim()
+                                .slice(0, 140);
+                            card.classList.remove('mermaid-loading');
+                            card.classList.add('mermaid-failed');
+                            card.dataset.mermaidState = 'error';
+                            errBadge.textContent = '语法有误';
+                            errBadge.hidden = false;
+                            errorBanner.textContent = `Mermaid 图表语法解析失败，已自动回退为源码：${detail}`;
+                            errorBanner.hidden = false;
+                            diagramTab.disabled = true;
+                            zoomBtn.hidden = true;
+                            setMode(true);
+                        }
+                    });
+                }
+            }
+
+            function formatDuration(seconds) {
+                const total = Math.max(1, Math.round(Number(seconds) || 0));
+                if (total < 60) {
+                    return `${total} 秒`;
+                }
+                const mins = Math.floor(total / 60);
+                const secs = total % 60;
+                return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
+            }
+
+            function fileExtBadge(pathText) {
+                const clean = String(pathText || '').split(/[?#]/)[0].split(/:\d+/)[0];
+                const base = clean.split(/[\\/]/).pop() || '';
+                const dot = base.lastIndexOf('.');
+                if (dot <= 0) return 'FILE';
+                const ext = base.slice(dot + 1).toLowerCase();
+                const map = {
+                    py: 'PY', md: 'MD', json: 'JSON', toml: 'TOML', yaml: 'YML', yml: 'YML',
+                    js: 'JS', ts: 'TS', tsx: 'TSX', css: 'CSS', html: 'HTML', sh: 'SH',
+                    bat: 'BAT', sql: 'SQL', txt: 'TXT', png: 'IMG', jpg: 'IMG', jpeg: 'IMG', webp: 'IMG',
+                };
+                return map[ext] || ext.slice(0, 4).toUpperCase();
+            }
+
+            // 将正文中的本地/相对文件链接转换为经 vnag://open 安全路由的可点击文件芯片
+            function enhanceFileLinks(element) {
+                if (!element) return;
+                const links = element.querySelectorAll('a[href]');
+                links.forEach(link => {
+                    if (link.classList.contains('fork-button') || link.classList.contains('file-chip')) return;
+                    const rawHref = (link.getAttribute('href') || '').trim();
+                    if (!rawHref || rawHref.startsWith('#')) return;
+                    if (/^(https?:|mailto:|vnag:)/i.test(rawHref)) return;
+                    if (/^(javascript:|data:|vbscript:)/i.test(rawHref)) {
+                        link.removeAttribute('href');
+                        return;
+                    }
+                    link.setAttribute('href', `vnag://open?p=${encodeURIComponent(rawHref)}`);
+                    link.classList.add('file-chip');
+                    link.title = `在系统中打开 ${rawHref}`;
+                    const badge = document.createElement('span');
+                    badge.className = 'file-chip-badge';
+                    badge.textContent = fileExtBadge(rawHref);
+                    link.insertBefore(badge, link.firstChild);
+                });
+            }
+
+            // 长对话左侧轮次 Minimap（仅宽窗 >= 980px 且 >= 4 轮对话时显示，避免挤占正文）
+            function updateTurnMinimap() {
+                const nav = document.getElementById('turn-minimap');
+                if (!nav) return;
+                const userMsgs = Array.from(document.querySelectorAll('#history > .message.user'));
+                if (userMsgs.length < 4 || window.innerWidth < 980) {
+                    nav.classList.remove('visible');
+                    nav.innerHTML = '';
+                    return;
+                }
+                nav.classList.add('visible');
+                nav.innerHTML = '';
+                userMsgs.forEach((msgEl, idx) => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'minimap-tick';
+                    const preview = (msgEl.dataset.rawUserContent || msgEl.textContent || '')
+                        .replace(/\s+/g, ' ')
+                        .trim()
+                        .slice(0, 48);
+                    btn.title = preview ? `第 ${idx + 1} 轮：${preview}` : `跳转到第 ${idx + 1} 轮`;
+                    btn.setAttribute('aria-label', btn.title);
+                    btn.addEventListener('click', () => {
+                        msgEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    });
+                    nav.appendChild(btn);
+                });
+                syncActiveMinimapTick();
+            }
+
+            function syncActiveMinimapTick() {
+                const nav = document.getElementById('turn-minimap');
+                if (!nav || !nav.classList.contains('visible')) return;
+                const ticks = nav.querySelectorAll('.minimap-tick');
+                const userMsgs = document.querySelectorAll('#history > .message.user');
+                if (!ticks.length || ticks.length !== userMsgs.length) return;
+
+                let activeIdx = 0;
+                const threshold = 120;
+                userMsgs.forEach((msgEl, idx) => {
+                    if (msgEl.getBoundingClientRect().top <= threshold) {
+                        activeIdx = idx;
+                    }
+                });
+                ticks.forEach((t, idx) => {
+                    t.classList.toggle('active', idx === activeIdx);
+                });
+            }
+
+            window.addEventListener('scroll', syncActiveMinimapTick, { passive: true });
+            window.addEventListener('resize', updateTurnMinimap, { passive: true });
 
             function createStreamChannel(committedEl, tailEl) {
                 return {
@@ -103,13 +600,282 @@
                         chunkDiv.className = 'md-chunk';
                         chunkDiv.innerHTML = md.render(stableText);
                         if (addButtons) {
+                            renderMermaidBlocks(chunkDiv);
                             addCopyButtons(chunkDiv);
+                            enhanceFileLinks(chunkDiv);
                         }
                         ch.committedEl.appendChild(chunkDiv);
                     }
                 }
                 const tailText = ch.raw.slice(ch.committed);
                 ch.tailEl.innerHTML = tailText ? md.render(tailText) : '';
+                if (addButtons) {
+                    enhanceFileLinks(ch.tailEl);
+                }
+            }
+
+            function buildThinkingBlock(collapsed) {
+                const container = document.createElement('div');
+                container.className = 'thinking-container' + (collapsed ? ' collapsed' : '');
+
+                const header = document.createElement('div');
+                header.className = 'thinking-header';
+
+                const label = document.createElement('span');
+                label.className = 'thinking-label';
+                label.textContent = '思考过程';
+
+                const toggle = document.createElement('span');
+                toggle.className = 'thinking-toggle';
+                toggle.textContent = collapsed ? '▸' : '▾';
+
+                header.appendChild(label);
+                header.appendChild(toggle);
+
+                const body = document.createElement('div');
+                body.className = 'thinking-content';
+
+                header.addEventListener('click', () => {
+                    const isCollapsed = container.classList.toggle('collapsed');
+                    toggle.textContent = isCollapsed ? '▸' : '▾';
+                });
+
+                container.appendChild(header);
+                container.appendChild(body);
+                return { container, body, toggle };
+            }
+
+            function collapseThinkingBlock(container) {
+                if (!container) return;
+                container.classList.add('collapsed');
+                const toggle = container.querySelector('.thinking-toggle');
+                if (toggle) toggle.textContent = '▸';
+            }
+
+            function buildToolActivityBlock(items) {
+                const wrap = document.createElement('div');
+                wrap.className = 'tool-activity collapsed';
+                renderToolActivityBlock(wrap, items);
+                return wrap;
+            }
+
+            function renderToolActivityBlock(wrap, items) {
+                const wasCollapsed = wrap.classList.contains('collapsed');
+                const hasError = items.some(item => !item.success);
+                wrap.className = 'tool-activity' + (wasCollapsed ? ' collapsed' : '') + (hasError ? ' has-error' : '');
+                wrap.innerHTML = '';
+
+                const header = document.createElement('div');
+                header.className = 'tool-activity-header';
+
+                const label = document.createElement('span');
+                label.className = 'tool-activity-label';
+                if (items.length === 1) {
+                    const only = items[0];
+                    label.textContent = `${only.success ? '已执行' : '执行失败'} ${only.name}`;
+                } else {
+                    label.textContent = `已执行 ${items.length} 个工具${hasError ? '（含失败）' : ''}`;
+                }
+                header.appendChild(label);
+
+                if (items.length === 1 && items[0].summary) {
+                    const headerPreview = document.createElement('span');
+                    headerPreview.className = 'tool-header-preview';
+                    headerPreview.textContent = items[0].summary;
+                    header.appendChild(headerPreview);
+                }
+
+                const arrow = document.createElement('span');
+                arrow.className = 'tool-activity-arrow';
+                arrow.textContent = wasCollapsed ? '▸' : '▾';
+                header.appendChild(arrow);
+
+                const list = document.createElement('div');
+                list.className = 'tool-activity-list';
+
+                const itemEls = [];
+                items.forEach(item => {
+                    const itemWrap = document.createElement('div');
+                    const hasDetail = Boolean(item.detail);
+                    itemWrap.className = 'tool-activity-item'
+                        + (item.success ? '' : ' error')
+                        + (hasDetail ? ' has-detail' : '');
+
+                    const row = document.createElement('div');
+                    row.className = 'tool-activity-row';
+
+                    const icon = document.createElement('span');
+                    icon.className = 'tool-status-mark';
+                    icon.textContent = item.success ? '✓ 成功 ' : '✕ 失败 ';
+                    row.appendChild(icon);
+
+                    const code = document.createElement('code');
+                    code.textContent = item.name;
+                    row.appendChild(code);
+
+                    if (item.summary) {
+                        const preview = document.createElement('span');
+                        preview.className = 'tool-arg-preview';
+                        preview.textContent = item.summary;
+                        row.appendChild(preview);
+                    }
+
+                    let rowArrow = null;
+                    if (hasDetail) {
+                        rowArrow = document.createElement('span');
+                        rowArrow.className = 'tool-arg-toggle';
+                        rowArrow.textContent = '▸';
+                        row.appendChild(rowArrow);
+                    }
+
+                    itemWrap.appendChild(row);
+
+                    if (hasDetail) {
+                        const pre = document.createElement('pre');
+                        pre.className = 'tool-arg-detail';
+                        pre.textContent = item.detail;
+                        itemWrap.appendChild(pre);
+
+                        row.addEventListener('click', () => {
+                            const expanded = itemWrap.classList.toggle('expanded');
+                            if (rowArrow) rowArrow.textContent = expanded ? '▾' : '▸';
+                        });
+                    }
+
+                    itemEls.push({ itemWrap, rowArrow, hasDetail });
+                    list.appendChild(itemWrap);
+                });
+
+                header.addEventListener('click', () => {
+                    const isCollapsed = wrap.classList.toggle('collapsed');
+                    arrow.textContent = isCollapsed ? '▸' : '▾';
+                    // 单工具卡片展开时同步展开其参数详情，减少一次多余点击
+                    if (!isCollapsed && itemEls.length === 1 && itemEls[0].hasDetail) {
+                        itemEls[0].itemWrap.classList.add('expanded');
+                        if (itemEls[0].rowArrow) itemEls[0].rowArrow.textContent = '▾';
+                    }
+                });
+
+                wrap.appendChild(header);
+                wrap.appendChild(list);
+            }
+
+            // 完成态过程收口：存在最终正文且前置有思考/工具步骤时，收敛为单行「工作了 X 秒 ›」胶囊，
+            // 点击原位展开完整交错思维链与可展开 JSON 工具传参；无最终正文时不折叠以免隐藏中断/纯工具状态
+            function wrapCompletedTurnProcess(contentRoot, elapsedSeconds) {
+                if (!contentRoot) return;
+                const children = Array.from(contentRoot.children);
+                let finalMdIdx = -1;
+                for (let i = children.length - 1; i >= 0; i--) {
+                    if (children[i].classList.contains('assistant-md-block')) {
+                        finalMdIdx = i;
+                        break;
+                    }
+                }
+                if (finalMdIdx <= 0) return;
+
+                const processNodes = children.slice(0, finalMdIdx);
+                const thinkCount = processNodes.filter(el => el.classList.contains('thinking-container')).length;
+                let toolCount = 0;
+                let errorCount = 0;
+                processNodes.forEach(el => {
+                    if (el.classList.contains('tool-activity')) {
+                        const rows = el.querySelectorAll('.tool-activity-item');
+                        toolCount += rows.length;
+                        errorCount += el.querySelectorAll('.tool-activity-item.error').length;
+                    }
+                });
+                if (thinkCount === 0 && toolCount === 0) return;
+
+                const wrap = document.createElement('div');
+                wrap.className = 'turn-process collapsed' + (errorCount > 0 ? ' has-error' : '');
+
+                const header = document.createElement('div');
+                header.className = 'turn-process-header';
+
+                const parts = [];
+                if (elapsedSeconds && Number(elapsedSeconds) > 0) {
+                    parts.push(`工作了 ${formatDuration(elapsedSeconds)}`);
+                    if (toolCount > 0) parts.push(`${toolCount} 个工具`);
+                } else if (toolCount > 0 && thinkCount > 0) {
+                    parts.push(`已思考并调用 ${toolCount} 个工具`);
+                } else if (toolCount > 0) {
+                    parts.push(`已执行 ${toolCount} 个工具`);
+                } else {
+                    parts.push(thinkCount > 1 ? `已思考 ${thinkCount} 轮` : '思考过程');
+                }
+                if (errorCount > 0) {
+                    parts.push(`${errorCount} 失败`);
+                }
+
+                const label = document.createElement('span');
+                label.className = 'turn-process-label';
+                label.textContent = parts.join(' · ');
+
+                const chevron = document.createElement('span');
+                chevron.className = 'turn-process-chevron';
+                chevron.textContent = '›';
+
+                header.appendChild(label);
+                header.appendChild(chevron);
+
+                const body = document.createElement('div');
+                body.className = 'turn-process-body';
+                processNodes.forEach(node => body.appendChild(node));
+
+                header.addEventListener('click', () => {
+                    const isCollapsed = wrap.classList.toggle('collapsed');
+                    chevron.textContent = isCollapsed ? '›' : '⌄';
+                    // 若内部仅有单一思考块，展开外层时一并展开思考正文减少二次点击
+                    if (!isCollapsed && processNodes.length === 1 && processNodes[0].classList.contains('thinking-container')) {
+                        processNodes[0].classList.remove('collapsed');
+                        const t = processNodes[0].querySelector('.thinking-toggle');
+                        if (t) t.textContent = '▾';
+                    }
+                });
+
+                wrap.appendChild(header);
+                wrap.appendChild(body);
+                contentRoot.insertBefore(wrap, children[finalMdIdx]);
+            }
+
+            // 兼容旧版直接传入 Markdown 工具状态段落的折叠展示
+            function collapseToolStatusBlocks(contentEl) {
+                if (!contentEl) return;
+                const children = Array.from(contentEl.children);
+                const toolRegex = /^执行(成功|失败)\s+(.+)$/;
+
+                let idx = 0;
+                while (idx < children.length) {
+                    const run = [];
+                    while (idx < children.length) {
+                        const node = children[idx];
+                        if (node.tagName === 'P' && node.children.length === 1 && node.children[0].tagName === 'CODE') {
+                            const txt = node.textContent.trim();
+                            const m = txt.match(toolRegex);
+                            if (m) {
+                                run.push({
+                                    node,
+                                    name: node.children[0].textContent.trim(),
+                                    success: m[1] === '成功',
+                                    summary: '',
+                                    detail: '',
+                                });
+                                idx++;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+
+                    if (run.length > 0) {
+                        const wrap = buildToolActivityBlock(run);
+                        contentEl.insertBefore(wrap, run[0].node);
+                        run.forEach(r => r.node.remove());
+                    } else {
+                        idx++;
+                    }
+                }
             }
 
             function scheduleStreamFlush(state) {
@@ -124,22 +890,89 @@
                 const el = document.documentElement;
                 const isScrolledToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
 
-                if (state.thinkingDirty) {
-                    state.thinkingDirty = false;
-                    if (state.thinking.raw.trim()) {
-                        state.thinkingContainer.style.display = 'block';
+                for (const seg of state.segments) {
+                    if (!seg.dirty) continue;
+                    seg.dirty = false;
+                    if (seg.type === 'thinking') {
+                        if (seg.channel.raw.trim()) {
+                            seg.el.style.display = 'block';
+                        }
+                        flushStreamChannel(seg.channel, false);
+                    } else if (seg.type === 'content') {
+                        flushStreamChannel(seg.channel, true);
                     }
-                    flushStreamChannel(state.thinking, false);
-                }
-
-                if (state.contentDirty) {
-                    state.contentDirty = false;
-                    flushStreamChannel(state.content, true);
                 }
 
                 if (isScrolledToBottom) {
                     window.scrollTo(0, document.body.scrollHeight);
                 }
+            }
+
+            function collapseTrailingThinking(state) {
+                for (const seg of state.segments) {
+                    if (seg.type === 'thinking' && !seg.el.classList.contains('collapsed')) {
+                        collapseThinkingBlock(seg.el);
+                    }
+                }
+            }
+
+            function ensureStreamSegment(state, type) {
+                const last = state.segments.length ? state.segments[state.segments.length - 1] : null;
+                if (last && last.type === type) {
+                    return last;
+                }
+
+                if (type !== 'thinking') {
+                    collapseTrailingThinking(state);
+                }
+
+                if (type === 'thinking') {
+                    const { container, body } = buildThinkingBlock(false);
+                    container.style.display = 'none';
+                    const committed = document.createElement('div');
+                    committed.className = 'stream-committed';
+                    const tail = document.createElement('div');
+                    tail.className = 'stream-tail';
+                    body.appendChild(committed);
+                    body.appendChild(tail);
+                    state.contentRoot.appendChild(container);
+                    const seg = {
+                        type: 'thinking',
+                        el: container,
+                        body,
+                        channel: createStreamChannel(committed, tail),
+                        dirty: false,
+                    };
+                    state.segments.push(seg);
+                    return seg;
+                }
+
+                if (type === 'tool') {
+                    const items = [];
+                    const wrap = buildToolActivityBlock(items);
+                    state.contentRoot.appendChild(wrap);
+                    const seg = { type: 'tool', el: wrap, items, dirty: false };
+                    state.segments.push(seg);
+                    return seg;
+                }
+
+                const block = document.createElement('div');
+                block.className = 'assistant-md-block';
+                const committed = document.createElement('div');
+                committed.className = 'stream-committed';
+                const tail = document.createElement('div');
+                tail.className = 'stream-tail';
+                block.appendChild(committed);
+                block.appendChild(tail);
+                state.contentRoot.appendChild(block);
+                const seg = {
+                    type: 'content',
+                    el: block,
+                    channel: createStreamChannel(committed, tail),
+                    dirty: false,
+                };
+                state.segments.push(seg);
+                return seg;
             }
 
             function bindForkButton(messageDiv, forkPrefixLen) {
@@ -154,34 +987,36 @@
                 }
             }
 
-            function getCurrentTime() {
-                const now = new Date();
-                const hours = String(now.getHours()).padStart(2, '0');
-                const minutes = String(now.getMinutes()).padStart(2, '0');
-                return `${hours}:${minutes}`;
-            }
-
-            // 通用复制函数，带成功/失败反馈和 CSS 状态类
+            // 通用复制函数：图标按钮通过切换 SVG 与状态类反馈，文本按钮通过文字反馈
             function copyText(text, button, successText) {
-                successText = successText || '已复制 ✓';
                 if (!text) return;
+                const isIconBtn = button.classList.contains('icon-action-btn');
 
                 navigator.clipboard.writeText(text).then(() => {
-                    const oldText = button.innerText;
-                    button.innerText = successText;
+                    const prevHtml = button.innerHTML;
+                    const prevTitle = button.title;
+                    if (isIconBtn) {
+                        button.innerHTML = SVG_CHECK;
+                        button.title = '已复制';
+                    } else {
+                        button.textContent = successText || '已复制';
+                    }
                     button.classList.add('copied');
                     button.disabled = true;
                     setTimeout(() => {
-                        button.innerText = oldText;
+                        button.innerHTML = prevHtml;
+                        button.title = prevTitle;
                         button.classList.remove('copied');
                         button.disabled = false;
                     }, 1500);
                 }).catch(() => {
-                    const oldText = button.innerText;
-                    button.innerText = '复制失败';
+                    const prevHtml = button.innerHTML;
+                    if (!isIconBtn) {
+                        button.textContent = '复制失败';
+                    }
                     button.classList.add('copy-error');
                     setTimeout(() => {
-                        button.innerText = oldText;
+                        button.innerHTML = prevHtml;
                         button.classList.remove('copy-error');
                     }, 1500);
                 });
@@ -207,7 +1042,17 @@
                 return parts.join('\n\n').trim();
             }
 
+            function stripToolLinesForCopy(rawContent) {
+                return String(rawContent || '')
+                    .replace(/\[执行工具: [^\]]+\]\s*/g, '')
+                    .replace(/^\s*执行(?:成功|失败)\s+`[^`]+`\s*$/gm, '')
+                    .replace(/\n{3,}/g, '\n\n')
+                    .trim();
+            }
+
             window.clearHistory = function() {
+                mermaidRenderEpoch++;
+                closeMermaidLightbox();
                 for (const state of streamStates.values()) {
                     if (state.rafId !== null) {
                         cancelAnimationFrame(state.rafId);
@@ -215,6 +1060,48 @@
                 }
                 streamStates.clear();
                 document.getElementById('history').innerHTML = '';
+                updateTurnMinimap();
+            }
+
+            window.appendCompactionDivider = function(summaryText) {
+                const history = document.getElementById('history');
+                const card = document.createElement('div');
+                card.className = 'compaction-divider collapsed';
+
+                const header = document.createElement('div');
+                header.className = 'compaction-header';
+
+                const label = document.createElement('span');
+                label.className = 'compaction-label';
+                label.textContent = '以上历史已压缩为摘要 · 点击展开';
+
+                const toggle = document.createElement('span');
+                toggle.className = 'compaction-toggle';
+                toggle.textContent = '▸';
+
+                header.appendChild(label);
+                header.appendChild(toggle);
+
+                const body = document.createElement('div');
+                body.className = 'compaction-body';
+                body.innerHTML = summaryText ? md.render(String(summaryText)) : '';
+
+                header.addEventListener('click', function() {
+                    if (card.classList.contains('collapsed')) {
+                        card.classList.remove('collapsed');
+                        label.textContent = '以上历史已压缩为摘要 · 点击收起';
+                        toggle.textContent = '▾';
+                    } else {
+                        card.classList.add('collapsed');
+                        label.textContent = '以上历史已压缩为摘要 · 点击展开';
+                        toggle.textContent = '▸';
+                    }
+                });
+
+                card.appendChild(header);
+                card.appendChild(body);
+                history.appendChild(card);
+                scrollToBottom();
             }
 
             window.appendUserMessage = function(content, attachments) {
@@ -226,13 +1113,26 @@
                 const attachmentHtml = attachments.length
                     ? `
                         <div class="attachment-list">
-                            <div class="attachment-label">附件 (${attachments.length})</div>
-                            ${attachments.map(item => `
-                                <div class="attachment-item">
-                                    <span class="attachment-kind">[${md.utils.escapeHtml(item.kind)}]</span>
-                                    <span class="attachment-source">${md.utils.escapeHtml(item.source)}</span>
-                                </div>
-                            `).join('')}
+                            ${attachments.map(item => {
+                                const src = String(item.source || '');
+                                const display = md.utils.escapeHtml(item.name || src);
+                                const kind = md.utils.escapeHtml(item.kind || 'file');
+                                if (src && !/^(https?:|javascript:|data:)/i.test(src)) {
+                                    const href = `vnag://open?p=${encodeURIComponent(src)}`;
+                                    return `
+                                        <a class="attachment-item file-chip" href="${href}" title="点击打开 ${md.utils.escapeHtml(src)}">
+                                            <span class="attachment-kind">${kind}</span>
+                                            <span class="attachment-source">${display}</span>
+                                        </a>
+                                    `;
+                                }
+                                return `
+                                    <div class="attachment-item">
+                                        <span class="attachment-kind">${kind}</span>
+                                        <span class="attachment-source">${display}</span>
+                                    </div>
+                                `;
+                            }).join('')}
                         </div>
                     `
                     : '';
@@ -240,87 +1140,98 @@
                 messageDiv.dataset.rawUserContent = buildUserMessageText(content, attachments);
 
                 messageDiv.innerHTML = `
-                    <div class="message-header">
-                        <div class="icon">🧐</div>
-                        <div class="role">用户</div>
-                        <div class="timestamp">${getCurrentTime()}</div>
-                        <button class="copy-user-button" title="复制消息" aria-label="复制用户消息内容">📋</button>
+                    <div class="user-actions">
+                        <button class="copy-user-button icon-action-btn" type="button" title="复制消息" aria-label="复制用户消息内容">${SVG_COPY}</button>
                     </div>
                     <div class="message-content">${content}</div>
                     ${attachmentHtml}
                 `;
 
-                // 添加用户消息复制按钮事件
                 const copyBtn = messageDiv.querySelector('.copy-user-button');
                 copyBtn.addEventListener('click', function() {
-                    copyText(messageDiv.dataset.rawUserContent, this, '已复制 ✓');
+                    copyText(messageDiv.dataset.rawUserContent, this);
                 });
 
+                history.appendChild(messageDiv);
+                updateTurnMinimap();
+                scrollToBottom();
+            }
+
+            window.appendAssistantSegments = function(segments, assistantName, inputTokens, outputTokens, forkPrefixLen) {
+                if (!Array.isArray(segments) || !segments.length) return;
+                const history = document.getElementById("history");
+                const messageDiv = document.createElement("div");
+                messageDiv.className = "message assistant";
+
+                let usageHtml = '';
+                if (inputTokens > 0 || outputTokens > 0) {
+                    usageHtml = `<span class="token-usage">In ${inputTokens.toLocaleString()} · Out ${outputTokens.toLocaleString()}</span>`;
+                }
+
+                messageDiv.innerHTML = `
+                    <div class="message-content"></div>
+                    <div class="message-footer">
+                        ${usageHtml}
+                        <a class="fork-button icon-action-btn" title="从此处创建分支会话" aria-label="从此处分叉" style="display: none;">${SVG_FORK}</a>
+                        <button class="copy-all-button icon-action-btn" type="button" title="复制全文" aria-label="复制完整回复内容">${SVG_COPY}</button>
+                    </div>
+                `;
+
+                const contentRoot = messageDiv.querySelector('.message-content');
+                const rawContentParts = [];
+
+                for (const seg of segments) {
+                    if (!seg || !seg.type) continue;
+                    if (seg.type === 'thinking') {
+                        const text = String(seg.text || '');
+                        if (!text.trim()) continue;
+                        const { container, body } = buildThinkingBlock(true);
+                        body.innerHTML = md.render(text);
+                        contentRoot.appendChild(container);
+                    } else if (seg.type === 'tool') {
+                        const items = Array.isArray(seg.items) ? seg.items : [];
+                        if (!items.length) continue;
+                        contentRoot.appendChild(buildToolActivityBlock(items));
+                    } else if (seg.type === 'content') {
+                        const text = String(seg.text || '');
+                        if (!text) continue;
+                        rawContentParts.push(text);
+                        const block = document.createElement('div');
+                        block.className = 'assistant-md-block';
+                        block.innerHTML = md.render(text);
+                        collapseToolStatusBlocks(block);
+                        renderMermaidBlocks(block);
+                        addCopyButtons(block);
+                        enhanceFileLinks(block);
+                        contentRoot.appendChild(block);
+                    }
+                }
+
+                if (!contentRoot.children.length) return;
+
+                wrapCompletedTurnProcess(contentRoot, 0);
+                messageDiv.dataset.rawContent = rawContentParts.join('\n\n');
+                bindForkButton(messageDiv, forkPrefixLen || 0);
+                addCopyAllButtonEvent(messageDiv);
                 history.appendChild(messageDiv);
                 scrollToBottom();
             }
 
             window.appendAssistantMessage = function(markdownContent, assistantName, thinkingContent, inputTokens, outputTokens, forkPrefixLen) {
-                const history = document.getElementById("history");
-                const messageDiv = document.createElement("div");
-                messageDiv.className = "message assistant";
-                
-                // 存储原始 markdown 内容用于复制
-                messageDiv.dataset.rawContent = markdownContent;
-                
-                const htmlContent = md.render(markdownContent);
-                const roleName = md.utils.escapeHtml(assistantName || 'Assistant');
-
-                // 构建 thinking 部分的 HTML
-                let thinkingHtml = '';
-                if (thinkingContent && thinkingContent.trim()) {
-                    const thinkingRendered = md.render(thinkingContent);
-                    thinkingHtml = `
-                        <div class="thinking-container">
-                            <div class="thinking-header">
-                                <span class="thinking-icon">💡</span>
-                                <span class="thinking-label">思考过程</span>
-                                <span class="thinking-toggle">▼</span>
-                            </div>
-                            <div class="thinking-content">${thinkingRendered}</div>
-                        </div>
-                    `;
+                const segments = [];
+                if (thinkingContent && String(thinkingContent).trim()) {
+                    segments.push({ type: 'thinking', text: String(thinkingContent) });
                 }
-
-                // 构建 token usage 显示的 HTML
-                let usageHtml = '';
-                if (inputTokens > 0 || outputTokens > 0) {
-                    usageHtml = `<span class="token-usage">In ${inputTokens.toLocaleString()} / Out ${outputTokens.toLocaleString()}</span>`;
+                if (markdownContent) {
+                    segments.push({ type: 'content', text: String(markdownContent) });
                 }
-
-                messageDiv.innerHTML = `
-                    <div class="message-header">
-                        <div class="icon">🤖</div>
-                        <div class="role">${roleName}</div>
-                        <div class="timestamp">${getCurrentTime()}</div>
-                    </div>
-                    ${thinkingHtml}
-                    <div class="message-content">${htmlContent}</div>
-                    <div class="message-footer">
-                        ${usageHtml}
-                        <a class="fork-button" title="从此处创建分支会话" aria-label="从此处分叉" style="display: none;">🌿 分叉</a>
-                        <button class="copy-all-button" title="复制全文" aria-label="复制完整回复内容">📋 复制</button>
-                    </div>
-                `;
-
-                bindForkButton(messageDiv, forkPrefixLen || 0);
-
-                // 添加全文复制按钮事件
-                addCopyAllButtonEvent(messageDiv);
-
-                // 添加折叠/展开功能（如果有 thinking）
-                if (thinkingContent && thinkingContent.trim()) {
-                    addThinkingToggle(messageDiv);
-                }
-
-                addCopyButtons(messageDiv);
-                history.appendChild(messageDiv);
-                scrollToBottom();
+                window.appendAssistantSegments(
+                    segments,
+                    assistantName,
+                    inputTokens || 0,
+                    outputTokens || 0,
+                    forkPrefixLen || 0
+                );
             }
 
             window.startAssistantMessage = function(msgId, assistantName) {
@@ -330,54 +1241,23 @@
                 messageDiv.className = "message assistant";
                 messageDiv.dataset.rawContent = '';
 
-                const roleName = md.utils.escapeHtml(assistantName || 'Assistant');
-
                 messageDiv.innerHTML = `
-                    <div class="message-header">
-                        <div class="icon">🤖</div>
-                        <div class="role">${roleName}</div>
-                        <div class="timestamp">${getCurrentTime()}</div>
-                    </div>
-                    <div class="thinking-container" style="display: none;">
-                        <div class="thinking-header">
-                            <span class="thinking-icon">💡</span>
-                            <span class="thinking-label">思考过程</span>
-                            <span class="thinking-toggle">▼</span>
-                        </div>
-                        <div class="thinking-content">
-                            <div class="stream-committed"></div>
-                            <div class="stream-tail"></div>
-                        </div>
-                    </div>
-                    <div class="message-content">
-                        <div class="stream-committed"></div>
-                        <div class="stream-tail"></div>
-                    </div>
+                    <div class="message-content"></div>
                     <div class="message-footer">
-                        <a class="fork-button" title="从此处创建分支会话" aria-label="从此处分叉" style="display: none;">🌿 分叉</a>
-                        <button class="copy-all-button" title="复制全文" aria-label="复制完整回复内容" disabled>📋 复制</button>
+                        <a class="fork-button icon-action-btn" title="从此处创建分支会话" aria-label="从此处分叉" style="display: none;">${SVG_FORK}</a>
+                        <button class="copy-all-button icon-action-btn" type="button" title="复制全文" aria-label="复制完整回复内容" disabled>${SVG_COPY}</button>
                     </div>
                 `;
 
-                const thinkingContainer = messageDiv.querySelector('.thinking-container');
-                const thinkingCommitted = thinkingContainer.querySelector('.stream-committed');
-                const thinkingTail = thinkingContainer.querySelector('.stream-tail');
-                const contentDiv = messageDiv.querySelector('.message-content');
-                const contentCommitted = contentDiv.querySelector('.stream-committed');
-                const contentTail = contentDiv.querySelector('.stream-tail');
-
+                const contentRoot = messageDiv.querySelector('.message-content');
                 streamStates.set(msgId, {
                     messageDiv,
-                    thinkingContainer,
-                    thinking: createStreamChannel(thinkingCommitted, thinkingTail),
-                    content: createStreamChannel(contentCommitted, contentTail),
-                    thinkingDirty: false,
-                    contentDirty: false,
+                    contentRoot,
+                    segments: [],
                     rafId: null,
                 });
 
                 addCopyAllButtonEvent(messageDiv);
-                addThinkingToggle(messageDiv);
                 history.appendChild(messageDiv);
                 scrollToBottom();
             }
@@ -385,66 +1265,80 @@
             window.appendThinkingDelta = function(msgId, thinkingDelta) {
                 const state = streamStates.get(msgId);
                 if (!state || !thinkingDelta) return;
-                advanceChannelScan(state.thinking, thinkingDelta);
-                state.thinkingDirty = true;
+                const isNew = !state.segments.length || state.segments[state.segments.length - 1].type !== 'thinking';
+                const delta = isNew ? String(thinkingDelta).replace(/^\n+/, '') : String(thinkingDelta);
+                if (!delta) return;
+                const seg = ensureStreamSegment(state, 'thinking');
+                advanceChannelScan(seg.channel, delta);
+                seg.dirty = true;
                 scheduleStreamFlush(state);
+            }
+
+            window.appendToolEvent = function(msgId, toolName, success, argsSummary, argsJson) {
+                const state = streamStates.get(msgId);
+                if (!state || !toolName) return;
+                if (state.rafId !== null) {
+                    cancelAnimationFrame(state.rafId);
+                    state.rafId = null;
+                }
+                flushStreamState(state);
+
+                const el = document.documentElement;
+                const isScrolledToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
+
+                const seg = ensureStreamSegment(state, 'tool');
+                seg.items.push({
+                    name: String(toolName),
+                    success: Boolean(success),
+                    summary: String(argsSummary || ''),
+                    detail: String(argsJson || ''),
+                });
+                renderToolActivityBlock(seg.el, seg.items);
+
+                if (isScrolledToBottom) {
+                    window.scrollTo(0, document.body.scrollHeight);
+                }
             }
 
             window.appendAssistantDelta = function(msgId, contentDelta) {
                 const state = streamStates.get(msgId);
                 if (!state || !contentDelta) return;
-                advanceChannelScan(state.content, contentDelta);
-                state.contentDirty = true;
+                const seg = ensureStreamSegment(state, 'content');
+                advanceChannelScan(seg.channel, String(contentDelta));
+                seg.dirty = true;
                 scheduleStreamFlush(state);
             }
 
-            // 保留旧全量接口兼容；非前缀替换时清理流式通道避免悬空 DOM 引用
             window.updateThinking = function(msgId, thinkingContent) {
                 const state = streamStates.get(msgId);
-                if (state && thinkingContent.startsWith(state.thinking.raw)) {
-                    const delta = thinkingContent.slice(state.thinking.raw.length);
-                    if (delta) {
-                        window.appendThinkingDelta(msgId, delta);
-                    }
-                    return;
-                }
                 if (state) {
-                    if (state.rafId !== null) cancelAnimationFrame(state.rafId);
-                    streamStates.delete(msgId);
-                }
-                const messageDiv = document.getElementById(msgId);
-                if (messageDiv) {
-                    const thinkingContainer = messageDiv.querySelector('.thinking-container');
-                    const thinkingContentDiv = messageDiv.querySelector('.thinking-content');
-                    if (thinkingContent && thinkingContent.trim()) {
-                        thinkingContainer.style.display = 'block';
+                    const seg = ensureStreamSegment(state, 'thinking');
+                    if (thinkingContent.startsWith(seg.channel.raw)) {
+                        const delta = thinkingContent.slice(seg.channel.raw.length);
+                        if (delta) window.appendThinkingDelta(msgId, delta);
+                        return;
                     }
-                    thinkingContentDiv.innerHTML = md.render(thinkingContent);
+                    seg.channel.raw = thinkingContent;
+                    seg.el.style.display = thinkingContent.trim() ? 'block' : 'none';
+                    seg.body.innerHTML = md.render(thinkingContent);
                 }
             }
 
             window.updateAssistantMessage = function(msgId, markdownContent) {
                 const state = streamStates.get(msgId);
-                if (state && markdownContent.startsWith(state.content.raw)) {
-                    const delta = markdownContent.slice(state.content.raw.length);
-                    if (delta) {
-                        window.appendAssistantDelta(msgId, delta);
-                    }
-                    return;
-                }
                 if (state) {
-                    if (state.rafId !== null) cancelAnimationFrame(state.rafId);
-                    streamStates.delete(msgId);
-                }
-                const messageDiv = document.getElementById(msgId);
-                if (messageDiv) {
-                    messageDiv.dataset.rawContent = markdownContent;
-                    const contentDiv = messageDiv.querySelector('.message-content');
-                    contentDiv.innerHTML = md.render(markdownContent);
+                    const seg = ensureStreamSegment(state, 'content');
+                    if (markdownContent.startsWith(seg.channel.raw)) {
+                        const delta = markdownContent.slice(seg.channel.raw.length);
+                        if (delta) window.appendAssistantDelta(msgId, delta);
+                        return;
+                    }
+                    seg.channel.raw = markdownContent;
+                    seg.el.innerHTML = md.render(markdownContent);
                 }
             }
 
-            window.finishAssistantMessage = function(msgId, inputTokens, outputTokens, forkPrefixLen) {
+            window.finishAssistantMessage = function(msgId, inputTokens, outputTokens, forkPrefixLen, elapsedSeconds) {
                 const state = streamStates.get(msgId);
                 const messageDiv = state ? state.messageDiv : document.getElementById(msgId);
                 if (!messageDiv) return;
@@ -454,46 +1348,69 @@
                         cancelAnimationFrame(state.rafId);
                         state.rafId = null;
                     }
-                    // 首帧前失败或停止时，仅移除本轮的空占位。
-                    if (!state.content.raw.trim() && !state.thinking.raw.trim()) {
-                        streamStates.delete(msgId);
+
+                    const rawContentParts = [];
+                    let hasVisibleSegment = false;
+
+                    for (const seg of state.segments) {
+                        if (seg.type === 'thinking') {
+                            if (seg.channel.raw.trim()) {
+                                hasVisibleSegment = true;
+                                seg.el.style.display = 'block';
+                                seg.body.innerHTML = md.render(seg.channel.raw);
+                                collapseThinkingBlock(seg.el);
+                            } else {
+                                seg.el.remove();
+                            }
+                        } else if (seg.type === 'tool') {
+                            if (seg.items.length) {
+                                hasVisibleSegment = true;
+                                renderToolActivityBlock(seg.el, seg.items);
+                            } else {
+                                seg.el.remove();
+                            }
+                        } else if (seg.type === 'content') {
+                            if (seg.channel.raw.trim()) {
+                                hasVisibleSegment = true;
+                                rawContentParts.push(seg.channel.raw);
+                                seg.el.innerHTML = md.render(seg.channel.raw);
+                                collapseToolStatusBlocks(seg.el);
+                                renderMermaidBlocks(seg.el);
+                                addCopyButtons(seg.el);
+                                enhanceFileLinks(seg.el);
+                            } else {
+                                seg.el.remove();
+                            }
+                        }
+                    }
+
+                    streamStates.delete(msgId);
+
+                    if (!hasVisibleSegment) {
                         messageDiv.remove();
                         return;
                     }
-                    // 定稿时按完整 Markdown 渲染一次，确保空行列表、后置引用链接、列表内代码块等与历史重开 100% 一致
-                    const thinkingContentDiv = state.thinkingContainer.querySelector('.thinking-content');
-                    if (state.thinking.raw.trim()) {
-                        state.thinkingContainer.style.display = 'block';
-                        thinkingContentDiv.innerHTML = md.render(state.thinking.raw);
-                    } else {
-                        thinkingContentDiv.innerHTML = '';
-                    }
-                    const contentDiv = messageDiv.querySelector('.message-content');
-                    messageDiv.dataset.rawContent = state.content.raw;
-                    contentDiv.innerHTML = state.content.raw ? md.render(state.content.raw) : '';
-                    streamStates.delete(msgId);
+                    wrapCompletedTurnProcess(state.contentRoot, elapsedSeconds || 0);
+                    messageDiv.dataset.rawContent = rawContentParts.join('\n\n');
                 }
 
                 addCopyButtons(messageDiv);
 
-                // 启用全文复制按钮与可选分叉链接
                 const copyAllBtn = messageDiv.querySelector('.copy-all-button');
                 if (copyAllBtn) {
                     copyAllBtn.disabled = false;
                 }
                 bindForkButton(messageDiv, forkPrefixLen || 0);
 
-                // 添加 Token 使用量显示（防止重复插入）
                 if ((inputTokens > 0 || outputTokens > 0) && !messageDiv.querySelector('.token-usage')) {
                     const footer = messageDiv.querySelector('.message-footer');
                     const usageSpan = document.createElement('span');
                     usageSpan.className = 'token-usage';
-                    usageSpan.innerText = `In ${inputTokens.toLocaleString()} / Out ${outputTokens.toLocaleString()}`;
+                    usageSpan.textContent = `In ${inputTokens.toLocaleString()} · Out ${outputTokens.toLocaleString()}`;
                     footer.insertBefore(usageSpan, footer.firstChild);
                 }
             }
 
-            // 常用语言的友好显示名称映射
             const langDisplayNames = {
                 'csharp': 'C#', 'cs': 'C#',
                 'cpp': 'C++', 'cc': 'C++',
@@ -522,38 +1439,35 @@
                 'fsharp': 'F#', 'vb': 'VB.NET', 'vbnet': 'VB.NET',
                 'graphql': 'GraphQL',
                 'proto': 'Protobuf', 'protobuf': 'Protobuf',
+                'mermaid': 'Mermaid',
             };
 
             function addCopyButtons(element) {
                 const pres = element.querySelectorAll('pre');
                 pres.forEach(pre => {
-                    // 防重复：已有头部栏则跳过
+                    if (pre.classList.contains('tool-arg-detail') || pre.classList.contains('mermaid-source')) return;
                     if (pre.querySelector('.code-header')) return;
-
                     const code = pre.querySelector('code');
                     if (!code) return;
 
-                    // 创建代码块头部栏
                     const header = document.createElement('div');
                     header.className = 'code-header';
 
-                    // 语言标签（优先使用映射表，未匹配则保留原始值）
                     const lang = pre.dataset.lang;
                     const langLabel = document.createElement('span');
                     langLabel.className = 'code-lang';
-                    langLabel.textContent = lang ? (langDisplayNames[lang.toLowerCase()] || lang) : '';
+                    langLabel.textContent = lang ? (langDisplayNames[lang.toLowerCase()] || lang) : 'Code';
                     header.appendChild(langLabel);
 
-                    // 复制按钮
                     const button = document.createElement('button');
                     button.className = 'copy-button';
                     button.type = 'button';
                     button.title = '复制代码';
                     button.setAttribute('aria-label', '复制代码到剪贴板');
-                    button.innerText = '复制代码';
+                    button.textContent = '复制';
 
                     button.addEventListener('click', () => {
-                        copyText(code.innerText, button, '已复制 ✓');
+                        copyText(code.innerText, button, '已复制');
                     });
 
                     header.appendChild(button);
@@ -565,34 +1479,10 @@
                 const copyAllBtn = messageDiv.querySelector('.copy-all-button');
                 if (copyAllBtn) {
                     copyAllBtn.addEventListener('click', function() {
-                        let rawContent = messageDiv.dataset.rawContent;
-                        // 移除工具调用记录
-                        rawContent = rawContent.replace(/\[执行工具: [^\]]+\]\s*/g, '');
-                        // 清理多余的空行
-                        rawContent = rawContent.replace(/\n{3,}/g, '\n\n').trim();
-                        copyText(rawContent, this, '已复制 ✓');
+                        const cleaned = stripToolLinesForCopy(messageDiv.dataset.rawContent);
+                        copyText(cleaned, this);
                     });
                 }
-            }
-
-            function addThinkingToggle(messageDiv) {
-                const thinkingHeader = messageDiv.querySelector('.thinking-header');
-                if (!thinkingHeader) return;
-                thinkingHeader.addEventListener('click', function() {
-                    const container = this.parentElement;
-                    const content = container.querySelector('.thinking-content');
-                    const toggle = container.querySelector('.thinking-toggle');
-                    
-                    if (container.classList.contains('collapsed')) {
-                        container.classList.remove('collapsed');
-                        content.style.display = 'block';
-                        toggle.textContent = '▼';
-                    } else {
-                        container.classList.add('collapsed');
-                        content.style.display = 'none';
-                        toggle.textContent = '▶';
-                    }
-                });
             }
 
             function scrollToBottom() {
