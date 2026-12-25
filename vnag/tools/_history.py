@@ -13,7 +13,7 @@ import re
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 from weakref import WeakSet
 
-from ..compaction import PRUNE_THRESHOLD_CHARS, canonical_json, is_continuation_message
+from ..compaction import PRUNE_THRESHOLD_CHARS, canonical_json, is_internal_user_message
 from ..constant import Role
 from ..gateway import redact_diagnostic_text
 from ..local import LocalTool
@@ -262,7 +262,7 @@ def _extract_message_entries(
     exclude_tool_name: str,
 ) -> list[HistoryEntry]:
     """从单条非系统消息提取允许回查的脱敏条目，跳过推理载荷、框架提醒与回查自身。"""
-    if msg_index <= 0 or msg.role == Role.SYSTEM or is_continuation_message(msg):
+    if msg_index <= 0 or msg.role == Role.SYSTEM or is_internal_user_message(msg):
         return []
 
     is_summarized: bool = has_summary and msg_index < offset

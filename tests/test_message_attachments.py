@@ -65,15 +65,11 @@ def test_agent_recognizes_attachment_only_round() -> None:
 
     assert agent.round_start == 1
     assert agent.round_prompt == ""
-    assert len(agent.round_attachments) == 1
-    assert agent.round_attachments[0].path == "demo.png"
-
-    agent.delete_round()
-
-    assert [message.role for message in agent.session.messages] == [Role.SYSTEM]
+    assert len(agent.session.messages[1].attachments) == 1
+    assert agent.session.messages[1].attachments[0].path == "demo.png"
 
 
-def test_agent_stream_keeps_attachments_for_resend() -> None:
+def test_agent_stream_keeps_attachments_in_history() -> None:
     engine: Any = FakeEngine()
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     session = Session(
@@ -98,14 +94,7 @@ def test_agent_stream_keeps_attachments_for_resend() -> None:
     assert engine.last_request is not None
     assert engine.last_request.messages[-1].attachments == attachments
     assert agent.round_prompt == "请总结这个文件"
-    assert agent.round_attachments == attachments
     assert agent.messages[-2].attachments == attachments
-
-    prompt, resent_attachments = agent.pop_round()
-
-    assert prompt == "请总结这个文件"
-    assert resent_attachments == attachments
-    assert [message.role for message in agent.messages] == [Role.SYSTEM]
 
 
 def test_completion_gateway_uses_image_url_for_remote_attachment() -> None:

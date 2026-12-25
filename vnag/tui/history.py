@@ -10,7 +10,7 @@ import re
 import time
 from typing import Final
 
-from ..compaction import is_continuation_message
+from ..compaction import is_internal_user_message
 from ..constant import Role
 from ..gateway import redact_diagnostic_text
 from ..object import Session, ToolCall, ToolResult
@@ -306,7 +306,7 @@ def project_session_history(session: Session, *, cwd: Path) -> list[HistoryEntry
                     _attach_tool_result(entries, pending_tools, result)
                 pending_tools.clear()
 
-            if message.content and not is_continuation_message(message):
+            if message.content and not is_internal_user_message(message):
                 entries.append(HistoryEntry(kind="user", content=message.content))
             continue
 

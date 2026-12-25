@@ -58,14 +58,13 @@ SLASH_COMMANDS: Final[tuple[SlashCommandSpec, ...]] = (
     SlashCommandSpec("/gateway", "/gateway [name]", "选择或切换已注册厂商网关"),
     SlashCommandSpec("/reasoning", "/reasoning [effort|default]", "设置或重置会话推理强度档位"),
     SlashCommandSpec("/permission", "/permission [mode]", "切换权限模式（ask / read_only / full_auto）"),
-    SlashCommandSpec("/profile", "/profile [name]", "切换智能体 Profile（开发助手/全能助手/聊天助手）"),
+    SlashCommandSpec("/profile", "/profile [name]", "选择或按名称切换智能体 Profile"),
     SlashCommandSpec("/fork", "/fork [name]", "基于当前会话历史创建分支会话"),
     SlashCommandSpec("/compact", "/compact", "手动执行上下文滚动摘要压缩"),
     SlashCommandSpec("/reload", "/reload [mcp <server>]", "热刷新 Skills 目录或重连单个 MCP 服务"),
     SlashCommandSpec("/export", "/export [path]", "将当前会话导出为工作区 Markdown 文件"),
     SlashCommandSpec("/clear", "/clear", "清空屏幕对话视图（不删除会话历史）"),
     SlashCommandSpec("/copy", "/copy [n]", "复制最近一条助手回复（传数字复制第 n 个代码块）"),
-    SlashCommandSpec("/retry", "/retry", "撤回并重发上一轮对话"),
     SlashCommandSpec("/title", "/title", "基于当前会话内容自动生成标题"),
     SlashCommandSpec("/stats", "/stats", "查看当前会话统计、Token 与上下文窗口占用"),
     SlashCommandSpec("/help", "/help", "显示快捷键与斜杠命令帮助"),
@@ -202,7 +201,7 @@ def revalidate_image_attachments(
     *,
     policy: PathPolicy,
 ) -> tuple[list[Attachment], list[str]]:
-    """复验 `/retry` 等复用路径上的本地图片附件，防止重发前文件被替换、删除或越界软链。"""
+    """复验复用路径上的本地图片附件，防止发送前文件被替换、删除或越界软链。"""
     validated: list[Attachment] = []
     warnings: list[str] = []
     seen_paths: set[str] = set()

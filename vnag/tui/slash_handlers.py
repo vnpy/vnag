@@ -22,7 +22,6 @@ from .commands import (
     PERMISSION_MODE_OPTIONS,
     format_help_text,
     parse_slash_command,
-    revalidate_image_attachments,
 )
 from .history import detect_git_branch, export_session_markdown
 from .modals import PickerModal, PickerOption
@@ -88,8 +87,6 @@ async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:
                 await _cmd_reload(app, argument)
             case "/export":
                 await _cmd_export(app, argument)
-            case "/retry":
-                await _cmd_retry(app)
             case "/title":
                 await _cmd_title(app)
             case _:
@@ -566,40 +563,6 @@ async def _cmd_copy(app: "VnagApp", arg: str) -> None:
     if app._shutting_down:
         return
     await app._append_notice(detail, level="info" if ok else "warning")
-
-
-async def _cmd_retry(app: "VnagApp") -> None:
-    """撤回并重发上一轮对话（先预检附件有效性，防止纯附件失效时误删原轮并发出空请求）。"""
-    pending_prompt: str = app.agent.round_prompt
-    pending_attachments = list(app.agent.round_attachments)
-    if not pending_prompt and not pending_attachments:
-        await app._append_notice("没有可重发的对话轮次。", level="info")
-        return
-
-    # 先复验附件有效性，纯附件轮次若全部失效则保留原记录不撤回
-    checked_attachments = pending_attachments
-    precheck_warnings: list[str] = []
-    if pending_attachments:
-        checked_attachments, precheck_warnings = revalidate_image_attachments(
-            pending_attachments,
-            policy=_build_path_policy(app),
-        )
-        if not pending_prompt and not checked_attachments:
-            for warning in precheck_warnings:
-                await app._append_notice(warning, level="warning")
-            await app._append_notice("上一轮附件已全部失效，已保留原对话记录，无法重发。", level="warning")
-            return
-
-    prompt, _ = app.agent.pop_round()
-    await app._replay_current_session()
-    for warning in precheck_warnings:
-        await app._append_notice(warning, level="warning")
-
-    await app._start_chat_turn(
-        prompt,
-        attachments=checked_attachments or None,
-        revalidate_attachments=False,
-    )
 
 
 async def _cmd_title(app: "VnagApp") -> None:

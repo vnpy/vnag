@@ -18,7 +18,7 @@ import zlib
 
 import pytest
 
-from vnag.acp.config import MAX_CATALOG_MODELS, build_config_options
+from vnag.acp.config import DEFAULT_PROFILE_NAME, MAX_CATALOG_MODELS, build_config_options
 from vnag.acp.mcp_bridge import normalize_server_name, parse_acp_mcp_servers
 from vnag.acp.protocol import (
     INTERNAL_ERROR,
@@ -140,7 +140,7 @@ class _AcpTestHarness:
         self,
         engine: AgentEngine,
         *,
-        default_profile: str = "开发助手",
+        default_profile: str = DEFAULT_PROFILE_NAME,
         permission_mode: str = "ask",
         enable_image: bool = False,
         list_page_size: int = 100,
@@ -342,7 +342,8 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
         assert opts["reasoning_effort"]["category"] == "thought_level"
         assert opts["mode"]["category"] == "mode"
         assert [o["value"] for o in opts["mode"]["options"]] == ["default", "plan"]
-        assert opts["profile"]["currentValue"] == "开发助手"
+        assert opts["profile"]["currentValue"] == "全能助手"
+        assert [item["value"] for item in opts["profile"]["options"]] == ["全能助手"]
 
         # 切换到含冒号的 Ollama/qwen3:32b 模型，并再切到无推理档位的 plain-chat
         set_ollama = harness.request(
@@ -656,20 +657,20 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
 
         # 首轮 default 模式
         harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "先聊聊"}]})
-        assert "[Plan 只读规划模式]" not in gw.requests[0].messages[0].content
+        initial_sys = gw.requests[0].messages[0].content
+        initial_tools = [s.name for s in gw.requests[0].tool_schemas]
+        assert "[Plan 只读规划模式]" not in initial_sys
 
-        # 对话后切入 plan 模式：系统提示词应立即包含 Plan 约束
+        # 对话后切入 plan 模式：messages[0] 与 tool_schemas 保持完全稳定（保护前缀缓存），改为尾部追加模式覆盖消息
         harness.request("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": "plan"})
         res = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "做计划"}]})
         assert res["stopReason"] == "end_turn"
         assert not (workspace / "hack.txt").exists()
-        assert "[Plan 只读规划模式]" in gw.requests[1].messages[0].content
-        sent_tools = {s.name for s in gw.requests[1].tool_schemas}
-        assert "read" in sent_tools
-        assert "write_todos" in sent_tools
-        assert "write" not in sent_tools
-        assert "run_shell" not in sent_tools
-        # write_todos 在 plan 模式成功执行并发出 plan 更新，write 被硬拒
+        assert gw.requests[1].messages[0].content == initial_sys
+        assert [s.name for s in gw.requests[1].tool_schemas] == initial_tools
+        assert "[vnag:context_update]" in gw.requests[1].messages[-2].content
+        assert "[Plan 只读规划模式]" in gw.requests[1].messages[-2].content
+        # write_todos 与 read 在 plan 模式成功执行并发出 plan 更新，write 被执行层硬拒
         tool_results = gw.requests[2].messages[-1].tool_results
         by_name = {r.name: r for r in tool_results}
         assert by_name["read"].is_error is False
@@ -677,11 +678,12 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         assert by_name["write"].is_error is True
         assert any(u["update"]["sessionUpdate"] == "plan" for u in harness.updates)
 
-        # 切回 default 模式：系统提示词移除 Plan 约束
+        # 切回 default 模式：messages[0] 与 tool_schemas 仍保持不变，尾部追加退出 Plan 模式覆盖消息
         harness.request("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": "default"})
         harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "继续实施"}]})
-        assert "[Plan 只读规划模式]" not in gw.requests[3].messages[0].content
-        assert "write" in {s.name for s in gw.requests[3].tool_schemas}
+        assert gw.requests[3].messages[0].content == initial_sys
+        assert [s.name for s in gw.requests[3].tool_schemas] == initial_tools
+        assert "[退出 Plan 只读规划模式]" in gw.requests[3].messages[-2].content
     finally:
         harness.close()
         engine.close()
@@ -1135,11 +1137,11 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
         assert len(images) == 1 and images[0]["data"] == png_b64
         assert any("图片附件不可用" in t for t in texts)
 
-        # 跨客户端恢复后，动态系统提示与工具集应同步去掉 ask_user
+        # 跨客户端恢复后，工具集同步去掉 ask_user，但已有历史的 messages[0] 保持不可变以保护前缀缓存
         harness2.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "继续"}]})
         sent = gw.requests[-1]
         assert "ask_user" not in [s.name for s in sent.tool_schemas]
-        assert "`ask_user`" not in sent.messages[0].content
+        assert sent.messages[0].role == Role.SYSTEM
     finally:
         harness2.close()
         engine.close()

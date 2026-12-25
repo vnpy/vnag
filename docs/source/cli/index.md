@@ -40,7 +40,7 @@ CLI / TUI 与 ACP 共用无头引导（`vnag/cli/bootstrap.py`），运行数据
 ```json
 {
     "gateway_name": "DeepSeek",
-    "profile_name": "开发助手",
+    "profile_name": "全能助手",
     "model_name": "deepseek-chat"
 }
 ```
@@ -48,8 +48,10 @@ CLI / TUI 与 ACP 共用无头引导（`vnag/cli/bootstrap.py`），运行数据
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `gateway_name` | str | 默认主网关名称；未设时依次回退 `ui_setting.json`、首个已配置网关、`OpenAI` |
-| `profile_name` | str | 默认 Profile 名称；未设时默认加载内置 `开发助手`（另有 `全能助手`、`聊天助手`） |
+| `profile_name` | str | 启动时使用的 Profile 名称，未设置时使用唯一内置 Profile `全能助手` |
 | `model_name` | str | 同网关下保存的默认模型；未设时按网关模型列表与静态目录首项解析 |
+
+启动时可以通过 `--profile` 指定自定义配置。恢复历史会话时仍按会话关联的 Profile 解析。
 
 ## 现代 TUI 交互与快捷键
 
@@ -92,7 +94,6 @@ CLI / TUI 与 ACP 共用无头引导（`vnag/cli/bootstrap.py`），运行数据
 | `/export [path]` | 经 `PathPolicy` 校验后将当前会话导出为工作区 Markdown 文件 |
 | `/clear` | 清空当前屏幕对话视图（保留底层会话历史） |
 | `/copy [n]` | 复制最近一条助手正文（传正整数复制第 `n` 个代码块） |
-| `/retry` | 撤回并重发上一轮对话（完整保留原附件） |
 | `/title` | 后台自动生成并更新会话标题 |
 | `/stats` | 查看会话 ID、Git 分支、消息数、压缩偏移、累计 Token、缓存命中率与窗口占用 |
 | `/help` / `/exit` | 显示帮助 / 优雅退出 |

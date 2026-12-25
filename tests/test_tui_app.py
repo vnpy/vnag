@@ -478,8 +478,8 @@ def test_tui_app_approve_cancel_isolation_ask_result_and_retry_attachments(tmp_p
                 )
             ],
             [Delta(id="m3", content="第二轮完成", finish_reason=FinishReason.STOP)],
-            # 第 3 轮：验证 /retry 完整保留原附件
-            [Delta(id="m4", content="附件重发成功", finish_reason=FinishReason.STOP)],
+            # 第 3 轮：验证显式传入图片附件发送完整保留原附件
+            [Delta(id="m4", content="附件发送成功", finish_reason=FinishReason.STOP)],
         ]
     )
     policy = PathPolicy(cwd=ws, home_dir=home_dir)
@@ -530,14 +530,12 @@ def test_tui_app_approve_cancel_isolation_ask_result_and_retry_attachments(tmp_p
             )
             assert ask_req.messages[-1].tool_results[0].content == "A方案"
 
-            # 3. 构造带附件的上一轮记录并执行 /retry，验证附件不丢失
+            # 3. 显式携带图片附件发起新一轮，验证附件经复验后完整随请求发出
             att = Attachment(kind=AttachmentKind.IMAGE, name="demo.png", mime="image/png", path=str(img_path))
-            app.agent.round_prompt = "分析图片"
-            app.agent.round_attachments = [att]
-            await app._dispatch_user_input("/retry")
+            await app._start_chat_turn("分析图片", attachments=[att])
             await _wait_for(
                 lambda: not app._runner.is_running
-                and any("附件重发成功" in w.raw_text for w in app.query(AssistantMessageWidget)),
+                and any("附件发送成功" in w.raw_text for w in app.query(AssistantMessageWidget)),
                 pilot,
             )
             last_req_user = gw.requests[-1].messages[-1]
@@ -1293,15 +1291,14 @@ def test_tui_p33_polish_edge_cases_security_todos_stale_events_and_narrow_bar(tm
             activity.stop()
             app._active_turn_id = 0
 
-            # 先正常发带 @retry_pic.png 的轮次，随后删图再 /retry，确认复验拦截且发告警
+            # 先正常发带 @retry_pic.png 的轮次，随后删图再复用该附件对象发送，确认复验拦截且发告警
             att = Attachment(kind=AttachmentKind.IMAGE, name="retry_pic.png", mime="image/png", path=str(ws / "retry_pic.png"))
             await app._start_chat_turn("检查图片", attachments=[att])
             await _wait_for(lambda: not app._runner.is_running, pilot)
             assert len(gw.requests[0].messages[-1].attachments) == 1
 
             (ws / "retry_pic.png").unlink()
-            composer.load_text("/retry")
-            await pilot.press("enter")
+            await app._start_chat_turn("再次检查图片", attachments=[att])
             await _wait_for(lambda: len(gw.requests) >= 2 and not app._runner.is_running, pilot)
             assert len(gw.requests[1].messages[-1].attachments) == 0
             assert any("已忽略图片" in str(w.render()) for w in app.query(NoticeWidget))
@@ -1392,17 +1389,13 @@ def test_tui_polish_review_regressions(tmp_path: Path) -> None:
             notices = [str(w.render()) for w in app.query(NoticeWidget)]
             assert any("用法: /copy" in text for text in notices)
 
-            # 纯附件轮次图片失效时 /retry 不删原记录、不发送空请求
-            att = Attachment(kind=AttachmentKind.IMAGE, name="my image.png", mime="image/png", path=str(spaced_img))
-            app.agent.round_prompt = ""
-            app.agent.round_attachments = [att]
+            # 已移除的 /retry 命令按未知命令提示，不修改历史也不发送请求
             spaced_img.unlink()
             await app._dispatch_user_input("/retry")
             await pilot.pause()
             assert len(gw.requests) == 0
-            assert len(app.agent.round_attachments) == 1
             notices = [str(w.render()) for w in app.query(NoticeWidget)]
-            assert any("已保留原对话记录" in text for text in notices)
+            assert any("未知命令: /retry" in text for text in notices)
 
         # 退出 TUI 后，外部传入的 Agent 回调必须恢复原状
         assert agent.tracer is orig_tracer

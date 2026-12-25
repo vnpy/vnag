@@ -991,17 +991,12 @@ def test_engine_fork_agent_collisions_rollback_and_delete_round_compatibility(
     assert (engine.session_dir / f"{child1.id}.json").is_file()
     assert (engine.session_dir / f"{child2.id}.json").is_file()
 
-    # 子分支执行 delete_round / pop_round 正常，且完全不影响父会话与兄弟分支
-    popped_prompt, popped_att = child1.pop_round()
-    assert popped_prompt == "第二轮"
-    assert popped_att == []
-    assert len(child1.messages) == 3
+    # 从更早前缀再分叉互不影响父会话与兄弟分支
+    child_early: TaskAgent = engine.fork_agent(child1.id, message_count=3)
+    assert len(child_early.messages) == 3
+    assert len(child1.messages) == 5
     assert len(parent.messages) == 5
     assert len(child2.messages) == 5
-
-    child1.delete_round()
-    assert len(child1.messages) == 1
-    assert child1.messages[0].role == Role.SYSTEM
 
     # 落盘失败时不应把失败分支注册进 engine._agents 或残留日志 sink
     before_agents: set[str] = set(engine._agents.keys())

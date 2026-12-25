@@ -462,7 +462,7 @@ def test_history_recall_enforces_security_redaction_reminders_parse_error_and_bo
         assert "未在当前会话" in self_results[0].content
         assert "未在当前会话" in self_results[1].content
 
-        # 分叉与删轮边界
+        # 分叉截断历史边界：不同前缀长度的分支只能检索自身前缀内历史
         child = agent.fork(message_count=7, save=False)
         list(child.stream("验证分叉后历史边界"))
         fork_results = gw.requests[4].messages[-1].tool_results
@@ -470,12 +470,14 @@ def test_history_recall_enforces_security_redaction_reminders_parse_error_and_bo
         assert "ROUND2_MARKER" in fork_results[1].content
         assert "未在当前会话" in fork_results[2].content
 
-        assert child.pop_round() is not None
-        assert child.pop_round() is not None
-        list(child.stream("验证删轮后历史边界"))
-        pop_results = gw.requests[6].messages[-1].tool_results
-        assert "ROUND1_MARKER" in pop_results[0].content
-        assert "未在当前会话" in pop_results[1].content
+        shorter_child = child.fork(message_count=5, save=False)
+        try:
+            list(shorter_child.stream("验证更短分叉历史边界"))
+            pop_results = gw.requests[6].messages[-1].tool_results
+            assert "ROUND1_MARKER" in pop_results[0].content
+            assert "未在当前会话" in pop_results[1].content
+        finally:
+            shorter_child.close()
     finally:
         if child is not None:
             child.close()

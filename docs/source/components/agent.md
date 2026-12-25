@@ -78,13 +78,8 @@ agent.rename("新名称")
 # 设置模型
 agent.set_model("gpt-4o")
 
-# 检查是否存在可操作的最后一轮
-if agent.round_prompt:
-    # 删除最后一轮对话
-    agent.delete_round()
-
-    # 删除最后一轮并返回用户 prompt 与附件列表（用于重发）
-    prompt, attachments = agent.pop_round()
+# 从当前历史或指定平衡前缀创建独立分支会话（保留原会话历史与缓存前缀）
+branch = agent.fork(name="分支探索")
 
 # 生成会话标题
 title = agent.generate_title(max_length=20)
@@ -161,6 +156,8 @@ engine.init()
 
 ### Profile 管理
 
+初始化引擎后，`get_all_profiles()` 会列出内置「全能助手」和自定义配置。恢复旧会话时，引擎按会话记录的名称解析 Profile。
+
 ```python
 # 添加配置
 engine.add_profile(profile)
@@ -171,7 +168,7 @@ engine.update_profile(profile)
 # 获取配置
 profile = engine.get_profile("名称")
 
-# 获取所有配置
+# 列出可选配置
 profiles = engine.get_all_profiles()
 
 # 删除配置

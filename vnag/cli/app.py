@@ -6,6 +6,7 @@ import sys
 from typing import cast
 
 from .. import __version__
+from .bootstrap import DEFAULT_CLI_PROFILE_NAME
 from .runner import EXIT_USAGE, OutputFormat, PermissionMode, run_headless_cli
 
 
@@ -62,7 +63,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--profile",
         default="",
-        help="默认 Profile 名称（如 开发助手、全能助手、聊天助手）",
+        help=f"Profile 名称（未保存偏好时默认使用{DEFAULT_CLI_PROFILE_NAME}）",
     )
     parser.add_argument(
         "--reasoning",

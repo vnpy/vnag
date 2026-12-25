@@ -344,13 +344,9 @@ def test_length_continuation_pure_thinking_recovery_reload_fork_and_user_prefix_
     forked: TaskAgent = agent.fork(save=False)
     assert forked.round_start == 1
     assert forked.round_prompt == "请检查 app"
-    popped_prompt, popped_att = forked.pop_round()
-    assert popped_prompt == "请检查 app"
-    assert popped_att == []
-    assert len(forked.session.messages) == 1
     forked.close()
 
-    # P1-1 回归：真实用户输入以 [vnag:continue] 开头绝不误判为内部续写，重载与 pop_round 仅删第二轮
+    # P1-1 回归：真实用户输入以 [vnag:continue] 开头绝不误判为内部续写，重载后锚定第二轮，分叉回退至第一轮锚定首轮
     user_with_prefix: str = f"{LENGTH_CONTINUATION_PREFIX} 请解释这个标记"
     assert agent.invoke(user_with_prefix).content == "已解释该前缀标记"
     assert not is_continuation_message(agent.session.messages[-2])
@@ -363,10 +359,10 @@ def test_length_continuation_pure_thinking_recovery_reload_fork_and_user_prefix_
         save=False,
     )
     assert reloaded.round_prompt == user_with_prefix
-    popped2, _ = reloaded.pop_round()
-    assert popped2 == user_with_prefix
-    assert reloaded.round_prompt == "请检查 app"
-    assert reloaded.round_start == 1
+    before_second_fork: TaskAgent = reloaded.fork(message_count=len(reloaded.session.messages) - 2, save=False)
+    assert before_second_fork.round_prompt == "请检查 app"
+    assert before_second_fork.round_start == 1
+    before_second_fork.close()
 
     # build_plaintext_messages 跳过内部续写并合并相邻纯文本助手消息
     plain = reloaded._build_plaintext_messages([
@@ -755,10 +751,12 @@ def test_single_round_interstep_summary_preserves_goal_signatures_and_delete_rou
     assert post_req.messages[3].tool_results[0].id == "mc3"
     assert len(agent.session.messages) == 9
 
-    agent.delete_round()
-    assert agent.session.summary == ""
-    assert agent.session.offset == 1
-    assert len(agent.session.messages) == 1
+    # 回退到摘要偏移之前分叉会清空旧摘要并归位 offset
+    pre_fork: TaskAgent = agent.fork(message_count=1, save=False)
+    assert pre_fork.session.summary == ""
+    assert pre_fork.session.offset == 1
+    assert len(pre_fork.session.messages) == 1
+    pre_fork.close()
     agent.close()
 
 

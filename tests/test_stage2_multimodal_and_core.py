@@ -951,14 +951,6 @@ def test_fork_and_delete_round_preserve_or_reset_attachment_watermarks(
     finally:
         pre_summary_fork.close()
 
-    # 4. delete_round 按新长度钳制水位
-    agent.session.summary = ""
-    agent.session.offset = 1
-    agent._pruned_until_index = 10
-    agent._pruned_attachments_until_index = 10
-    agent.delete_round()
-    assert agent._pruned_until_index == len(agent.session.messages)
-    assert agent._pruned_attachments_until_index == len(agent.session.messages)
     agent.close()
 
 

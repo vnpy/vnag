@@ -116,7 +116,7 @@ python examples/ui/run_chat_ui.py
 
 ### 自定义您的 Agent
 
-vnag 0.2.0 引入了 `TaskAgent` 和 `Profile` 的概念，让您可以轻松定义和管理多个具有不同功能和行为的智能体。
+VNAG 自带一个 Profile「全能助手」，作为图形界面、命令行、终端界面和 ACP 的默认配置，提供 14 个核心工具和技能系统。您可以创建自定义 Profile 来调整系统提示词、可用工具和模型参数。
 
 **核心概念:**
 

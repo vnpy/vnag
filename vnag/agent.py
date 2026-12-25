@@ -16,6 +16,7 @@ from uuid import uuid4
 from .compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
+    CONTEXT_UPDATE_PREFIX as CONTEXT_UPDATE_PREFIX,
     DEGRADED_COMPACTION_MARKER as DEGRADED_COMPACTION_MARKER,
     ITERATION_REMINDER_MIN_LIMIT, ITERATION_REMINDER_REMAINING,
     KEEP_RECENT_IMAGES, KEEP_RECENT_TOOLS, LENGTH_CONTINUATION_PROMPT,
@@ -28,11 +29,12 @@ from .compaction import (
     CompactionBudget, advance_prune_watermarks, build_degraded_summary,
     build_iteration_reminder, build_plaintext_messages, collect_tool_results,
     compute_retry_delay, estimate_request_tokens, has_user_input,
-    is_context_overflow_error, is_continuation_message, is_positive_int,
-    is_transient_error, merge_reasoning, plan_repeat_limit, prune_tool_results,
-    resolve_compaction_budget, resolve_max_tokens, resolve_model_info,
-    resolve_summary_budget, resolve_thinking_budget, select_compaction_cutoff,
-    select_round_cutoff, split_summary_chunks, validate_fork_prefix,
+    is_context_overflow_error, is_context_update_message, is_continuation_message,
+    is_positive_int, is_transient_error, merge_reasoning, plan_repeat_limit,
+    prune_tool_results, resolve_compaction_budget, resolve_max_tokens,
+    resolve_model_info, resolve_summary_budget, resolve_thinking_budget,
+    select_compaction_cutoff, select_round_cutoff, split_summary_chunks,
+    validate_fork_prefix,
 )
 from .constant import DeltaEvent, FinishReason, Role
 from .gateway import sanitize_diagnostic
@@ -44,7 +46,9 @@ from .object import (
 )
 from .path_policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .profile import (
+    build_runtime_context,
     default_profile as default_profile,
+    extract_runtime_cwd,
     is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context,
 )
 from .skill import parse_skill_catalog
@@ -237,7 +241,6 @@ class TaskAgent:
 
         # 轮次锚点、出站剪枝水位与压缩后用量有效水位
         self.round_prompt: str = ""
-        self.round_attachments: list[Attachment] = []
         self.round_start: int = 0  # 最后一轮用户输入在 session.messages 中的起始下标
         self._pruned_until_index: int = 0  # 出站投影已截断长工具文本的消息下标水位
         self._pruned_attachments_until_index: int = 0  # 出站投影已剥离旧工具附件的消息下标水位
@@ -348,20 +351,15 @@ class TaskAgent:
                 self._normalize_offset()
 
             # 安全写入用户消息并立即落盘；若首次持久化失败则原子回滚内存消息与锚点，避免二次写盘掩盖原始异常
-            prev_round_prompt, prev_round_attachments, prev_round_start = (
-                self.round_prompt, self.round_attachments, self.round_start
-            )
+            prev_round_prompt, prev_round_start = self.round_prompt, self.round_start
             self.round_prompt = prompt
-            self.round_attachments = user_attachments
             self.round_start = len(self.session.messages)
             self.session.messages.append(user_message)
             try:
                 self._save_session()
             except BaseException:
                 self.session.messages.pop()
-                self.round_prompt, self.round_attachments, self.round_start = (
-                    prev_round_prompt, prev_round_attachments, prev_round_start
-                )
+                self.round_prompt, self.round_start = prev_round_prompt, prev_round_start
                 raise
             checkpoint = len(self.session.messages)  # 回滚点：保护已落盘的本轮用户输入消息
             user_appended = True
@@ -793,8 +791,7 @@ class TaskAgent:
 
         转向消息在工具结果闭合落盘后或模型准备自然结束前按 FIFO 每次取出一条，作为独立 `Role.USER` 消息
         追加历史并落盘，绝不并入带 `tool_results` 的消息；本轮 `round_prompt` / `round_start` 保持指向
-        原始任务目标不漂移，轮后 `delete_round()` / `pop_round()` 整轮移除原输入与轮中转向消息，
-        而 `has_user_input()` 仍将已落盘的转向消息识别为真实用户输入（便于历史重加载与摘要切分）。
+        原始任务目标不漂移，而 `has_user_input()` 仍将已落盘的转向消息识别为真实用户输入（便于历史重加载与摘要切分）。
         """
         user_attachments: list[Attachment] = list(attachments or [])
         if not prompt.strip() and not user_attachments:
@@ -928,32 +925,6 @@ class TaskAgent:
         self.session.name = name
         self._save_session()
 
-    def delete_round(self) -> None:
-        """删除最后一轮对话，截断到轮次起始位置并更新历史代际。"""
-        if self.round_start >= len(self.session.messages):
-            return
-
-        del self.session.messages[self.round_start :]
-        message_count: int = len(self.session.messages)
-        if self.session.summary and self.round_start < self.session.offset:
-            # 摘要已吸收本轮或后续被删消息时清空旧摘要并重置水位，避免已删内容残留
-            self.session.summary = ""
-            self.session.offset = 1
-            self._clamp_watermarks(0)
-        else:
-            self._clamp_watermarks(message_count)
-        self.session.history_epoch += 1
-        self._normalize_offset()
-        self._init_round()
-        self._save_session()
-
-    def pop_round(self) -> tuple[str, list[Attachment]]:
-        """删除最后一轮对话并返回用户 prompt 和附件（用于重发）。"""
-        prompt: str = self.round_prompt
-        attachments: list[Attachment] = list(self.round_attachments)
-        self.delete_round()
-        return prompt, attachments
-
     def set_gateway(self, gateway_name: str | None) -> None:
         """设置会话绑定的网关并持久化；跨网关切换时递增 history_epoch 以安全降级旧签名。"""
         target: str = gateway_name or ""
@@ -1084,28 +1055,30 @@ class TaskAgent:
     # --- 会话初始化与持久化 ---
 
     def _init_round(self) -> None:
-        """从已有消息逆向推导最后一轮的起始下标、用户提示与附件。"""
+        """从已有消息逆向推导最后一轮的起始下标与用户提示。"""
         for index in range(len(self.session.messages) - 1, -1, -1):
             msg: Message = self.session.messages[index]
             if msg.role == Role.SYSTEM:
                 break
             if has_user_input(msg):
                 self.round_prompt = msg.content
-                self.round_attachments = msg.attachments
                 self.round_start = index
                 return
 
         self.round_prompt = ""
-        self.round_attachments = []
         self.round_start = len(self.session.messages)
 
     def _ensure_system_message(self) -> None:
-        """确保会话首条消息始终为 system，跨工作区恢复或分叉动态预设时定向同步静态环境块。"""
+        """确保会话首条消息始终为 system；已有历史对话后绝不原地改写 messages[0]，跨工作区仅尾部追加覆盖通知。"""
         policy: PathPolicy | None = self.path_policy or get_active_path_policy()
         session_cwd: Path | None = policy.cwd if policy is not None else None
         if self.session.messages and self.session.messages[0].role == Role.SYSTEM:
             if is_dynamic_prompt_profile(self.profile):
-                self.session.messages[0].content = sync_runtime_context(self.session.messages[0].content, session_cwd or Path.cwd())
+                target_cwd: Path = (session_cwd or Path.cwd()).expanduser().resolve()
+                if len(self.session.messages) == 1:
+                    self.session.messages[0].content = sync_runtime_context(self.session.messages[0].content, target_cwd)
+                else:
+                    self._append_runtime_context_update_if_changed(target_cwd)
             return
 
         system_content: str = resolve_session_prompt(self.profile, session_cwd)
@@ -1117,6 +1090,25 @@ class TaskAgent:
             self.session.messages.insert(0, system_message)
         else:
             self.session.messages.append(system_message)
+        self._save_session()
+
+    def _append_runtime_context_update_if_changed(self, target_cwd: Path) -> None:
+        """已有对话跨工作区恢复或分叉时，在尾部追加运行环境覆盖通知以保前缀 KV Cache；同工作区幂等跳过。"""
+        latest_runtime: tuple[str, bool] | None = None
+        for msg in reversed(self.session.messages[1:]):
+            if is_context_update_message(msg) and (found := extract_runtime_cwd(msg.content)) is not None:
+                latest_runtime = found
+                break
+        if latest_runtime is None:
+            latest_runtime = extract_runtime_cwd(self.session.messages[0].content)
+        if latest_runtime is None or latest_runtime[0] == str(target_cwd):
+            return
+
+        updated_block: str = build_runtime_context(target_cwd, include_date=latest_runtime[1])
+        update_text: str = (
+            f"{CONTEXT_UPDATE_PREFIX}\n当前会话工作区与运行环境已变更，以下信息覆盖先前环境声明：\n{updated_block}"
+        )
+        self.session.messages.append(Message(role=Role.USER, content=update_text))
         self._save_session()
 
     def _normalize_offset(self) -> None:

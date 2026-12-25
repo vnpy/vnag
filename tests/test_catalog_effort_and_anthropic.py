@@ -418,15 +418,18 @@ def test_provenance_snapshot_mid_stream_and_epoch_projection() -> None:
     list(agent.stream("第 3 问"))
     assert gw.requests[2].messages[2].reasoning == []
 
-    # delete_round 同样递增 history_epoch 并剥离旧轮推理
-    agent.delete_round()
-    assert agent.session.history_epoch == 3
-    list(agent.stream("第 4 问"))
-    assert all(
-        m.reasoning == [] and m.thinking == ""
-        for m in gw.requests[3].messages
-        if m.role == Role.ASSISTANT
-    )
+    # fork 同样递增 history_epoch 并剥离旧轮推理
+    forked = agent.fork(save=False)
+    try:
+        assert forked.session.history_epoch == 3
+        list(forked.stream("第 4 问"))
+        assert all(
+            m.reasoning == [] and m.thinking == ""
+            for m in gw.requests[3].messages
+            if m.role == Role.ASSISTANT
+        )
+    finally:
+        forked.close()
 
     # 跨网关加载同一 session（同模型同 epoch）也必须剥离不兼容原生签名
     other_gw = _ScriptedGateway(

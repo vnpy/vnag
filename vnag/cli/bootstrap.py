@@ -14,11 +14,12 @@ from ..gateways.catalog import list_static_models
 from ..mcp import McpServerConfig
 from ..object import ModelInfo, Profile, SessionMeta, ToolCall
 from ..path_policy import PathPolicy
+from ..profile import agentic_profile
 from ..tools.subagent_tools import SUBAGENT_TOOL_NAME
 from ..utility import get_default_home_dir, load_json, save_json
 
 CLI_SETTING_FILENAME: Final[str] = "cli_setting.json"
-DEFAULT_CLI_PROFILE_NAME: Final[str] = "开发助手"
+DEFAULT_CLI_PROFILE_NAME: Final[str] = agentic_profile.name
 _PROXY_ENV_KEYS: Final[tuple[str, ...]] = (
     "ALL_PROXY",
     "all_proxy",

@@ -12,7 +12,7 @@ import time
 from typing import Any, cast
 
 from ..agent import TaskAgent
-from ..compaction import is_continuation_message, validate_fork_prefix
+from ..compaction import is_internal_user_message, validate_fork_prefix
 from ..constant import AttachmentKind, Role
 from ..engine import AgentEngine
 from ..gateways.catalog import get_model_info
@@ -60,7 +60,6 @@ _GUI_SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/new", "在当前项目下新建会话"),
     ("/settle", "切换当前会话收尾状态"),
     ("/export", "导出当前会话为 Markdown"),
-    ("/resend", "撤回并重发上一轮输入"),
 ]
 _GUI_SLASH_COMMAND_SET: frozenset[str] = frozenset(command for command, _ in _GUI_SLASH_COMMANDS)
 
@@ -71,8 +70,6 @@ class SessionHeaderBar(QtWidgets.QFrame):
     compact_clicked: QtCore.Signal = QtCore.Signal()
     fork_clicked: QtCore.Signal = QtCore.Signal()
     settle_clicked: QtCore.Signal = QtCore.Signal()
-    resend_clicked: QtCore.Signal = QtCore.Signal()
-    delete_clicked: QtCore.Signal = QtCore.Signal()
     export_clicked: QtCore.Signal = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
@@ -85,7 +82,6 @@ class SessionHeaderBar(QtWidgets.QFrame):
         self._full_project: str = "默认工作区"
         self._full_profile: str = ""
         self._settled: bool = False
-        self._can_round: bool = False
         self._can_fork: bool = False
         self._can_compact: bool = False
         self._narrow_actions: bool = False
@@ -217,12 +213,10 @@ class SessionHeaderBar(QtWidgets.QFrame):
         self,
         *,
         busy: bool,
-        can_round: bool,
         can_fork: bool,
         can_compact: bool,
     ) -> None:
         """根据运行状态同步顶栏动作按钮与溢出菜单项的可用性。"""
-        self._can_round = can_round
         self._can_fork = can_fork
         self._can_compact = can_compact
 
@@ -244,7 +238,7 @@ class SessionHeaderBar(QtWidgets.QFrame):
         self._refresh_elided_labels()
 
     def _show_more_menu(self) -> None:
-        """弹出更多操作菜单（重发上一轮、删除上一轮、导出 Markdown 及窄屏折叠项）。"""
+        """弹出更多操作菜单（导出 Markdown 及窄屏折叠项）。"""
         menu = QtWidgets.QMenu(self)
 
         if self._narrow_actions:
@@ -259,16 +253,6 @@ class SessionHeaderBar(QtWidgets.QFrame):
             settle_action = menu.addAction("取消收尾" if self._settled else "收尾")
             settle_action.triggered.connect(self.settle_clicked.emit)
             menu.addSeparator()
-
-        resend_action = menu.addAction("重发上一轮")
-        resend_action.setEnabled(self._can_round)
-        resend_action.triggered.connect(self.resend_clicked.emit)
-
-        delete_action = menu.addAction("删除上一轮")
-        delete_action.setEnabled(self._can_round)
-        delete_action.triggered.connect(self.delete_clicked.emit)
-
-        menu.addSeparator()
 
         export_action = menu.addAction("导出 Markdown")
         export_action.triggered.connect(self.export_clicked.emit)
@@ -353,8 +337,6 @@ class AgentWidget(QtWidgets.QWidget):
         self.header_bar.compact_clicked.connect(self.compact_context)
         self.header_bar.fork_clicked.connect(self._on_fork_button_clicked)
         self.header_bar.settle_clicked.connect(lambda: self.settle_requested.emit(self.agent.id))
-        self.header_bar.resend_clicked.connect(self.resend_round)
-        self.header_bar.delete_clicked.connect(self.delete_round)
         self.header_bar.export_clicked.connect(lambda: self.export_requested.emit(self.agent.id))
 
         self.compact_button: QtWidgets.QPushButton = self.header_bar.compact_button
@@ -403,17 +385,6 @@ class AgentWidget(QtWidgets.QWidget):
 
         self.stop_button: QtWidgets.QPushButton = self.composer_widget.stop_button
         self.stop_button.clicked.connect(self.stop_stream)
-
-        # 隐藏的向后兼容按钮（用户交互入口收敛到顶栏 ⋯ 菜单，保留属性与启用态同步供测试与旧宿主调用）
-        self.resend_button: QtWidgets.QPushButton = QtWidgets.QPushButton("重发", self)
-        self.resend_button.clicked.connect(self.resend_round)
-        self.resend_button.setEnabled(False)
-        self.resend_button.hide()
-
-        self.delete_button: QtWidgets.QPushButton = QtWidgets.QPushButton("删除", self)
-        self.delete_button.clicked.connect(self.delete_round)
-        self.delete_button.setEnabled(False)
-        self.delete_button.hide()
 
         vbox = QtWidgets.QVBoxLayout(self)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -517,7 +488,6 @@ class AgentWidget(QtWidgets.QWidget):
             "/new": self.new_session_requested.emit,
             "/settle": lambda: self.settle_requested.emit(self.agent.id),
             "/export": lambda: self.export_requested.emit(self.agent.id),
-            "/resend": self.resend_round,
         }
         handler: Callable[[], None] | None = handlers.get(cmd)
         if handler is None:
@@ -620,7 +590,7 @@ class AgentWidget(QtWidgets.QWidget):
                 elif pending_tool_ids:
                     balanced_so_far = False
 
-                if is_continuation_message(message):
+                if is_internal_user_message(message):
                     continue
 
                 if message.content or message.attachments:
@@ -663,7 +633,7 @@ class AgentWidget(QtWidgets.QWidget):
             if message.role is Role.SYSTEM:
                 continue
             elif message.role is Role.USER:
-                if is_continuation_message(message):
+                if is_internal_user_message(message):
                     continue
                 if message.content or message.attachments:
                     if assistant_content:
@@ -874,39 +844,14 @@ class AgentWidget(QtWidgets.QWidget):
         self.cleanup()
         super().closeEvent(event)
 
-    def delete_round(self) -> None:
-        """删除最后一轮对话并重绘历史。"""
-        if self.is_busy:
-            return
-        self.agent.delete_round()
-        self.display_history()
-
-    def resend_round(self) -> None:
-        """撤回最后一轮对话并将原输入与附件回填至编辑区。"""
-        if self.is_busy:
-            return
-        prompt, attachments = self.agent.pop_round()
-
-        self.input_widget.setPlainText(prompt)
-        self.pending_attachments = list(attachments)
-        self.refresh_attachment_preview()
-
-        self.display_history()
-
     def update_buttons(self) -> None:
         """按当前忙碌状态与历史内容同步功能按钮、顶栏与下拉框可用状态。"""
         running: bool = self.is_busy
-        can_round: bool = (not running) and bool(
-            self.agent.round_prompt or self.agent.round_attachments
-        )
         can_fork: bool = (not running) and len(self.agent.messages) > 1
         can_compact: bool = (not running) and len(self.agent.messages) > 1
 
-        self.resend_button.setEnabled(can_round)
-        self.delete_button.setEnabled(can_round)
         self.header_bar.set_action_states(
             busy=running,
-            can_round=can_round,
             can_fork=can_fork,
             can_compact=can_compact,
         )

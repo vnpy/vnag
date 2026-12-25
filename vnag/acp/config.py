@@ -14,6 +14,7 @@ from ..engine import AgentEngine
 from ..gateways.catalog import list_static_models
 from ..object import ModelInfo, Profile
 from ..profile import (
+    agentic_profile,
     build_system_prompt,
     is_dynamic_prompt_profile,
     mark_dynamic_profile,
@@ -27,7 +28,7 @@ MODE_CONFIG_ID: Final[str] = "mode"
 PROFILE_CONFIG_ID: Final[str] = "profile"
 
 DEFAULT_REASONING_VALUE: Final[str] = "default"  # 未指定推理强度档位时的哨兵值
-DEFAULT_PROFILE_NAME: Final[str] = "开发助手"  # ACP 默认编程预设
+DEFAULT_PROFILE_NAME: Final[str] = agentic_profile.name
 
 # T3 Code ACP 探测与 UI 兼容上限
 MAX_CATALOG_MODELS: Final[int] = 256  # 单次返回的模型选项最大数量
@@ -56,6 +57,11 @@ PLAN_MODE_SUFFIX: Final[str] = (
     "\n\n[Plan 只读规划模式]\n"
     "当前处于只读规划模式：仅允许检索、阅读与分析，禁止修改工作区文件、执行 Shell 命令、调用外部写工具或派发可写子代理。"
     "请先形成清晰、可验证的实施计划并征求用户确认。"
+)
+PLAN_MODE_EXIT_NOTICE: Final[str] = (
+    "[退出 Plan 只读规划模式]\n"
+    "已切回默认执行模式，以下约束覆盖先前的只读规划模式："
+    "可按当前权限策略修改工作区文件、执行 Shell 命令与调用外部工具。"
 )
 
 
@@ -119,7 +125,8 @@ def derive_session_profile(
     基于基础 Profile 派生当前 ACP 会话生效的独立 Profile 副本（绝不修改注册表或内置预设）。
 
     依次应用：① 无 `elicitation.form` 能力时剔除 `ask_user`；② 非空工具预设追加本会话客户端 MCP 工具；
-    ③ `plan` 模式强制收窄为只读工具子集并附加只读规划约束提示；④ 动态预设同步重建工具契约与 cwd 环境块。
+    ③ `plan` 模式保持工具 Schema 与 `use_skills` 稳定以保护前缀 KV Cache（只读约束由执行层硬守卫与
+    模式提示共同保障）；④ 动态预设同步重建工具契约与 cwd 环境块。
     """
     effective_tools: list[str] = list(base_profile.tools)
 
@@ -127,18 +134,12 @@ def derive_session_profile(
         effective_tools = [name for name in effective_tools if name != "ask_user"]
 
     # 仅对原本启用工具的 Profile 挂载会话 MCP，保持 `聊天助手(tools=[])` 零工具安全边界
-    if base_profile.tools and mcp_tool_names and not plan_mode:
+    if base_profile.tools and mcp_tool_names:
         for tool_name in mcp_tool_names:
             if tool_name not in effective_tools:
                 effective_tools.append(tool_name)
 
-    if plan_mode:
-        allowed_plan: set[str] = set(_PLAN_READ_ONLY_TOOLS)
-        if allow_ask_user:
-            allowed_plan.add("ask_user")
-        effective_tools = [name for name in effective_tools if name in allowed_plan]
-
-    # 动态预设重算完整提示词；静态自定义预设保留用户正文，仅在 plan 模式追加约束后缀
+    # 动态预设重算完整提示词；静态自定义预设保留用户正文，仅在初始 plan 模式追加约束后缀
     is_dynamic: bool = is_dynamic_prompt_profile(base_profile)
     if is_dynamic:
         prompt_text: str = build_system_prompt(effective_tools, cwd=cwd)
@@ -153,7 +154,7 @@ def derive_session_profile(
         update={
             "tools": effective_tools,
             "prompt": prompt_text,
-            "use_skills": base_profile.use_skills and not plan_mode,
+            "use_skills": base_profile.use_skills,
         },
         deep=True,
     )
@@ -211,15 +212,15 @@ def build_config_options(
 
 
 def find_profile(engine: AgentEngine, preferred_name: str = "") -> Profile:
-    """按优先级解析 Profile：显式指定 > 内置开发助手 > 引擎首个可用 Profile。"""
+    """优先使用显式指定的 Profile，其次选择全能助手，最后回退到首个可用 Profile。"""
     if preferred_name:
         found: Profile | None = engine.get_profile(preferred_name)
         if found is not None:
             return found
 
-    default_coding: Profile | None = engine.get_profile(DEFAULT_PROFILE_NAME)
-    if default_coding is not None:
-        return default_coding
+    default_agentic: Profile | None = engine.get_profile(DEFAULT_PROFILE_NAME)
+    if default_agentic is not None:
+        return default_agentic
 
     profiles: list[Profile] = engine.get_all_profiles()
     if not profiles:

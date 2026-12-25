@@ -9,24 +9,23 @@
 
 - 完成 [安装指南](../getting_started/installation.md)
 - 至少配置了一个网关的 API Key（参阅 [配置指南](../configuration/index.md#网关配置)）
-- 通过图形界面或手动创建了至少一个 Profile
 
-## 第一步：创建 CLI 配置
+## 第一步：按需创建 CLI 配置
 
-在您的工作目录下的 `.vnag/` 文件夹中创建 `cli_setting.json`：
+CLI 默认使用内置「全能助手」。如需指定网关、模型或 Profile，可以在 `~/.vnag/` 下创建 `cli_setting.json`：
 
 ```json
 {
     "gateway_name": "OpenAI",
-    "profile_name": "助手",
+    "profile_name": "全能助手",
     "model_name": "gpt-4o-mini"
 }
 ```
 
-将 `gateway_name` 替换为您实际使用的网关类型，`profile_name` 替换为您已有的 Profile 名称。
+将 `gateway_name` 替换为您实际使用的网关类型。如需启动时使用自定义 Profile，请将 `profile_name` 改为对应名称。
 
 :::{note}
-如果 `profile_name` 填写的 Profile 不存在，CLI 会自动使用第一个可用的 Profile，不会报错退出。
+如果配置文件中的 `profile_name` 无法解析，CLI 会使用「全能助手」。通过 `--profile` 指定未知名称时，CLI 会报错。
 :::
 
 ## 第二步：启动交互模式
@@ -39,7 +38,7 @@ python -m vnag.cli
 
 ```
   ✻ VeighNa Agent
-  Profile: 助手
+  Profile: 全能助手
   Model:   gpt-4o-mini
   Session: 20240115_103000_123456
   输入 /help 查看命令
@@ -77,7 +76,7 @@ CLI 支持两种自动补全，按 `Tab` 键触发：
 ```
 You › /
 /help     /clear    /model    /profile
-/retry    /sessions /title    /stats    /exit
+/fork     /sessions /title    /stats    /exit
 ```
 
 **文件路径补全**：输入 `@` 后按 `Tab`，浏览文件：
@@ -105,7 +104,7 @@ You › /profile 代码专家
 已切换到 Profile: 代码专家
 ```
 
-切换 Profile 会创建新会话。
+这个示例需要先创建名为「代码专家」的自定义 Profile。切换 Profile 会创建新会话。
 
 ### 查看会话统计
 
@@ -133,14 +132,6 @@ You › /title
 
 CLI 会调用 AI 根据对话内容自动为会话命名。
 
-### 重发上一轮
-
-```
-You › /retry
-```
-
-弹出并重新提交最近一条用户输入，便于修改提问后再次发送。
-
 ## 第六步：使用非交互模式
 
 非交互模式适合脚本集成，执行单次任务后自动退出：
@@ -149,7 +140,7 @@ You › /retry
 python -m vnag.cli --task "用 Python 写一个冒泡排序函数"
 ```
 
-如果当前 Profile 启用了 `ask_user`，则 `--task` 模式不适合在无人值守脚本、CI 或无交互终端环境中使用。此类场景下请改用普通交互模式，或切换到不包含交互工具的 Profile。
+无头模式默认使用 `read_only` 权限。调用 `ask_user` 时会返回工具错误，任务无需等待交互输入。需要实时回答助手提问时，请使用交互模式。
 
 **与其他命令组合使用**：
 

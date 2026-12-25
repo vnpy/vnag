@@ -18,7 +18,7 @@ import threading
 from typing import Any, Final, Self
 
 from ..agent import TaskAgent
-from ..compaction import is_continuation_message, resolve_model_info
+from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
 from ..constant import AttachmentKind, DeltaEvent, FinishReason, Role
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
@@ -26,7 +26,6 @@ from ..interaction import AskPayload
 from ..mcp import McpManager
 from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolError, Usage
 from ..path_policy import PathPolicy
-from ..profile import is_dynamic_prompt_profile
 from ..tools._image import IMAGE_MAX_BYTES, inspect_image_bytes
 from ..tools.subagent_tools import (
     FATAL_WARNING_CODES,
@@ -34,9 +33,11 @@ from ..tools.subagent_tools import (
     get_active_subagent_context,
 )
 from .config import (
+    _PLAN_READ_ONLY_TOOLS,
     DEFAULT_REASONING_VALUE,
     MODE_CONFIG_ID,
     MODEL_CONFIG_ID,
+    PLAN_MODE_EXIT_NOTICE,
     PLAN_MODE_SUFFIX,
     PROFILE_CONFIG_ID,
     REASONING_CONFIG_ID,
@@ -712,7 +713,7 @@ class AcpSession:
         new_mode: SessionMode = "plan" if value == "plan" else "default"
         if new_mode != self._mode:
             self._mode = new_mode
-            self._refresh_agent_profile_locked()
+            self._refresh_agent_profile_locked(mode_changed=True)
 
     def _apply_profile_option_locked(self, value: str) -> None:
         """在首轮用户发言前切换基础 Profile，进入对话后拒绝变更以保护上下文一致性。"""
@@ -730,8 +731,13 @@ class AcpSession:
         self._tracer.profile_name = new_profile.name
         self._refresh_agent_profile_locked()
 
-    def _refresh_agent_profile_locked(self) -> None:
-        """按当前基础 Profile、能力与模式重算派生 Profile，并同步会话首条系统提示词（调用方须持双锁或处于未发布初始化期）。"""
+    def _refresh_agent_profile_locked(self, *, mode_changed: bool = False) -> None:
+        """
+        按当前基础 Profile、能力与模式重算派生 Profile（调用方须持双锁或处于未发布初始化期）。
+
+        尚无用户轮次时直接更新 `messages[0]`；已有对话后严格保持 `messages[0]` 与 `tool_schemas` 不可变以保护
+        KV Prefix Cache，仅在显式切换 `default`/`plan` 模式时于历史末尾追加内部覆盖说明消息。
+        """
         derived: Profile = derive_session_profile(
             self._base_profile,
             cwd=self.cwd,
@@ -741,7 +747,7 @@ class AcpSession:
         )
         self.agent.profile = derived
 
-        if not self._has_user_turns() or is_dynamic_prompt_profile(self._base_profile):
+        if not self._has_user_turns():
             system_text: str = derived.prompt
             if derived.use_skills and (catalog := self._base_engine.get_skill_catalog()):
                 system_text += "\n\n" + catalog
@@ -752,14 +758,14 @@ class AcpSession:
                 self.agent.session.messages.insert(0, Message(role=Role.SYSTEM, content=system_text))
             return
 
-        # 自定义静态 Profile 在已有对话后切换 plan 模式时，仅增删 PLAN_MODE_SUFFIX 保留用户原提示词
-        if self.agent.session.messages and self.agent.session.messages[0].role == Role.SYSTEM:
-            current_sys: str = self.agent.session.messages[0].content
-            if self._mode == "plan":
-                if PLAN_MODE_SUFFIX.strip() not in current_sys:
-                    self.agent.session.messages[0].content = current_sys + PLAN_MODE_SUFFIX
-            else:
-                self.agent.session.messages[0].content = current_sys.replace(PLAN_MODE_SUFFIX, "")
+        if not mode_changed:
+            return
+
+        notice_body: str = PLAN_MODE_SUFFIX.strip() if self._mode == "plan" else PLAN_MODE_EXIT_NOTICE
+        self.agent.session.messages.append(
+            Message(role=Role.USER, content=f"{CONTEXT_UPDATE_PREFIX}\n{notice_body}")
+        )
+        self.agent._save_session()
 
     # --- 历史回放内部实现 ---
 
@@ -768,8 +774,8 @@ class AcpSession:
         message: Message,
         pending_calls: list[tuple[str, ToolCall]],
     ) -> None:
-        """回放单条用户消息（跳过内部续写提示）及其对应的工具结果卡片闭合事件。"""
-        if not is_continuation_message(message):
+        """回放单条用户消息（跳过内部续写与模式/环境覆盖通知）及其对应的工具结果卡片闭合事件。"""
+        if not is_internal_user_message(message):
             if message.content:
                 self._emit_update({
                     "sessionUpdate": "user_message_chunk",
@@ -992,8 +998,8 @@ class AcpSession:
             self._tracer.mark_in_progress(acp_id)
             return True
 
-        # Plan 模式下在执行层硬拒绝所有写操作、命令执行、外部 MCP 与可写子代理
-        if self._mode == "plan" and not is_read_only_local:
+        # Plan 模式下在执行层硬拒绝所有非只读规划白名单工具（写文件、命令执行、技能、外部 MCP 与子代理）
+        if self._mode == "plan" and (not is_read_only_local or tool_call.name not in _PLAN_READ_ONLY_TOOLS):
             raise ToolError("当前处于 plan 只读规划模式，禁止执行写文件、命令执行或外部写操作")
 
         # 本地只读并发安全工具（排除可写子代理）或 full_auto 模式直接放行

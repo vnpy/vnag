@@ -227,9 +227,11 @@ VNAG 采用统一的配置文件管理机制，所有配置文件都存放在 `.
 
 ## Profile 配置
 
-Profile 配置保存在 `.vnag/profile/` 目录下。
+「全能助手」是唯一的内置 Profile，也是 GUI、CLI、TUI 和 ACP 的默认配置。它启用 14 个核心工具和技能系统。CLI、TUI 和 ACP 按各自的权限模式处理工具调用。GUI 新会话可直接写文件和执行终端命令，无逐次审批。
 
-**示例**：`.vnag/profile/代码助手.json`
+自定义 Profile 保存在 `.vnag/profile/` 目录下。旧版「聊天助手」和「开发助手」关联的历史会话仍可恢复，沿用各自的工具白名单和技能设置。
+
+例如，可以创建 `.vnag/profile/代码助手.json` 来限定工具范围。
 
 ```json
 {
@@ -312,7 +314,7 @@ Profile 配置保存在 `.vnag/profile/` 目录下。
 ```json
 {
     "gateway_name": "OpenAI",
-    "profile_name": "助手",
+    "profile_name": "全能助手",
     "model_name": "gpt-4o"
 }
 ```
@@ -320,7 +322,7 @@ Profile 配置保存在 `.vnag/profile/` 目录下。
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `gateway_name` | str | 网关类型（如 OpenAI、Anthropic、DeepSeek 等），默认 `OpenAI` |
-| `profile_name` | str | 启动时默认加载的 Profile 名称；留空则使用第一个 Profile |
+| `profile_name` | str | 启动时默认加载的 Profile 名称，留空则使用 `全能助手` |
 | `model_name` | str | 启动时默认使用的模型名称；留空则沿用 Profile 默认值 |
 
 :::{note}

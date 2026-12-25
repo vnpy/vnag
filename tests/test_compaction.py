@@ -999,11 +999,13 @@ def test_overflow_during_tool_continuation_preserves_active_round_and_pop_round(
     assert retry_messages[2].content == "当前必须保留的任务约束"
     assert retry_messages[4].tool_results[0].content == "工具短输出"
 
-    # pop_round() 删除当前轮后，旧摘要不包含被删除的当前任务
-    popped_prompt, _ = agent.pop_round()
-    assert popped_prompt == "当前必须保留的任务约束"
-    assert "当前必须保留的任务约束" not in agent.session.summary
-    assert len(agent.session.messages) == 3
+    # fork 回退至上一轮末尾（摘要偏移处）保留旧摘要且不包含被截去的当前任务
+    prev_fork = agent.fork(message_count=3, save=False)
+    try:
+        assert "当前必须保留的任务约束" not in prev_fork.session.summary
+        assert len(prev_fork.session.messages) == 3
+    finally:
+        prev_fork.close()
 
     # 场景 2：无旧轮次且无超长工具结果时，工具续轮溢出不吞当前轮，直接重抛异常
     gw_single = _ScriptedGateway(

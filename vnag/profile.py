@@ -22,6 +22,7 @@ _RUNTIME_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|\n)(运行环境:\n- cwd: ([^\n]+)(?:\n- [^\n]+)*)(?=\n|$)"
 )
 
+# 保留旧版零工具对象及其导入路径，避免已有调用方获得额外权限。
 default_profile: Profile = Profile(
     name="聊天助手",
     prompt="你是一个乐于助人的聊天助手，请根据用户的问题回答。",
@@ -297,13 +298,23 @@ agentic_profile: Profile = mark_dynamic_profile(
     Profile(name="全能助手", prompt=AGENTIC_SYSTEM_PROMPT, tools=list(AGENTIC_TOOLS), use_skills=True, max_iterations=200, compaction_ratio=0.8)
 )
 
-BUILTIN_PROFILES: Final[tuple[Profile, ...]] = (default_profile, coding_profile, agentic_profile)
+# 旧名称只用于显式查找和会话恢复，不进入新建会话的预设列表。
+LEGACY_PROFILES: Final[dict[str, Profile]] = {p.name: p for p in (default_profile, coding_profile)}
+BUILTIN_PROFILES: Final[tuple[Profile, ...]] = (agentic_profile,)
 BUILTIN_PROFILE_NAMES: Final[frozenset[str]] = frozenset(profile.name for profile in BUILTIN_PROFILES)
 
 
 def is_builtin_profile(profile: Profile | None) -> bool:
     """判断对象是否为框架内置预设实例（同名磁盘自定义覆盖配置返回 False）。"""
     return profile is not None and any(profile is builtin for builtin in BUILTIN_PROFILES)
+
+
+def extract_runtime_cwd(content: str) -> tuple[str, bool] | None:
+    """从系统提示词或覆盖通知中提取静态运行环境块的 `(cwd 路径, 是否含日期行)`，缺失返回 None。"""
+    match: re.Match[str] | None = _RUNTIME_BLOCK_RE.search(content)
+    if match is None:
+        return None
+    return match.group(2), "\n- date:" in match.group(1)
 
 
 def sync_runtime_context(content: str, cwd: str | Path) -> str:

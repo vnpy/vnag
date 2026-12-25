@@ -110,10 +110,10 @@ def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     tmp_path: Path,
 ) -> None:
     assert AGENTIC_TOOLS == _EXPECTED_14_TOOLS
-    assert [p.name for p in BUILTIN_PROFILES] == ["聊天助手", "开发助手", "全能助手"]
-    assert BUILTIN_PROFILE_NAMES == frozenset({"聊天助手", "开发助手", "全能助手"})
-    assert is_builtin_profile(default_profile) is True
-    assert is_builtin_profile(coding_profile) is True
+    assert [p.name for p in BUILTIN_PROFILES] == ["全能助手"]
+    assert BUILTIN_PROFILE_NAMES == frozenset({"全能助手"})
+    assert is_builtin_profile(default_profile) is False
+    assert is_builtin_profile(coding_profile) is False
     assert is_builtin_profile(agentic_profile) is True
     assert is_builtin_profile(None) is False
 
@@ -125,16 +125,24 @@ def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     assert is_dynamic_prompt_profile(reloaded_from_json) is False
     assert is_builtin_profile(reloaded_from_json) is False
 
-    # 1. 空隔离目录初始化自动注册三大内置 Profile，零写盘，且内置对象禁止直接删除
+    # 1. 空隔离目录初始化只注册全能助手，零写盘，且内置对象禁止直接删除
     home_empty: Path = tmp_path / "home_empty"
     engine_empty = AgentEngine(_MockGateway(), home_dir=home_empty)
     engine_empty.init()
     assert not home_empty.exists()
-    assert [p.name for p in engine_empty.get_all_profiles()] == ["聊天助手", "开发助手", "全能助手"]
+    assert [p.name for p in engine_empty.get_all_profiles()] == ["全能助手"]
     assert engine_empty.delete_profile("聊天助手") is False
     assert engine_empty.delete_profile("开发助手") is False
     assert engine_empty.delete_profile("全能助手") is False
     assert engine_empty.get_profile("开发助手") is coding_profile
+    assert agentic_profile.use_skills
+    assert agentic_profile.tools == list(_EXPECTED_14_TOOLS)
+    custom = Profile(name="全能助手", prompt="仅对话", tools=[])
+    assert engine_empty.update_profile(custom)
+    assert engine_empty.get_all_profiles() == [custom]
+    assert engine_empty.delete_profile(custom.name)
+    assert engine_empty.get_profile(custom.name) is agentic_profile
+    engine_empty.close()
 
     # 2. 磁盘同名自定义覆盖：优先加载、不篡改 prompt、允许编辑保存，删除覆盖后原位恢复内置预设
     home_override: Path = tmp_path / "home_override"
@@ -178,13 +186,45 @@ def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     assert engine_override.get_profile("开发助手") is edited
     assert "更新后的用户定制提示词。" in (profile_dir / "开发助手.json").read_text(encoding="utf-8")
 
-    # 删除磁盘覆盖后自动按既有顺序恢复内置 coding_profile，且磁盘文件被删除
+    # 删除磁盘覆盖后自动恢复旧名称的兼容查找，且磁盘文件被删除
     assert engine_override.delete_profile("开发助手") is True
     assert not (profile_dir / "开发助手.json").exists()
-    assert [p.name for p in engine_override.get_all_profiles()] == ["聊天助手", "开发助手", "全能助手"]
+    assert [p.name for p in engine_override.get_all_profiles()] == ["全能助手"]
     assert engine_override.get_profile("开发助手") is coding_profile
-    # 恢复内置后再次删除被保护拒绝
+    # 旧名称没有对应的磁盘配置，无法再次删除
     assert engine_override.delete_profile("开发助手") is False
+    engine_override.close()
+
+
+@pytest.mark.parametrize("legacy", [default_profile, coding_profile])
+def test_legacy_session_restores_original_tools_without_listing_profile(tmp_path: Path, legacy: Profile) -> None:
+    engine = AgentEngine(_MockGateway(), home_dir=tmp_path)
+    engine.init()
+    try:
+        session_id = engine.create_agent(legacy, save=True).id
+    finally:
+        engine.close()
+
+    restored = AgentEngine(_MockGateway(), home_dir=tmp_path)
+    restored.init()
+    try:
+        assert restored.get_all_profiles() == [agentic_profile]
+        assert [meta.id for meta in restored.list_session_metas()] == [session_id]
+        agent = restored.get_agent(session_id)
+        assert agent is not None
+        assert agent.profile is legacy
+        assert agent.profile.tools == ([] if legacy is default_profile else list(CODING_CORE_TOOLS))
+        assert not agent.profile.use_skills
+
+        custom = Profile(name=legacy.name, prompt="自定义", tools=["read"])
+        assert restored.add_profile(custom)
+        assert restored.get_profile(legacy.name) is custom
+        assert restored.get_all_profiles() == [agentic_profile, custom]
+        assert restored.delete_profile(legacy.name)
+        assert restored.get_profile(legacy.name) is legacy
+        assert [meta.id for meta in restored.list_session_metas()] == [session_id]
+    finally:
+        restored.close()
 
 
 def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> None:
@@ -479,7 +519,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
     finally:
         cold_same.close()
 
-    # 跨工作区冷加载定向更新静态环境块中的 cwd，且保留技能目录与工具契约
+    # 跨工作区冷加载空会话直接同步 messages[0] 静态环境块，且保留技能目录与工具契约
     eng_cross = AgentEngine(_MockGateway(), home_dir=home)
     eng_cross.init()
     cold_cross = eng_cross.get_agent(sid, path_policy=PathPolicy(cwd=ws_b, home_dir=home))
@@ -490,6 +530,54 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
         assert "demo-skill" in cold_cross.messages[0].content
     finally:
         cold_cross.close()
+
+    # 3. 已有对话历史的会话跨工作区 fork / 冷加载：绝不改写 messages[0]（保前缀缓存），仅尾部追加覆盖通知且幂等
+    eng_hist = AgentEngine(_MockGateway(), home_dir=home)
+    eng_hist.init()
+    active = eng_hist.create_agent(
+        agentic_profile,
+        save=True,
+        path_policy=PathPolicy(cwd=ws_a, home_dir=home),
+    )
+    active.set_model("mock-model")
+    active.messages[0].content = re.sub(r"- date: \d{4}-\d{2}-\d{2}", "- date: 2020-01-01", active.messages[0].content)
+    active_orig_sys: str = active.messages[0].content
+    active.invoke("先在工作区 A 聊一轮")
+    active_sid: str = active.id
+
+    fork_hist_b = active.fork(save=False, path_policy=PathPolicy(cwd=ws_b, home_dir=home))
+    try:
+        assert fork_hist_b.messages[0].content == active_orig_sys
+        assert "[vnag:context_update]" in fork_hist_b.messages[-1].content
+        assert f"- cwd: {ws_b}" in fork_hist_b.messages[-1].content
+        # 覆盖通知不污染 round_prompt，仍锚定原用户输入
+        assert fork_hist_b.round_prompt == "先在工作区 A 聊一轮"
+    finally:
+        fork_hist_b.close()
+        active.close()
+
+    eng_reload_b1 = AgentEngine(_MockGateway(), home_dir=home)
+    eng_reload_b1.init()
+    reloaded_b1 = eng_reload_b1.get_agent(active_sid, path_policy=PathPolicy(cwd=ws_b, home_dir=home))
+    assert reloaded_b1 is not None
+    try:
+        assert reloaded_b1.messages[0].content == active_orig_sys
+        count_after_first: int = len(reloaded_b1.messages)
+        assert "[vnag:context_update]" in reloaded_b1.messages[-1].content
+        assert f"- cwd: {ws_b}" in reloaded_b1.messages[-1].content
+    finally:
+        reloaded_b1.close()
+
+    # 再次在同一新工作区 ws_b 冷加载：幂等跳过，不再重复追加覆盖通知
+    eng_reload_b2 = AgentEngine(_MockGateway(), home_dir=home)
+    eng_reload_b2.init()
+    reloaded_b2 = eng_reload_b2.get_agent(active_sid, path_policy=PathPolicy(cwd=ws_b, home_dir=home))
+    assert reloaded_b2 is not None
+    try:
+        assert reloaded_b2.messages[0].content == active_orig_sys
+        assert len(reloaded_b2.messages) == count_after_first
+    finally:
+        reloaded_b2.close()
 
 
 def test_cgroup_v2_v1_permission_error_subcore_and_cross_platform(
@@ -748,13 +836,13 @@ def test_cli_initial_profile_and_reasoning_validation(
     engine = AgentEngine(_MockGateway(), home_dir=home_dir)
     engine.init()
     try:
-        # 未保存偏好时默认命中开发助手
+        # 未保存偏好时默认命中全能助手
         default_profile_resolved = resolve_initial_profile(engine, home_dir=home_dir)
-        assert default_profile_resolved.name == "开发助手"
+        assert default_profile_resolved is agentic_profile
 
         # 持久化偏好后自动按 cli_setting.json 解析
-        set_cli_value("profile_name", "全能助手", home_dir=home_dir)
-        assert resolve_initial_profile(engine, home_dir=home_dir).name == "全能助手"
+        set_cli_value("profile_name", "开发助手", home_dir=home_dir)
+        assert resolve_initial_profile(engine, home_dir=home_dir) is coding_profile
 
         # 显式指定优先于已保存配置，不存在时显式报错
         assert resolve_initial_profile(engine, home_dir=home_dir, explicit_profile="聊天助手").name == "聊天助手"
@@ -801,25 +889,22 @@ def test_gui_builtin_profile_order_protection_and_override_edit(
     model = QtGui.QStandardItemModel()
     combo.setModel(model)
     MainWindow.update_profile_combo(SimpleNamespace(engine=engine, profile_combo=combo, profile_model=model))  # type: ignore[arg-type]  # 构造轻量对象验证排序逻辑
-    assert [combo.itemText(i) for i in range(combo.count())] == ["聊天助手", "开发助手", "全能助手", "AAA自定义"]
+    assert [combo.itemText(i) for i in range(combo.count())] == ["全能助手", "AAA自定义", "开发助手"]
 
     dialog = ProfileDialog(engine)
     try:
-        # 真正内置预设（聊天助手、全能助手）不可修改与删除
-        for builtin_name in ("聊天助手", "全能助手"):
-            for i in range(dialog.profile_list.count()):
-                item = dialog.profile_list.item(i)
-                if item.data(QtCore.Qt.ItemDataRole.UserRole) == builtin_name:
-                    dialog.profile_list.setCurrentItem(item)
-                    dialog.on_profile_selected(item)
-                    break
-            dialog.prompt_text.setPlainText("试图覆盖")
-            dialog.save_profile()
-            assert "不能修改" in warnings[-1]
-            dialog.delete_profile()
-            assert "不能删除" in warnings[-1]
+        # 唯一内置预设不可修改与删除
+        builtin_item = dialog.profile_list.item(0)
+        assert builtin_item.data(QtCore.Qt.ItemDataRole.UserRole) == "全能助手"
+        dialog.profile_list.setCurrentItem(builtin_item)
+        dialog.on_profile_selected(builtin_item)
+        dialog.prompt_text.setPlainText("试图覆盖")
+        dialog.save_profile()
+        assert "不能修改" in warnings[-1]
+        dialog.delete_profile()
+        assert "不能删除" in warnings[-1]
 
-        # 磁盘同名覆盖的 开发助手 允许编辑与删除，删除后自动恢复内置预设
+        # 磁盘同名覆盖的 开发助手 允许编辑与删除，删除后恢复旧名兼容查找
         for i in range(dialog.profile_list.count()):
             item = dialog.profile_list.item(i)
             if item.data(QtCore.Qt.ItemDataRole.UserRole) == "开发助手":

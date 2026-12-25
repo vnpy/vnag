@@ -2,6 +2,10 @@
 
 Profile 是 Agent 的行为配置模板，定义了 Agent 的角色、能力和行为模式。本教程将详细介绍如何配置和管理 Profile。
 
+## 使用内置 Profile
+
+「全能助手」是唯一的内置 Profile，默认提供 14 个核心工具并启用技能系统。代码中可以用 `vnag.profile.build_agentic_profile()` 生成同等工具集的配置，或用 `vnag.profile.build_coding_profile()` 生成仅含 7 个核心开发工具的配置。
+
 ## Profile 结构
 
 ```python
@@ -71,7 +75,7 @@ prompt = """你是一个专业的金融分析师助手。
 
 ```python
 profile = Profile(
-    name="全能助手",
+    name="联网研究助手",
     prompt="你是一个能够使用多种工具的助手。",
     tools=[
         # 文件与搜索工具

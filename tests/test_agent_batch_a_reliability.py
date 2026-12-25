@@ -339,14 +339,18 @@ def test_compaction_invalidates_stale_usage_and_updates_on_delete_and_fork(
         assert COMPACTION_PROMPT not in gw.requests[-1].messages[-1].content
         assert agent._last_input_tokens() == 80
 
-        # fork 继承水位，delete_round 截断水位并安全回退
+        # fork 继承用量有效水位（并在边界截断），回退到摘要偏移前分叉则清零水位
         forked = agent.fork(save=False)
+        at_offset_fork = agent.fork(message_count=agent.session.offset, save=False)
+        pre_summary_fork = agent.fork(message_count=agent.session.offset - 1, save=False)
         try:
             assert forked._last_input_tokens() == 80
-            forked.delete_round()
-            assert forked._last_input_tokens() == 0
+            assert at_offset_fork._last_input_tokens() == 0
+            assert pre_summary_fork._usage_valid_from == 0
         finally:
             forked.close()
+            at_offset_fork.close()
+            pre_summary_fork.close()
     finally:
         agent.close()
 

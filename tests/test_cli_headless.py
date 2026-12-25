@@ -278,7 +278,6 @@ def test_headless_runner_default_read_only_blocks_write_and_allows_read(
         prompt="检查文件并尝试写入",
         home_dir=str(tmp_path / "home"),
         cwd=str(ws),
-        profile="开发助手",
         model="script-model",
         output_format="json",
         save=False,
@@ -296,6 +295,7 @@ def test_headless_runner_default_read_only_blocks_write_and_allows_read(
     assert payload["usage"]["input_tokens"] == 15
     assert "NOISY_SDK_STDOUT_SHOULD_GO_TO_STDERR" in err_buf.getvalue()
     assert "--permission-mode full_auto" in err_buf.getvalue()
+    assert "web_search" in {schema.name for schema in gw.requests[0].tool_schemas}
 
     tool_results = gw.requests[1].messages[-1].tool_results
     assert tool_results[0].is_error is False and "hello-vnag" in tool_results[0].content

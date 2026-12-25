@@ -11,13 +11,13 @@
 | **Level 1** | 技能名称 + 一句话描述 | 创建智能体时自动注入系统提示词 |
 | **Level 2** | 完整的操作步骤和参考资料 | 智能体通过 `get_skill` 工具按需加载 |
 
-在 `Profile` 中设置 `use_skills=True` 即可启用：
+内置「全能助手」已启用技能系统。自定义 `Profile` 可以通过设置 `use_skills=True` 启用。
 
 ```python
 from vnag.object import Profile
 
 profile = Profile(
-    name="全能助手",
+    name="技能开发助手",
     prompt="你是一个专业的开发助手。",
     tools=["read", "write"],
     use_skills=True  # 启用技能系统

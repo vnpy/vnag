@@ -118,7 +118,7 @@ def test_steer_mid_tool_and_pre_stop_injection_as_independent_user_messages_and_
     # 1) 工具执行期排队两条转向 -> 工具闭合后先消费第 1 条（独立 Role.USER，绝不并入 tool_results）；
     # 2) CompletionGateway._convert_messages 完整保留 role="tool" 与紧邻的 role="user" 正文；
     # 3) 第 2 步返回 STOP 前继续消费第 2 条转向；
-    # 4) round_prompt 始终保持原始任务不漂移；has_user_input / delete_round / pop_round / reload 语义一致。
+    # 4) round_prompt / round_start 始终保持原始任务不漂移；has_user_input / fork / reload 语义一致。
     init_file = tmp_path / "init.txt"
     init_file.write_text("init-content", encoding="utf-8")
     extra_file = tmp_path / "extra.txt"
@@ -184,10 +184,10 @@ def test_steer_mid_tool_and_pre_stop_injection_as_independent_user_messages_and_
         assert req3_msgs[-1].role == Role.USER
         assert req3_msgs[-1].content == "转向2：顺便输出总结"
 
-        # 验证 round_prompt / round_attachments / round_start 始终锚定原始任务不漂移
+        # 验证 round_prompt / round_start 始终锚定原始任务不漂移，且原始附件保留在首条用户消息中
         assert agent.round_prompt == "原始任务：重构模块 A"
-        assert len(agent.round_attachments) == 1
-        assert agent.round_attachments[0].name == "init.txt"
+        assert len(agent.messages[1].attachments) == 1
+        assert agent.messages[1].attachments[0].name == "init.txt"
         assert agent.round_start == 1
         validate_fork_prefix(agent.messages, len(agent.messages))
 
@@ -202,11 +202,14 @@ def test_steer_mid_tool_and_pre_stop_injection_as_independent_user_messages_and_
         finally:
             eng_reload.close()
 
-        # 当前会话 pop_round() 整轮移除原输入、工具步与全部轮中转向消息，并返回原始 prompt 与附件
-        popped_prompt, popped_atts = agent.pop_round()
-        assert popped_prompt == "原始任务：重构模块 A"
-        assert [a.name for a in popped_atts] == ["init.txt"]
-        assert len(agent.messages) == 1  # 仅剩 system
+        # fork() 可从首轮转向前的合法平衡前缀分叉，不影响当前会话历史
+        forked = agent.fork(message_count=4, save=False)
+        try:
+            assert forked.round_prompt == "原始任务：重构模块 A"
+            assert len(forked.messages) == 4
+            assert len(agent.messages) == 8
+        finally:
+            forked.close()
     finally:
         engine.close()
 

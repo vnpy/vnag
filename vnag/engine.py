@@ -18,7 +18,7 @@ from .object import (
     ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
 from .path_policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
-from .profile import BUILTIN_PROFILES, default_profile as default_profile, is_builtin_profile
+from .profile import BUILTIN_PROFILES, LEGACY_PROFILES, default_profile as default_profile, is_builtin_profile
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import (
@@ -269,12 +269,13 @@ class AgentEngine:
             return True
 
         self._profiles.pop(name)
-        self._session_store.hide_profile(name)
+        if name not in LEGACY_PROFILES:
+            self._session_store.hide_profile(name)
         return True
 
     def get_profile(self, name: str) -> Profile | None:
-        """按名称获取智能体配置。"""
-        return self._profiles.get(name)
+        """按名称获取智能体配置，未被用户覆盖的旧名称仍按原权限解析。"""
+        return self._profiles.get(name) or LEGACY_PROFILES.get(name)
 
     def get_all_profiles(self) -> list[Profile]:
         """获取全部已加载智能体配置列表。"""
@@ -399,7 +400,7 @@ class AgentEngine:
 
         # 磁盘反序列化放在锁外执行，避免大历史加载阻塞其他会话的并发索引访问
         loaded: tuple[Session, Profile] | None = self._session_store.load_session(
-            session_id, profiles=self._profiles, warn=self.gateway.write_log
+            session_id, profiles=LEGACY_PROFILES | self._profiles, warn=self.gateway.write_log
         )
         if loaded is None:
             return None
@@ -620,7 +621,7 @@ class AgentEngine:
 
     def _load_agents(self) -> None:
         """校准会话元数据索引而不预解析全部历史正文，跳过孤儿或损坏会话。"""
-        self._session_store.sync(self._profiles, warn=self.gateway.write_log)
+        self._session_store.sync(LEGACY_PROFILES | self._profiles, warn=self.gateway.write_log)
 
     def _session_id_exists(self, candidate: str) -> bool:
         """检查候选会话编号是否已被活跃实例、索引或磁盘文件占用。"""

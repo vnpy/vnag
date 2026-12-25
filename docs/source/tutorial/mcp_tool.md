@@ -214,7 +214,7 @@ for name, schema in mcp_schemas.items():
 
 ```python
 profile = Profile(
-    name="全能助手",
+    name="文件管理助手",
     prompt="你是一个功能强大的助手。",
     tools=[
         # 本地工具

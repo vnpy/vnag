@@ -51,9 +51,10 @@ COMPACTION_PROMPT: Final[str] = f"""
 要求：使用简洁、准确的中文表述，忽略寒暄与重复表达；必须在不超过{COMPACTION_MAX_TOKENS}个 token 的输出预算内完整写完摘要，不要输出半句或未完成列表。
 """
 
-# 摘要前缀、降级标记、续写与循环防呆参数
+# 摘要前缀、降级标记、续写、运行期上下文覆盖与循环防呆参数
 SUMMARY_PREFIX: Final[str] = "[vnag:session_summary]"
 DEGRADED_COMPACTION_MARKER: Final[str] = "[vnag:compaction_degraded]"
+CONTEXT_UPDATE_PREFIX: Final[str] = "[vnag:context_update]"
 
 LENGTH_CONTINUATION_PREFIX: Final[str] = "[vnag:continue]"
 LENGTH_CONTINUATION_PROMPT: Final[str] = (
@@ -278,9 +279,24 @@ def is_continuation_message(message: Message) -> bool:
     )
 
 
+def is_context_update_message(message: Message) -> bool:
+    """判断消息是否为运行期追加的工作区/模式上下文覆盖通知（内部消息，保前缀缓存不改 messages[0]）。"""
+    return (
+        message.role == Role.USER
+        and not message.attachments
+        and not message.tool_results
+        and message.content.startswith(f"{CONTEXT_UPDATE_PREFIX}\n")
+    )
+
+
+def is_internal_user_message(message: Message) -> bool:
+    """判断消息是否为框架内部注入的 USER 消息（长度续写或运行期上下文覆盖通知）。"""
+    return is_continuation_message(message) or is_context_update_message(message)
+
+
 def has_user_input(message: Message) -> bool:
-    """判断消息是否构成真实用户输入轮次（区分纯 tool_results 与内部续写 USER 消息）。"""
-    return message.role == Role.USER and not is_continuation_message(message) and bool(message.content or message.attachments)
+    """判断消息是否构成真实用户输入轮次（区分纯 tool_results 与框架内部注入 USER 消息）。"""
+    return message.role == Role.USER and not is_internal_user_message(message) and bool(message.content or message.attachments)
 
 
 def validate_fork_prefix(messages: Sequence[Message], message_count: int) -> None:

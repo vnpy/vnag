@@ -802,12 +802,11 @@ def test_three_state_real_stream_races_composer_and_history_page(
             assert sid1 not in load_settled_sessions()
             assert w1.header_bar.settle_button.text() == "收尾"
 
-            # 7. resend_round 保留含 HTML 尖括号的原始纯文本（setPlainText）
+            # 7. 输入含 HTML 尖括号的纯文本可安全发送并保存在历史中（不原地删除重发）
             w1.input_widget.setPlainText("<b>literal</b> <tag>")
             w1.send_message()
             _wait_until(lambda: not w1.is_busy, timeout_ms=5000)
-            w1.resend_round()
-            assert w1.input_widget.toPlainText() == "<b>literal</b> <tag>"
+            assert any(m.content == "<b>literal</b> <tag>" for m in w1.agent.messages)
 
             # 8. 剪贴板图片 QImage 落盘（验证 PySide6 6.11 不抛 ValueError）
             img = QtGui.QImage(8, 8, QtGui.QImage.Format.Format_RGBA8888)
@@ -1316,7 +1315,7 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             dlg.resize(960, 740)
             dlg.show()
             QtWidgets.QApplication.processEvents()
-            assert pp.profile_list.count() >= 2
+            assert pp.profile_list.count() == 2
             item0 = pp.profile_list.item(0)
             item1 = pp.profile_list.item(1)
             assert item0 is not None and item1 is not None
@@ -1324,14 +1323,14 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             rect1 = pp.profile_list.visualItemRect(item1)
             assert rect1.x() > rect0.x() and rect1.y() == rect0.y()
 
-            # 选中内置“开发助手”并点击进入全宽编辑 -> 只读横幅可见、保存/删除禁用、复制为自定义保留隐藏字段
+            # 选中内置全能助手并点击进入全宽编辑，验证只读状态与复制行为
             builtin_row: int = -1
             target_row: int = -1
             for i in range(pp.profile_list.count()):
                 it = pp.profile_list.item(i)
                 if it is None:
                     continue
-                if it.text() == "开发助手":
+                if it.text() == "全能助手":
                     builtin_row = i
                 elif it.text() == "含离线工具助手":
                     target_row = i
@@ -1350,12 +1349,12 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             assert pp.save_button.isEnabled() is True
             assert pp.name_line.isReadOnly() is False
             copy_name: str = pp.name_line.text()
-            assert "开发助手" in copy_name
+            assert "全能助手" in copy_name
             assert pp.save_profile() is True
             copied_prof = engine.get_profile(copy_name)
-            orig_dev_prof = engine.get_profile("开发助手")
-            assert copied_prof is not None and orig_dev_prof is not None
-            assert copied_prof.compaction_ratio == orig_dev_prof.compaction_ratio
+            builtin_profile = engine.get_profile("全能助手")
+            assert copied_prof is not None and builtin_profile is not None
+            assert copied_prof.compaction_ratio == builtin_profile.compaction_ratio
             pp.show_overview()
 
             # 通过 setCurrentRow 选中“含离线工具助手”同步表单并修改保存，离线工具 offline_mcp_tool 必须保留

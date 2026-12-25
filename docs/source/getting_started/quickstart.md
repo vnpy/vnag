@@ -49,9 +49,9 @@ python examples/ui/run_chat_ui.py
 
 在 UI 界面中：
 
-1. **创建 Profile**：点击左侧面板的「+」按钮，定义 Agent 的系统提示词、工具集和模型参数
-2. **新建会话**：基于 Profile 创建新的对话会话
-3. **开始对话**：在输入框中输入消息，与 Agent 交互
+1. 使用内置「全能助手」新建会话。
+2. 在输入框中输入消息，与 Agent 交互。
+3. 如需定制提示词、工具集或模型参数，可以[创建自定义 Profile](../tutorial/chat_ui.md)。
 
 ## 通过代码创建 Agent
 

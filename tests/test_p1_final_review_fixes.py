@@ -1156,8 +1156,10 @@ def test_cold_reload_without_path_policy_syncs_cwd_and_recovers_closed_tool_snap
     engine_c.init()
     reloaded_moved = engine_c.get_agent(session_id)
     assert reloaded_moved is not None
-    assert f"- cwd: {work_b}" in reloaded_moved.messages[0].content
-    assert f"- cwd: {work_a}" not in reloaded_moved.messages[0].content
+    # 已有历史的会话跨目录冷恢复保持 messages[0] 不变，改为尾部追加运行环境覆盖通知
+    assert f"- cwd: {work_a}" in reloaded_moved.messages[0].content
+    assert "[vnag:context_update]" in reloaded_moved.messages[-1].content
+    assert f"- cwd: {work_b}" in reloaded_moved.messages[-1].content
     follow = reloaded_moved.invoke("继续执行")
     assert follow.content == "冷重启续跑完成"
     assert follow.finish_reason == FinishReason.STOP
