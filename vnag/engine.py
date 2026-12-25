@@ -27,6 +27,7 @@ from .storage import (
     session_to_meta,
     validate_profile_name,
 )
+from .tools.subagent_tools import get_active_subagent_context
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
 
@@ -462,8 +463,12 @@ class AgentEngine:
                         result_content = raw_output
 
                 elif tool_call.name in mcp_schemas:
+                    subagent_context = get_active_subagent_context()
+                    cancel_check = subagent_context.aborted_check if subagent_context is not None else None
                     if type(self._mcp_manager).execute_tool is McpManager.execute_tool:
-                        result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments, exact_only=True)
+                        result_content = self._mcp_manager.execute_tool(
+                            tool_call.name, tool_call.arguments, exact_only=True, cancel_check=cancel_check
+                        )
                     else:
                         result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
 

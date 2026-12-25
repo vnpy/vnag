@@ -76,6 +76,7 @@ from .worker import (
     AskUserRequested,
     CompactFinished,
     InteractionGate,
+    SteerInjected,
     StepUsageReported,
     StreamTextChunk,
     TitleFinished,
@@ -194,6 +195,7 @@ class VnagApp(App[None]):
         # 当前轮次流式渲染状态与会话遥测统计
         self._active_turn_id: int = 0
         self._turn_ui_pending: bool = False  # 线程退出后至 UI 消费完终态事件前保持忙碌，防跨轮串写
+        self._queued_steer_count: int = 0
         self._active_thinking: ThinkingCard | None = None
         self._active_assistant: AssistantMessageWidget | None = None
         self._tool_cards: dict[str, ToolCard] = {}
@@ -494,6 +496,8 @@ class VnagApp(App[None]):
                 self._refresh_hud()
             case TurnNotice():
                 await self._append_notice(payload.message, level=payload.level)
+            case SteerInjected():
+                await self._handle_steer_injected(payload)
             case ApproveRequested():
                 self._open_approve_modal(payload)
             case AskUserRequested():
@@ -567,9 +571,38 @@ class VnagApp(App[None]):
                 elapsed_seconds=event.elapsed_seconds,
             )
 
+    async def _handle_steer_injected(self, event: SteerInjected) -> None:
+        """轮中转向消息注入历史后，闭合前段思考/正文卡片、追加用户转向消息并按实时队列深度刷新计数。"""
+        should_follow: bool = self._capture_follow_intent()
+        if self._active_thinking is not None:
+            self._active_thinking.finish()
+            self._active_thinking = None
+        if self._active_assistant is not None:
+            await self._active_assistant.finish()
+            if self._active_assistant.raw_text.strip():
+                self._last_assistant_text = self._active_assistant.raw_text
+            self._active_assistant = None
+
+        display_text: str = event.content or (
+            f"[附带 {event.attachment_count} 个附件]" if event.attachment_count > 0 else ""
+        )
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        await scroll.mount(UserMessageWidget(display_text))
+
+        # 读取当前实时队列深度，避免并发新入队或已中止状态被旧事件快照覆盖
+        chat_active: bool = self._runner.is_chat_running and not self.agent.aborted
+        live_pending: int = self.agent.pending_steers if chat_active else 0
+        self._queued_steer_count = live_pending
+        activity = self.query_one("#activity-bar", ActivityBar)
+        activity.set_queued_steers(live_pending)
+        if chat_active:
+            activity.set_phase("已注入转向，思考中…")
+        self._apply_follow_scroll(should_follow)
+
     async def _handle_turn_finished(self, event: TurnFinished) -> None:
         """收尾流式思考与 Markdown 组件、停止活动条、清理残留交互弹窗并恢复输入焦点。"""
         self._turn_ui_pending = False
+        self._queued_steer_count = 0
         should_follow: bool = self._capture_follow_intent()
         self.query_one("#activity-bar", ActivityBar).stop()
         self._dismiss_interaction_modals()
@@ -830,16 +863,37 @@ class VnagApp(App[None]):
 
     @on(ComposerArea.Submitted)
     async def _on_composer_submitted(self, event: ComposerArea.Submitted) -> None:
-        """忙碌拒绝时保留用户草稿不清空；空闲或只读命令才记录历史、清空输入框并分派执行。"""
+        """空闲态发起新轮次；对话运行中普通输入直接调用 `steer()` 排队转向，无法受理时保留草稿。"""
         self._hide_slash_popup()
-        if not self._can_accept_input(event.text):
+        cleaned: str = event.text.strip()
+        if not cleaned or self._shutting_down:
+            return
+
+        if cleaned.startswith("/"):
+            if not self._can_accept_input(event.text):
+                self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
+                return
+            if cleaned.lower() != "/exit":
+                self._prompt_history.record(event.text)
+            self.query_one("#composer", ComposerArea).clear()
+            await self._dispatch_user_input(event.text)
+            return
+
+        if self._runner.is_chat_running and not self._command_busy:
+            if await self._steer_active_turn(cleaned):
+                self._prompt_history.record(event.text)
+                self.query_one("#composer", ComposerArea).clear()
+            else:
+                self.notify("当前轮次正在初始化或收尾，输入草稿已保留，请稍候重发", severity="warning")
+            return
+
+        if self._is_busy():
             self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
             return
 
-        if event.text.strip().lower() != "/exit":
-            self._prompt_history.record(event.text)
+        self._prompt_history.record(event.text)
         self.query_one("#composer", ComposerArea).clear()
-        await self._dispatch_user_input(event.text)
+        await self._start_chat_turn(cleaned)
 
     @on(_SlashCommandSubmitted)
     async def _on_slash_command_submitted(self, event: _SlashCommandSubmitted) -> None:
@@ -1004,7 +1058,7 @@ class VnagApp(App[None]):
         )
 
     def _can_accept_input(self, raw_text: str) -> bool:
-        """判断当前状态下是否允许接受该条用户输入（生成期间仅放行只读视图与退出命令）。"""
+        """判断当前状态下是否允许接受该条用户输入（对话运行中允许普通文本转向与只读/退出命令）。"""
         if self._shutting_down:
             return False
 
@@ -1013,17 +1067,53 @@ class VnagApp(App[None]):
             command, _ = parse_slash_command(cleaned)
             if command in LIVE_ALLOWED_COMMANDS:
                 return True
+            return not self._is_busy()
 
+        if self._runner.is_chat_running and not self._command_busy:
+            return True
         return not self._is_busy()
 
+    async def _extract_prompt_images(self, prompt: str, *, policy: PathPolicy) -> list[Attachment] | None:
+        """扫描输入中的 `@image` 工作区图片引用并展示校验告警。"""
+        if "@" not in prompt:
+            return None
+        detected, image_warnings = extract_image_attachments(prompt, policy=policy)
+        for warning in image_warnings:
+            await self._append_notice(warning, level="warning")
+        return detected or None
+
+    async def _steer_active_turn(self, prompt: str) -> bool:
+        """向当前活跃对话轮次排队一条轮中转向消息（支持 `@image` 校验），入队成功返回 True。"""
+        policy = PathPolicy(cwd=self.cwd, home_dir=self.home_dir)
+        resolved_attachments: list[Attachment] | None = await self._extract_prompt_images(prompt, policy=policy)
+
+        queued, remaining = self._runner.steer_current(prompt, attachments=resolved_attachments)
+        if not queued:
+            return False
+
+        self._queued_steer_count = remaining
+        self.query_one("#activity-bar", ActivityBar).set_queued_steers(remaining)
+        notice: str = (
+            f"已排队插话转向（当前队列 {remaining} 条，本步结束后注入）"
+            if remaining > 0
+            else "已提交插话转向"
+        )
+        self.notify(notice, timeout=2.5)
+        return True
+
     async def _dispatch_user_input(self, text: str) -> None:
-        """将输入按 `/` 前缀分派至斜杠命令或新一轮同步对话。"""
+        """将输入按 `/` 前缀分派至斜杠命令、运行中转向或新一轮同步对话。"""
         cleaned: str = text.strip()
         if not cleaned or self._shutting_down:
             return
 
         if cleaned.startswith("/"):
             await self._handle_slash_command(cleaned)
+            return
+
+        if self._runner.is_chat_running and not self._command_busy:
+            if not await self._steer_active_turn(cleaned):
+                self.notify("当前轮次正在初始化或收尾，请稍候重发", severity="warning")
             return
 
         if self._is_busy():
@@ -1066,13 +1156,9 @@ class VnagApp(App[None]):
                 resolved_attachments = checked or None
             else:
                 resolved_attachments = attachments or None
-        elif "@" in prompt:
-            detected, image_warnings = extract_image_attachments(prompt, policy=policy)
-            for warning in image_warnings:
-                await self._append_notice(warning, level="warning")
-            if detected:
-                resolved_attachments = detected
-                self.notify(f"已附带 {len(detected)} 张图片", timeout=2.5)
+        elif (detected := await self._extract_prompt_images(prompt, policy=policy)) is not None:
+            resolved_attachments = detected
+            self.notify(f"已附带 {len(detected)} 张图片", timeout=2.5)
 
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         self._auto_follow = True
@@ -1133,7 +1219,10 @@ class VnagApp(App[None]):
             self._quit_timer = None
 
     def _abort_active_turn(self) -> None:
-        """向在途后台任务发送取消信号、解除挂起 Future 并关闭残留交互弹窗。"""
+        """向在途后台任务发送取消信号、清空未消费转向排队、解除挂起 Future 并关闭残留交互弹窗。"""
+        self._queued_steer_count = 0
+        with suppress(Exception):
+            self.query_one("#activity-bar", ActivityBar).set_queued_steers(0)
         self._runner.abort_current()
         self._dismiss_interaction_modals()
         self.notify("正在中止当前轮次…", severity="warning", timeout=2.0)
@@ -1169,9 +1258,11 @@ class VnagApp(App[None]):
         self._saved_hooks = None
 
     async def _switch_active_agent(self, next_agent: TaskAgent, *, notice: str = "") -> None:
-        """切换到新的 `TaskAgent`，失效旧轮事件、还原旧回调、重置审批记忆并回放历史与待办。"""
+        """切换到新的 `TaskAgent`，失效旧轮事件、清理旧转向队列、还原旧回调、重置审批记忆并回放历史与待办。"""
         self._active_turn_id = 0
         self._turn_ui_pending = False
+        self._queued_steer_count = 0
+        self.agent.clear_steers()
         self._restore_agent_hooks()
 
         self.agent = next_agent

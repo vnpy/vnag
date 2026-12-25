@@ -579,17 +579,24 @@ class ComposerWidget(QtWidgets.QWidget):
         if not focused and not self.completion_popup.underMouse():
             self.completion_popup.hide()
 
-    def set_busy(self, busy: bool) -> None:
-        """切换圆形发送/停止按钮并锁定模型与附件控件。"""
+    def set_busy(self, busy: bool, *, allow_steer: bool = False) -> None:
+        """切换圆形发送/停止按钮；流式对话中允许保持输入区可发送插话转向，锁定模型切换控件。"""
         self._busy = busy
-        self.send_button.setVisible(not busy)
+        can_steer: bool = busy and allow_steer
+        self.send_button.setVisible((not busy) or can_steer)
         self.stop_button.setVisible(busy)
-        self.attach_button.setEnabled(not busy)
+        self.attach_button.setEnabled((not busy) or can_steer)
         self.model_trigger_button.setEnabled(not busy)
         self.gateway_combo.setEnabled(not busy)
         self.model_combo.setEnabled(not busy)
         self.effort_combo.setEnabled(not busy)
-        if busy:
+        if can_steer:
+            self.send_button.setToolTip("排队插话转向 (Enter)")
+            self.input_widget.setPlaceholderText("运行中：直接输入发送可排队插话转向...")
+        else:
+            self.send_button.setToolTip("发送消息 (Enter)")
+            self.input_widget.setPlaceholderText("输入消息，@ 引用文件，/ 执行命令或技能...")
+        if busy and not can_steer:
             self.completion_popup.hide()
 
 

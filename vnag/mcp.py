@@ -15,6 +15,7 @@ import json
 import math
 from pathlib import Path
 from threading import Event, Lock, Thread, current_thread
+import time
 from typing import Any, Final, Literal, Self
 from urllib.parse import urlparse
 
@@ -26,6 +27,7 @@ from .utility import load_json
 DEFAULT_START_TIMEOUT: Final[float] = 30.0  # 服务启动与重连默认超时（秒）
 DEFAULT_CALL_TIMEOUT: Final[float] = 60.0  # 单次工具调用默认超时（秒）
 DEFAULT_CLOSE_TIMEOUT: Final[float] = 10.0  # 关闭阶段等待后台线程退出超时（秒）
+_SUBMIT_POLL_INTERVAL: Final[float] = 0.05  # 协作取消短超时轮询间隔（秒）
 MAX_TOOL_LIST_PAGES: Final[int] = 100  # tools/list 最大分页次数上限
 
 McpTransport = Literal["stdio", "streamable_http", "sse"]
@@ -201,10 +203,16 @@ class McpManager:
         return [] if self._closed else [schema.model_copy(deep=True) for schema in self._snapshot.schemas.values()]
 
     def execute_tool(
-        self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None, exact_only: bool = False
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        exact_only: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> str:
-        """执行指定 MCP 工具；未就绪、超时、服务端标错或调用异常时抛出脱敏 ToolError。"""
-        self._ensure_ready(f"执行工具 [{tool_name}]")
+        """执行指定 MCP 工具；未就绪、超时、中止、服务端标错或调用异常时抛出脱敏 ToolError。"""
+        self._ensure_ready(f"执行工具 [{tool_name}]", cancel_check=cancel_check)
         effective_timeout: float = _resolve_timeout(timeout, self._call_timeout)
 
         async def _run() -> str:
@@ -243,7 +251,12 @@ class McpManager:
                 raise ToolError(sanitize_diagnostic(f"MCP 工具 [{tool_name}] 执行失败: {formatted}"))
             return formatted
 
-        return self._submit(_run(), timeout=effective_timeout + 1.0)  # 外层多留 1s，让循环内优先返回精准超时诊断
+        return self._submit(
+            _run(),
+            timeout=effective_timeout + 1.0,  # 外层多留 1s，让循环内优先返回精准超时诊断
+            cancel_check=cancel_check,
+            action=f"MCP 工具 [{tool_name}]",
+        )
 
     def reconnect_server(
         self,
@@ -570,17 +583,46 @@ class McpManager:
             if isinstance(result, BaseException):
                 raise result
 
-    def _ensure_ready(self, action: str) -> None:
-        """校验管理器处于已配置、未关闭且已完成启动的状态。"""
+    def _ensure_ready(self, action: str, *, cancel_check: Callable[[], bool] | None = None) -> None:
+        """校验管理器处于已配置、未关闭且已完成启动的状态，启动等待期同步感知外部取消信号。"""
         if self._closed:
             raise ToolError(f"MCP 客户端已关闭，无法{action}")
         if not self._configs:
             raise ToolError(f"MCP 客户端未初始化，无法{action}")
-        if not self.started_event.wait(timeout=self._start_timeout):
-            raise ToolError(f"MCP 服务启动超时（>{self._start_timeout:g}s），无法{action}")
+        if cancel_check is None:
+            if not self.started_event.wait(timeout=self._start_timeout):
+                raise ToolError(f"MCP 服务启动超时（>{self._start_timeout:g}s），无法{action}")
+            return
 
-    def _submit[T](self, coro: Coroutine[Any, Any, T], timeout: float, *, on_timeout: Callable[[], bool] | None = None) -> T:
-        """向后台事件循环提交受追踪协程并强制施加结果超时。"""
+        deadline: float = time.monotonic() + self._start_timeout
+        while not self.started_event.is_set():
+            if cancel_check():
+                raise ToolError(f"MCP {action}已中止，未执行")
+            remaining: float = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise ToolError(f"MCP 服务启动超时（>{self._start_timeout:g}s），无法{action}")
+            self.started_event.wait(timeout=min(remaining, _SUBMIT_POLL_INTERVAL))
+
+    def _submit[T](
+        self,
+        coro: Coroutine[Any, Any, T],
+        timeout: float,
+        *,
+        on_timeout: Callable[[], bool] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        action: str = "MCP 操作",
+    ) -> T:
+        """向后台事件循环提交受追踪协程；提供 cancel_check 时以短超时轮询实现协作取消。"""
+        if cancel_check is not None:
+            try:
+                cancelled_before: bool = cancel_check()
+            except BaseException:
+                coro.close()
+                raise
+            if cancelled_before:
+                coro.close()
+                raise ToolError(f"{action}已中止，未执行")
+
         async def _tracked() -> T:
             task = asyncio.current_task()
             if task is not None:
@@ -604,12 +646,32 @@ class McpManager:
                 raise ToolError("MCP 后台事件循环不可用") from None
 
         try:
-            return future.result(timeout=timeout)
+            if cancel_check is None:
+                return future.result(timeout=timeout)
+            deadline: float = time.monotonic() + timeout
+            while True:
+                try:
+                    is_cancelled: bool = cancel_check()
+                except BaseException:
+                    future.cancel()
+                    raise
+                if is_cancelled:
+                    # 若任务在检测到取消的瞬间已刚好完成，优先返回已知结果或原异常，避免误报结果未知
+                    if not future.cancel() and future.done() and not future.cancelled():
+                        return future.result()
+                    raise ToolError(f"{action}在执行过程中被中止，执行结果未知")
+                remaining: float = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise FutureTimeoutError()
+                try:
+                    return future.result(timeout=min(remaining, _SUBMIT_POLL_INTERVAL))
+                except FutureTimeoutError:
+                    continue
         except FutureTimeoutError:
             if on_timeout is not None and not on_timeout():
                 return future.result(timeout=1.0)
             future.cancel()
-            raise ToolError(f"MCP 操作超时（>{timeout:g}s）") from None
+            raise ToolError(f"{action}超时（>{timeout:g}s）") from None
         except (FutureCancelledError, asyncio.CancelledError):
             raise ToolError("MCP 操作因客户端关闭而取消") from None
 

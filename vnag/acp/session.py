@@ -453,7 +453,14 @@ class AcpSession:
     # --- 轮次准入、执行、取消与关闭 ---
 
     def reserve_turn(self, request_id: int | str) -> threading.Event:
-        """在主读线程占位并登记本轮取消事件，确保同连接后续 `session/cancel` 可立即命中当前轮次。"""
+        """
+        在主读线程占位并登记本轮取消事件，确保同连接后续 `session/cancel` 可立即命中当前轮次。
+
+        协议边界：标准 ACP v1（含 T3 Code 宿主）未定义轮中 `steer` RPC，单会话仅允许一个在途
+        `session/prompt`（每个请求严格对应一份 `PromptResponse`）；宿主转向通过客户端排队或
+        `session/cancel` 后重发新 `session/prompt` 完成，故此处维持单轮互斥，不将并发
+        `session/prompt` 隐式转写为 `TaskAgent.steer()`，以免破坏 ACP 协议与 T3 Code 兼容。
+        """
         with self._turn_lock:
             if self._closed:
                 raise AcpRpcError(INVALID_PARAMS, f"会话已关闭: {self.session_id}")
@@ -552,6 +559,13 @@ class AcpSession:
                             self._emit_update({
                                 "sessionUpdate": "agent_message_chunk",
                                 "content": {"type": "text", "text": f"\n\n[提示] {warn_msg}"},
+                            })
+                    elif delta.event == DeltaEvent.STEER:
+                        steer_text: str = str(delta.payload.get("content") or "")
+                        if steer_text:
+                            self._emit_update({
+                                "sessionUpdate": "user_message_chunk",
+                                "content": {"type": "text", "text": steer_text},
                             })
                     elif delta.event == DeltaEvent.ERROR:
                         if fatal_error is None:

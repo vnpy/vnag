@@ -10,6 +10,7 @@ from ..agent import TaskAgent
 from ..constant import DeltaEvent, FinishReason, Role
 from ..gateway import sanitize_diagnostic
 from ..object import Attachment, ModelInfo, ToolCall, ToolResult, Usage
+from ..tools.subagent_tools import FATAL_WARNING_CODES
 from .chat_view import format_tool_arguments
 from .qt import QtCore
 
@@ -37,6 +38,8 @@ class StreamSignals(QtCore.QObject):
     tool_detail: QtCore.Signal = QtCore.Signal(str, bool, str, str)
     # 系统告警消息（上下文压缩、长度截断、协议熔断等）
     warning: QtCore.Signal = QtCore.Signal(str)
+    # 轮中转向消息已注入历史：(content, attachments_payload, remaining_count, prefix_len)
+    steer_injected: QtCore.Signal = QtCore.Signal(str, object, int, int)
 
 
 class StreamWorker(QtCore.QRunnable):
@@ -129,7 +132,22 @@ class StreamWorker(QtCore.QRunnable):
                             args_json,
                         )
                     case DeltaEvent.WARNING:
+                        if delta.payload.get("code") in FATAL_WARNING_CODES:
+                            failed = True
                         _safe_emit(self.signals.warning, delta.payload["message"])
+                    case DeltaEvent.STEER:
+                        # 按转向边界分段提交前段助手用量，使实时视图与历史回放保持一致
+                        if total_input > 0 or total_output > 0:
+                            _safe_emit(self.signals.usage, total_input, total_output)
+                            total_input = 0
+                            total_output = 0
+                        _safe_emit(
+                            self.signals.steer_injected,
+                            str(delta.payload.get("content") or ""),
+                            list(delta.payload.get("attachments") or []),
+                            int(delta.payload.get("remaining") or 0),
+                            int(delta.payload.get("prefix_len") or 0),
+                        )
                     case DeltaEvent.ERROR:
                         failed = True
                         error_text: str = sanitize_diagnostic(
@@ -140,7 +158,11 @@ class StreamWorker(QtCore.QRunnable):
         except Exception as exc:
             failed = True
             self.agent.abort_stream()
-            error_msg: str = sanitize_diagnostic(f"{type(exc).__name__}: {exc}")
+            notes: tuple[str, ...] = tuple(getattr(exc, "__notes__", ()))
+            detail: str = f"{type(exc).__name__}: {exc}"
+            if notes:
+                detail = f"{detail}（{'；'.join(notes)}）"
+            error_msg: str = sanitize_diagnostic(detail)
             _safe_emit(self.signals.error, error_msg)
         finally:
             if tracer_wrapped:

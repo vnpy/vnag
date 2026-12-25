@@ -29,6 +29,7 @@ class DeltaEvent(StrEnum):
     ASK_USER = "ask_user"  # CLI AskCoordinator 产出，通知交互层向用户展示提问并等待答复
     WARNING = "warning"  # TaskAgent 产出（截断/压缩失败/迭代上限/熔断），供上层提示或致命判定
     ERROR = "error"  # 网关产出（推理异常），供 TaskAgent 终止本轮并供上层展示错误
+    STEER = "steer"  # TaskAgent 产出（轮中转向消息已注入历史），供宿主刷新排队状态与对话流
 
 
 class AttachmentKind(StrEnum):

@@ -698,6 +698,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.update_agent_list()
             return
 
+        prev_widget: AgentWidget | None = (
+            self.agent_widgets.get(self.current_id)
+            if self.current_id and self.current_id != session_id
+            else None
+        )
+        if prev_widget is not None:
+            prev_widget.clear_pending_steers()
+
         if not self._navigating_history and self.current_id and self.current_id != session_id:
             if not self._nav_back or self._nav_back[-1] != self.current_id:
                 self._nav_back.append(self.current_id)

@@ -83,6 +83,7 @@ class ActivityBar(Static):
         self._started_at: float = 0.0
         self._phase: str = ""
         self._output_tokens: int = 0
+        self._queued_steers: int = 0
 
     @property
     def active(self) -> bool:
@@ -90,11 +91,12 @@ class ActivityBar(Static):
         return self._timer is not None
 
     def start(self, phase: str = "思考中…") -> None:
-        """启动活动条并重置计时器与输出 Token 累计。"""
+        """启动活动条并重置计时器、转向排队数与输出 Token 累计。"""
         self._started_at = time.monotonic()
         self._frame_index = 0
         self._phase = phase
         self._output_tokens = 0
+        self._queued_steers = 0
 
         self.add_class("-visible")
         self._render_tick()
@@ -105,6 +107,12 @@ class ActivityBar(Static):
     def set_phase(self, phase: str) -> None:
         """切换当前阶段文案（如 `生成中…`、`执行 edit…`、`压缩上下文中…`）。"""
         self._phase = phase
+        if self.has_class("-visible"):
+            self._render_tick()
+
+    def set_queued_steers(self, count: int) -> None:
+        """更新当前轮次排队中的轮中转向消息数量并立即重绘活动条。"""
+        self._queued_steers = max(0, count)
         if self.has_class("-visible"):
             self._render_tick()
 
@@ -120,6 +128,7 @@ class ActivityBar(Static):
                 self._timer.stop()
             self._timer = None
 
+        self._queued_steers = 0
         self.remove_class("-visible")
         self.update("")
 
@@ -133,7 +142,7 @@ class ActivityBar(Static):
         self._render_tick()
 
     def _render_tick(self) -> None:
-        """按当前阶段、耗时与实时 TPS 刷新单行提示。"""
+        """按当前阶段、耗时、排队转向数与实时 TPS 刷新单行提示。"""
         elapsed: float = max(0.0, time.monotonic() - self._started_at)
         glyph: str = _SPINNER_FRAMES[self._frame_index]
         parts: list[str] = [f"{glyph} {self._phase}", format_duration(elapsed)]
@@ -141,6 +150,9 @@ class ActivityBar(Static):
         if self._output_tokens > 0 and elapsed >= _MIN_TPS_ELAPSED_SECONDS:
             tokens_per_second: float = self._output_tokens / elapsed
             parts.append(f"{tokens_per_second:.0f} tok/s")
+
+        if self._queued_steers > 0:
+            parts.append(f"排队转向 {self._queued_steers}")
 
         parts.append("Esc 中止")
         self.update("  ·  ".join(parts))

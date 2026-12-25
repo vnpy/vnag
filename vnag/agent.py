@@ -1,5 +1,6 @@
 """任务智能体（TaskAgent）ReAct 流式编排器与 AgentTool 封装。"""
 
+from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -15,18 +16,20 @@ from uuid import uuid4
 from .compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
+    DEGRADED_COMPACTION_MARKER as DEGRADED_COMPACTION_MARKER,
     ITERATION_REMINDER_MIN_LIMIT, ITERATION_REMINDER_REMAINING,
     KEEP_RECENT_IMAGES, KEEP_RECENT_TOOLS, LENGTH_CONTINUATION_PROMPT,
     MAX_LENGTH_CONTINUATIONS as MAX_LENGTH_CONTINUATIONS,
+    MAX_REPEAT_TOOL_CALLS as MAX_REPEAT_TOOL_CALLS,
     REPEAT_CALL_THRESHOLDS as REPEAT_CALL_THRESHOLDS,
     SUMMARY_PREFIX as SUMMARY_PREFIX,
     TITLE_PROMPT as TITLE_PROMPT,
     TRUNCATED_ASSISTANT_PLACEHOLDER,
-    CompactionBudget, advance_prune_watermarks, build_iteration_reminder,
-    build_plaintext_messages, collect_tool_results, compute_retry_delay,
-    estimate_request_tokens, has_user_input, is_context_overflow_error,
-    is_continuation_message, is_positive_int, is_transient_error,
-    merge_reasoning, prune_tool_results,
+    CompactionBudget, advance_prune_watermarks, build_degraded_summary,
+    build_iteration_reminder, build_plaintext_messages, collect_tool_results,
+    compute_retry_delay, estimate_request_tokens, has_user_input,
+    is_context_overflow_error, is_continuation_message, is_positive_int,
+    is_transient_error, merge_reasoning, plan_repeat_limit, prune_tool_results,
     resolve_compaction_budget, resolve_max_tokens, resolve_model_info,
     resolve_summary_budget, resolve_thinking_budget, select_compaction_cutoff,
     select_round_cutoff, split_summary_chunks, validate_fork_prefix,
@@ -167,13 +170,15 @@ def _warning_delta(response_id: str, message: str, *, code: str, **extra: Any) -
     return Delta(id=response_id or str(uuid4()), event=DeltaEvent.WARNING, payload={"code": code, "message": message, **extra})
 
 
-def _compaction_deltas(response_id: str, usage: Usage, warning: str | None) -> list[Delta]:
-    """按非零摘要用量与失败告警构造压缩阶段待发送的 Delta 列表。"""
+def _compaction_deltas(
+    response_id: str, usage: Usage, warning: str | None, *, warning_code: str = "compaction_failed"
+) -> list[Delta]:
+    """按非零摘要用量与失败/降级告警构造压缩阶段待发送的 Delta 列表。"""
     deltas: list[Delta] = []
     if usage.total_input_tokens > 0 or usage.output_tokens > 0:
         deltas.append(Delta(id=response_id or str(uuid4()), usage=usage))
     if warning:
-        deltas.append(_warning_delta(response_id, warning, code="compaction_failed"))
+        deltas.append(_warning_delta(response_id, warning, code=warning_code))
     return deltas
 
 
@@ -220,11 +225,15 @@ class TaskAgent:
         self._path_policy: PathPolicy | None = path_policy  # 会话显式路径边界，None 时回退引擎默认策略
         self._tracer: LogTracer | None = None  # 延迟创建，避免仅浏览历史会话时打开日志文件
 
-        # 在途执行与中止控制
+        # 在途执行、中止控制与轻量内存转向队列
         self.current_step: StepResult | None = None  # 当前流式推理步聚合态，供异常或中止时保留正文
         self.aborted: bool = False
         self._cancel_event: threading.Event = threading.Event()  # 本轮取消信号，透传给并发工具与子代理
         self._busy_lock: threading.Lock = threading.Lock()  # 覆盖 stream() 与 compact() 全生命周期的会话级互斥锁
+        self._steer_lock: threading.Lock = threading.Lock()  # 保护 _streaming 与内存 _steer_queue 的并发访问
+        self._steer_queue: deque[Message] = deque()  # 活跃轮次内存转向队列（不落盘、中止即清空）
+        self._streaming: bool = False  # 仅在活跃 stream() 受理窗口内为 True，防止空闲期残留孤立转向消息
+        self._remaining_steer_budget: int = 0  # 本轮剩余可消费的转向次数上限（受 _steer_lock 保护）
 
         # 轮次锚点、出站剪枝水位与压缩后用量有效水位
         self.round_prompt: str = ""
@@ -311,6 +320,7 @@ class TaskAgent:
             raise RuntimeError("当前会话已有任务正在执行")
 
         user_appended: bool = False
+        steer_commit_failed: bool = False
         checkpoint: int = 0
         pending_tools: _PendingToolBatch | None = None
         prev_aborted: bool = self.aborted
@@ -329,7 +339,7 @@ class TaskAgent:
             tool_schemas: list[ToolSchema] = self._get_tool_schemas()
             allowed_tools: tuple[str, ...] = tuple(dict.fromkeys(schema.name for schema in tool_schemas))  # 按声明顺序去重
 
-            if turn_cancel.is_set() or self.aborted:
+            if self._is_turn_aborted(turn_cancel):
                 return
 
             if self.session.messages and is_continuation_message(self.session.messages[-1]):
@@ -337,13 +347,30 @@ class TaskAgent:
                 self._clamp_watermarks(len(self.session.messages))
                 self._normalize_offset()
 
-            # 安全写入用户消息，此后开启收尾回滚与落盘保护
+            # 安全写入用户消息并立即落盘；若首次持久化失败则原子回滚内存消息与锚点，避免二次写盘掩盖原始异常
+            prev_round_prompt, prev_round_attachments, prev_round_start = (
+                self.round_prompt, self.round_attachments, self.round_start
+            )
             self.round_prompt = prompt
             self.round_attachments = user_attachments
             self.round_start = len(self.session.messages)
             self.session.messages.append(user_message)
-            checkpoint = len(self.session.messages)  # 回滚点：保护本轮用户输入消息
+            try:
+                self._save_session()
+            except BaseException:
+                self.session.messages.pop()
+                self.round_prompt, self.round_attachments, self.round_start = (
+                    prev_round_prompt, prev_round_attachments, prev_round_start
+                )
+                raise
+            checkpoint = len(self.session.messages)  # 回滚点：保护已落盘的本轮用户输入消息
             user_appended = True
+            with self._steer_lock:
+                self._steer_queue.clear()
+                self._remaining_steer_budget = max(0, self.profile.max_iterations - 1)
+                self._streaming = (
+                    self._remaining_steer_budget > 0 and not self.aborted and not turn_cancel.is_set()
+                )
 
             # 轮次计数、重复调用追踪、收尾提醒、长度续写、熔断/冷却与元数据缓存
             iteration: int = 0
@@ -361,29 +388,33 @@ class TaskAgent:
                 tool_schemas, in_active_round=False, fail_streak=compaction_fail_streak,
                 model_info_cache=model_info_cache, response_id=response_id,
             )
-            if self.aborted:
+            if self._is_turn_aborted(turn_cancel):
                 return
             for event_delta in compact_deltas:
                 yield event_delta
-                if self.aborted:
+                if self._is_turn_aborted(turn_cancel):
                     return
 
             while iteration < self.profile.max_iterations:
-                if self.aborted:
+                if self._is_turn_aborted(turn_cancel):
                     break
 
                 iteration += 1
+                with self._steer_lock:
+                    self._remaining_steer_budget = max(0, self.profile.max_iterations - iteration)
+                    if self._remaining_steer_budget == 0:
+                        self._streaming = False
                 # 步间主动压缩：多步工具循环中按窗口比例检查并提前降压；连续摘要失败达上限后本轮仅继续剪枝
                 if iteration > 1:
                     compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
                         tool_schemas, in_active_round=True, fail_streak=compaction_fail_streak,
                         model_info_cache=model_info_cache, response_id=response_id,
                     )
-                    if self.aborted:
+                    if self._is_turn_aborted(turn_cancel):
                         return
                     for event_delta in compact_deltas:
                         yield event_delta
-                        if self.aborted:
+                        if self._is_turn_aborted(turn_cancel):
                             return
 
                 checkpoint = len(self.session.messages)  # 回滚点：本步推理前已提交的历史边界
@@ -433,12 +464,16 @@ class TaskAgent:
                         if not overflow_retried and is_context_overflow_error(exc):
                             self.current_step = None
                             overflow_usage: Usage = Usage()
-                            healed, overflow_warning = self._compact_for_overflow(model_info_cache=model_info_cache, usage=overflow_usage)
-                            if self.aborted or turn_cancel.is_set():
+                            healed, overflow_warning, overflow_code = self._compact_for_overflow(
+                                model_info_cache=model_info_cache, usage=overflow_usage, allowed_tools=allowed_tools
+                            )
+                            if self._is_turn_aborted(turn_cancel):
                                 return
-                            for event_delta in _compaction_deltas(response_id, overflow_usage, overflow_warning):
+                            for event_delta in _compaction_deltas(
+                                response_id, overflow_usage, overflow_warning, warning_code=overflow_code
+                            ):
                                 yield event_delta
-                                if self.aborted or turn_cancel.is_set():
+                                if self._is_turn_aborted(turn_cancel):
                                     return
                             if not healed:
                                 raise
@@ -488,35 +523,58 @@ class TaskAgent:
                     batch_all_protocol_errors: bool = True
                     # 先登记待结算批次槽位，确保后续任意阶段中止都能按原序补齐闭合结果
                     pending_tools = _PendingToolBatch(calls=[tool_call.model_copy(deep=True) for tool_call in step.tool_calls])
+                    repeat_trip_index: int | None = None
+                    repeat_trip_tool: str = ""
+                    repeat_trip_count: int = 0
 
                     if truncated_by_length:
                         # 响应因输出长度被截断时先确定整批 fail-closed 结果，跳过审批与执行，中止时亦保留截断归因
                         for index, tool_call in enumerate(pending_tools.calls):
                             pending_tools.results[index] = _build_truncated_tool_result(tool_call)
                         for index, tool_call in enumerate(pending_tools.calls):
-                            if self.aborted:
+                            if self._is_turn_aborted(turn_cancel):
                                 break
                             yield Delta(id=event_response_id, event=DeltaEvent.TOOL_START, payload={"id": tool_call.id, "name": tool_call.name})
-                            if self.aborted:
+                            if self._is_turn_aborted(turn_cancel):
                                 break
                             self._record_tool_start(pending_tools, index, tool_call)
                             if (truncated_result := pending_tools.results[index]) is not None:
                                 self._record_tool_end(pending_tools, index, truncated_result)
                             yield Delta(id=event_response_id, event=DeltaEvent.TOOL_END, payload={"id": tool_call.id, "name": tool_call.name, "success": False})
-                            if self.aborted:
+                            if self._is_turn_aborted(turn_cancel):
                                 break
                     else:
-                        for batch_items in self._partition_tool_batches(pending_tools.calls, allowed_tools=allowed_tools):
-                            if self.aborted:
+                        # 调度前按请求序预判连续重复硬上限，允许第 12 次执行，其后同批调用直接跳过以防超限副作用
+                        repeat_trip_index, repeat_trip_tool, repeat_trip_count = plan_repeat_limit(
+                            pending_tools.calls, repeat_key, repeat_count
+                        )
+                        exec_calls: list[ToolCall] = (
+                            pending_tools.calls[: repeat_trip_index + 1]
+                            if repeat_trip_index is not None
+                            else pending_tools.calls
+                        )
+                        if repeat_trip_index is not None:
+                            for skip_index in range(repeat_trip_index + 1, len(pending_tools.calls)):
+                                skipped_call: ToolCall = pending_tools.calls[skip_index]
+                                safe_skip: str = sanitize_diagnostic(skipped_call.name, max_len=MAX_TOOL_NAME_HINT_CHARS)
+                                pending_tools.results[skip_index] = ToolResult(
+                                    id=skipped_call.id,
+                                    name=skipped_call.name,
+                                    content=f"工具 [{safe_skip}] 因连续重复调用达到上限 ({repeat_trip_count} 次) 未执行",
+                                    is_error=True,
+                                )
+
+                        for batch_items in self._partition_tool_batches(exec_calls, allowed_tools=allowed_tools):
+                            if self._is_turn_aborted(turn_cancel):
                                 break
 
                             to_run: list[tuple[int, ToolCall]] = []
                             for index, tool_call in batch_items:
-                                if self.aborted:
+                                if self._is_turn_aborted(turn_cancel):
                                     break
 
                                 yield Delta(id=event_response_id, event=DeltaEvent.TOOL_START, payload={"id": tool_call.id, "name": tool_call.name})
-                                if self.aborted:
+                                if self._is_turn_aborted(turn_cancel):
                                     break
 
                                 self._record_tool_start(pending_tools, index, tool_call)
@@ -525,18 +583,18 @@ class TaskAgent:
                                     batch_all_protocol_errors = False
 
                                 denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
+                                if self._is_turn_aborted(turn_cancel):
+                                    break
                                 if denied is not None:
                                     pending_tools.results[index] = denied
-                                elif not self.aborted:
+                                else:
                                     to_run.append((index, tool_call))
-                                if self.aborted:
-                                    break
 
-                            if self.aborted:
+                            if self._is_turn_aborted(turn_cancel):
                                 break
 
                             self._execute_tool_batch(to_run, pending_tools, allowed_tools=allowed_tools)
-                            if self.aborted:
+                            if self._is_turn_aborted(turn_cancel):
                                 break
 
                             for index, tool_call in batch_items:
@@ -549,10 +607,23 @@ class TaskAgent:
                                     id=event_response_id, event=DeltaEvent.TOOL_END,
                                     payload={"id": tool_call.id, "name": tool_call.name, "success": not settled_result.is_error},
                                 )
-                                if self.aborted:
+                                if self._is_turn_aborted(turn_cancel):
                                     break
 
-                    if self.aborted:
+                        if repeat_trip_index is not None and not self._is_turn_aborted(turn_cancel):
+                            for skip_index in range(repeat_trip_index + 1, len(pending_tools.calls)):
+                                if self._is_turn_aborted(turn_cancel):
+                                    break
+                                skipped_call = pending_tools.calls[skip_index]
+                                yield Delta(id=event_response_id, event=DeltaEvent.TOOL_START, payload={"id": skipped_call.id, "name": skipped_call.name})
+                                if self._is_turn_aborted(turn_cancel):
+                                    break
+                                self._record_tool_start(pending_tools, skip_index, skipped_call)
+                                if (skipped_result := pending_tools.results[skip_index]) is not None:
+                                    self._record_tool_end(pending_tools, skip_index, skipped_result)
+                                yield Delta(id=event_response_id, event=DeltaEvent.TOOL_END, payload={"id": skipped_call.id, "name": skipped_call.name, "success": False})
+
+                    if self._is_turn_aborted(turn_cancel):
                         break
 
                     # Observation：按原请求序收集结果、追踪连续重复调用（截断未执行批次断链）并按需附加一次性收尾提醒
@@ -586,24 +657,61 @@ class TaskAgent:
                     if protocol_error_streak >= MAX_PROTOCOL_ERROR_STREAK:
                         yield _warning_delta(response_id, "连续多次工具调用均出现协议错误，已中止本轮执行", code="protocol_error_limit")
                         break
+                    if repeat_trip_index is not None or repeat_count >= MAX_REPEAT_TOOL_CALLS:
+                        hit_tool: str = repeat_trip_tool or (repeat_key[0] if repeat_key else "")
+                        hit_count: int = repeat_trip_count if repeat_trip_index is not None else repeat_count
+                        tool_label: str = sanitize_diagnostic(hit_tool, max_len=MAX_TOOL_NAME_HINT_CHARS)
+                        yield _warning_delta(
+                            response_id,
+                            f"连续 {hit_count} 次重复调用相同工具 [{tool_label}] 且参数未变化，已中止本轮执行",
+                            code="repeat_call_limit",
+                            tool=tool_label,
+                            count=hit_count,
+                        )
+                        break
+
+                    # 工具结果闭合落盘后，若存在排队转向则取出一条作为独立 Role.USER 消息注入
+                    if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
+                        try:
+                            steer_event: Delta | None = self._commit_next_steer(response_id)
+                        except BaseException:
+                            steer_commit_failed = True
+                            raise
+                        if steer_event is not None:
+                            checkpoint = len(self.session.messages)
+                            repeat_key, repeat_count, protocol_error_streak = None, 0, 0
+                            yield steer_event
+                            if self._is_turn_aborted(turn_cancel):
+                                break
                     continue
 
                 # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
                 checkpoint = len(self.session.messages)
                 protocol_error_streak = 0
 
-                # 终态收尾：无工具调用时按结束原因收尾；LENGTH 在有界续写预算与剩余迭代内自动续写
+                # 终态收尾：无工具调用时按结束原因收尾；自然结束前先原子检查并消费排队转向消息
                 match step.finish_reason:
                     case FinishReason.STOP:
-                        pass
+                        if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
+                            try:
+                                steer_event = self._commit_next_steer(response_id, close_if_empty=True)
+                            except BaseException:
+                                steer_commit_failed = True
+                                raise
+                            if steer_event is not None:
+                                checkpoint = len(self.session.messages)
+                                repeat_key, repeat_count, protocol_error_streak, length_continuations = None, 0, 0, 0
+                                yield steer_event
+                                if self._is_turn_aborted(turn_cancel):
+                                    break
+                                continue
                     case FinishReason.LENGTH:
-                        if length_continuations < MAX_LENGTH_CONTINUATIONS and iteration < self.profile.max_iterations and not self.aborted:
+                        if length_continuations < MAX_LENGTH_CONTINUATIONS and iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
                             length_continuations += 1
                             self.session.messages.append(Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT))
                             checkpoint = len(self.session.messages)  # 回滚点：自动续写提示已写入历史
                             continue
                         yield _warning_delta(response_id, "模型输出因长度限制被截断", code="length_truncation")
-
                     case FinishReason.TOOL_CALLS:
                         yield _warning_delta(response_id, "模型返回了工具调用结束状态但未提供任何工具调用", code="empty_tool_calls")
                     case FinishReason.UNKNOWN | FinishReason.ERROR | None:
@@ -612,19 +720,33 @@ class TaskAgent:
             else:  # 正常耗尽 max_iterations（非 break 退出）时触发上限告警
                 yield _warning_delta(response_id, "达到最大迭代次数限制", code="max_iterations")
 
-        except BaseException:
-            # 用户消息已入历史后统一标记中止并结算；初始化期失败则恢复原取消态
+            # 非主动中止退出主循环时，统一关闭转向受理窗口并对未消费的排队转向显式告警
+            if not self._is_turn_aborted(turn_cancel) and (dropped_delta := self._drain_unconsumed_steers_warning(response_id)):
+                yield dropped_delta
+
+        except BaseException as exc:
+            # 用户消息已入历史后统一标记中止并结算；普通异常下若丢弃了已排队转向则附加可读诊断
             if user_appended:
-                self.aborted = True
-                self._cancel_event.set()
+                was_already_aborted: bool = self.aborted or turn_cancel.is_set()
+                with self._steer_lock:
+                    dropped_on_error: int = self._close_steer_window_locked()
+                    self.aborted = True
+                    self._cancel_event.set()
+                if isinstance(exc, Exception) and dropped_on_error > 0 and not was_already_aborted:
+                    exc.add_note(f"本轮因异常终止，已丢弃 {dropped_on_error} 条尚未注入的轮中转向消息")
             else:
                 self.aborted = prev_aborted
                 self._cancel_event = prev_cancel_event
             raise
         finally:
+            with self._steer_lock:
+                self._close_steer_window_locked()
             try:
                 if user_appended:
-                    self._finalize_stream(checkpoint, pending_tools)
+                    if steer_commit_failed:
+                        self._finalize_stream(checkpoint, pending_tools, skip_save=True)
+                    else:
+                        self._finalize_stream(checkpoint, pending_tools)
             finally:
                 self._busy_lock.release()
 
@@ -659,10 +781,124 @@ class TaskAgent:
         finish_reason: FinishReason | None = FinishReason.ERROR if has_fatal_error else last_finish_reason
         return Response(id=response_id or fallback_id, content=full_content, usage=total_usage, finish_reason=finish_reason)
 
+    @property
+    def pending_steers(self) -> int:
+        """返回当前轮次内存转向队列中尚未消费的消息条数。"""
+        with self._steer_lock:
+            return len(self._steer_queue)
+
+    def steer(self, prompt: str, attachments: list[Attachment] | None = None) -> bool:
+        """
+        在活跃流式轮次中排队一条轮中转向消息，成功入队返回 True，空闲/已中止/空输入返回 False。
+
+        转向消息在工具结果闭合落盘后或模型准备自然结束前按 FIFO 每次取出一条，作为独立 `Role.USER` 消息
+        追加历史并落盘，绝不并入带 `tool_results` 的消息；本轮 `round_prompt` / `round_start` 保持指向
+        原始任务目标不漂移，轮后 `delete_round()` / `pop_round()` 整轮移除原输入与轮中转向消息，
+        而 `has_user_input()` 仍将已落盘的转向消息识别为真实用户输入（便于历史重加载与摘要切分）。
+        """
+        user_attachments: list[Attachment] = list(attachments or [])
+        if not prompt.strip() and not user_attachments:
+            return False
+        message: Message = Message(role=Role.USER, content=prompt, attachments=user_attachments)
+        with self._steer_lock:
+            if (
+                not self._streaming
+                or self.aborted
+                or self._cancel_event.is_set()
+                or len(self._steer_queue) >= self._remaining_steer_budget
+            ):
+                return False
+            self._steer_queue.append(message)
+            return True
+
+    def clear_steers(self) -> int:
+        """清空当前尚未消费的内存转向队列并返回清除条数。"""
+        with self._steer_lock:
+            count: int = len(self._steer_queue)
+            self._steer_queue.clear()
+            return count
+
+    def _close_steer_window_locked(self) -> int:
+        """在持有 `_steer_lock` 时关闭转向受理窗口、清零预算并清空队列，返回被清除条数。"""
+        self._streaming = False
+        self._remaining_steer_budget = 0
+        dropped: int = len(self._steer_queue)
+        self._steer_queue.clear()
+        return dropped
+
+    def _pop_steer(self, *, close_if_empty: bool = False) -> tuple[Message, int] | None:
+        """原子取出队首转向消息并同步扣减剩余预算；队列为空且 `close_if_empty=True` 时关闭本轮转向窗口。"""
+        with self._steer_lock:
+            if self.aborted or self._cancel_event.is_set() or not self._steer_queue:
+                if close_if_empty:
+                    self._close_steer_window_locked()
+                elif self.aborted or self._cancel_event.is_set():
+                    self._steer_queue.clear()
+                return None
+            message: Message = self._steer_queue.popleft()
+            self._remaining_steer_budget = max(0, self._remaining_steer_budget - 1)
+            if self._remaining_steer_budget == 0:
+                self._streaming = False
+            return message, len(self._steer_queue)
+
+    def _commit_next_steer(self, response_id: str, *, close_if_empty: bool = False) -> Delta | None:
+        """取出队首转向消息写入历史并落盘，返回结构化 `STEER` 事件；落盘失败时回滚未持久化消息。"""
+        steered = self._pop_steer(close_if_empty=close_if_empty)
+        if steered is None:
+            return None
+        steer_msg, remaining = steered
+        prefix_len: int = len(self.session.messages)
+        self.session.messages.append(steer_msg)
+        try:
+            self._save_session()
+        except BaseException:
+            self.session.messages.pop()
+            raise
+        return self._steer_delta(response_id, steer_msg, remaining=remaining, prefix_len=prefix_len)
+
+    def _drain_unconsumed_steers_warning(self, response_id: str) -> Delta | None:
+        """在异常或熔断终止前关闭受理窗口并清空未消费转向；若有被丢弃项则返回显式告警事件。"""
+        with self._steer_lock:
+            dropped: int = self._close_steer_window_locked()
+        if dropped <= 0:
+            return None
+        return _warning_delta(
+            response_id,
+            f"本轮提前终止，已丢弃 {dropped} 条尚未注入的轮中转向消息",
+            code="steer_dropped",
+            count=dropped,
+        )
+
+    def _steer_delta(self, response_id: str, message: Message, *, remaining: int, prefix_len: int) -> Delta:
+        """构造轮中转向消息已注入历史的结构化 `DeltaEvent.STEER` 事件。"""
+        return Delta(
+            id=response_id or str(uuid4()),
+            event=DeltaEvent.STEER,
+            payload={
+                "content": message.content,
+                "attachments": [attachment.model_dump(mode="json") for attachment in message.attachments],
+                "attachment_count": len(message.attachments),
+                "remaining": remaining,
+                "prefix_len": prefix_len,
+            },
+        )
+
+    def _is_turn_aborted(self, cancel_event: threading.Event | None = None) -> bool:
+        """判断当前轮次或任意祖先父会话是否已触发中止信号；祖先中止时同步置位本轮取消态。"""
+        if self.aborted or self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            return True
+        active: SubagentContext | None = get_active_subagent_context()
+        if active is not None and active.aborted_check is not None and active.aborted_check():
+            self.abort_stream()
+            return True
+        return False
+
     def abort_stream(self) -> None:
-        """中止当前轮次流式生成并永久置位本轮取消信号。"""
-        self.aborted = True
-        self._cancel_event.set()
+        """中止当前轮次流式生成、永久置位本轮取消信号并清空未消费的转向队列。"""
+        with self._steer_lock:
+            self.aborted = True
+            self._cancel_event.set()
+            self._close_steer_window_locked()
 
     def _wait_retry_delay(self, turn_cancel: threading.Event, delay: float) -> bool:
         """可取消等待退避延迟；子代理执行期同步感知父会话中止信号，返回 True 表示已中止。"""
@@ -1030,6 +1266,30 @@ class TaskAgent:
 
         return projected
 
+    def _format_summary_window_message(self, summary: str, offset: int) -> str:
+        """拼装摘要窗口首条提示文本，在活跃轮跨偏移时保留原始目标及已被跨过的最新轮中转向约束。"""
+        messages: list[Message] = self.session.messages
+        if not (self.round_start < offset < len(messages) and self.round_prompt):
+            return f"{SUMMARY_PREFIX}\n{summary}"
+
+        goal_text: str = self.round_prompt
+        if len(goal_text) > 4_000:
+            goal_text = f"{goal_text[:3_000]}\n...[已省略]...\n{goal_text[-1_000:]}"
+
+        sections: list[str] = [f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}"]
+        skipped_steers: list[str] = [
+            msg.content.strip()
+            for msg in messages[self.round_start + 1 : offset]
+            if has_user_input(msg) and msg.content.strip()
+        ]
+        if skipped_steers:
+            steer_block: str = "\n\n".join(skipped_steers[-3:])
+            if len(steer_block) > 4_000:
+                steer_block = f"{steer_block[:3_000]}\n...[已省略]...\n{steer_block[-1_000:]}"
+            sections.append(f"[最新轮中转向要求（优先级高于原始目标）]\n{steer_block}")
+        sections.append(f"[历史进展摘要]\n{summary}")
+        return "\n\n".join(sections)
+
     def _get_request_messages(self) -> list[Message]:
         """构造发送给模型的请求消息（含摘要窗口、安全降级与出站剪枝投影）。"""
         messages: list[Message] = self.session.messages
@@ -1037,14 +1297,7 @@ class TaskAgent:
             return self._project_messages(messages)
 
         self._normalize_offset()
-        summary_content: str = f"{SUMMARY_PREFIX}\n{self.session.summary}"
-        if self.round_start < self.session.offset < len(messages) and self.round_prompt:
-            # 活跃轮原始用户输入已被移出偏移窗口且尾部仍有本轮在途消息时，显式保留原始目标防漂移
-            goal_text: str = self.round_prompt
-            if len(goal_text) > 4_000:
-                goal_text = f"{goal_text[:3_000]}\n...[已省略]...\n{goal_text[-1_000:]}"
-            summary_content = f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}\n\n[历史进展摘要]\n{self.session.summary}"
-        summary_msg: Message = Message(role=Role.USER, content=summary_content)
+        summary_msg: Message = Message(role=Role.USER, content=self._format_summary_window_message(self.session.summary, self.session.offset))
         projected_tail: list[Message] = self._project_messages(messages[self.session.offset :], start_index=self.session.offset)
         return [messages[0], summary_msg, *projected_tail]
 
@@ -1098,7 +1351,7 @@ class TaskAgent:
 
     def _stream_summary_text(self, request: Request, *, usage: Usage | None = None) -> tuple[str | None, str | None]:
         """流式聚合摘要正文并累加用量，校验中止、截断与错误终态，返回 `(正文, 告警)`。"""
-        if self.aborted:
+        if self._is_turn_aborted():
             return None, None
 
         parts: list[str] = []
@@ -1107,7 +1360,7 @@ class TaskAgent:
         delta_stream: Generator[Delta] = self._stream_request(request, self.session.gateway_name)
         try:
             for delta in delta_stream:
-                if self.aborted:
+                if self._is_turn_aborted():
                     return None, None
                 if delta.usage and usage is not None:
                     _add_usage(usage, delta.usage)
@@ -1118,13 +1371,13 @@ class TaskAgent:
                     parts.append(delta.content)
                 if delta.finish_reason is not None:
                     last_finish_reason = delta.finish_reason
-                if self.aborted:
+                if self._is_turn_aborted():
                     return None, None
         finally:
             if hasattr(delta_stream, "close"):
                 delta_stream.close()
 
-        if self.aborted:
+        if self._is_turn_aborted():
             return None, None
         if error_message:
             return None, sanitize_diagnostic(f"上下文压缩摘要生成失败: {error_message}")
@@ -1147,7 +1400,7 @@ class TaskAgent:
         usage: Usage | None = None,
     ) -> tuple[bool, str | None]:
         """执行纯文本滚动摘要（已知窗口超限时按平衡边界分批）并写回会话；失败返回告警。"""
-        if self.aborted:
+        if self._is_turn_aborted():
             return False, None
 
         summary_input: list[Message] = [prune_tool_results(msg, strip_attachments=True) for msg in messages_to_compact]
@@ -1173,11 +1426,11 @@ class TaskAgent:
 
         try:
             for chunk in chunks:
-                if self.aborted:
+                if self._is_turn_aborted():
                     return False, None
                 request: Request = self._build_summary_request(chunk, previous_summary=rolling_summary, model_info_cache=model_info_cache)
                 chunk_summary, summary_warning = self._stream_summary_text(request, usage=usage)
-                if self.aborted:
+                if self._is_turn_aborted():
                     return False, None
                 if chunk_summary is None:
                     return False, summary_warning
@@ -1185,10 +1438,15 @@ class TaskAgent:
         except Exception as exc:
             return False, sanitize_diagnostic(f"上下文压缩摘要生成失败: {type(exc).__name__}: {exc}")
 
-        if self.aborted:
+        if self._is_turn_aborted():
             return False, None
 
-        self.session.summary = rolling_summary
+        self._commit_compaction(rolling_summary, preserve_start)
+        return True, None
+
+    def _commit_compaction(self, summary: str, preserve_start: int) -> None:
+        """更新压缩摘要、保留起点、用量有效水位、代际签名与剪枝水位并持久化会话（底层原子替换落盘）。"""
+        self.session.summary = summary
         self.session.offset = preserve_start
         self._usage_valid_from = len(self.session.messages)
         next_epoch: int = self.session.history_epoch + 1
@@ -1204,7 +1462,6 @@ class TaskAgent:
         if self._pruned_attachments_until_index <= preserve_start:
             self._pruned_attachments_until_index = 0
         self._save_session()
-        return True, None
 
     def _round_upper_bound(self) -> int | None:
         """返回历史轮优先压缩的上界（当前活跃轮起点）；无可压缩历史轮时由活跃轮切点回退推进至本轮内部。"""
@@ -1281,10 +1538,37 @@ class TaskAgent:
 
         return self._summarize_context(*target, model_info_cache=model_info_cache, usage=usage)
 
+    def _has_history_recall_tool(self, allowed_tools: tuple[str, ...] | None = None) -> bool:
+        """判断当前会话可见工具集中是否实际启用了历史回查工具。"""
+        local_mgr: Any = getattr(self.engine, "_local_manager", None)
+        get_tool: Any = getattr(local_mgr, "get_tool", None)
+        if not callable(get_tool):
+            return False
+        names: tuple[str, ...] = tuple(self.profile.tools) if allowed_tools is None else allowed_tools
+        return any(is_history_recall_tool(get_tool(name)) for name in names)
+
+    def _active_steer_indices(self) -> tuple[int | None, int | None]:
+        """返回活跃轮有效窗口内 `(最近一条真实转向消息下标, 最早一条带附件转向消息下标)`。"""
+        start_index: int = max(self.session.offset, self.round_start + 1)
+        latest_steer: int | None = None
+        earliest_attachment_steer: int | None = None
+        for idx in range(start_index, len(self.session.messages)):
+            msg: Message = self.session.messages[idx]
+            if not has_user_input(msg):
+                continue
+            latest_steer = idx
+            if msg.attachments and earliest_attachment_steer is None:
+                earliest_attachment_steer = idx
+        return latest_steer, earliest_attachment_steer
+
     def _compact_for_overflow(
-        self, *, model_info_cache: _ModelInfoCache | None = None, usage: Usage | None = None
-    ) -> tuple[bool, str | None]:
-        """遭遇上下文溢出时执行被动剪枝与滚动摘要（优先压历史轮，否则按需压本轮早期步与最新超长输出），产生有效缩减返回 True。"""
+        self,
+        *,
+        model_info_cache: _ModelInfoCache | None = None,
+        usage: Usage | None = None,
+        allowed_tools: tuple[str, ...] | None = None,
+    ) -> tuple[bool, str | None, str]:
+        """遭遇上下文溢出时执行被动剪枝、滚动摘要与失败确定性降级，返回 `(是否有效缓解, 告警文案, 告警码)`。"""
         estimated_before: int = estimate_request_tokens(self._get_request_messages())
         pruned_count: int = self._prune_context(len(self.session.messages), keep_turns=1, keep_recent_tools=1, keep_recent_images=1)
         target = self._get_compaction_target(retain_tokens=0, max_preserve_start=self._round_upper_bound())
@@ -1295,17 +1579,69 @@ class TaskAgent:
         warning: str | None = None
         if target:
             compacted, warning = self._summarize_context(*target, model_info_cache=model_info_cache, usage=usage)
-            if self.aborted:
-                return False, None
+            if self._is_turn_aborted():
+                return False, None, "compaction_failed"
 
         # 若前期剪枝或旧轮摘要未实现实质降压（如极短旧历史 + 本轮单步超大输出），允许追加剪枝最新超长输出
         estimated_after: int = estimate_request_tokens(self._get_request_messages())
         if (not compacted and pruned_count == 0) or (estimated_before > 0 and estimated_after >= int(estimated_before * 0.85)):
             pruned_count += self._prune_context(len(self.session.messages), keep_turns=1, keep_recent_tools=0, keep_recent_images=1)
+            estimated_after = estimate_request_tokens(self._get_request_messages())
 
         if compacted:
-            return True, None
-        return pruned_count > 0, warning
+            return True, None, "compaction_failed"
+        if self._is_turn_aborted():
+            return False, None, "compaction_failed"
+
+        # 仅在被动溢出遭遇摘要失败且剪枝不足以缓解时确定性降级：保护活跃转向并验证真实净缩减
+        pruned_sufficient: bool = pruned_count > 0 and (
+            estimated_before <= 0 or estimated_after < int(estimated_before * 0.85)
+        )
+        if not pruned_sufficient and target is not None and warning is not None:
+            dropped_start: int = self.session.offset
+            _, preserve_start = target
+
+            # 保护活跃轮中的真实转向输入：带附件转向为硬上界绝不越过，纯文本转向优先保留于尾部
+            latest_steer, earliest_attachment_steer = self._active_steer_indices()
+            if earliest_attachment_steer is not None:
+                if preserve_start > earliest_attachment_steer:
+                    guarded_attachment = select_round_cutoff(
+                        self.session.messages, offset=dropped_start, retain_tokens=0, max_preserve_start=earliest_attachment_steer
+                    )
+                    if guarded_attachment is None:
+                        return pruned_count > 0, warning, "compaction_failed"
+                    preserve_start = guarded_attachment[1]
+            elif latest_steer is not None and preserve_start > latest_steer:
+                guarded = select_round_cutoff(
+                    self.session.messages, offset=dropped_start, retain_tokens=0, max_preserve_start=latest_steer
+                )
+                if guarded is not None:
+                    preserve_start = guarded[1]
+
+            has_recall: bool = self._has_history_recall_tool(allowed_tools)
+            degraded_summary: str = build_degraded_summary(
+                self.session.summary, dropped_start=dropped_start, dropped_end=preserve_start, allow_history_recall=has_recall
+            )
+            candidate_msgs: list[Message] = [
+                self.session.messages[0],
+                Message(role=Role.USER, content=self._format_summary_window_message(degraded_summary, preserve_start)),
+                *self._project_messages(self.session.messages[preserve_start:], start_index=preserve_start),
+            ]
+            if estimate_request_tokens(candidate_msgs) >= estimated_after:
+                return pruned_count > 0, warning, "compaction_failed"
+
+            if self._is_turn_aborted():
+                return False, None, "compaction_failed"
+            self._commit_compaction(degraded_summary, preserve_start)
+            reason_brief: str = sanitize_diagnostic(warning, max_len=180)
+            recall_part: str = "（原始历史保留在会话中，可调用 search_history 回查）" if has_recall else "（原始历史仍保留在会话记录中）"
+            degraded_msg: str = (
+                f"上下文溢出自愈降级：已跳过 msg #{dropped_start}..#{preserve_start - 1} 的历史消息"
+                f"{recall_part}；原因：{reason_brief}"
+            )
+            return True, sanitize_diagnostic(degraded_msg), "compaction_degraded"
+
+        return pruned_count > 0, warning, "compaction_failed"
 
     # --- 流式收集、工具调度与并发收尾 ---
 
@@ -1400,13 +1736,15 @@ class TaskAgent:
 
         try:
             # 通过 ContextVar 透传溢写目录、子代理快照、受限历史投影（非回查工具显式清零）与交互处理器
+            subagent_context: SubagentContext = self._build_subagent_context(cancel_event=cancel_event)
             with (
                 use_spill_dir(self._get_spill_dir()),
-                use_subagent_context(self._build_subagent_context(cancel_event=cancel_event)),
+                use_subagent_context(subagent_context),
                 use_history_recall_context(self._build_history_recall_context(tool_call.name)),
                 use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
             ):
-                if cancel_event is not None and cancel_event.is_set():
+                # 最终执行前仅以只读方式复核本轮与祖先取消信号，绝不在工具线程调用 abort_stream() 污染后续新轮
+                if subagent_context.aborted_check is not None and subagent_context.aborted_check():
                     return ToolResult(id=tool_call.id, name=tool_call.name, content=f"工具 [{tool_call.name}] 已中止，未执行", is_error=True)
                 kwargs: dict[str, Any] = {"path_policy": self._path_policy} if self._path_policy is not None else {}
                 return self.engine.execute_tool(tool_call, **kwargs)
@@ -1521,14 +1859,17 @@ class TaskAgent:
         future_to_index: dict[Future[ToolResult | None], int] = {}
         aborted_or_failed: bool = False
 
+        active_parent = get_active_subagent_context()
+        parent_aborted_check = active_parent.aborted_check if active_parent is not None else None
+
         def _run_if_active(call: ToolCall) -> ToolResult | None:
-            if turn_cancel.is_set():
+            if turn_cancel.is_set() or (parent_aborted_check is not None and parent_aborted_check()):
                 return None
             return self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=turn_cancel)
 
         try:
             for index, tool_call in items:
-                if self.aborted or turn_cancel.is_set():
+                if self._is_turn_aborted(turn_cancel):
                     aborted_or_failed = True
                     break
                 context: contextvars.Context = contextvars.copy_context()  # 为每个工作线程复制独立 ContextVar 快照
@@ -1537,7 +1878,7 @@ class TaskAgent:
 
             pending: set[Future[ToolResult | None]] = set(future_to_index.keys())
             while pending and not aborted_or_failed:
-                if self.aborted or turn_cancel.is_set():
+                if self._is_turn_aborted(turn_cancel):
                     aborted_or_failed = True
                     break
                 done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)  # 短超时轮询以便及时响应外部中止
@@ -1584,7 +1925,9 @@ class TaskAgent:
 
         self.session.messages.append(Message(role=Role.USER, tool_results=closed_results))
 
-    def _finalize_stream(self, checkpoint: int, pending_tools: _PendingToolBatch | None) -> None:
+    def _finalize_stream(
+        self, checkpoint: int, pending_tools: _PendingToolBatch | None, *, skip_save: bool = False
+    ) -> None:
         """
         流式结束后的清理：闭合未结算工具或回滚未完成响应，并原子持久化会话。
 
@@ -1608,7 +1951,8 @@ class TaskAgent:
                 self._clamp_watermarks(len(self.session.messages))
 
         self.current_step = None
-        self._save_session()
+        if not skip_save:
+            self._save_session()
 
 
 # --- AgentTool：将 Profile 封装为单入参子智能体工具 ---
@@ -1642,8 +1986,14 @@ class AgentTool:
         return ToolSchema(name=self.name, description=self.description, parameters=self.parameters)
 
     def execute(self, prompt: str, *, path_policy: PathPolicy | None = None) -> str:
-        """执行子智能体任务，并在结束或异常时自动释放临时会话与日志句柄。"""
+        """执行子智能体任务，继承活跃父会话审批与中止信号并在退出时自动释放临时会话与日志句柄。"""
         validate_path_policy(path_policy)
+        active_context: SubagentContext | None = get_active_subagent_context()
+        parent_approve: ToolApproveCallback | None = active_context.parent_approve if active_context is not None else None
+        parent_aborted: Callable[[], bool] | None = active_context.aborted_check if active_context is not None else None
+        if parent_aborted is not None and parent_aborted():
+            raise ToolError(f"智能体工具 [{self.name}] 任务已随父会话中止")
+
         # 动态探测 register 参数，向后兼容覆写旧版两参数 create_agent(profile, save=False) 的引擎子类
         params = inspect.signature(self.engine.create_agent).parameters
         accepts_register: bool = "register" in params or any(
@@ -1654,6 +2004,8 @@ class AgentTool:
             kwargs["gateway_name"] = self.gateway_name
         if accepts_register:
             kwargs["register"] = False
+        if parent_approve is not None:
+            kwargs["approve"] = parent_approve
         if path_policy is not None:
             kwargs["path_policy"] = path_policy.with_spill_dir(None)  # 剥离父 spill_dir，子会话按独立边界溢写
 
@@ -1662,8 +2014,11 @@ class AgentTool:
             agent.set_model(self.model)
             with use_spill_dir(None):  # 清空外层溢写上下文，防止父会话溢写目录透传给子智能体
                 collected = collect_child_stream(
-                    agent, prompt, error_fallback="子智能体流式响应报错", warning_prefix="子智能体触发告警"
+                    agent, prompt, aborted_check=parent_aborted,
+                    error_fallback="子智能体流式响应报错", warning_prefix="子智能体触发告警",
                 )
+            if collected.aborted or (parent_aborted is not None and parent_aborted()):
+                raise ToolError(f"智能体工具 [{self.name}] 任务已随父会话中止")
             if collected.fatal_errors or collected.finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
                 reason: str = "; ".join(collected.fatal_errors) if collected.fatal_errors else f"模型以 {collected.finish_reason} 状态结束"
                 raise ToolError(sanitize_diagnostic(f"智能体工具 [{self.name}] 执行异常: {reason}"))

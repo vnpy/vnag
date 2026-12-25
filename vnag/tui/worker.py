@@ -18,6 +18,7 @@ from ..constant import DeltaEvent, FinishReason
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..interaction import AskPayload
 from ..object import Attachment, Delta, Message, Request, ToolCall, ToolError, ToolResult, Usage
+from ..tools.subagent_tools import FATAL_WARNING_CODES
 from ..tracer import LogTracer
 
 ApproveDecision = Literal["allow_once", "allow_always", "deny", "deny_always"]
@@ -120,6 +121,16 @@ class TurnNotice:
 
 
 @dataclass(frozen=True, slots=True)
+class SteerInjected:
+    """轮中转向消息已写入历史的通知。"""
+
+    turn_id: int
+    content: str
+    attachment_count: int = 0
+    remaining: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ApproveRequested:
     """工具审批请求（工作线程已阻塞等待对应 `request_id` Future）。"""
 
@@ -177,6 +188,7 @@ type WorkerEvent = (
     | StepUsageReported
     | TurnUsageDelta
     | TurnNotice
+    | SteerInjected
     | ApproveRequested
     | AskUserRequested
     | TurnFinished
@@ -746,6 +758,7 @@ class TurnRunner:
         self._thread: threading.Thread | None = None
         self._active_agent: TaskAgent | None = None
         self._active_gate: InteractionGate | None = None
+        self._active_kind: Literal["chat", "compact", "title"] | None = None
         self._explicit_abort: bool = False
 
     @property
@@ -753,6 +766,35 @@ class TurnRunner:
         """判断当前是否有后台推理、压缩或标题生成线程仍在运行。"""
         with self._lock:
             return self._starting or (self._thread is not None and self._thread.is_alive())
+
+    def _is_chat_running_locked(self) -> bool:
+        """在持有 `_lock` 时判断是否处于未中止的活跃对话流式轮次。"""
+        return (
+            self._active_kind == "chat"
+            and not self._explicit_abort
+            and (self._starting or (self._thread is not None and self._thread.is_alive()))
+        )
+
+    @property
+    def is_chat_running(self) -> bool:
+        """判断当前是否有活跃对话流式轮次正在执行（压缩与标题任务返回 False）。"""
+        with self._lock:
+            return self._is_chat_running_locked()
+
+    def steer_current(
+        self,
+        prompt: str,
+        *,
+        attachments: list[Attachment] | None = None,
+    ) -> tuple[bool, int]:
+        """向当前在途对话轮次排队一条轮中转向消息，返回 `(是否入队成功, 当前剩余排队条数)`。"""
+        with self._lock:
+            agent: TaskAgent | None = self._active_agent if self._is_chat_running_locked() else None
+
+        if agent is None:
+            return False, 0
+        queued: bool = agent.steer(prompt, attachments=attachments)
+        return queued, agent.pending_steers
 
     @property
     def current_turn_id(self) -> int:
@@ -789,6 +831,7 @@ class TurnRunner:
         return self._launch_task(
             agent=agent,
             gate=gate,
+            kind="chat",
             thread_name_prefix="vnag-tui-turn",
             prepare=_prepare,
             worker_factory=_make_worker,
@@ -822,6 +865,7 @@ class TurnRunner:
         return self._launch_task(
             agent=agent,
             gate=None,
+            kind="compact",
             thread_name_prefix="vnag-tui-compact",
             worker_factory=_make_worker,
         )
@@ -855,6 +899,7 @@ class TurnRunner:
         return self._launch_task(
             agent=agent,
             gate=None,
+            kind="title",
             thread_name_prefix="vnag-tui-title",
             worker_factory=_make_worker,
         )
@@ -901,6 +946,7 @@ class TurnRunner:
         *,
         agent: TaskAgent,
         gate: InteractionGate | None,
+        kind: Literal["chat", "compact", "title"],
         thread_name_prefix: str,
         worker_factory: Callable[[int], Callable[[], None]],
         prepare: Callable[[int], None] | None = None,
@@ -915,6 +961,7 @@ class TurnRunner:
             self._start_done.clear()
             self._active_agent = agent
             self._active_gate = gate
+            self._active_kind = kind
             self._explicit_abort = False
 
         try:
@@ -936,8 +983,7 @@ class TurnRunner:
         except Exception:
             with self._lock:
                 self._thread = None
-                self._active_agent = None
-                self._active_gate = None
+                self._clear_active_refs_locked()
             raise
         finally:
             with self._lock:
@@ -951,11 +997,16 @@ class TurnRunner:
         with self._lock:
             return self._explicit_abort
 
+    def _clear_active_refs_locked(self) -> None:
+        """在持有 `_lock` 时清空活动会话、任务类型与交互闸门引用。"""
+        self._active_agent = None
+        self._active_gate = None
+        self._active_kind = None
+
     def _clear_active_refs(self) -> None:
-        """任务收尾时清除活动会话与交互闸门引用。"""
+        """任务收尾时清除活动会话、任务类型与交互闸门引用。"""
         with self._lock:
-            self._active_agent = None
-            self._active_gate = None
+            self._clear_active_refs_locked()
 
     def _run_chat_worker(
         self,
@@ -1011,12 +1062,24 @@ class TurnRunner:
                     if delta.event is not None:
                         _flush_text()
                         if delta.event == DeltaEvent.WARNING:
+                            warn_code: str = str(delta.payload.get("code", ""))
+                            if warn_code in FATAL_WARNING_CODES:
+                                failed = True
                             self._post_event(
                                 TurnNotice(
                                     turn_id=turn_id,
                                     level="warning",
-                                    code=str(delta.payload.get("code", "")),
+                                    code=warn_code,
                                     message=sanitize_diagnostic(str(delta.payload.get("message", ""))),
+                                )
+                            )
+                        elif delta.event == DeltaEvent.STEER:
+                            self._post_event(
+                                SteerInjected(
+                                    turn_id=turn_id,
+                                    content=str(delta.payload.get("content") or ""),
+                                    attachment_count=int(delta.payload.get("attachment_count") or 0),
+                                    remaining=int(delta.payload.get("remaining") or 0),
                                 )
                             )
                         elif delta.event == DeltaEvent.ERROR:
@@ -1035,11 +1098,15 @@ class TurnRunner:
         except Exception as exc:
             failed = True
             _flush_text()
+            notes: tuple[str, ...] = tuple(getattr(exc, "__notes__", ()))
+            detail: str = f"{type(exc).__name__}: {exc}"
+            if notes:
+                detail = f"{detail}（{'；'.join(notes)}）"
             self._post_event(
                 TurnNotice(
                     turn_id=turn_id,
                     level="error",
-                    message=sanitize_diagnostic(f"{type(exc).__name__}: {exc}"),
+                    message=sanitize_diagnostic(detail),
                 )
             )
         finally:
@@ -1066,8 +1133,7 @@ class TurnRunner:
             # 3. 清理活动引用并投递轮次收尾事件
             with self._lock:
                 was_aborted = self._explicit_abort
-                self._active_agent = None
-                self._active_gate = None
+                self._clear_active_refs_locked()
 
             self._post_event(
                 TurnFinished(

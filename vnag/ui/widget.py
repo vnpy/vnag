@@ -62,6 +62,7 @@ _GUI_SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/export", "导出当前会话为 Markdown"),
     ("/resend", "撤回并重发上一轮输入"),
 ]
+_GUI_SLASH_COMMAND_SET: frozenset[str] = frozenset(command for command, _ in _GUI_SLASH_COMMANDS)
 
 
 class SessionHeaderBar(QtWidgets.QFrame):
@@ -314,10 +315,12 @@ class AgentWidget(QtWidgets.QWidget):
         )
         self._on_stop_ask: Callable[[str], None] | None = on_stop_ask
 
-        # 运行期延迟模型刷新标记、单次复用模型快照、运行中工具队列、瞬时提示定时器、自动压缩边界快照与待发送附件
+        # 运行期延迟模型刷新标记、单次复用模型快照、运行中工具队列、轮中转向排队计数、瞬时提示定时器、自动压缩边界快照与待发送附件
         self._pending_reload_models: bool = False
         self._cached_models_for_efforts: list[ModelInfo] | None = None
         self._running_tools: list[str] = []
+        self._queued_steer_count: int = 0
+        self._steer_view_desynced: bool = False
         self._pre_stream_summary: str = ""
         self._pre_stream_offset: int = 1
         self._pending_prompt: str = ""
@@ -471,7 +474,7 @@ class AgentWidget(QtWidgets.QWidget):
 
     def _update_input_completions(self) -> None:
         """根据输入框光标前文本动态刷新 `@` 工作区文件与 `/` 命令/技能补全浮层。"""
-        if self.is_busy or not self.input_widget.hasFocus():
+        if self.compact_worker is not None or not self.input_widget.hasFocus():
             self.composer_widget.completion_popup.hide()
             return
 
@@ -484,7 +487,7 @@ class AgentWidget(QtWidgets.QWidget):
             self._workspace_cwd_path(),
             lambda cwd, partial: match_workspace_paths(cwd, partial, limit=12),
         )
-        if not entries and text.startswith("/"):
+        if not entries and not self.is_busy and text.startswith("/"):
             skills: list[tuple[str, str]] = sorted(
                 parse_skill_catalog(self.engine.get_skill_catalog()).items()
             )
@@ -698,13 +701,51 @@ class AgentWidget(QtWidgets.QWidget):
         self._notice_timer.start()
 
     def _hide_transient_notice(self) -> None:
-        """定时隐藏瞬时提示（若当前存在运行中工具或压缩任务则不覆盖）。"""
-        if not self._running_tools and self.compact_worker is None:
-            self.tool_label.hide()
+        """定时隐藏瞬时提示（若当前存在运行中工具、排队转向或压缩任务则恢复对应状态文案）。"""
+        if self.compact_worker is not None:
+            return
+        if self._running_tools or self._queued_steer_count > 0:
+            self._update_tool_label()
+            return
+        self.tool_label.hide()
+
+    def clear_pending_steers(self) -> int:
+        """清空当前会话尚未注入的轮中转向队列并刷新提示状态（停止或切换会话时调用）。"""
+        self.composer_widget.completion_popup.hide()
+        cleared: int = self.agent.clear_steers()
+        self._queued_steer_count = 0
+        if self.compact_worker is None:
+            self._update_tool_label()
+        return cleared
+
+    def _steer_active_stream(self, text: str, attachments: list[Attachment]) -> None:
+        """在活跃流式回复期间排队一条轮中插话转向消息。"""
+        if not attachments and text.strip().lower() in _GUI_SLASH_COMMAND_SET:
+            self._show_transient_notice("运行中暂不支持该斜杠命令，请先停止当前任务")
+            return
+
+        if not self.agent.steer(text, attachments or None):
+            self._show_transient_notice("当前轮次正在初始化或收尾，草稿已保留，请稍候重发")
+            return
+
+        self.input_widget.clear()
+        self.clear_attachments()
+        self._queued_steer_count = self.agent.pending_steers
+        self._update_tool_label()
 
     def send_message(self) -> None:
-        """校验前置配置并启动后台 StreamWorker 发送当前输入与附件。"""
-        if self.is_busy:
+        """校验前置配置并启动后台 StreamWorker；流式运行中发送则自动转为轮中插话转向。"""
+        if self.compact_worker is not None:
+            return
+
+        text: str = self.input_widget.toPlainText().strip()
+        attachments: list[Attachment] = list(self.pending_attachments)
+        if not text and not attachments:
+            return
+
+        self.composer_widget.completion_popup.hide()
+        if self.worker is not None:
+            self._steer_active_stream(text, attachments)
             return
 
         gateway_name: str | None = self.agent.gateway_name or None
@@ -725,18 +766,14 @@ class AgentWidget(QtWidgets.QWidget):
             )
             return
 
-        text: str = self.input_widget.toPlainText().strip()
-        attachments: list[Attachment] = list(self.pending_attachments)
-        if not text and not attachments:
-            return
-
-        self.composer_widget.completion_popup.hide()
         if not attachments and self._try_execute_gui_slash(text):
             return
 
         self._notice_timer.stop()
         self.tool_label.hide()
         self.input_widget.clear()
+        self._queued_steer_count = 0
+        self._steer_view_desynced = False
         self._pre_stream_summary = self.agent.session.summary
         self._pre_stream_offset = self.agent.session.offset
         self._pending_prompt = text
@@ -749,7 +786,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.clear_attachments()
         self.history_widget.start_stream()
 
-        # 跨线程生命周期契约：连接 9 路 Queued 信号接收正文/思考/工具/告警/错误；
+        # 跨线程生命周期契约：连接 10 路 Queued 信号接收正文/思考/工具/转向/告警/错误；
         # Worker 收尾固定按 usage -> 可选 title -> finished 发射，由 on_stream_finished 统一解锁界面并清空 self.worker
         worker: StreamWorker = StreamWorker(self.agent, text, attachments)
         worker.signals.content.connect(self.on_stream_content)
@@ -761,9 +798,10 @@ class AgentWidget(QtWidgets.QWidget):
         worker.signals.tool_start.connect(self.on_tool_start)
         worker.signals.tool_detail.connect(self.on_tool_end)
         worker.signals.warning.connect(self.on_warning)
+        worker.signals.steer_injected.connect(self.on_steer_injected)
 
         self.worker = worker
-        self.composer_widget.set_busy(True)
+        self.composer_widget.set_busy(True, allow_steer=True)
         self.update_buttons()
         self.busy_changed.emit(self.agent.id, True)
         self.thread_pool.start(worker)
@@ -816,7 +854,8 @@ class AgentWidget(QtWidgets.QWidget):
             self._show_transient_notice("当前对话历史无需压缩")
 
     def stop_stream(self) -> None:
-        """停止在途流式回复或上下文压缩任务，并关闭该会话挂起的交互提问弹窗。"""
+        """停止在途流式回复或上下文压缩任务，清空未消费转向队列并关闭挂起的交互提问弹窗。"""
+        self.clear_pending_steers()
         if self.worker is not None:
             self.worker.stop()
         if self.compact_worker is not None:
@@ -825,8 +864,9 @@ class AgentWidget(QtWidgets.QWidget):
             self._on_stop_ask(self.agent.id)
 
     def cleanup(self) -> None:
-        """释放控件内定时器与 WebEngine 页面等非线程资源。"""
+        """释放控件内定时器、转向队列与 WebEngine 页面等非线程资源。"""
         self._notice_timer.stop()
+        self.clear_pending_steers()
         self.history_widget.cleanup()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -870,7 +910,8 @@ class AgentWidget(QtWidgets.QWidget):
             can_fork=can_fork,
             can_compact=can_compact,
         )
-        self.input_widget.setReadOnly(running)
+        # 流式回复期间保持输入框可编辑以支持插话转向，仅在上下文压缩期间只读锁定
+        self.input_widget.setReadOnly(self.compact_worker is not None)
 
     # --- 附件管理与键盘输入事件 ---
 
@@ -936,7 +977,7 @@ class AgentWidget(QtWidgets.QWidget):
             self.attach_button.setToolTip("添加图片或文件")
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        """拦截输入框补全浮层导航与回车发送（Shift+Enter 保留换行，忙碌中不触发）。"""
+        """拦截输入框补全浮层导航与回车发送（Shift+Enter 换行；压缩中禁用，流式运行中触发轮中转向）。"""
         if obj is self.input_widget and event.type() == QtCore.QEvent.Type.KeyPress:
             key_event: QtGui.QKeyEvent = cast(QtGui.QKeyEvent, event)
             popup = self.composer_widget.completion_popup
@@ -963,7 +1004,7 @@ class AgentWidget(QtWidgets.QWidget):
             if (
                 key_event.key() in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter)
                 and not (key_event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier)
-                and not self.is_busy
+                and self.compact_worker is None
             ):
                 self.send_message()
                 return True
@@ -1012,6 +1053,7 @@ class AgentWidget(QtWidgets.QWidget):
         elif (
             self._running_tools
             or compaction_changed
+            or self._steer_view_desynced
             or (
                 self.agent.aborted
                 and self.agent.messages
@@ -1033,12 +1075,15 @@ class AgentWidget(QtWidgets.QWidget):
                 elapsed_seconds=elapsed_seconds,
             )
 
+        self._queued_steer_count = 0
+        self._steer_view_desynced = False
         self._turn_started_at = 0.0
         self._pending_prompt = ""
         self._pending_attachments_backup = []
 
         self.composer_widget.set_busy(False)
         self.update_buttons()
+        self._update_tool_label()
 
         if self._pending_reload_models:
             self._pending_reload_models = False
@@ -1058,10 +1103,52 @@ class AgentWidget(QtWidgets.QWidget):
         dialog.exec()
 
     def _update_tool_label(self) -> None:
-        """根据运行中工具列表刷新悬浮工具提示胶囊文案与显隐状态。"""
+        """根据运行中工具列表与轮中转向排队数量刷新悬浮状态胶囊文案与显隐。"""
         self._notice_timer.stop()
-        self.tool_label.setText("正在执行 " + "、".join(self._running_tools))
-        self.tool_label.setVisible(bool(self._running_tools))
+        parts: list[str] = []
+        if self._running_tools:
+            parts.append("正在执行 " + "、".join(self._running_tools))
+        if self._queued_steer_count > 0:
+            parts.append(f"已排队 {self._queued_steer_count} 条转向消息（本步结束后注入）")
+        if parts:
+            self.tool_label.setText("  ·  ".join(parts))
+            self.tool_label.setVisible(True)
+        else:
+            self.tool_label.hide()
+
+    def on_steer_injected(
+        self,
+        content: str,
+        raw_attachments: object,
+        _remaining: int,
+        prefix_len: int = 0,
+    ) -> None:
+        """在轮中转向消息注入历史后，按前段安全分叉边界闭合助手输出、渲染转向气泡并开启新回复流。"""
+        if self.worker is None:
+            return
+        if self.agent.aborted:
+            # 转向消息已落盘但本轮在主线程消费信号前中止/报错：标记视图失步，交由 on_stream_finished 回放历史补齐气泡
+            self._steer_view_desynced = True
+            return
+
+        parsed_attachments: list[Attachment] = []
+        if isinstance(raw_attachments, list):
+            for item in raw_attachments:
+                if isinstance(item, Attachment):
+                    parsed_attachments.append(item)
+                elif isinstance(item, dict):
+                    parsed_attachments.append(Attachment.model_validate(item))
+
+        safe_prefix: int = self._safe_fork_prefix_len(prefix_len) if prefix_len > 0 else 0
+        self.history_widget.finish_stream(fork_prefix_len=safe_prefix)
+        self.history_widget.append_message(Role.USER, content, attachments=parsed_attachments)
+        self.history_widget.start_stream()
+
+        # 读取实时排队深度，防止并发新入队或停止清零后被迟到事件快照覆盖回退
+        self._queued_steer_count = self.agent.pending_steers
+        self._update_tool_label()
+        if not self._running_tools and self._queued_steer_count == 0:
+            self._show_transient_notice("已注入轮中转向消息")
 
     def on_tool_start(self, tool_name: str) -> None:
         """显示当前正在执行的工具。"""

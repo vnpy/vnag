@@ -51,8 +51,9 @@ COMPACTION_PROMPT: Final[str] = f"""
 要求：使用简洁、准确的中文表述，忽略寒暄与重复表达；必须在不超过{COMPACTION_MAX_TOKENS}个 token 的输出预算内完整写完摘要，不要输出半句或未完成列表。
 """
 
-# 摘要前缀、续写与循环防呆参数
+# 摘要前缀、降级标记、续写与循环防呆参数
 SUMMARY_PREFIX: Final[str] = "[vnag:session_summary]"
+DEGRADED_COMPACTION_MARKER: Final[str] = "[vnag:compaction_degraded]"
 
 LENGTH_CONTINUATION_PREFIX: Final[str] = "[vnag:continue]"
 LENGTH_CONTINUATION_PROMPT: Final[str] = (
@@ -67,6 +68,7 @@ ITERATION_REMINDER_MIN_LIMIT: Final[int] = 10  # 最大迭代上限不低于此�
 ITERATION_REMINDER_REMAINING: Final[int] = 5  # 剩余步数等于此值时注入一次性收尾提醒
 
 REPEAT_CALL_THRESHOLDS: Final[tuple[int, ...]] = (3, 5, 8)  # 连续相同工具调用达到这些次数时升级提醒
+MAX_REPEAT_TOOL_CALLS: Final[int] = 12  # 连续相同工具调用触发硬熔断的次数上限
 _REPEAT_PREVIEW_CHARS: Final[int] = 500  # 重复调用提醒中参数预览的最大字符数
 
 # 出站工具剪枝与历史附件剥离阈值
@@ -195,6 +197,33 @@ def collect_tool_results(
     return completed, repeat_key, repeat_count
 
 
+def plan_repeat_limit(
+    calls: Sequence[ToolCall],
+    repeat_key: tuple[str, str] | None,
+    repeat_count: int,
+    *,
+    limit: int = MAX_REPEAT_TOOL_CALLS,
+) -> tuple[int | None, str, int]:
+    """
+    在工具审批与执行前按请求顺序扫描连续重复调用链，定位首次触达硬上限的下标。
+
+    返回 `(首次达上限下标或 None, 触发工具名, 触发时的连续次数)`；允许该下标工具执行并闭合，
+    后续调用应跳过执行以阻止单批或跨批绕过硬熔断。
+    """
+    current_key: tuple[str, str] | None = repeat_key
+    current_count: int = repeat_count
+    for index, tool_call in enumerate(calls):
+        if tool_call.parse_error:
+            current_key, current_count = None, 0
+            continue
+        call_key: tuple[str, str] = (tool_call.name, canonical_json(tool_call.arguments, sort_keys=True))
+        current_count = current_count + 1 if call_key == current_key else 1
+        current_key = call_key
+        if current_count >= limit:
+            return index, tool_call.name, current_count
+    return None, "", 0
+
+
 def build_iteration_reminder(remaining: int) -> str:
     """生成临近迭代上限的一次性温和收尾系统提醒。"""
     return (
@@ -202,6 +231,41 @@ def build_iteration_reminder(remaining: int) -> str:
         "Prioritize completing core changes, running targeted verification, "
         "and delivering a concise final summary."
     )
+
+
+_DEGRADED_RANGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[vnag:compaction_degraded\]\n上下文溢出自愈时模型摘要失败，已跳过 msg #(\d+)\.\.#(\d+)（共 \d+ 条历史消息，本段未经摘要覆盖）。[^\n]*$"
+)
+
+
+def build_degraded_summary(
+    previous_summary: str,
+    *,
+    dropped_start: int,
+    dropped_end: int,
+    allow_history_recall: bool = True,
+) -> str:
+    """在被动溢出自愈遭遇摘要失败时保留旧摘要并追加或合并相邻确定性降级标记。"""
+    prior: str = previous_summary.strip()
+    effective_start: int = dropped_start
+    if prior and (match := _DEGRADED_RANGE_RE.search(prior)) is not None:
+        prev_start, prev_end = int(match.group(1)), int(match.group(2))
+        if dropped_start == prev_end + 1:
+            effective_start = prev_start
+            prior = prior[: match.start()].rstrip()
+
+    dropped_count: int = max(0, dropped_end - effective_start)
+    recall_hint: str = (
+        "原始历史仍完整保存在当前会话中，如需核实早期细节请调用 search_history 回查。"
+        if allow_history_recall
+        else "原始历史仍完整保存在当前会话记录中，但本段未经摘要覆盖。"
+    )
+    note: str = (
+        f"{DEGRADED_COMPACTION_MARKER}\n"
+        f"上下文溢出自愈时模型摘要失败，已跳过 msg #{effective_start}..#{dropped_end - 1}"
+        f"（共 {dropped_count} 条历史消息，本段未经摘要覆盖）。{recall_hint}"
+    )
+    return f"{prior}\n\n{note}" if prior else note
 
 
 def is_continuation_message(message: Message) -> bool:
@@ -687,15 +751,23 @@ def _find_round_tail(messages: Sequence[Message], *, offset: int) -> int:
     return offset
 
 
-def select_round_cutoff(messages: Sequence[Message], *, offset: int, retain_tokens: int) -> tuple[list[Message], int] | None:
+def select_round_cutoff(
+    messages: Sequence[Message],
+    *,
+    offset: int,
+    retain_tokens: int,
+    max_preserve_start: int | None = None,
+) -> tuple[list[Message], int] | None:
     """
     在当前活跃轮内部选取工具配对平衡的早期步压缩切点。
 
-    按 `retain_tokens` 保留近期尾部并始终保护当前最新未响应步（至少最后 1 个助手步），
-    且仅当待压缩切片包含至少一条已完成助手步时返回 `(messages_to_compact, preserve_start)`，
-    避免空压单条用户输入。
+    按 `retain_tokens` 保留近期尾部并始终保护当前最新未响应步（至少最后 1 个助手步）与可选上界
+    `max_preserve_start`（如保护近期轮中转向输入），且仅当待压缩切片包含至少一条已完成助手步时
+    返回 `(messages_to_compact, preserve_start)`，避免空压单条用户输入。
     """
     tail_upper: int = _find_round_tail(messages, offset=offset)
+    if max_preserve_start is not None:
+        tail_upper = min(tail_upper, max_preserve_start)
     if tail_upper <= offset:
         return None
 

@@ -32,6 +32,7 @@ DEFAULT_MAX_SUBAGENT_DEPTH: Final[int] = 3  # 单位：嵌套层数
 FATAL_WARNING_CODES: Final[frozenset[str]] = frozenset({
     "max_iterations",
     "protocol_error_limit",
+    "repeat_call_limit",
     "empty_tool_calls",
     "unexpected_finish_reason",
 })
