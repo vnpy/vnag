@@ -290,13 +290,19 @@ def test_openai_gateway_incomplete_function_call_blocked_and_completed_allowed(
     agent.set_model("gpt-5.4")
     try:
         assert agent.invoke("执行").content == "已收尾"
-        # 仅 completed 项被执行，incomplete 项绝未触发副作用
-        assert executed == [2]
         tool_results: list[ToolResult] = agent.session.messages[3].tool_results
-        assert [r.is_error for r in tool_results] == [True, False]
         assert "status=incomplete" in tool_results[0].content
         assert (TOOL_ARG_LENGTH_HINT in tool_results[0].content) is expect_length_hint
-        assert tool_results[1].content == "ran:2"
+        if expected_finish == FinishReason.LENGTH:
+            # FinishReason.LENGTH 整批 fail-closed：连同已完成的写工具亦跳过执行
+            assert executed == []
+            assert [r.is_error for r in tool_results] == [True, True]
+            assert TOOL_ARG_LENGTH_HINT in tool_results[1].content
+        else:
+            # 非 LENGTH 终态下仅 incomplete 项拦截，completed 项正常执行
+            assert executed == [2]
+            assert [r.is_error for r in tool_results] == [True, False]
+            assert tool_results[1].content == "ran:2"
     finally:
         agent.close()
 

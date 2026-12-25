@@ -451,23 +451,35 @@ def test_length_truncated_tool_parse_error_hint_and_run_shell_timeout_hint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    executed: list[str] = []
+    approved: list[str] = []
+
     def _write_stub(path: str, content: str) -> str:
+        executed.append(f"write:{path}")
         return f"wrote:{path}:{len(content)}"
 
+    @tool(name="read_stub", concurrency_safe=True)
+    def read_stub(path: str) -> str:
+        executed.append(f"read:{path}")
+        return f"read:{path}"
+
     def _fail_stub() -> str:
+        executed.append("fail")
         raise ToolError("普通业务失败")
 
     write_stub = LocalTool(_write_stub, name="write_stub")
     fail_stub = LocalTool(_fail_stub, name="fail_stub")
 
-    # 1. LENGTH 截断轮：带 parse_error 的调用追加截断提示；同轮普通 ToolError 不误加；
-    #    非 LENGTH 轮的 parse_error 亦不误加
+    # 1. LENGTH 截断轮整批 fail-closed：合法写调用、合法只读调用、普通工具与坏 JSON 均零审批零执行，
+    #    按原序闭合为带 TOOL_ARG_LENGTH_HINT 的 is_error=True；非 LENGTH 轮坏 JSON 不误加截断提示
     gw = _ScriptedGateway(
         streams=[
             [
                 Delta(
                     id="len-step",
                     tool_calls=[
+                        ToolCall(id="tc-valid-write", name=write_stub.name, arguments={"path": "a.py", "content": "ok"}),
+                        ToolCall(id="tc-valid-read", name=read_stub.name, arguments={"path": "b.py"}),
                         build_tool_call("tc-trunc", write_stub.name, '{"path": "big.py", "content": "unterminated'),
                         ToolCall(id="tc-biz", name=fail_stub.name, arguments={}),
                     ],
@@ -489,11 +501,13 @@ def test_length_truncated_tool_parse_error_hint_and_run_shell_timeout_hint(
     engine = AgentEngine(gw, home_dir=tmp_path / "home")
     engine.init()
     engine.register_tool(write_stub)
+    engine.register_tool(read_stub)
     engine.register_tool(fail_stub)
 
     agent = engine.create_agent(
-        Profile(name="截断归因", prompt="系统", tools=[write_stub.name, fail_stub.name]),
+        Profile(name="截断归因", prompt="系统", tools=[write_stub.name, read_stub.name, fail_stub.name]),
         save=False,
+        approve=lambda tc: (approved.append(tc.id), True)[1],
     )
     agent.set_model("mock")
     traced_results: list[ToolResult] = []
@@ -509,16 +523,17 @@ def test_length_truncated_tool_parse_error_hint_and_run_shell_timeout_hint(
     finally:
         agent.close()
 
-    step1_results: list[ToolResult] = gw.requests[1].messages[-1].tool_results
-    assert step1_results[0].is_error is True
-    assert "JSON 解析失败" in step1_results[0].content
-    assert TOOL_ARG_LENGTH_HINT in step1_results[0].content
-    assert "edit" in step1_results[0].content and "apply_patch" in step1_results[0].content
-    assert traced_results[0].content == step1_results[0].content
+    assert executed == []
+    assert approved == []
 
-    assert step1_results[1].is_error is True
-    assert step1_results[1].content == "普通业务失败"
-    assert TOOL_ARG_LENGTH_HINT not in step1_results[1].content
+    step1_results: list[ToolResult] = gw.requests[1].messages[-1].tool_results
+    assert [r.id for r in step1_results] == ["tc-valid-write", "tc-valid-read", "tc-trunc", "tc-biz"]
+    assert all(r.is_error is True and TOOL_ARG_LENGTH_HINT in r.content for r in step1_results)
+    assert "未执行" in step1_results[0].content
+    assert "未执行" in step1_results[1].content
+    assert "JSON 解析失败" in step1_results[2].content
+    assert "edit" in step1_results[2].content and "apply_patch" in step1_results[2].content
+    assert [r.content for r in traced_results[:4]] == [r.content for r in step1_results]
 
     step2_results: list[ToolResult] = gw.requests[2].messages[-1].tool_results
     assert step2_results[0].is_error is True

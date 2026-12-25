@@ -6,7 +6,7 @@ MCP 客户端桥接管理器，基于官方 mcp SDK 并在单一后台线程运�
 """
 
 import asyncio
-from collections.abc import Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError, Future, TimeoutError as FutureTimeoutError
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
@@ -156,7 +156,7 @@ class McpManager:
         self._server_errors: dict[str, str] = {}
         self._reconnect_locks: dict[str, asyncio.Lock] = {}
         self._active_tasks: set[asyncio.Task[Any]] = set()
-        self._retiring_tasks: set[asyncio.Task[None]] = set()
+        self._retiring_tasks: set[asyncio.Task[Any]] = set()
         self._snapshot: ToolSnapshot = EMPTY_SNAPSHOT
 
         # 4. 仅当存在配置项时按需加载 SDK 并启动后台循环线程
@@ -200,13 +200,18 @@ class McpManager:
         self.started_event.wait(timeout=self._start_timeout)
         return [] if self._closed else [schema.model_copy(deep=True) for schema in self._snapshot.schemas.values()]
 
-    def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
+    def execute_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None, exact_only: bool = False
+    ) -> str:
         """执行指定 MCP 工具；未就绪、超时、服务端标错或调用异常时抛出脱敏 ToolError。"""
         self._ensure_ready(f"执行工具 [{tool_name}]")
         effective_timeout: float = _resolve_timeout(timeout, self._call_timeout)
-        server_name, raw_tool_name = resolve_tool_route(self._snapshot, list(self._configs.keys()), tool_name)
 
         async def _run() -> str:
+            # 将路由解析、runtime 选取与在途计数置于同一无 await 临界区，消除与重连换表的竞态窗口
+            server_name, raw_tool_name = resolve_tool_route(
+                self._snapshot, list(self._configs.keys()), tool_name, exact_only=exact_only
+            )
             runtime: _ServerRuntime | None = self._runtimes.get(server_name)
             if runtime is None:
                 err: str = self._server_errors.get(server_name, "")
@@ -240,16 +245,35 @@ class McpManager:
 
         return self._submit(_run(), timeout=effective_timeout + 1.0)  # 外层多留 1s，让循环内优先返回精准超时诊断
 
-    def reconnect_server(self, name: str, *, timeout: float | None = None) -> list[ToolSchema]:
-        """重连单个已配置 MCP 服务并预检工具目录后原子替换；失败保持旧连接与旧工具目录不变。"""
+    def reconnect_server(
+        self,
+        name: str,
+        *,
+        timeout: float | None = None,
+        validate_schemas: Callable[[Sequence[ToolSchema]], None] | None = None,
+        on_commit: Callable[[Sequence[ToolSchema]], None] | None = None,
+    ) -> list[ToolSchema]:
+        """重连单个已配置 MCP 服务并在切换前执行目录校验后原子替换；失败保持旧连接与旧目录不变。"""
         if self._closed:
             raise ToolError(f"MCP 客户端已关闭，无法重连服务 [{name}]")
         if name not in self._configs:
             raise ValueError(f"MCP 服务 [{name}] 未配置")
         self._ensure_ready(f"重连服务 [{name}]")
         effective_timeout: float = _resolve_timeout(timeout, self._start_timeout)
+        submit_timeout: float = effective_timeout * 2.0 + 1.0
+        committed: bool = False
+        timed_out: bool = False
+
+        def _claim_timeout() -> bool:
+            nonlocal timed_out
+            with self._state_lock:
+                if committed:
+                    return False
+                timed_out = True
+                return True
 
         async def _run() -> list[ToolSchema]:
+            nonlocal committed
             async with self._reconnect_locks.setdefault(name, asyncio.Lock()):
                 target_config: McpServerConfig = (
                     self._configs[name]
@@ -258,27 +282,43 @@ class McpManager:
                         _load_server_config, self.config_path, self._home_dir, name, self._configs[name]
                     )
                 )
-
                 try:
                     new_runtime: _ServerRuntime = await self._connect_server(target_config, effective_timeout)
                 except Exception as exc:
                     raise ToolError(sanitize_diagnostic(f"MCP 服务 [{name}] 重连失败: {type(exc).__name__}: {exc}")) from None
 
                 try:
-                    candidate: ToolSnapshot = self._build_candidate_snapshot({name: new_runtime})
-                except ValueError as exc:
-                    await new_runtime.aclose()
-                    raise ToolError(sanitize_diagnostic(f"MCP 服务 [{name}] 重连失败: {exc}")) from None
+                    try:
+                        candidate: ToolSnapshot = self._build_candidate_snapshot({name: new_runtime})
+                    except ValueError as exc:
+                        raise ToolError(sanitize_diagnostic(f"MCP 服务 [{name}] 重连失败: {exc}")) from None
 
-                # 新连接与候选快照均校验通过后再原子切换运行态，旧连接转入异步排空退场
-                old_runtime: _ServerRuntime | None = self._runtimes.get(name)
-                self._configs[name], self._runtimes[name], self._snapshot = target_config, new_runtime, candidate
-                self._clear_server_error(name)
+                    candidate_schemas: tuple[ToolSchema, ...] = tuple(s.model_copy(deep=True) for s in candidate.schemas.values())
+                    if validate_schemas is not None:
+                        validate_schemas(candidate_schemas)
+
+                    # 锁内单胜者提交门禁：确保关闭、超时与发布严格互斥，避免超时或关闭后迟到发布
+                    with self._state_lock:
+                        if self._closed or timed_out:
+                            raise ToolError(
+                                f"MCP 客户端已关闭，无法重连服务 [{name}]" if self._closed else f"MCP 操作超时（>{submit_timeout:g}s）"
+                            )
+                        if on_commit is not None:
+                            on_commit(candidate_schemas)
+                        committed = True
+                        old_runtime: _ServerRuntime | None = self._runtimes.get(name)
+                        self._configs[name], self._runtimes[name], self._snapshot = target_config, new_runtime, candidate
+                        self._clear_server_error(name)
+                except BaseException as exc:
+                    if cleanup_err := await self._close_candidate(name, new_runtime):
+                        exc.add_note(f"候选连接清理异常: {cleanup_err}")
+                    raise
+
                 if old_runtime is not None:
                     self._schedule_retire(name, old_runtime)
                 return [schema.model_copy(deep=True) for schema in new_runtime.schemas]
 
-        return self._submit(_run(), timeout=effective_timeout * 2.0 + 1.0)  # 预留建连与失败清理的充裕外层等待时间
+        return self._submit(_run(), timeout=submit_timeout, on_timeout=_claim_timeout)
 
     def close(self, *, timeout: float | None = None) -> None:
         """幂等关闭后台事件循环线程并释放全部 MCP 连接，避免阻塞 __del__。"""
@@ -432,6 +472,13 @@ class McpManager:
         merged: dict[str, _ServerRuntime] = {**self._runtimes, **(overrides or {})}
         return build_tool_snapshot({name: (runtime.schemas, runtime.raw_names) for name, runtime in merged.items()})
 
+    async def _close_candidate(self, name: str, runtime: _ServerRuntime) -> str | None:
+        """在受追踪的独立退场任务中关闭未提交的候选连接，隔离调用方取消以确保清理完成。"""
+        task: asyncio.Task[str | None] = asyncio.create_task(runtime.aclose(), name=f"vnag-mcp-cleanup-{name}")
+        self._retiring_tasks.add(task)
+        task.add_done_callback(self._retiring_tasks.discard)
+        return await asyncio.shield(task)
+
     def _schedule_retire(self, name: str, runtime: _ServerRuntime) -> None:
         """异步等待旧连接在途工具调用自然排空后关闭其 Owner Task，不阻塞重连提交点。"""
         runtime.retired = True
@@ -532,7 +579,7 @@ class McpManager:
         if not self.started_event.wait(timeout=self._start_timeout):
             raise ToolError(f"MCP 服务启动超时（>{self._start_timeout:g}s），无法{action}")
 
-    def _submit[T](self, coro: Coroutine[Any, Any, T], timeout: float) -> T:
+    def _submit[T](self, coro: Coroutine[Any, Any, T], timeout: float, *, on_timeout: Callable[[], bool] | None = None) -> T:
         """向后台事件循环提交受追踪协程并强制施加结果超时。"""
         async def _tracked() -> T:
             task = asyncio.current_task()
@@ -559,6 +606,8 @@ class McpManager:
         try:
             return future.result(timeout=timeout)
         except FutureTimeoutError:
+            if on_timeout is not None and not on_timeout():
+                return future.result(timeout=1.0)
             future.cancel()
             raise ToolError(f"MCP 操作超时（>{timeout:g}s）") from None
         except (FutureCancelledError, asyncio.CancelledError):
@@ -714,10 +763,14 @@ def build_tool_snapshot(server_tools: dict[str, tuple[tuple[ToolSchema, ...], tu
     )
 
 
-def resolve_tool_route(snapshot: ToolSnapshot, server_names: list[str], tool_name: str) -> tuple[str, str]:
-    """将调用工具名解析为 (server_name, raw_tool_name)，阻断歧义别名与已连接服务的越权回退。"""
+def resolve_tool_route(
+    snapshot: ToolSnapshot, server_names: list[str], tool_name: str, *, exact_only: bool = False
+) -> tuple[str, str]:
+    """将调用工具名解析为 (server_name, raw_tool_name)；exact_only 仅允许精确命中完整暴露名。"""
     if tool_name in snapshot.routes:
         return snapshot.routes[tool_name]
+    if exact_only:
+        raise ToolError(f"未找到 MCP 工具 [{tool_name}]")
     if tool_name in snapshot.aliases:
         return snapshot.aliases[tool_name]
 

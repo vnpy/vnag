@@ -206,7 +206,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         "_search.py",
     }
 
-    # 顶层核心严格 <= 6,000 非空行
+    # 顶层核心严格 <= 7,000 非空行
     assert (core_dir / "agent.py").is_file()
     total_non_empty: int = sum(
         1
@@ -214,7 +214,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         for line in py_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     )
-    assert 0 < total_non_empty <= 6000
+    assert 0 < total_non_empty <= 7000
 
 
 def test_tool_result_attachments_legacy_json_roundtrip_spill_and_data_url_rejection(

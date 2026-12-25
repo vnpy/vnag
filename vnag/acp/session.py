@@ -7,7 +7,7 @@
 """
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 import hashlib
 import ntpath
@@ -28,7 +28,11 @@ from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolErro
 from ..path_policy import PathPolicy
 from ..profile import is_dynamic_prompt_profile
 from ..tools._image import IMAGE_MAX_BYTES, inspect_image_bytes
-from ..tools.subagent_tools import FATAL_WARNING_CODES, SUBAGENT_TOOL_NAME
+from ..tools.subagent_tools import (
+    FATAL_WARNING_CODES,
+    SUBAGENT_TOOL_NAME,
+    get_active_subagent_context,
+)
 from .config import (
     DEFAULT_REASONING_VALUE,
     MODE_CONFIG_ID,
@@ -213,6 +217,7 @@ class AcpSession:
         self._turn_active: bool = False
         self._turn_cancel: threading.Event | None = None
         self._turn_request_id: int | str | None = None
+        self._pending_permissions: dict[object, threading.Event] = {}  # 在途审批 token -> 发起轮次的取消事件
         self._turn_done: threading.Event = threading.Event()
         self._turn_done.set()
 
@@ -471,8 +476,9 @@ class AcpSession:
         """非阻塞中止本会话当前在途 prompt 及阻塞中的审批/表单等待。"""
         with self._turn_lock:
             cancel_event: threading.Event | None = self._turn_cancel
-        if cancel_event is not None:
-            cancel_event.set()
+            if cancel_event is not None:
+                cancel_event.set()
+            self._pending_permissions.clear()
         self.agent.abort_stream()
 
     def execute_reserved_turn(
@@ -588,6 +594,7 @@ class AcpSession:
                 self._turn_active = False
                 self._turn_cancel = None
                 self._turn_request_id = None
+                self._pending_permissions.clear()
                 self._turn_done.set()
 
     def close(self, *, wait_timeout: float = 5.0, disable_save: bool = False) -> None:
@@ -597,11 +604,12 @@ class AcpSession:
                 return
             self._closed = True
             cancel_event: threading.Event | None = self._turn_cancel
+            if cancel_event is not None:
+                cancel_event.set()
+            self._pending_permissions.clear()
             if disable_save:
                 self.agent.save = False
 
-        if cancel_event is not None:
-            cancel_event.set()
         self.agent.abort_stream()
 
         finished: bool = self._turn_done.wait(timeout=wait_timeout)
@@ -979,28 +987,43 @@ class AcpSession:
             self._tracer.mark_in_progress(acp_id)
             return True
 
-        if tool_call.name in self._denied_tools:
+        sub_ctx = get_active_subagent_context()
+        sub_aborted = sub_ctx.aborted_check if sub_ctx is not None else None
+        if sub_aborted is not None and sub_aborted():
             return False
-        if tool_call.name in self._approved_tools:
+
+        approval_token: object = object()
+        with self._turn_lock:
+            if (
+                self._closed
+                or not self._turn_active
+                or self._turn_cancel is None
+                or self._turn_cancel.is_set()
+                or (sub_aborted is not None and sub_aborted())
+            ):
+                return False
+            if tool_call.name in self._denied_tools:
+                return False
+            already_approved: bool = tool_call.name in self._approved_tools
+            cancel_event: threading.Event = self._turn_cancel
+            if not already_approved:
+                self._pending_permissions[approval_token] = cancel_event
+
+        if already_approved:
             self._tracer.mark_in_progress(acp_id)
             return True
 
-        with self._turn_lock:
-            cancel_event: threading.Event | None = self._turn_cancel
-        if cancel_event is not None and cancel_event.is_set():
-            return False
-
-        tool_payload: dict[str, Any] = {
-            "toolCallId": acp_id,
-            "title": describe_tool_call(tool_call.name, tool_call.arguments, cwd=self.cwd),
-            "kind": classify_tool_kind(tool_call.name),
-            "status": "pending",
-            "rawInput": sanitize_tool_input(tool_call.arguments),
-        }
-        if locations := extract_tool_locations(tool_call.name, tool_call.arguments, cwd=self.cwd):
-            tool_payload["locations"] = locations
-
         try:
+            tool_payload: dict[str, Any] = {
+                "toolCallId": acp_id,
+                "title": describe_tool_call(tool_call.name, tool_call.arguments, cwd=self.cwd),
+                "kind": classify_tool_kind(tool_call.name),
+                "status": "pending",
+                "rawInput": sanitize_tool_input(tool_call.arguments),
+            }
+            if locations := extract_tool_locations(tool_call.name, tool_call.arguments, cwd=self.cwd):
+                tool_payload["locations"] = locations
+
             response: Any = self._transport.send_request(
                 "session/request_permission",
                 {
@@ -1011,37 +1034,61 @@ class AcpSession:
                 cancel_event=cancel_event,
             )
         except AcpRpcError:
+            with self._turn_lock:
+                self._pending_permissions.pop(approval_token, None)
             return False
+        except BaseException:
+            with self._turn_lock:
+                self._pending_permissions.pop(approval_token, None)
+            raise
 
-        return self._parse_permission_decision(tool_call.name, acp_id, response)
+        return self._commit_permission_decision(
+            tool_call.name, acp_id, cancel_event, response, token=approval_token, sub_aborted=sub_aborted
+        )
 
-    def _parse_permission_decision(
+    def _commit_permission_decision(
         self,
         tool_name: str,
         acp_call_id: str,
+        cancel_event: threading.Event,
         response: Any,
+        *,
+        token: object,
+        sub_aborted: Callable[[], bool] | None = None,
     ) -> bool:
-        """按严格 Fail-Closed 语义解析客户端审批响应并更新本会话记忆。"""
-        if not isinstance(response, dict):
-            return False
+        """在 `_turn_lock` 内按严格 Fail-Closed 语义一次性认领审批结果并更新会话记忆，通知发送留在锁外。"""
+        selected_id: str | None = _extract_permission_option(response)
+        with self._turn_lock:
+            expected_cancel: threading.Event | None = self._pending_permissions.pop(token, None)
+            if (
+                expected_cancel is not cancel_event
+                or self._closed
+                or not self._turn_active
+                or self._turn_cancel is not cancel_event
+                or cancel_event.is_set()
+                or (sub_aborted is not None and sub_aborted())
+            ):
+                return False
 
-        outcome: Any = response.get("outcome")
-        if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
-            return False
+            # 永久拒绝具有最高优先级，且确保 _approved_tools 与 _denied_tools 严格互斥
+            if selected_id == "reject_always":
+                self._approved_tools.discard(tool_name)
+                self._denied_tools.add(tool_name)
+                return False
+            if tool_name in self._denied_tools:
+                return False
 
-        selected_id: Any = outcome.get("optionId")
-        if selected_id == "allow_once":
+            if selected_id == "allow_once":
+                allow: bool = True
+            elif selected_id == "allow_always":
+                self._approved_tools.add(tool_name)
+                allow = True
+            else:
+                return False
+
+        if allow:
             self._tracer.mark_in_progress(acp_call_id)
-            return True
-        if selected_id == "allow_always":
-            self._approved_tools.add(tool_name)
-            self._tracer.mark_in_progress(acp_call_id)
-            return True
-        if selected_id == "reject_always":
-            self._denied_tools.add(tool_name)
-            return False
-
-        return False
+        return allow
 
     def _handle_ask_user(self, payload: AskPayload) -> str:
         """桥接 `TaskAgent.ask_handler`：支持 `elicitation.form` 时发原生表单，否则显式报不可用。"""
@@ -1097,6 +1144,17 @@ class AcpSession:
 
 
 # --- 私有协议与格式化辅助 ---
+
+
+def _extract_permission_option(response: Any) -> str | None:
+    """从客户端审批响应中提取已选 optionId；格式非法或未选中时返回 None。"""
+    if not isinstance(response, dict):
+        return None
+    outcome: Any = response.get("outcome")
+    if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+        return None
+    selected_id: Any = outcome.get("optionId")
+    return selected_id if isinstance(selected_id, str) else None
 
 
 def _extract_default_title(prompt_text: str) -> str:

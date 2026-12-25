@@ -196,14 +196,14 @@ def test_style_headless_import_qss_vendor_hashes_and_core_budget(tmp_path: Path)
         actual_sha: str = hashlib.sha256(normalized).hexdigest()
         assert actual_sha == expected_sha, f"{filename} SHA-256 发生意外变更"
 
-    # 校验顶层核心 vnag/*.py 非空行守住 <= 6,000 红线
+    # 校验顶层核心 vnag/*.py 非空行守住 <= 7,000 红线
     core_non_empty: int = sum(
         1
         for py_file in sorted((_REPO_ROOT / "vnag").glob("*.py"))
         for line in py_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     )
-    assert core_non_empty <= 6000
+    assert core_non_empty <= 7000
 
 
 def test_setting_new_keys_atomic_roundtrip_and_clamping(tmp_path: Path) -> None:

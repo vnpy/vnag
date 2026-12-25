@@ -174,7 +174,9 @@ class StdioJsonRpcTransport:
                     if remaining <= 0:
                         raise AcpRpcError(INTERNAL_ERROR, f"等待客户端响应 {method} 超时")
 
-            # 阶段 4：按结果或错误返回给调用方
+            # 阶段 4：按结果或错误返回给调用方（唤醒后仍复核取消态，防取消先到且响应紧随到达）
+            if cancel_event is not None and cancel_event.is_set():
+                raise AcpRpcError(INTERNAL_ERROR, "反向请求已随会话取消")
             if slot.cancelled_reason is not None:
                 raise AcpRpcError(INTERNAL_ERROR, slot.cancelled_reason)
             if slot.error is not None:
@@ -199,11 +201,11 @@ class StdioJsonRpcTransport:
         result: Any = None,
         error: dict[str, Any] | None = None,
     ) -> bool:
-        """由主读线程调用：按出站请求 ID 匹配并唤醒等待中的反向请求线程。"""
+        """由主读线程调用：按出站请求 ID 一次性认领并唤醒等待中的反向请求线程，忽略重复回复。"""
         key: str = str(msg_id)
         with self._pending_lock:
-            slot: _PendingOutbound | None = self._pending.get(key)
-            if slot is None:
+            slot: _PendingOutbound | None = self._pending.pop(key, None)
+            if slot is None or slot.event.is_set():
                 return False
 
             slot.result = result
@@ -216,8 +218,9 @@ class StdioJsonRpcTransport:
         with self._pending_lock:
             self._read_closed = True
             for slot in self._pending.values():
-                slot.cancelled_reason = reason
-                slot.event.set()
+                if not slot.event.is_set():
+                    slot.cancelled_reason = reason
+                    slot.event.set()
 
     def close(self) -> None:
         """幂等关闭读写状态并唤醒在途等待（不强行关闭调用方注入的底层流）。"""

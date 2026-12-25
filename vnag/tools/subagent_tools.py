@@ -388,20 +388,33 @@ def _isolate_child_policy(
     return nullcontext()
 
 
-def _collect_subagent_output(
+@dataclass(slots=True)
+class ChildStreamResult:
+    """子智能体单轮流式消费后的聚合结果。"""
+
+    content: str
+    warnings: list[str]
+    fatal_errors: list[str]
+    finish_reason: FinishReason | None
+    aborted: bool
+
+
+def collect_child_stream(
     child: "TaskAgent",
-    task: str,
-    aborted_check: Callable[[], bool] | None,
-) -> str:
-    """消费子代理流式输出，传播父中止信号、转换错误终态并保留非致命告警。"""
+    prompt: str,
+    *,
+    aborted_check: Callable[[], bool] | None = None,
+    error_fallback: str = "子代理流式响应报错",
+    warning_prefix: str = "子代理触发告警",
+) -> ChildStreamResult:
+    """消费子智能体流式输出，传播父中止信号并分类收集正文、告警与致命错误。"""
     content_parts: list[str] = []
     warnings: list[str] = []
     fatal_errors: list[str] = []
     last_finish_reason: FinishReason | None = None
     aborted_by_parent: bool = False
 
-    # 阶段 1：消费子代理流式输出，及时响应父中止信号并分类收集正文、告警与错误
-    for delta in child.stream(task):
+    for delta in child.stream(prompt):
         if aborted_check is not None and aborted_check():
             aborted_by_parent = True
             child.abort_stream()
@@ -413,41 +426,64 @@ def _collect_subagent_output(
             last_finish_reason = delta.finish_reason
 
         if delta.event == DeltaEvent.ERROR:
-            fatal_errors.append(str(delta.payload.get("message") or "子代理流式响应报错"))
+            fatal_errors.append(str(delta.payload.get("message") or error_fallback))
         elif delta.event == DeltaEvent.WARNING:
             warning_code: Any = delta.payload.get("code")
             warning_message: Any = delta.payload.get("message")
             message_text: str = (
                 warning_message
-                if isinstance(warning_message, str) and warning_message
-                else ""
+                if isinstance(warning_message, str)
+                else (str(warning_message) if warning_message else "")
             )
             if isinstance(warning_code, str) and warning_code in FATAL_WARNING_CODES:
-                fatal_errors.append(message_text or f"子代理触发告警 {warning_code}")
+                fatal_errors.append(message_text or f"{warning_prefix} {warning_code}")
             elif message_text:
                 warnings.append(message_text)
 
-    # 阶段 2：校验中止状态与错误终态，异常未完成时附带脱敏摘要报错
-    if aborted_by_parent or (aborted_check is not None and aborted_check()):
+    return ChildStreamResult(
+        content="".join(content_parts),
+        warnings=warnings,
+        fatal_errors=fatal_errors,
+        finish_reason=last_finish_reason,
+        aborted=aborted_by_parent,
+    )
+
+
+def _collect_subagent_output(
+    child: "TaskAgent",
+    task: str,
+    aborted_check: Callable[[], bool] | None,
+) -> str:
+    """消费子代理流式输出，传播父中止信号、转换错误终态并保留非致命告警。"""
+    collected: ChildStreamResult = collect_child_stream(
+        child, task, aborted_check=aborted_check
+    )
+
+    # 校验中止状态与错误终态，异常未完成时附带脱敏摘要报错
+    if collected.aborted or (aborted_check is not None and aborted_check()):
         raise ToolError("子代理任务已随父会话中止")
 
-    result_text: str = "".join(content_parts).strip()
-    if fatal_errors or last_finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
+    result_text: str = collected.content.strip()
+    if collected.fatal_errors or collected.finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
         reason: str = (
-            "; ".join(fatal_errors)
-            if fatal_errors
-            else f"模型以 {last_finish_reason} 状态结束"
+            "; ".join(collected.fatal_errors)
+            if collected.fatal_errors
+            else f"模型以 {collected.finish_reason} 状态结束"
         )
         detail: str = f"子代理异常未完成: {reason}"
         if result_text:
             detail += f"\n部分输出: {sanitize_diagnostic(result_text, max_len=256)}"
         raise ToolError(detail)
 
-    # 阶段 3：组装最终正文与非致命告警
+    # 组装最终正文与非致命告警
     if result_text:
-        return f"{result_text}\n\n[子代理告警: {'; '.join(warnings)}]" if warnings else result_text
-    if warnings:
-        return f"子代理未返回正文，告警: {'; '.join(warnings)}"
+        return (
+            f"{result_text}\n\n[子代理告警: {'; '.join(collected.warnings)}]"
+            if collected.warnings
+            else result_text
+        )
+    if collected.warnings:
+        return f"子代理未返回正文，告警: {'; '.join(collected.warnings)}"
     return "子代理已完成，但未返回正文内容。"
 
 

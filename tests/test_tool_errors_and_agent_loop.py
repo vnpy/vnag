@@ -986,8 +986,8 @@ def test_task_agent_bad_json_tool_call_self_correction_loop(tmp_path: Path) -> N
     tool_end_events = [d.payload for d in deltas if d.event == DeltaEvent.TOOL_END]
 
     assert tool_end_events == [
-        {"name": tool.name, "success": False},
-        {"name": tool.name, "success": True},
+        {"id": "call-bad", "name": tool.name, "success": False},
+        {"id": "call-ok", "name": tool.name, "success": True},
     ]
     assert calls == [21]
     assert gw.requests[1].messages[-1].tool_results[0].is_error is True

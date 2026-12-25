@@ -115,9 +115,10 @@ class StreamWorker(QtCore.QRunnable):
                         _safe_emit(self.signals.tool_start, delta.payload["name"])
                     case DeltaEvent.TOOL_END:
                         tool_name: str = str(delta.payload["name"])
+                        call_id: str = str(delta.payload.get("id") or "")
                         success: bool = bool(delta.payload["success"])
                         args_summary, args_json = format_tool_arguments(
-                            arg_tracker.pop_completed_args(tool_name)
+                            arg_tracker.pop_completed_args(tool_name, call_id)
                         )
                         _safe_emit(self.signals.tool_end, tool_name, success)
                         _safe_emit(
@@ -271,32 +272,43 @@ class ModelListWorker(QtCore.QRunnable):
 
 
 class _ToolArgTracker:
-    """临时包装 agent.tracer，按调用 ID 与完成序安全捕获每个工具的调用参数。"""
+    """临时包装 agent.tracer，优先按调用 ID（缺省回退工具名）安全配对每个工具的调用参数。"""
 
     def __init__(self, inner: Any) -> None:
         """保存原始 tracer 引用并初始化线程安全的参数追踪容器。"""
         self._inner: Any = inner
         self._lock: threading.Lock = threading.Lock()
-        self._started_args: dict[str, dict[str, Any]] = {}
-        self._completed: deque[tuple[str, dict[str, Any] | None]] = deque()
+        self._started_args: dict[tuple[str, str], deque[dict[str, Any]]] = {}
+        self._completed: deque[tuple[str, str, dict[str, Any] | None]] = deque()
 
     def on_tool_start(self, tool_call: ToolCall) -> None:
         """记录工具开始调用时的入参快照并转发给底层 tracer。"""
         with self._lock:
-            self._started_args[tool_call.id] = dict(tool_call.arguments)
+            key: tuple[str, str] = (tool_call.id, tool_call.name)
+            self._started_args.setdefault(key, deque()).append(dict(tool_call.arguments))
         self._inner.on_tool_start(tool_call)
 
     def on_tool_end(self, result: ToolResult) -> None:
-        """配对工具完成结果与其入参快照，按完成序入队并转发给底层 tracer。"""
+        """配对工具完成结果与其入参快照，按调用 ID 与完成序入队并转发给底层 tracer。"""
         with self._lock:
-            args: dict[str, Any] | None = self._started_args.pop(result.id, None)
-            self._completed.append((result.name, args))
+            key: tuple[str, str] = (result.id, result.name)
+            bucket: deque[dict[str, Any]] | None = self._started_args.get(key)
+            args: dict[str, Any] | None = bucket.popleft() if bucket else None
+            if bucket is not None and not bucket:
+                self._started_args.pop(key, None)
+            self._completed.append((result.id, result.name, args))
         self._inner.on_tool_end(result)
 
-    def pop_completed_args(self, tool_name: str) -> dict[str, Any] | None:
-        """按完成顺序弹出与工具名匹配的参数字典，未命中时返回 None。"""
+    def pop_completed_args(self, tool_name: str, call_id: str = "") -> dict[str, Any] | None:
+        """显式传非空 call_id 时精确匹配，缺省空 call_id 时按工具名 FIFO 回退，未命中返回 None。"""
         with self._lock:
-            for idx, (name, args) in enumerate(self._completed):
+            if call_id:
+                for idx, (cid, name, args) in enumerate(self._completed):
+                    if cid == call_id and name == tool_name:
+                        del self._completed[idx]
+                        return args
+                return None
+            for idx, (_cid, name, args) in enumerate(self._completed):
                 if name == tool_name:
                     del self._completed[idx]
                     return args

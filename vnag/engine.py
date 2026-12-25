@@ -1,6 +1,6 @@
 """智能体引擎：协调网关、工具、技能、配置与会话生命周期。"""
 
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 import copy
 from datetime import datetime
@@ -182,10 +182,10 @@ class AgentEngine:
         return self._skill_manager.reload()
 
     def reconnect_mcp_server(self, name: str, *, timeout: float | None = None) -> list[ToolSchema]:
-        """重连单个 MCP 服务并原子替换引擎 MCP 工具目录；失败时保持旧连接与旧工具表不变。"""
-        schemas: list[ToolSchema] = self._mcp_manager.reconnect_server(name, timeout=timeout)
-        self._load_mcp_schemas()
-        return schemas
+        """重连单个 MCP 服务并在切换连接前校验跨源冲突后原子发布；失败保持旧连接与旧工具表不变。"""
+        return self._mcp_manager.reconnect_server(
+            name, timeout=timeout, validate_schemas=self._validate_mcp_schemas, on_commit=self._apply_mcp_schemas
+        )
 
     def with_mcp(self, manager: McpManager) -> Self:
         """派生共享网关、配置与会话索引、但绑定独立 MCP 管理器与工具目录的轻量引擎视图。"""
@@ -462,7 +462,10 @@ class AgentEngine:
                         result_content = raw_output
 
                 elif tool_call.name in mcp_schemas:
-                    result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
+                    if type(self._mcp_manager).execute_tool is McpManager.execute_tool:
+                        result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments, exact_only=True)
+                    else:
+                        result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
 
                 elif (agent_tool := self._agent_tools.get(tool_call.name)) is not None:
                     prompt: Any = tool_call.arguments.get("prompt")
@@ -556,17 +559,29 @@ class AgentEngine:
                 loaded[schema.name] = schema
             self._local_schemas = loaded
 
-    def _load_mcp_schemas(self) -> None:
-        """原子加载并替换 MCP 工具 Schema 目录，发现跨来源或保留名冲突时显式拒载。"""
-        raw_schemas: list[ToolSchema] = self._mcp_manager.list_tools()
+    def _build_mcp_schema_map_locked(self, raw_schemas: Sequence[ToolSchema]) -> dict[str, ToolSchema]:
+        """在已持 `_mcp_schema_lock` 状态下校验候选 MCP 目录无跨源与重复冲突，返回新映射。"""
+        loaded: dict[str, ToolSchema] = {}
+        for schema in raw_schemas:
+            self._check_tool_conflict(schema.name, source="mcp")
+            if schema.name in loaded:
+                raise ValueError(f"工具名称冲突: MCP 工具 [{schema.name}] 存在重复定义")
+            loaded[schema.name] = schema
+        return loaded
+
+    def _validate_mcp_schemas(self, raw_schemas: Sequence[ToolSchema]) -> None:
+        """只读校验候选 MCP 工具目录无跨源与重复冲突，不修改引擎当前工具表。"""
         with self._mcp_schema_lock:
-            loaded: dict[str, ToolSchema] = {}
-            for schema in raw_schemas:
-                self._check_tool_conflict(schema.name, source="mcp")
-                if schema.name in loaded:
-                    raise ValueError(f"工具名称冲突: MCP 工具 [{schema.name}] 存在重复定义")
-                loaded[schema.name] = schema
-            self._mcp_schemas = loaded
+            self._build_mcp_schema_map_locked(raw_schemas)
+
+    def _apply_mcp_schemas(self, raw_schemas: Sequence[ToolSchema]) -> None:
+        """原子校验并替换引擎 MCP 工具 Schema 目录，发现跨来源或保留名冲突时显式拒载。"""
+        with self._mcp_schema_lock:
+            self._mcp_schemas = self._build_mcp_schema_map_locked(raw_schemas)
+
+    def _load_mcp_schemas(self) -> None:
+        """从 MCP 管理器加载并原子替换引擎 MCP 工具 Schema 目录。"""
+        self._apply_mcp_schemas(self._mcp_manager.list_tools())
 
     def _load_profiles(self) -> None:
         """加载智能体配置（先注册内置预设，再加载用户磁盘配置以允许同名覆盖）。"""
