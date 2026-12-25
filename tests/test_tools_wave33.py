@@ -14,8 +14,9 @@ from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import ModelInfo, Request, Response, ToolCall, ToolError
 from vnag import spill
-from vnag.path_policy import PathAccessError, PathPolicy, use_path_policy
-from vnag.tools import _local_search, _patch, file_tools, terminal_tools
+from vnag.policy import PathAccessError, PathPolicy, use_path_policy
+from vnag.tools import file_tools, terminal_tools
+from vnag.tools.helpers import file_patch as _patch, file_search as _local_search
 
 
 class _DummyGateway(BaseGateway):
@@ -198,7 +199,7 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     def _boom_write(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(file_tools._patch, "atomic_write_text", _boom_write)
+    monkeypatch.setattr(file_tools.file_patch, "atomic_write_text", _boom_write)
     with pytest.raises(ToolError, match="disk full"):
         file_tools.write("code.py", "x")
     with pytest.raises(ToolError, match="disk full"):

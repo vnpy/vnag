@@ -32,7 +32,7 @@ from ..cli.bootstrap import (
 from ..cli.runner import EXIT_USAGE
 from ..engine import AgentEngine
 from ..object import Attachment, ModelInfo, Profile
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 from ..tracer import setup_logging
 from .banner import WelcomeBanner, extract_loaded_skill_names
 from .clipboard import copy_text
@@ -61,7 +61,7 @@ from .modals import (
     PickerModal,
     PickerOption,
 )
-from .slash_handlers import dispatch_slash_command
+from .handlers import dispatch_slash_command
 from .status import ActivityBar, StatusBar, TodoBar
 from .widgets import (
     AssistantMessageWidget,
@@ -1123,7 +1123,7 @@ class VnagApp(App[None]):
         await self._start_chat_turn(cleaned)
 
     async def _handle_slash_command(self, raw: str) -> None:
-        """分派全部 TUI 斜杠命令到 `slash_handlers.dispatch_slash_command`。"""
+        """分派全部 TUI 斜杠命令到 `handlers.dispatch_slash_command`。"""
         await dispatch_slash_command(self, raw)
 
     async def _start_chat_turn(

@@ -12,9 +12,9 @@ import threading
 import time
 from typing import IO, Any, Final
 
-from ..object import ToolError
-from ..path_policy import PathAccessError, PathPolicy
-from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_head
+from ...object import ToolError
+from ...policy import PathAccessError, PathPolicy
+from ...spill import get_active_spill_dir, save_spill_text, slice_utf8_head
 
 # 返回结果展示与单行预览上限
 GLOB_MAX_RESULTS: Final[int] = 100  # 单位：文件路径条数

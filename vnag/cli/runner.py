@@ -17,7 +17,7 @@ from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..interaction import AskPayload
 from ..object import Profile, ToolCall, ToolError, Usage
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 from ..tools.subagent_tools import FATAL_WARNING_CODES
 from ..tracer import setup_logging
 from .bootstrap import (

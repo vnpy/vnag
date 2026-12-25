@@ -14,16 +14,6 @@
     ]
   },
   {
-    "path": "vnag/acp/mcp_bridge.py",
-    "file_name": "mcp_bridge.py",
-    "functions": [
-      {
-        "name": "_parse_kv_entries",
-        "complexity": 28
-      }
-    ]
-  },
-  {
     "path": "vnag/acp/server.py",
     "file_name": "server.py",
     "functions": [
@@ -386,20 +376,6 @@
     ]
   },
   {
-    "path": "vnag/path_policy.py",
-    "file_name": "path_policy.py",
-    "functions": [
-      {
-        "name": "_validate_raw_path",
-        "complexity": 19
-      },
-      {
-        "name": "PathPolicy::resolve",
-        "complexity": 21
-      }
-    ]
-  },
-  {
     "path": "vnag/profile.py",
     "file_name": "profile.py",
     "functions": [
@@ -424,90 +400,6 @@
       {
         "name": "SessionIndexStore::sync",
         "complexity": 16
-      }
-    ]
-  },
-  {
-    "path": "vnag/tools/_image.py",
-    "file_name": "_image.py",
-    "functions": [
-      {
-        "name": "_parse_webp",
-        "complexity": 16
-      },
-      {
-        "name": "_parse_jpeg",
-        "complexity": 31
-      }
-    ]
-  },
-  {
-    "path": "vnag/tools/_local_search.py",
-    "file_name": "_local_search.py",
-    "functions": [
-      {
-        "name": "_expand_braces",
-        "complexity": 19
-      },
-      {
-        "name": "_parse_rg_matches",
-        "complexity": 19
-      },
-      {
-        "name": "_glob_python_fallback",
-        "complexity": 23
-      },
-      {
-        "name": "run_glob",
-        "complexity": 26
-      },
-      {
-        "name": "run_grep",
-        "complexity": 26
-      },
-      {
-        "name": "_glob_to_regex",
-        "complexity": 31
-      },
-      {
-        "name": "_grep_python_fallback",
-        "complexity": 47
-      }
-    ]
-  },
-  {
-    "path": "vnag/tools/_patch.py",
-    "file_name": "_patch.py",
-    "functions": [
-      {
-        "name": "_read_update_line",
-        "complexity": 25
-      },
-      {
-        "name": "apply_hunks",
-        "complexity": 27
-      },
-      {
-        "name": "parse_patch",
-        "complexity": 31
-      },
-      {
-        "name": "_preflight_patch",
-        "complexity": 44
-      },
-      {
-        "name": "apply_patch",
-        "complexity": 46
-      }
-    ]
-  },
-  {
-    "path": "vnag/tools/_search.py",
-    "file_name": "_search.py",
-    "functions": [
-      {
-        "name": "_LazyStringSetting::get",
-        "complexity": 18
       }
     ]
   },
@@ -614,16 +506,6 @@
     ]
   },
   {
-    "path": "vnag/tui/slash_handlers.py",
-    "file_name": "slash_handlers.py",
-    "functions": [
-      {
-        "name": "_cmd_reload",
-        "complexity": 25
-      }
-    ]
-  },
-  {
     "path": "vnag/tui/widgets.py",
     "file_name": "widgets.py",
     "functions": [
@@ -652,7 +534,17 @@
     ]
   },
   {
-    "path": "vnag/ui/ask.py",
+    "path": "vnag/acp/bridge.py",
+    "file_name": "bridge.py",
+    "functions": [
+      {
+        "name": "_parse_kv_entries",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "vnag/gui/ask.py",
     "file_name": "ask.py",
     "functions": [
       {
@@ -662,8 +554,8 @@
     ]
   },
   {
-    "path": "vnag/ui/chat_view.py",
-    "file_name": "chat_view.py",
+    "path": "vnag/gui/chat.py",
+    "file_name": "chat.py",
     "functions": [
       {
         "name": "resolve_safe_open_target",
@@ -680,7 +572,7 @@
     ]
   },
   {
-    "path": "vnag/ui/settings_dialog.py",
+    "path": "vnag/gui/settings_dialog.py",
     "file_name": "settings_dialog.py",
     "functions": [
       {
@@ -706,7 +598,7 @@
     ]
   },
   {
-    "path": "vnag/ui/settings_widgets.py",
+    "path": "vnag/gui/settings_widgets.py",
     "file_name": "settings_widgets.py",
     "functions": [
       {
@@ -716,7 +608,7 @@
     ]
   },
   {
-    "path": "vnag/ui/sidebar.py",
+    "path": "vnag/gui/sidebar.py",
     "file_name": "sidebar.py",
     "functions": [
       {
@@ -738,7 +630,7 @@
     ]
   },
   {
-    "path": "vnag/ui/widget.py",
+    "path": "vnag/gui/widget.py",
     "file_name": "widget.py",
     "functions": [
       {
@@ -764,7 +656,7 @@
     ]
   },
   {
-    "path": "vnag/ui/window.py",
+    "path": "vnag/gui/window.py",
     "file_name": "window.py",
     "functions": [
       {
@@ -778,12 +670,120 @@
     ]
   },
   {
-    "path": "vnag/ui/worker.py",
+    "path": "vnag/gui/worker.py",
     "file_name": "worker.py",
     "functions": [
       {
         "name": "StreamWorker::run",
         "complexity": 36
+      }
+    ]
+  },
+  {
+    "path": "vnag/policy.py",
+    "file_name": "policy.py",
+    "functions": [
+      {
+        "name": "_validate_raw_path",
+        "complexity": 19
+      },
+      {
+        "name": "PathPolicy::resolve",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/helpers/file_image.py",
+    "file_name": "file_image.py",
+    "functions": [
+      {
+        "name": "_parse_webp",
+        "complexity": 16
+      },
+      {
+        "name": "_parse_jpeg",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/helpers/file_patch.py",
+    "file_name": "file_patch.py",
+    "functions": [
+      {
+        "name": "_read_update_line",
+        "complexity": 25
+      },
+      {
+        "name": "apply_hunks",
+        "complexity": 27
+      },
+      {
+        "name": "parse_patch",
+        "complexity": 31
+      },
+      {
+        "name": "_preflight_patch",
+        "complexity": 44
+      },
+      {
+        "name": "apply_patch",
+        "complexity": 46
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/helpers/file_search.py",
+    "file_name": "file_search.py",
+    "functions": [
+      {
+        "name": "_expand_braces",
+        "complexity": 19
+      },
+      {
+        "name": "_parse_rg_matches",
+        "complexity": 19
+      },
+      {
+        "name": "_glob_python_fallback",
+        "complexity": 23
+      },
+      {
+        "name": "run_glob",
+        "complexity": 26
+      },
+      {
+        "name": "run_grep",
+        "complexity": 26
+      },
+      {
+        "name": "_glob_to_regex",
+        "complexity": 31
+      },
+      {
+        "name": "_grep_python_fallback",
+        "complexity": 47
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/helpers/web_search.py",
+    "file_name": "web_search.py",
+    "functions": [
+      {
+        "name": "_LazyStringSetting::get",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/handlers.py",
+    "file_name": "handlers.py",
+    "functions": [
+      {
+        "name": "_cmd_reload",
+        "complexity": 25
       }
     ]
   }

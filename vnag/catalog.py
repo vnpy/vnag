@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import re
 from typing import Final
 
-from ..object import ModelInfo
+from .object import ModelInfo
 
 __all__ = [
     "get_model_info",

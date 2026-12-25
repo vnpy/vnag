@@ -29,7 +29,7 @@ from vnag.compaction import (
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine, default_profile
 from vnag.gateway import BaseGateway, build_tool_call
-from vnag.gateways.catalog import get_model_info
+from vnag.catalog import get_model_info
 from vnag.gateways.openai_gateway import OpenaiGateway
 from vnag.local import LocalTool, tool
 from vnag.object import (
@@ -46,8 +46,9 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.path_policy import PathPolicy, get_active_path_policy, use_path_policy
-from vnag.tools import _image, terminal_tools
+from vnag.policy import PathPolicy, get_active_path_policy, use_path_policy
+from vnag.tools import terminal_tools
+from vnag.tools.helpers import file_image as _image
 from vnag.tools.subagent_tools import SUBAGENT_TOOL_NAME
 
 type StreamSource = Iterable[Delta] | Callable[[Request], Iterable[Delta]]

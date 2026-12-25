@@ -21,7 +21,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.path_policy import PathPolicy
+from vnag.policy import PathPolicy
 from vnag.tui import clipboard as clipboard_mod
 from vnag.tui.clipboard import copy_text, extract_code_blocks
 from vnag.tui.commands import (

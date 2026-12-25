@@ -17,7 +17,7 @@ from vnag import profile as profile_mod, spill
 from vnag.agent import default_profile as agent_default_profile
 from vnag.engine import default_profile as engine_default_profile
 from vnag.local import LocalManager
-from vnag.path_policy import PathPolicy, use_path_policy
+from vnag.policy import PathPolicy, use_path_policy
 from vnag.profile import (
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,

@@ -6,7 +6,7 @@ import requests
 
 from ..local import LocalTool
 from ..object import ToolError
-from ._search import (
+from .helpers.web_search import (
     _get_requests_proxies as _build_requests_proxies,
     _LazyStringSetting,
     format_request_error,

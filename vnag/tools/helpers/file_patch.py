@@ -9,8 +9,8 @@ import stat
 import tempfile
 from typing import Final, Literal
 
-from ..object import ToolError
-from ..path_policy import PathAccessError, PathPolicy
+from ...object import ToolError
+from ...policy import PathAccessError, PathPolicy
 
 # 补丁协议块起止与文件操作头标记
 _PATCH_BEGIN: Final[str] = "*** Begin Patch"

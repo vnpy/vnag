@@ -49,7 +49,7 @@ class BaseGateway(ABC):
 
     def get_model_info(self, model_id: str) -> ModelInfo | None:
         """零网络开销查询单个已知模型的静态能力元数据，未知时返回 None。"""
-        from .gateways.catalog import get_model_info
+        from .catalog import get_model_info
 
         provider: str = getattr(self, "gateway_name", "") or self.default_name
         return get_model_info(model_id, provider=provider)

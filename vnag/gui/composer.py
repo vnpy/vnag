@@ -7,7 +7,7 @@ import uuid
 
 from ..object import Attachment
 from ..utility import get_folder_path
-from .chat_view import get_attachment_display_name, get_attachment_source
+from .chat import get_attachment_display_name, get_attachment_source
 from .qt import QtCore, QtGui, QtWidgets
 from .style import COLOR_PRIMARY_FG, COLOR_TEXT_SECONDARY, create_vector_icon
 

@@ -26,8 +26,8 @@ from ..gateway import sanitize_diagnostic
 from ..interaction import AskPayload
 from ..mcp import McpManager
 from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolError, Usage
-from ..path_policy import PathPolicy
-from ..tools._image import IMAGE_MAX_BYTES, inspect_image_bytes
+from ..policy import PathPolicy
+from ..tools.helpers.file_image import IMAGE_MAX_BYTES, inspect_image_bytes
 from ..tools.subagent_tools import (
     FATAL_WARNING_CODES,
     get_active_subagent_context,
@@ -48,7 +48,7 @@ from .config import (
     build_config_options,
     derive_session_profile,
 )
-from .mcp_bridge import mount_session_mcp
+from .bridge import mount_session_mcp
 from .protocol import (
     INTERNAL_ERROR,
     INVALID_PARAMS,

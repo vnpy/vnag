@@ -29,7 +29,7 @@ from ..object import (
     ToolResult,
     Usage,
 )
-from .catalog import merge_model_infos
+from ..catalog import merge_model_infos
 
 
 # OpenAI Chat Completions 常见 finish_reason 到内部 FinishReason 的映射

@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Final
 
 from ..constant import DeltaEvent, FinishReason
 from ..gateway import BaseGateway, sanitize_diagnostic
-from ..gateways.catalog import list_static_models
+from ..catalog import list_static_models
 from ..local import tool
 from ..object import ModelInfo, Profile, ToolCall, ToolError
-from ..path_policy import PathPolicy, get_active_path_policy, use_path_policy
+from ..policy import PathPolicy, get_active_path_policy, use_path_policy
 from ..profile import build_system_prompt, is_dynamic_prompt_profile, mark_dynamic_profile
 from ..skill import SkillManager
 from ..spill import use_spill_dir

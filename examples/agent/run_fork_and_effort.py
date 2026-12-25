@@ -11,7 +11,7 @@ from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, Usage
-from vnag.path_policy import PathAccessError, PathPolicy
+from vnag.policy import PathAccessError, PathPolicy
 
 
 @contextmanager

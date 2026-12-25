@@ -17,7 +17,7 @@ from .object import (
     Attachment, Delta, ModelInfo, Profile, Request, Response, Session, SessionMeta,
     ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
-from .path_policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
+from .policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
 from .profile import BUILTIN_PROFILES, LEGACY_PROFILES, default_profile as default_profile, is_builtin_profile
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir

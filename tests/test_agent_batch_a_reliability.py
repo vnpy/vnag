@@ -689,7 +689,7 @@ def test_tool_events_include_id_for_concurrent_same_name_calls(tmp_path: Path) -
 
 def test_ui_arg_tracker_pairs_by_id_and_isolates_empty_or_unknown_id() -> None:
     pytest.importorskip("PySide6")
-    from vnag.ui.worker import _ToolArgTracker
+    from vnag.gui.worker import _ToolArgTracker
 
     class _DummyTracer:
         def on_tool_start(self, _tc: ToolCall) -> None:

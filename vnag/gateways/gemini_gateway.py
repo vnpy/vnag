@@ -23,7 +23,7 @@ from ..object import (
     ToolCall,
     Usage,
 )
-from .catalog import merge_model_infos
+from ..catalog import merge_model_infos
 
 
 # Gemini Candidate.finish_reason 到内部 FinishReason 的映射

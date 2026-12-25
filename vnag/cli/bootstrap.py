@@ -10,10 +10,10 @@ from ..agent import TaskAgent
 from ..engine import AgentEngine
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways import get_gateway_class, get_gateway_names
-from ..gateways.catalog import list_static_models
+from ..catalog import list_static_models
 from ..mcp import McpServerConfig
 from ..object import ModelInfo, Profile, SessionMeta, ToolCall
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 from ..profile import agentic_profile
 from ..skill import SkillManager
 from ..tools.subagent_tools import SUBAGENT_TOOL_NAME

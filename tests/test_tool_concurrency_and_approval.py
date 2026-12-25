@@ -26,7 +26,7 @@ from vnag.object import (
     ToolSchema,
     Usage,
 )
-from vnag.path_policy import PathPolicy, get_active_path_policy, use_path_policy
+from vnag.policy import PathPolicy, get_active_path_policy, use_path_policy
 from vnag.tracer import remove_file_sink
 from vnag.utility import get_active_home_dir, use_home_dir
 

@@ -5,9 +5,9 @@ from typing import Final
 
 from ..local import LocalTool
 from ..object import ToolError, ToolOutput
-from ..path_policy import PathMode, resolve_path_policy
+from ..policy import PathMode, resolve_path_policy
 from ..spill import slice_utf8_head
-from . import _image, _local_search, _patch
+from .helpers import file_image, file_patch, file_search
 
 # 文本分页读取默认窗口与输出预算
 READ_DEFAULT_OFFSET: Final[int] = 1  # 单位：1-based 行号
@@ -35,7 +35,7 @@ def _read_lines(  # noqa: C901
 
     预留路径头与最坏续读页脚的 UTF-8 字节预算，每行按 `{line_no}: {text}` 渲染字节累计。
     """
-    _patch.check_not_binary(target, display_path)
+    file_patch.check_not_binary(target, display_path)
 
     # 预留顶部路径行、正文与页脚分隔空行及最坏续读页脚的字节预算
     worst_end: int = offset + limit
@@ -213,7 +213,7 @@ def read(
 
     abs_path: Path = _resolve_path(path, "read")
     display_path: str = str(abs_path)
-    _patch.ensure_regular_file(abs_path, display_path)
+    file_patch.ensure_regular_file(abs_path, display_path)
 
     lines, total_lines, truncated_by_bytes = _read_lines(
         abs_path,
@@ -238,7 +238,7 @@ def write(path: str, content: str) -> str:
     """
     abs_path: Path = _resolve_path(path, "write")
     try:
-        _patch.atomic_write_text(abs_path, content)
+        file_patch.atomic_write_text(abs_path, content)
         return f"成功将内容写入到文件 '{path}'。"
     except OSError as exc:
         raise ToolError(f"写入文件 '{path}' 失败: {exc}") from exc
@@ -265,8 +265,8 @@ def edit(
     # 解析路径边界并读取 UTF-8 原文
     abs_path: Path = _resolve_path(path, "write")
     display_path: str = str(abs_path)
-    _patch.ensure_regular_file(abs_path, display_path)
-    _patch.check_not_binary(abs_path, display_path)
+    file_patch.ensure_regular_file(abs_path, display_path)
+    file_patch.check_not_binary(abs_path, display_path)
 
     try:
         with abs_path.open("r", encoding="utf-8", newline="") as f:
@@ -294,7 +294,7 @@ def edit(
         else before.replace(old_string, new_string, 1)
     )
     try:
-        _patch.atomic_write_text(abs_path, after)
+        file_patch.atomic_write_text(abs_path, after)
     except OSError as exc:
         raise ToolError(f'写入文件失败 "{display_path}": {exc}') from exc
 
@@ -310,7 +310,7 @@ def apply_patch(patch: str) -> str:
     适用于跨文件联动改造或多处集中补丁；全量预检通过后才落盘，任一文件或上下文不匹配则整批拒绝。
     单文件局部改动请优先使用 `edit`。
     """
-    return _patch.apply_patch(patch, resolve_path_policy())
+    return file_patch.apply_patch(patch, resolve_path_policy())
 
 
 def glob(pattern: str, path: str = ".") -> str:
@@ -320,7 +320,7 @@ def glob(pattern: str, path: str = ".") -> str:
     适用于按文件名、扩展名或目录结构定位文件（如 `**/*.py`、`src/*.json`）；
     按文件内容搜索请使用 `grep`。
     """
-    return _local_search.run_glob(pattern, path, resolve_path_policy())
+    return file_search.run_glob(pattern, path, resolve_path_policy())
 
 
 def grep(pattern: str, path: str = ".", include: str = "") -> str:
@@ -329,7 +329,7 @@ def grep(pattern: str, path: str = ".", include: str = "") -> str:
 
     适用于定位符号定义、调用点或报错信息；可通过 `include` 指定单个相对 glob 过滤文件（如 `*.py`）。
     """
-    return _local_search.run_grep(pattern, path, include, resolve_path_policy())
+    return file_search.run_grep(pattern, path, include, resolve_path_policy())
 
 
 def read_image(path: str) -> ToolOutput:
@@ -339,7 +339,7 @@ def read_image(path: str) -> ToolOutput:
     适用于查看截图、图表、扫描件、渲染后的 PDF 页面等视觉内容；按文件真实魔数校验格式与尺寸，
     拒绝目录、越界路径、超大文件与非图片文件。读取文本或代码请使用 `read`。
     """
-    return _image.read_image(path, resolve_path_policy(), max_bytes=_image.IMAGE_MAX_BYTES)
+    return file_image.read_image(path, resolve_path_policy(), max_bytes=file_image.IMAGE_MAX_BYTES)
 
 
 # 注册工具（只读工具标记 concurrency_safe=True 允许并发执行）

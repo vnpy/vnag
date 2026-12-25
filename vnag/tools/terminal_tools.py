@@ -15,7 +15,7 @@ from typing import IO, Any, Final
 
 from ..local import LocalTool
 from ..object import ToolError
-from ..path_policy import PathPolicy, resolve_path_policy
+from ..policy import PathPolicy, resolve_path_policy
 from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
 from .subagent_tools import get_active_subagent_context
 

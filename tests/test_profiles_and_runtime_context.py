@@ -15,7 +15,7 @@ from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
-from vnag.path_policy import PathPolicy, use_path_policy
+from vnag.policy import PathPolicy, use_path_policy
 from vnag import profile as profile_mod
 from vnag.profile import (
     AGENTIC_SYSTEM_PROMPT,
@@ -861,9 +861,9 @@ def test_gui_builtin_profile_order_protection_and_override_edit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("PySide6")
-    from vnag.ui.qt import QtCore, QtGui, QtWidgets
-    from vnag.ui.widget import ProfileDialog
-    from vnag.ui.window import MainWindow
+    from vnag.gui.qt import QtCore, QtGui, QtWidgets
+    from vnag.gui.widget import ProfileDialog
+    from vnag.gui.window import MainWindow
 
     qt_app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     assert qt_app is not None

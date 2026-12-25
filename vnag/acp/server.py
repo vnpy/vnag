@@ -28,7 +28,7 @@ from .config import (
     find_profile,
     resolve_default_model,
 )
-from .mcp_bridge import is_mcp_sdk_available
+from .bridge import is_mcp_sdk_available
 from .protocol import (
     INTERNAL_ERROR,
     INVALID_PARAMS,

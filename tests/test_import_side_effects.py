@@ -20,8 +20,9 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
-from vnag.path_policy import PathPolicy
-from vnag.tools import _search, web_tools
+from vnag.policy import PathPolicy
+from vnag.tools import web_tools
+from vnag.tools.helpers import web_search as _search
 from vnag.tracer import LogTracer, remove_file_sink
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -119,7 +120,7 @@ import vnag.tracer
 import vnag.skill
 import vnag.local
 import vnag.mcp
-import vnag.path_policy
+import vnag.policy
 import vnag.spill
 import vnag.storage
 import vnag.profile
@@ -139,8 +140,8 @@ has_bedrock = "Bedrock" in vnag.gateways.GATEWAY_CLASSES
 
 # 导入带配置的内置工具也不得读写磁盘或自动落盘默认 JSON
 import vnag.tools
-import vnag.tools._image
-import vnag.tools._search
+import vnag.tools.helpers.file_image
+import vnag.tools.helpers.web_search
 import vnag.tools.file_tools
 import vnag.tools.web_tools
 import vnag.tools.todo_tools
@@ -667,8 +668,9 @@ def test_tool_configs_load_lazily_without_writing_files(tmp_path: Path) -> None:
     probe_no_cfg: str = """
 import json
 from vnag.object import ToolError
-from vnag.path_policy import PathAccessError
-from vnag.tools import _search, file_tools, web_tools
+from vnag.policy import PathAccessError
+from vnag.tools import file_tools, web_tools
+from vnag.tools.helpers import web_search as _search
 
 try:
     file_tools.read("missing.txt")
@@ -718,7 +720,8 @@ import json
 from pathlib import Path
 
 # 即使配置文件已损坏，导入阶段也绝不触发磁盘读取
-from vnag.tools import _search, file_tools, web_tools
+from vnag.tools import file_tools, web_tools
+from vnag.tools.helpers import web_search as _search
 
 # file_tools 不再依赖 tool_filesystem.json，损坏旧文件不影响工作区内读取
 file_content_before_fix = file_tools.read({str(note_file)!r})
@@ -788,7 +791,8 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
 
     extras: dict[str, list[str]] = project["optional-dependencies"]
     expected_extras: dict[str, list[str]] = {
-        "ui": ["PySide6", "PySide6-Addons"],
+        "gui": ["PySide6", "PySide6-Addons"],
+        "ui": ["vnag[gui]"],
         "mcp": ["mcp>=1.24"],
         "anthropic": ["anthropic"],
         "bedrock": ["boto3"],
@@ -797,7 +801,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "gateways": ["vnag[anthropic,bedrock,gemini,ollama]"],
         "tui": ["textual>=8.0.0"],
         "acp": ["vnag[mcp]"],
-        "all": ["vnag[ui,mcp,tui,acp,gateways]"],
+        "all": ["vnag[gui,mcp,tui,acp,gateways]"],
     }
     assert extras == expected_extras
     assert project["scripts"] == {

@@ -1,4 +1,4 @@
-"""VNAG 统一命令行分发入口（`vnag acp` / `vnag cli` / `vnag tui` / `vnag ui` / `vnag --task`），保持零重依赖导入副作用。"""
+"""VNAG 统一命令行分发入口（`vnag acp` / `vnag cli` / `vnag tui` / `vnag gui` / `vnag --task`），保持零重依赖导入副作用。"""
 
 import sys
 
@@ -11,7 +11,7 @@ _USAGE: str = (
     "  acp   启动标准 ACP v1 stdio 服务端（接入 T3 Code、Zed 等客户端）\n"
     "  cli   启动现代终端交互界面或执行无头单次/管道任务（交互模式需安装 vnag[tui]）\n"
     "  tui   启动现代 Textual 全屏终端交互界面（需安装 vnag[tui]）\n"
-    "  ui    启动 PySide6 桌面图形界面（需安装 vnag[ui]）\n\n"
+    "  gui   启动 PySide6 桌面图形界面（需安装 vnag[gui]，兼容 `vnag ui`）\n\n"
     "选项:\n"
     "  -h, --help     显示本帮助信息\n"
     "  -V, --version  显示版本号\n"
@@ -53,10 +53,10 @@ def main(argv: list[str] | None = None) -> None:
             from .app import main as cli_main
 
             cli_main(rest, force_tui=True)
-        case "ui" | "gui":
-            from ..__main__ import main as ui_main
+        case "gui" | "ui":
+            from ..__main__ import main as gui_main
 
-            ui_main()
+            gui_main()
         case _:
             sys.stderr.write(f"未知命令: {command}\n\n{_USAGE}")
             raise SystemExit(2)

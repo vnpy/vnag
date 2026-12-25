@@ -525,7 +525,7 @@ def _ensure_qapp() -> Any:
     import os
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from vnag.ui.qt import QtWidgets
+    from vnag.gui.qt import QtWidgets
 
     app = QtWidgets.QApplication.instance()
     if app is None:
@@ -534,7 +534,7 @@ def _ensure_qapp() -> Any:
 
 
 def _wait_until(predicate: Callable[[], bool], *, timeout_ms: int = 5000) -> None:
-    from vnag.ui.qt import QtWidgets
+    from vnag.gui.qt import QtWidgets
 
     app = QtWidgets.QApplication.instance()
     deadline = time.monotonic() + timeout_ms / 1000.0
@@ -553,10 +553,10 @@ def test_gui_steer_during_stream_and_cleanup_on_stop_and_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _ensure_qapp()
-    from vnag.ui.qt import QtCore
-    from vnag.ui.setting import save_favorite_models, save_gateway_type
-    from vnag.ui.widget import AgentWidget
-    from vnag.ui.window import MainWindow
+    from vnag.gui.qt import QtCore
+    from vnag.gui.setting import save_favorite_models, save_gateway_type
+    from vnag.gui.widget import AgentWidget
+    from vnag.gui.window import MainWindow
 
     home_dir = tmp_path / "gui_home"
     with use_home_dir(home_dir):
@@ -740,7 +740,7 @@ def test_gui_and_tui_workers_mark_fatal_repeat_call_limit_as_failed(tmp_path: Pa
 
     # 2. GUI StreamWorker 在 repeat_call_limit 熔断时必须置位 had_error=True 且不触发自动标题生成
     _ensure_qapp()
-    from vnag.ui.worker import StreamWorker
+    from vnag.gui.worker import StreamWorker
 
     gw_gui = _ScriptedGateway(steps=list(repeat_steps))
     eng_gui = AgentEngine(gw_gui, home_dir=tmp_path / "gui_fatal")
@@ -762,9 +762,9 @@ def test_gui_and_tui_workers_mark_fatal_repeat_call_limit_as_failed(tmp_path: Pa
         eng_gui.close()
 
     # 3. GUI 转向注入后立即抛错（或中止前信号延迟到达）：on_stream_finished 必须重绘历史补齐已落盘转向气泡
-    from vnag.ui.qt import QtCore
-    from vnag.ui.setting import save_favorite_models, save_gateway_type
-    from vnag.ui.widget import AgentWidget
+    from vnag.gui.qt import QtCore
+    from vnag.gui.setting import save_favorite_models, save_gateway_type
+    from vnag.gui.widget import AgentWidget
 
     home_err = tmp_path / "gui_steer_fast_err"
     with use_home_dir(home_err):

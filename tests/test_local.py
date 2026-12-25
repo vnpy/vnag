@@ -17,7 +17,7 @@ from vnag.local import (
 from vnag.object import ToolError, ToolSchema
 from vnag.skill import SkillManager
 from vnag.tools import file_tools
-from vnag.ui._tool_tree import (
+from vnag.gui._tool_tree import (
     group_mcp_tool_schemas,
     sort_local_tool_schemas,
     split_mcp_tool_name,
@@ -655,8 +655,8 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     from vnag.engine import AgentEngine
     from vnag.gateway import BaseGateway
     from vnag.object import Delta, ModelInfo, Profile, Request, Response, Usage
-    from vnag.ui.qt import QtCore, QtWidgets
-    from vnag.ui.widget import ProfileDialog, ToolDialog
+    from vnag.gui.qt import QtCore, QtWidgets
+    from vnag.gui.widget import ProfileDialog, ToolDialog
 
     class _DummyGateway(BaseGateway):
         default_name: str = "Dummy"

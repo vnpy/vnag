@@ -30,9 +30,12 @@ requires-python = ">=3.13"
 keywords = ["ai", "agent"]
 
 [project.optional-dependencies]
-ui = [
+gui = [
     "PySide6",
     "PySide6-Addons",
+]
+ui = [
+    "vnag[gui]",
 ]
 mcp = [
     "mcp>=1.24",
@@ -59,7 +62,7 @@ acp = [
     "vnag[mcp]",
 ]
 all = [
-    "vnag[ui,mcp,tui,acp,gateways]",
+    "vnag[gui,mcp,tui,acp,gateways]",
 ]
 
 [project.scripts]

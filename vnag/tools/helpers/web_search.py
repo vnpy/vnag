@@ -8,8 +8,8 @@ from urllib.parse import quote
 
 import requests
 
-from ..object import ToolError
-from ..utility import get_active_home_dir, load_json
+from ...object import ToolError
+from ...utility import get_active_home_dir, load_json
 
 SETTING_NAME: str = "tool_search.json"
 

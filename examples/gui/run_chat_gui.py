@@ -4,8 +4,8 @@ from typing import Any
 
 from vnag.engine import AgentEngine
 from vnag.gateways.completion_gateway import CompletionGateway
-from vnag.ui.qt import QtWidgets, create_qapp
-from vnag.ui.window import MainWindow
+from vnag.gui.qt import QtWidgets, create_qapp
+from vnag.gui.window import MainWindow
 from vnag.utility import load_json
 
 

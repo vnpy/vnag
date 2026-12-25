@@ -3,10 +3,10 @@
 from vnag.gateway import BaseGateway
 from vnag.engine import AgentEngine
 from vnag.tracer import setup_logging
-from vnag.ui.window import MainWindow
-from vnag.ui.widget import GatewayDialog
-from vnag.ui.factory import create_gateway, register_configured_gateways
-from vnag.ui.qt import create_qapp, QtWidgets
+from vnag.gui.window import MainWindow
+from vnag.gui.widget import GatewayDialog
+from vnag.gui.factory import create_gateway, register_configured_gateways
+from vnag.gui.qt import create_qapp, QtWidgets
 
 
 def main() -> None:

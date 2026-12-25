@@ -9,7 +9,7 @@ from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway, non_neg_int
 from vnag.gateways.bailian_gateway import BailianGateway
-from vnag.gateways.catalog import (
+from vnag.catalog import (
     get_model_info,
     list_static_models,
     merge_model_infos,

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from vnag.object import ToolError
-from vnag.path_policy import PathAccessError, PathPolicy, use_path_policy
+from vnag.policy import PathAccessError, PathPolicy, use_path_policy
 from vnag.tools import file_tools
 
 

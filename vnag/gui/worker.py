@@ -11,7 +11,7 @@ from ..constant import DeltaEvent, FinishReason, Role
 from ..gateway import sanitize_diagnostic
 from ..object import Attachment, ModelInfo, ToolCall, ToolResult, Usage
 from ..tools.subagent_tools import FATAL_WARNING_CODES
-from .chat_view import format_tool_arguments
+from .chat import format_tool_arguments
 from .qt import QtCore
 
 

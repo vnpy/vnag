@@ -9,7 +9,7 @@ from typing import Final
 from ..constant import AttachmentKind
 from ..gateway import sanitize_diagnostic
 from ..object import Attachment
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 
 # 生成过程中仍允许执行的只读/视图/退出命令（供补全灰区与提交门禁共享）
 LIVE_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({

@@ -34,7 +34,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.path_policy import PathPolicy
+from vnag.policy import PathPolicy
 
 _DUMMY_SDK: mcp_mod.McpSdk = mcp_mod.McpSdk(None, None, None, None, None)
 

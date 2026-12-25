@@ -24,7 +24,7 @@ from vnag.acp.config import (
     PermissionMode,
     build_config_options,
 )
-from vnag.acp.mcp_bridge import normalize_server_name, parse_acp_mcp_servers
+from vnag.acp.bridge import normalize_server_name, parse_acp_mcp_servers
 from vnag.acp.protocol import (
     INTERNAL_ERROR,
     INVALID_PARAMS,

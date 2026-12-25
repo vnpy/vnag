@@ -1050,9 +1050,9 @@ def test_native_gateways_and_ui_worker_sanitize_diagnostic_errors(
     # 5. UI StreamWorker：DeltaEvent.ERROR 与异常出口均脱敏、无 Traceback、且阻止自动生成标题
     with _import_with_stubs(
         monkeypatch,
-        "vnag.ui.worker",
+        "vnag.gui.worker",
         _qt_stubs(),
-        ("vnag.ui",),
+        ("vnag.gui",),
     ) as worker_mod:
         title_called: list[int] = []
         gw_w1 = _ScriptedGateway(

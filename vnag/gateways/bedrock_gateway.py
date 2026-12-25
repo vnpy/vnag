@@ -24,13 +24,13 @@ from ..object import (
     ToolResult,
     Usage,
 )
-from ..tools._image import (
+from ..tools.helpers.file_image import (
     ToolImageSnapshot,
     append_tool_image_notes,
     format_unavailable_tool_image_note,
     resolve_tool_image_bytes,
 )
-from .catalog import merge_model_infos
+from ..catalog import merge_model_infos
 
 
 # Bedrock Converse stopReason 到内部 FinishReason 的映射

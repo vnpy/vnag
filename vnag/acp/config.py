@@ -15,7 +15,7 @@ from ..cli.bootstrap import (
 )
 from ..compaction import resolve_model_info
 from ..engine import AgentEngine
-from ..gateways.catalog import list_static_models
+from ..catalog import list_static_models
 from ..object import ModelInfo, Profile
 from ..profile import (
     agentic_profile,

@@ -12,7 +12,7 @@ from ..agent import Profile, TaskAgent
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..object import SessionMeta
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 from ..profile import BUILTIN_PROFILES
 from ..utility import WORKING_DIR, write_text_file
 from .ask import AskDialogManager

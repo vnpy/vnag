@@ -35,7 +35,7 @@ from vnag.object import (
     ToolSchema,
     Usage,
 )
-from vnag.path_policy import PathPolicy, use_path_policy
+from vnag.policy import PathPolicy, use_path_policy
 from vnag.tools import terminal_tools
 from vnag.tools.subagent_tools import SUBAGENT_TOOL_NAME, _collect_subagent_output
 

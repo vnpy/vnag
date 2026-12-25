@@ -10,7 +10,8 @@ import requests
 
 from vnag.object import ToolError
 from vnag.skill import SkillManager
-from vnag.tools import _search, todo_tools, web_tools
+from vnag.tools import todo_tools, web_tools
+from vnag.tools.helpers import web_search as _search
 from vnag.utility import use_home_dir
 
 _LEGACY_TOOL_PREFIX_RE: re.Pattern[str] = re.compile(

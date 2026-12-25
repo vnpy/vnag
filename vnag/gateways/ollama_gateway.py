@@ -10,7 +10,7 @@ from ollama import Client
 from ..constant import AttachmentKind, FinishReason, Role
 from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
 from ..object import Delta, Message, ModelInfo, Request, Response, ToolCall, Usage
-from .catalog import merge_model_infos
+from ..catalog import merge_model_infos
 
 
 # Ollama done_reason 映射：load/unload 表示仅完成模型装载或卸载的正常结束，归为 STOP

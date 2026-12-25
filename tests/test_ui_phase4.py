@@ -17,7 +17,7 @@ from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.interaction import AskPayload
 from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, SessionMeta, Usage
-from vnag.ui.setting import (
+from vnag.gui.setting import (
     DEFAULT_SIDEBAR_WIDTH,
     DEFAULT_UI_FONT_PX,
     MAX_SIDEBAR_WIDTH,
@@ -41,7 +41,7 @@ from vnag.ui.setting import (
     save_sidebar_width,
     save_ui_font_px,
 )
-from vnag.ui.style import (
+from vnag.gui.style import (
     COLOR_ACCENT,
     COLOR_CANVAS,
     COLOR_SIDEBAR,
@@ -120,7 +120,7 @@ class _FakePhase4Gateway(BaseGateway):
 def _require_qt() -> Any:
     pytest.importorskip("PySide6")
     pytest.importorskip("pytestqt")
-    from vnag.ui.qt import QtWidgets
+    from vnag.gui.qt import QtWidgets
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     assert app is not None
@@ -128,7 +128,7 @@ def _require_qt() -> Any:
 
 
 def _wait_until(predicate: Callable[[], bool], *, timeout_ms: int = 5000) -> None:
-    from vnag.ui.qt import QtWidgets
+    from vnag.gui.qt import QtWidgets
 
     deadline: float = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
@@ -150,7 +150,7 @@ def test_style_headless_import_qss_vendor_hashes_and_core_budget(tmp_path: Path)
     probe: str = (
         "import json, sys; "
         "sys.modules['PySide6'] = None; "
-        "import vnag.ui.style as s; "
+        "import vnag.gui.style as s; "
         "qss = s.build_polish_qss(); "
         "print(json.dumps({'ok': '#vnagHeaderBar' in qss and '#vnagComposerCard' in qss, "
         "'pyside_loaded': sys.modules.get('PySide6') is not None}))"
@@ -190,7 +190,7 @@ def test_style_headless_import_qss_vendor_hashes_and_core_budget(tmp_path: Path)
         assert selector in qss
 
     # 校验三份第三方前端压缩静态资源 0 字节改动（按 LF 规范化防 CRLF 误报）
-    res_dir: Path = _REPO_ROOT / "vnag" / "ui" / "resources"
+    res_dir: Path = _REPO_ROOT / "vnag" / "gui" / "resources"
     for filename, expected_sha in _VENDOR_ASSET_SHA256.items():
         normalized: bytes = (res_dir / filename).read_bytes().replace(b"\r\n", b"\n")
         actual_sha: str = hashlib.sha256(normalized).hexdigest()
@@ -258,8 +258,8 @@ def test_sidebar_collapse_debounce_project_filter_mouse_click_and_hidden_delete_
 ) -> None:
     _require_qt()
     from PySide6 import QtTest
-    from vnag.ui.qt import QtCore, QtGui, QtWidgets
-    from vnag.ui.sidebar import (
+    from vnag.gui.qt import QtCore, QtGui, QtWidgets
+    from vnag.gui.sidebar import (
         ROLE_ROW_KIND,
         ROLE_SECTION_KEY,
         ROLE_SESSION_ID,
@@ -272,7 +272,7 @@ def test_sidebar_collapse_debounce_project_filter_mouse_click_and_hidden_delete_
         SidebarWidget,
         row_action_rects,
     )
-    from vnag.ui.window import MainWindow
+    from vnag.gui.window import MainWindow
 
     proj_a: Path = (tmp_path / "alpha_proj").resolve()
     proj_b: Path = (tmp_path / "beta_proj").resolve()
@@ -486,8 +486,8 @@ def test_main_window_project_binding_cold_reload_rename_fork_and_missing_dir_blo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_qt()
-    from vnag.ui.qt import QtWidgets
-    from vnag.ui.window import MainWindow
+    from vnag.gui.qt import QtWidgets
+    from vnag.gui.window import MainWindow
 
     home_dir: Path = tmp_path / "proj_home"
     proj_a: Path = (tmp_path / "workspace_alpha").resolve()
@@ -654,9 +654,9 @@ def test_three_state_real_stream_races_composer_and_history_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_qt()
-    from vnag.ui.composer import AttachmentInputWidget
-    from vnag.ui.qt import QtCore, QtGui, QtWebEngineCore, QtWidgets
-    from vnag.ui.window import MainWindow
+    from vnag.gui.composer import AttachmentInputWidget
+    from vnag.gui.qt import QtCore, QtGui, QtWebEngineCore, QtWidgets
+    from vnag.gui.window import MainWindow
 
     home_dir: Path = tmp_path / "state_home"
     with use_home_dir(home_dir):
@@ -721,7 +721,7 @@ def test_three_state_real_stream_races_composer_and_history_page(
 
             # 3. 后台会话流式报错绝不误标 unread
             monkeypatch.setattr(
-                "vnag.ui.widget.ErrorDialog",
+                "vnag.gui.widget.ErrorDialog",
                 lambda *_a, **_kw: type("_StubErr", (), {"exec": lambda self: 0})(),
             )
             mode["kind"] = "error"
@@ -880,9 +880,9 @@ def test_compact_worker_mutex_divider_dom_and_abort_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_qt()
-    from vnag.ui.qt import QtCore, QtWidgets
-    from vnag.ui.widget import AgentWidget
-    from vnag.ui.worker import CompactWorker
+    from vnag.gui.qt import QtCore, QtWidgets
+    from vnag.gui.widget import AgentWidget
+    from vnag.gui.worker import CompactWorker
 
     home_dir: Path = tmp_path / "compact_home"
     with use_home_dir(home_dir):
@@ -948,7 +948,7 @@ def test_compact_worker_mutex_divider_dom_and_abort_cleanup(
             # 5.3 compact 抛出含密钥异常 -> 脱敏后弹出 ErrorDialog（Fail-Loud）
             shown_errors: list[str] = []
             monkeypatch.setattr(
-                "vnag.ui.widget.ErrorDialog",
+                "vnag.gui.widget.ErrorDialog",
                 lambda title, message, _parent=None: type(
                     "_StubErr",
                     (),
@@ -1011,7 +1011,7 @@ def test_compact_worker_mutex_divider_dom_and_abort_cleanup(
         engine2.close()
 
         # 5.5 真实 DOM 折叠分隔卡（展开再收起、位置校验与 XSS 防护），以及 cleanup() 主动中止压缩排空
-        from vnag.ui.window import MainWindow
+        from vnag.gui.window import MainWindow
 
         engine3 = AgentEngine(_FakePhase4Gateway(), gateway_name="FakeP4", home_dir=tmp_path / "c3")
         engine3.init()
@@ -1115,16 +1115,16 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_qt()
-    from vnag.ui.qt import QtCore, QtGui, QtWidgets
-    from vnag.ui.setting import load_gateway_type
-    from vnag.ui.settings_dialog import (
+    from vnag.gui.qt import QtCore, QtGui, QtWidgets
+    from vnag.gui.setting import load_gateway_type
+    from vnag.gui.settings_dialog import (
         GatewayDialog,
         ModelDialog,
         ProfileDialog,
         SettingsDialog,
         ToolDialog,
     )
-    from vnag.ui.window import MainWindow
+    from vnag.gui.window import MainWindow
 
     home_dir: Path = tmp_path / "settings_home"
     with use_home_dir(home_dir):
@@ -1251,7 +1251,7 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             ollama_widgets = dlg.gateway_page.setting_widgets.get("Ollama")
             if ollama_widgets:
                 monkeypatch.setattr(
-                    "vnag.ui.settings_dialog.create_gateway_by_type",
+                    "vnag.gui.settings_dialog.create_gateway_by_type",
                     lambda gw_type, _setting, require_init=True: _FakePhase4Gateway(name=gw_type),
                 )
                 dlg.gateway_page.type_combo.setCurrentText("Ollama")
@@ -1284,7 +1284,7 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
                 assert any("服务地址" in m for m in warn_msgs)
 
             # 6.2b 通用页滚动防误改（未聚焦 QSpinBox 忽略滚轮事件）与 QSS 24px 放宽验证
-            from vnag.ui.style import build_app_qss
+            from vnag.gui.style import build_app_qss
 
             qss_24: str = build_app_qss(font_px=24)
             assert "font-size: 24px;" in qss_24
@@ -1477,9 +1477,9 @@ def test_global_zoom_shortcuts_and_interleaved_thinking_tool_args(
 ) -> None:
     _require_qt()
     from vnag.object import ToolCall, ToolResult
-    from vnag.ui.chat_view import format_tool_arguments
-    from vnag.ui.setting import load_zoom_factor
-    from vnag.ui.window import MainWindow
+    from vnag.gui.chat import format_tool_arguments
+    from vnag.gui.setting import load_zoom_factor
+    from vnag.gui.window import MainWindow
 
     # 1. 纯函数工具传参摘要、脱敏与空参行为
     assert format_tool_arguments(None) == ("", "")
@@ -1515,8 +1515,8 @@ def test_global_zoom_shortcuts_and_interleaved_thinking_tool_args(
             assert saved_zoom > 1.1
 
             # 模拟重启：新建独立引擎与 MainWindow 后自动恢复持久化的像素字号与 WebEngine 缩放
-            from vnag.ui.qt import QtWidgets
-            from vnag.ui.style import apply_theme
+            from vnag.gui.qt import QtWidgets
+            from vnag.gui.style import apply_theme
             app_inst = QtWidgets.QApplication.instance()
             assert isinstance(app_inst, QtWidgets.QApplication)
             apply_theme(app_inst, font_px=DEFAULT_UI_FONT_PX)
@@ -1686,12 +1686,12 @@ def test_p0_p1_t3_polish_navigation_file_open_completion_model_picker_and_minima
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_qt()
-    from vnag.path_policy import PathPolicy
-    from vnag.ui.chat_view import HistoryPage, resolve_safe_open_target
-    from vnag.ui.composer import build_at_completions, invoke_slash_completion
-    from vnag.ui.qt import QtCore, QtWebEngineCore
-    from vnag.ui.sidebar import format_relative_time
-    from vnag.ui.window import MainWindow
+    from vnag.policy import PathPolicy
+    from vnag.gui.chat import HistoryPage, resolve_safe_open_target
+    from vnag.gui.composer import build_at_completions, invoke_slash_completion
+    from vnag.gui.qt import QtCore, QtWebEngineCore
+    from vnag.gui.sidebar import format_relative_time
+    from vnag.gui.window import MainWindow
 
     # 1. 相对时间格式化边界
     now_ns: int = 1_800_000_000 * 1_000_000_000
@@ -1865,7 +1865,7 @@ def test_p0_p1_t3_polish_navigation_file_open_completion_model_picker_and_minima
 
 def test_factory_normalize_socks_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     import importlib.util
-    from vnag.ui.factory import _normalize_socks_proxy_env
+    from vnag.gui.factory import _normalize_socks_proxy_env
 
     # 无 socksio 时清除 ALL_PROXY/all_proxy 的 socks 兜底，保留 HTTP(S)_PROXY
     monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7897/")
@@ -1887,7 +1887,7 @@ def test_factory_normalize_socks_proxy_env(monkeypatch: pytest.MonkeyPatch) -> N
 def test_history_widget_renders_mermaid_diagrams_with_toggle_lightbox_and_error_fallback() -> None:
     """验证离线 Mermaid 渲染：流式未闭合不闪烁、定稿渲染 SVG、图表/源码切换、放大灯箱与语法错误降级。"""
     _require_qt()
-    from vnag.ui.chat_view import HistoryWidget
+    from vnag.gui.chat import HistoryWidget
 
     widget = HistoryWidget("测试助手")
     widget.resize(960, 720)
@@ -2009,10 +2009,10 @@ def test_apply_theme_respects_24px_ceiling_and_load_favorite_models_queries_once
 ) -> None:
     """验证 apply_theme 完整支持至 MAX_UI_FONT_PX(24px)，且 load_favorite_models 不重复查询网关。"""
     _require_qt()
-    from vnag.ui.qt import QtWidgets
-    from vnag.ui.setting import DEFAULT_UI_FONT_PX, MAX_UI_FONT_PX
-    from vnag.ui.style import apply_theme
-    from vnag.ui.widget import AgentWidget
+    from vnag.gui.qt import QtWidgets
+    from vnag.gui.setting import DEFAULT_UI_FONT_PX, MAX_UI_FONT_PX
+    from vnag.gui.style import apply_theme
+    from vnag.gui.widget import AgentWidget
 
     app = QtWidgets.QApplication.instance()
     assert isinstance(app, QtWidgets.QApplication)
@@ -2056,11 +2056,11 @@ def test_codex_review_regression_guards(
 ) -> None:
     """锁定代码复核发现的子类兼容、取消关闭保活、tracer 异常兜底、坏数字拦截与坏配置保护。"""
     _require_qt()
-    from vnag.ui.qt import QtWidgets
-    from vnag.ui.setting import SETTING_FILENAME, get_setting, load_gateway_type
-    from vnag.ui.settings_dialog import SettingsDialog
-    from vnag.ui.widget import AgentWidget
-    from vnag.ui.worker import StreamWorker
+    from vnag.gui.qt import QtWidgets
+    from vnag.gui.setting import SETTING_FILENAME, get_setting, load_gateway_type
+    from vnag.gui.settings_dialog import SettingsDialog
+    from vnag.gui.widget import AgentWidget
+    from vnag.gui.worker import StreamWorker
 
     home_dir: Path = tmp_path / "home_codex_guards"
     home_dir.mkdir()

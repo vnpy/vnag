@@ -11,7 +11,7 @@ import uuid
 from ..constant import Role
 from ..gateway import redact_diagnostic_text
 from ..object import Attachment
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 from .qt import (
     QtCore,
     QtGui,

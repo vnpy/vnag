@@ -23,13 +23,13 @@ from ..object import (
     ToolCall,
     Usage,
 )
-from ..tools._image import (
+from ..tools.helpers.file_image import (
     ToolImageSnapshot,
     append_tool_image_notes,
     format_unavailable_tool_image_note,
     resolve_tool_image_bytes,
 )
-from .catalog import get_model_info, list_static_models, merge_model_infos
+from ..catalog import get_model_info, list_static_models, merge_model_infos
 
 
 # Anthropic Messages API stop_reason 到内部 FinishReason 的映射

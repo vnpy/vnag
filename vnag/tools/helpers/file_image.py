@@ -12,10 +12,10 @@ import threading
 from typing import Final
 import zlib
 
-from ..constant import AttachmentKind
-from ..object import Attachment, ToolError, ToolOutput
-from ..path_policy import PathAccessError, PathPolicy, resolve_path_policy
-from ._patch import ensure_regular_file
+from ...constant import AttachmentKind
+from ...object import Attachment, ToolError, ToolOutput
+from ...policy import PathAccessError, PathPolicy, resolve_path_policy
+from .file_patch import ensure_regular_file
 
 # 单图上限、进程内 LRU 缓存容量与失效占位标记
 IMAGE_MAX_BYTES: Final[int] = 5 * 1024 * 1024  # 单位：字节（5 MiB）

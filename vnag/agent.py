@@ -44,7 +44,7 @@ from .object import (
     Attachment, Delta, Message, ModelInfo, Profile, Request, Response,
     Session, ToolCall, ToolError, ToolResult, ToolSchema, Usage,
 )
-from .path_policy import PathPolicy, get_active_path_policy, validate_path_policy
+from .policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .profile import (
     build_runtime_context,
     default_profile as default_profile,

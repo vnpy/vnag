@@ -51,7 +51,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.path_policy import PathAccessError, PathPolicy, get_active_path_policy, use_path_policy
+from vnag.policy import PathAccessError, PathPolicy, get_active_path_policy, use_path_policy
 from vnag.profile import (
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,
@@ -59,7 +59,8 @@ from vnag.profile import (
     build_coding_profile,
     default_profile as canonical_default_profile,
 )
-from vnag.tools import _image, file_tools
+from vnag.tools import file_tools
+from vnag.tools.helpers import file_image as _image
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
@@ -188,7 +189,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
     assert result.attachments == []
     assert engine.list_session_metas() == []
 
-    # vnag/tools/ 仅保留 6 个工具模块、4 个私有辅助与 __init__.py
+    # vnag/tools/ 顶层仅保留 6 个工具模块与 __init__.py，底层辅助收敛至 tools/helpers/
     core_dir: Path = _REPO_ROOT / "vnag"
     tools_py_files: set[str] = {p.name for p in (core_dir / "tools").glob("*.py")}
     assert tools_py_files == {
@@ -199,10 +200,14 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         "todo_tools.py",
         "interaction_tools.py",
         "subagent_tools.py",
-        "_local_search.py",
-        "_patch.py",
-        "_image.py",
-        "_search.py",
+    }
+    helper_py_files: set[str] = {p.name for p in (core_dir / "tools" / "helpers").glob("*.py")}
+    assert helper_py_files == {
+        "__init__.py",
+        "file_image.py",
+        "file_patch.py",
+        "file_search.py",
+        "web_search.py",
     }
 
     # 顶层核心严格 <= 7,000 非空行

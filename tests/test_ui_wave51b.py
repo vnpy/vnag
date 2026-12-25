@@ -27,16 +27,16 @@ from vnag.object import (  # noqa: E402
     ToolResult,
     Usage,
 )
-from vnag.ui.ask import AskDialogManager  # noqa: E402
-from vnag.ui.factory import (  # noqa: E402
+from vnag.gui.ask import AskDialogManager  # noqa: E402
+from vnag.gui.factory import (  # noqa: E402
     create_gateway_by_type,
     register_configured_gateways,
     save_gateway_setting,
 )
-from vnag.ui.setting import save_favorite_models, save_gateway_type  # noqa: E402
-from vnag.ui.widget import AgentWidget, HistoryPage, HistoryWidget  # noqa: E402
-from vnag.ui.window import MainWindow  # noqa: E402
-from vnag.ui.worker import StreamWorker  # noqa: E402
+from vnag.gui.setting import save_favorite_models, save_gateway_type  # noqa: E402
+from vnag.gui.widget import AgentWidget, HistoryPage, HistoryWidget  # noqa: E402
+from vnag.gui.window import MainWindow  # noqa: E402
+from vnag.gui.worker import StreamWorker  # noqa: E402
 from vnag.utility import use_home_dir  # noqa: E402
 
 
@@ -500,7 +500,7 @@ def test_register_configured_gateways_resilience_ollama_and_require_init(
                 return _StubMiniMax
             raise ImportError("pip install vnag[anthropic]")
 
-        monkeypatch.setattr("vnag.ui.factory.get_gateway_class", _fake_get_cls)
+        monkeypatch.setattr("vnag.gui.factory.get_gateway_class", _fake_get_cls)
         engine = AgentEngine(_FakeUiGateway("OpenAI"), gateway_name="OpenAI", home_dir=home_dir)
         added: list[str] = register_configured_gateways(
             engine,
@@ -641,7 +641,7 @@ def test_main_window_lazy_v1_controls_prefix_fork_guards_and_cleanup(
 
             # 退出清理：即使配置保存抛 OSError，仍继续完成停止/取消/关闭；超时不强拆引擎且后续可补关
             monkeypatch.setattr(
-                "vnag.ui.window.save_selected_profile",
+                "vnag.gui.window.save_selected_profile",
                 lambda _name: (_ for _ in ()).throw(OSError("readonly")),
             )
             call_order: list[str] = []

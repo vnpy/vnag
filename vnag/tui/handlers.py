@@ -14,7 +14,7 @@ from ..cli.bootstrap import (
 )
 from ..gateway import sanitize_diagnostic
 from ..object import ModelInfo, Profile, SessionMeta
-from ..path_policy import PathPolicy
+from ..policy import PathPolicy
 from ..utility import write_text_atomic
 from .clipboard import copy_text, extract_code_blocks
 from .commands import (
