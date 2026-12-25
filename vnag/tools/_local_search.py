@@ -454,7 +454,7 @@ def _glob_python_fallback(
     return [item[1] for item in matched], capped
 
 
-def _grep_python_fallback(
+def _grep_python_fallback(  # noqa: C901
     target: Path,
     pattern: str,
     include: str | None,
@@ -768,9 +768,12 @@ def run_grep(
         raise ToolError(f'搜索目标不存在: "{target}"')
 
     # 单文件目标提前校验 include，避免 rg 对显式文件参数跳过 --glob 过滤
-    if target.is_file() and normalized_include is not None:
-        if not _glob_to_regex(normalized_include).match(target.name):
-            return "No matches found"
+    if (
+        target.is_file()
+        and normalized_include is not None
+        and not _glob_to_regex(normalized_include).match(target.name)
+    ):
+        return "No matches found"
 
     # 阶段 1：优先使用 ripgrep 执行检索，缺失时降级为有界纯 Python 扫描
     rg_bin: str | None = shutil.which("rg")

@@ -53,10 +53,6 @@ from .profile import (
 )
 from .skill import parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
-from .tools._history import (
-    HistoryRecallContext, build_history_recall_context,
-    is_history_recall_tool, use_history_recall_context,
-)
 from .tools.subagent_tools import (
     DEFAULT_MAX_SUBAGENT_DEPTH, FATAL_WARNING_CODES, SUBAGENT_TOOL_NAME,
     SubagentContext, collect_child_stream, get_active_subagent_context,
@@ -98,6 +94,7 @@ class StepResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
 
     usage: Usage = field(default_factory=Usage)
+    has_usage: bool = False  # 是否实际收到服务端返回的用量数据，用于区分缺用量错误步与真实 0 命中
     finish_reason: FinishReason | None = None
 
     source_gateway: str = ""
@@ -242,6 +239,7 @@ class TaskAgent:
         # 轮次锚点、出站剪枝水位与压缩后用量有效水位
         self.round_prompt: str = ""
         self.round_start: int = 0  # 最后一轮用户输入在 session.messages 中的起始下标
+        self._summary_anchor: tuple[str, int, int] | None = None  # 绑定 `(summary, offset, anchor_idx)`，防跨轮改写或手工改摘要后残留旧锚点
         self._pruned_until_index: int = 0  # 出站投影已截断长工具文本的消息下标水位
         self._pruned_attachments_until_index: int = 0  # 出站投影已剥离旧工具附件的消息下标水位
         self._usage_valid_from: int = 0  # 压缩提交时的消息长度水位，屏蔽压缩前旧助手 usage
@@ -308,7 +306,7 @@ class TaskAgent:
         """会话历史消息列表。"""
         return self.session.messages
 
-    def stream(self, prompt: str, attachments: list[Attachment] | None = None) -> Generator[Delta]:
+    def stream(self, prompt: str, attachments: list[Attachment] | None = None) -> Generator[Delta]:  # noqa: C901
         """
         流式执行单轮 ReAct（Reasoning + Acting）对话编排。
 
@@ -463,7 +461,7 @@ class TaskAgent:
                             self.current_step = None
                             overflow_usage: Usage = Usage()
                             healed, overflow_warning, overflow_code = self._compact_for_overflow(
-                                model_info_cache=model_info_cache, usage=overflow_usage, allowed_tools=allowed_tools
+                                model_info_cache=model_info_cache, usage=overflow_usage
                             )
                             if self._is_turn_aborted(turn_cancel):
                                 return
@@ -936,7 +934,8 @@ class TaskAgent:
         old_effective: str = self._current_gateway_id()
 
         self.session.gateway_name = target
-        if old_effective != self._current_gateway_id():
+        gateway_changed: bool = old_effective != self._current_gateway_id()
+        if gateway_changed:
             self.session.history_epoch += 1
 
         try:
@@ -997,6 +996,16 @@ class TaskAgent:
             child._pruned_until_index = min(self._pruned_until_index, prefix_len)
             child._pruned_attachments_until_index = min(self._pruned_attachments_until_index, prefix_len)
             child._usage_valid_from = min(self._usage_valid_from, prefix_len)
+            if (
+                self._summary_anchor is not None
+                and self._summary_anchor[0] == new_summary
+                and self._summary_anchor[1] == new_offset
+                and prefix_len > new_offset
+                and self._summary_anchor[2] < new_offset
+            ):
+                child._summary_anchor = self._summary_anchor
+            else:
+                child._summary_anchor = child._infer_summary_anchor()
 
         try:
             child._save_session()
@@ -1055,7 +1064,9 @@ class TaskAgent:
     # --- 会话初始化与持久化 ---
 
     def _init_round(self) -> None:
-        """从已有消息逆向推导最后一轮的起始下标与用户提示。"""
+        """从已有消息逆向推导最后一轮的起始下标与用户提示，并按需恢复步间摘要锚点。"""
+        self.round_prompt = ""
+        self.round_start = len(self.session.messages)
         for index in range(len(self.session.messages) - 1, -1, -1):
             msg: Message = self.session.messages[index]
             if msg.role == Role.SYSTEM:
@@ -1063,10 +1074,28 @@ class TaskAgent:
             if has_user_input(msg):
                 self.round_prompt = msg.content
                 self.round_start = index
-                return
+                break
 
-        self.round_prompt = ""
-        self.round_start = len(self.session.messages)
+        self._summary_anchor = self._infer_summary_anchor()
+
+    def _is_post_tool_steer(self, index: int) -> bool:
+        """判断指定下标消息是否为紧接工具结果之后注入的轮中转向消息（区别于普通新轮次首条提问）。"""
+        messages: list[Message] = self.session.messages
+        return index > 1 and has_user_input(messages[index]) and bool(messages[index - 1].tool_results)
+
+    def _infer_summary_anchor(self) -> tuple[str, int, int] | None:
+        """会话加载时若存在切入某轮内部的摘要偏移，跳过工具后轮中转向并推导该轮原始用户起点。"""
+        messages: list[Message] = self.session.messages
+        offset: int = self.session.offset
+        if not self.session.summary or not (1 < offset < len(messages)):
+            return None
+        # 若切点落在普通新轮次首条提问上（非工具后转向），说明属于轮间常规压缩而非轮内切分
+        if has_user_input(messages[offset]) and not self._is_post_tool_steer(offset):
+            return None
+        for index in range(offset - 1, 0, -1):
+            if has_user_input(messages[index]) and messages[index].content and not self._is_post_tool_steer(index):
+                return (self.session.summary, offset, index)
+        return None
 
     def _ensure_system_message(self) -> None:
         """确保会话首条消息始终为 system；已有历史对话后绝不原地改写 messages[0]，跨工作区仅尾部追加覆盖通知。"""
@@ -1136,6 +1165,8 @@ class TaskAgent:
         self._pruned_until_index = min(self._pruned_until_index, limit)
         self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, limit)
         self._usage_valid_from = min(self._usage_valid_from, limit)
+        if self._summary_anchor is not None and (self._summary_anchor[1] >= limit or self._summary_anchor[2] >= limit):
+            self._summary_anchor = None
 
     def _last_input_tokens(self) -> int:
         """返回上次压缩提交之后最近一次模型请求的总输入 token 数（含缓存读写）。"""
@@ -1213,9 +1244,7 @@ class TaskAgent:
             return False
         if msg.source_gateway and current_gateway and msg.source_gateway != current_gateway:
             return False
-        if msg.source_model and current_model and msg.source_model != current_model:
-            return False
-        return True
+        return not (msg.source_model and current_model and msg.source_model != current_model)
 
     def _project_messages(self, messages: list[Message], *, start_index: int = 0) -> list[Message]:
         """对出站消息执行跨模型/跨 epoch 推理降级、空截断占位与出站剪枝投影（不改写持久化历史）。"""
@@ -1261,17 +1290,24 @@ class TaskAgent:
     def _format_summary_window_message(self, summary: str, offset: int) -> str:
         """拼装摘要窗口首条提示文本，在活跃轮跨偏移时保留原始目标及已被跨过的最新轮中转向约束。"""
         messages: list[Message] = self.session.messages
-        if not (self.round_start < offset < len(messages) and self.round_prompt):
+        anchor: int | None = None
+        if self._summary_anchor is not None and self._summary_anchor[0] == summary and self._summary_anchor[1] == offset:
+            anchor = self._summary_anchor[2]
+        elif self.round_start < offset < len(messages) and self.round_prompt:
+            anchor = self.round_start
+        if anchor is None or not (0 < anchor < offset < len(messages)):
             return f"{SUMMARY_PREFIX}\n{summary}"
 
-        goal_text: str = self.round_prompt
+        goal_text: str = messages[anchor].content
+        if not goal_text:
+            return f"{SUMMARY_PREFIX}\n{summary}"
         if len(goal_text) > 4_000:
             goal_text = f"{goal_text[:3_000]}\n...[已省略]...\n{goal_text[-1_000:]}"
 
         sections: list[str] = [f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}"]
         skipped_steers: list[str] = [
             msg.content.strip()
-            for msg in messages[self.round_start + 1 : offset]
+            for msg in messages[anchor + 1 : offset]
             if has_user_input(msg) and msg.content.strip()
         ]
         if skipped_steers:
@@ -1440,6 +1476,11 @@ class TaskAgent:
         """更新压缩摘要、保留起点、用量有效水位、代际签名与剪枝水位并持久化会话（底层原子替换落盘）。"""
         self.session.summary = summary
         self.session.offset = preserve_start
+        self._summary_anchor = (
+            (summary, preserve_start, self.round_start)
+            if self.round_start < preserve_start < len(self.session.messages) and self.round_prompt
+            else None
+        )
         self._usage_valid_from = len(self.session.messages)
         next_epoch: int = self.session.history_epoch + 1
         # 步间主动压缩与溢出自愈期间，仅对保留区间内原代际仍有效的同模型/同网关助手消息结转签名
@@ -1530,15 +1571,6 @@ class TaskAgent:
 
         return self._summarize_context(*target, model_info_cache=model_info_cache, usage=usage)
 
-    def _has_history_recall_tool(self, allowed_tools: tuple[str, ...] | None = None) -> bool:
-        """判断当前会话可见工具集中是否实际启用了历史回查工具。"""
-        local_mgr: Any = getattr(self.engine, "_local_manager", None)
-        get_tool: Any = getattr(local_mgr, "get_tool", None)
-        if not callable(get_tool):
-            return False
-        names: tuple[str, ...] = tuple(self.profile.tools) if allowed_tools is None else allowed_tools
-        return any(is_history_recall_tool(get_tool(name)) for name in names)
-
     def _active_steer_indices(self) -> tuple[int | None, int | None]:
         """返回活跃轮有效窗口内 `(最近一条真实转向消息下标, 最早一条带附件转向消息下标)`。"""
         start_index: int = max(self.session.offset, self.round_start + 1)
@@ -1558,7 +1590,6 @@ class TaskAgent:
         *,
         model_info_cache: _ModelInfoCache | None = None,
         usage: Usage | None = None,
-        allowed_tools: tuple[str, ...] | None = None,
     ) -> tuple[bool, str | None, str]:
         """遭遇上下文溢出时执行被动剪枝、滚动摘要与失败确定性降级，返回 `(是否有效缓解, 告警文案, 告警码)`。"""
         estimated_before: int = estimate_request_tokens(self._get_request_messages())
@@ -1610,9 +1641,8 @@ class TaskAgent:
                 if guarded is not None:
                     preserve_start = guarded[1]
 
-            has_recall: bool = self._has_history_recall_tool(allowed_tools)
             degraded_summary: str = build_degraded_summary(
-                self.session.summary, dropped_start=dropped_start, dropped_end=preserve_start, allow_history_recall=has_recall
+                self.session.summary, dropped_start=dropped_start, dropped_end=preserve_start
             )
             candidate_msgs: list[Message] = [
                 self.session.messages[0],
@@ -1626,10 +1656,9 @@ class TaskAgent:
                 return False, None, "compaction_failed"
             self._commit_compaction(degraded_summary, preserve_start)
             reason_brief: str = sanitize_diagnostic(warning, max_len=180)
-            recall_part: str = "（原始历史保留在会话中，可调用 search_history 回查）" if has_recall else "（原始历史仍保留在会话记录中）"
             degraded_msg: str = (
                 f"上下文溢出自愈降级：已跳过 msg #{dropped_start}..#{preserve_start - 1} 的历史消息"
-                f"{recall_part}；原因：{reason_brief}"
+                f"（原始历史仍保留在会话记录中）；原因：{reason_brief}"
             )
             return True, sanitize_diagnostic(degraded_msg), "compaction_degraded"
 
@@ -1650,6 +1679,7 @@ class TaskAgent:
         if delta.tool_calls:
             step.tool_calls.extend(tool_call.model_copy(deep=True) for tool_call in delta.tool_calls)
         if delta.usage:
+            step.has_usage = True
             _add_usage(step.usage, delta.usage)
         if delta.finish_reason:
             step.finish_reason = delta.finish_reason
@@ -1706,17 +1736,6 @@ class TaskAgent:
         )
         return denied, is_protocol_error
 
-    def _build_history_recall_context(self, tool_name: str) -> HistoryRecallContext | None:
-        """仅为已注册的历史回查工具构造不可变脱敏会话投影，普通工具执行期始终返回 None。"""
-        local_mgr: Any = getattr(self.engine, "_local_manager", None)
-        get_tool: Any = getattr(local_mgr, "get_tool", None)
-        if not callable(get_tool) or not is_history_recall_tool(get_tool(tool_name)):
-            return None
-        return build_history_recall_context(
-            self.session.messages, offset=self.session.offset, has_summary=bool(self.session.summary),
-            pruned_until_index=self._pruned_until_index, exclude_tool_name=tool_name,
-        )
-
     def _execute_tool(
         self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None,
         cancel_event: threading.Event | None = None,
@@ -1727,12 +1746,11 @@ class TaskAgent:
             return denied
 
         try:
-            # 通过 ContextVar 透传溢写目录、子代理快照、受限历史投影（非回查工具显式清零）与交互处理器
+            # 通过 ContextVar 透传溢写目录、子代理快照与交互处理器
             subagent_context: SubagentContext = self._build_subagent_context(cancel_event=cancel_event)
             with (
                 use_spill_dir(self._get_spill_dir()),
                 use_subagent_context(subagent_context),
-                use_history_recall_context(self._build_history_recall_context(tool_call.name)),
                 use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
             ):
                 # 最终执行前仅以只读方式复核本轮与祖先取消信号，绝不在工具线程调用 abort_stream() 污染后续新轮
@@ -1841,7 +1859,7 @@ class TaskAgent:
             return
         self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
 
-    def _run_concurrent_tools(
+    def _run_concurrent_tools(  # noqa: C901
         self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
         *, allowed_tools: tuple[str, ...] | None = None,
     ) -> None:

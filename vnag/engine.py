@@ -185,7 +185,10 @@ class AgentEngine:
     def reconnect_mcp_server(self, name: str, *, timeout: float | None = None) -> list[ToolSchema]:
         """重连单个 MCP 服务并在切换连接前校验跨源冲突后原子发布；失败保持旧连接与旧工具表不变。"""
         return self._mcp_manager.reconnect_server(
-            name, timeout=timeout, validate_schemas=self._validate_mcp_schemas, on_commit=self._apply_mcp_schemas
+            name,
+            timeout=timeout,
+            validate_schemas=self._validate_mcp_schemas,
+            on_commit=self._apply_mcp_schemas,
         )
 
     def with_mcp(self, manager: McpManager) -> Self:
@@ -217,7 +220,7 @@ class AgentEngine:
             all_schemas: list[ToolSchema] = [
                 *self._local_schemas.values(),
                 *self._mcp_schemas.values(),
-                *(agent_tool.get_schema() for agent_tool in self._agent_tools.values()),
+                *(self._agent_tools[name].get_schema() for name in sorted(self._agent_tools)),
             ]
         if tools is not None:
             allowed: set[str] = set(tools)

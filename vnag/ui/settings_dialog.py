@@ -618,7 +618,7 @@ class GatewaySettingsPage(QtWidgets.QWidget):
         }
         return labels.get(key, key)
 
-    def save_setting(self, *, set_primary: bool | None = None) -> bool:
+    def save_setting(self, *, set_primary: bool | None = None) -> bool:  # noqa: C901
         """
         校验并持久化当前网关配置（保留原 JSON 未知字段）。
 
@@ -2071,7 +2071,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         self._clean_snapshot = self._capture_form_snapshot()
         self.name_line.setFocus()
 
-    def save_profile(self) -> bool:
+    def save_profile(self) -> bool:  # noqa: C901
         """校验表单并新增或更新智能体配置，拦截新建重名并保留离线不可见工具授权。"""
         name: str = self.name_line.text().strip()
         if not name:

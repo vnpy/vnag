@@ -1067,7 +1067,7 @@ def apply_theme(
     app.setStyleSheet(build_app_qss(font_px=clamped_px))
 
 
-def _build_icon_path(name: str, size: float) -> "QtGui.QPainterPath":
+def _build_icon_path(name: str, size: float) -> "QtGui.QPainterPath":  # noqa: C901
     """按 16×16 归一化坐标系构造线性矢量图标路径。"""
     from .qt import QtCore, QtGui
 

@@ -34,11 +34,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[ui,mcp,tui,gateways]"
-          pip install ruff mypy pytest pytest-qt uv
+          pip install ruff mypy complexipy pytest pytest-qt uv
 
       - name: Lint with ruff
         run: |
           ruff check .
+
+      - name: Check cognitive complexity with complexipy
+        run: |
+          complexipy
 
       - name: Type check with mypy
         run: |

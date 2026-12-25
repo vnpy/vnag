@@ -530,7 +530,7 @@ class GeminiGateway(BaseGateway):
             message=message,
         )
 
-    def stream(self, request: Request) -> Generator[Delta]:
+    def stream(self, request: Request) -> Generator[Delta]:  # noqa: C901
         """流式调用 Gemini generate_content_stream，增量产出思考、正文、签名与工具调用。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")

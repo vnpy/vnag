@@ -36,7 +36,7 @@ _VALID_PERMISSION_MODES: Final[frozenset[str]] = frozenset(mode for mode, _ in P
 _MAX_RELOAD_SKILL_PREVIEW: Final[int] = 8
 
 
-async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:
+async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:  # noqa: C901
     """执行全部 TUI 斜杠命令；忙碌期间除只读视图与退出命令外禁止修改会话状态。"""
     command, argument = parse_slash_command(raw)
 

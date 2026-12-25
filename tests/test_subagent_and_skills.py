@@ -546,9 +546,7 @@ def test_writable_subagent_serialized_with_approval_and_readonly_no_escalation(
 
     def _approve(tc: ToolCall) -> bool:
         approved_calls.append((tc.name, dict(tc.arguments)))
-        if tc.name == write_tool.name and tc.arguments.get("tag") == "blocked":
-            return False
-        return True
+        return not (tc.name == write_tool.name and tc.arguments.get("tag") == "blocked")
 
     engine = AgentEngine(primary_gw, gateway_name="main", home_dir=tmp_path / "home")
     engine.add_gateway("worker", worker_gw)

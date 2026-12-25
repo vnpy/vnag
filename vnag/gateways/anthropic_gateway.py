@@ -757,7 +757,7 @@ class AnthropicGateway(BaseGateway):
         return
         yield
 
-    def stream(self, request: Request) -> Generator[Delta]:
+    def stream(self, request: Request) -> Generator[Delta]:  # noqa: C901
         """流式调用接口：在适配器内拼装完整 thinking 签名与密文，块闭合时一次性产出。"""
         # 在返回生成器之前立即校验必传参数，确保调用方无需首次迭代就能感知参数错误
         max_tokens: int = _require_max_tokens(request.max_tokens)
@@ -767,7 +767,7 @@ class AnthropicGateway(BaseGateway):
 
         client: Anthropic = self.client
 
-        def _iter() -> Generator[Delta]:
+        def _iter() -> Generator[Delta]:  # noqa: C901
             """执行 Anthropic 流式事件迭代，按块组装签名、密文与工具参数。"""
             create_params: dict[str, Any] = self._build_create_params(
                 request, stream=True, max_tokens=max_tokens

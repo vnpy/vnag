@@ -180,8 +180,7 @@ def _normalize_punctuation(value: str) -> str:
     text = _DASH_RE.sub("-", text)
     text = _SQUOTE_RE.sub("'", text)
     text = _DQUOTE_RE.sub('"', text)
-    text = _SPACE_RE.sub(" ", text)
-    return text
+    return _SPACE_RE.sub(" ", text)
 
 
 # 补丁片段定位的 4 级逐层放宽归一化策略：精确匹配 -> 去尾空白 -> 去首尾空白 -> Unicode 标点与空白归一化
@@ -527,7 +526,7 @@ def _norm_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
-def _preflight_patch(
+def _preflight_patch(  # noqa: C901
     operations: list[PatchOperation],
     policy: PathPolicy,
 ) -> list[_PlannedPatchOp]:
@@ -636,7 +635,7 @@ def _preflight_patch(
     return planned
 
 
-def apply_patch(patch_text: str, policy: PathPolicy) -> str:
+def apply_patch(patch_text: str, policy: PathPolicy) -> str:  # noqa: C901
     """执行补丁解析、全量预检、原始字节快照、顺序原子写盘与失败尽力逆序回滚。"""
     operations: list[PatchOperation] = parse_patch(patch_text)
     if not operations:

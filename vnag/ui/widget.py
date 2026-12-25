@@ -503,7 +503,7 @@ class AgentWidget(QtWidgets.QWidget):
             return
         self.fork_requested.emit(self.agent.id, 0)
 
-    def display_history(self) -> None:
+    def display_history(self) -> None:  # noqa: C901
         """显示当前会话的聊天记录（按时间顺序交错渲染思考、工具调用与正文，并在摘要偏移处渲染折叠分隔卡）。"""
         self.history_widget.clear()
 
@@ -632,7 +632,7 @@ class AgentWidget(QtWidgets.QWidget):
         for message in self.agent.messages:
             if message.role is Role.SYSTEM:
                 continue
-            elif message.role is Role.USER:
+            if message.role is Role.USER:
                 if is_internal_user_message(message):
                     continue
                 if message.content or message.attachments:
@@ -652,9 +652,8 @@ class AgentWidget(QtWidgets.QWidget):
                     parts.append(f"## 用户\n\n{user_body}\n\n")
                 else:
                     continue
-            elif message.role is Role.ASSISTANT:
-                if message.content:
-                    assistant_content += message.content
+            elif message.role is Role.ASSISTANT and message.content:
+                assistant_content += message.content
 
         if assistant_content:
             parts.append(f"## 助手\n\n{assistant_content}\n\n")

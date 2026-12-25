@@ -91,15 +91,39 @@ output-format = "full"
 
 [tool.ruff.lint]
 select = [
-    "B",  # flake8-bugbear
-    "E",  # pycodestyle error
-    "F",  # pyflakes
-    "UP",  # pyupgrade
-    "W",  # pycodestyle warning
+    "B",       # flake8-bugbear
+    "C901",    # mccabe 圈复杂度
+    "E",       # pycodestyle error
+    "F",       # pyflakes
+    "PIE",     # flake8-pie 常见冗余
+    "RET",     # flake8-return 早返回与冗余分支
+    "RUF100",  # 清理失效的 noqa（兼作存量复杂度豁免回收）
+    "SIM",     # flake8-simplify 简化嵌套与资源管理
+    "TID251",  # 封禁 asyncio 泄露到同步主干
+    "UP",      # pyupgrade
+    "W",       # pycodestyle warning
 ]
 ignore = [
     "E501",
+    "SIM108",  # 保留显式 if/else 分支，避免强行压缩为难读长三元表达式
+    "SIM112",  # Linux 代理环境变量存在小写 all_proxy / http_proxy 合法用例
 ]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"asyncio".msg = "asyncio 严格限定在 vnag/mcp.py 与 vnag/tui/，禁止泄露到其余同步模块"
+
+[tool.ruff.lint.per-file-ignores]
+"vnag/mcp.py" = ["TID251"]
+"vnag/tui/*.py" = ["TID251"]
+"tests/*.py" = ["C901", "SIM117", "SIM300", "TID251"]
+
+[tool.complexipy]
+paths = ["vnag"]
+max-complexity-allowed = 15
+snapshot-ignore = false
 
 [tool.mypy]
 python_version = "3.13"

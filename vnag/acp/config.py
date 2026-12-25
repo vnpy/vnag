@@ -56,7 +56,6 @@ _PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
     "list_subagent_models",
     SkillManager.TOOL_NAME,
     "write_todos",
-    "search_history",
 })
 
 PLAN_MODE_SUFFIX: Final[str] = (

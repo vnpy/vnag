@@ -24,7 +24,6 @@ _TOOL_KINDS: Final[dict[str, str]] = {
     "read_image": "read",
     "list_subagent_models": "read",
     "get_skill": "read",
-    "search_history": "read",
     "glob": "search",
     "grep": "search",
     "write": "edit",

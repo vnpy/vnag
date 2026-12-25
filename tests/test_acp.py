@@ -771,7 +771,7 @@ def test_cancel_aborts_long_shell_command_and_blocked_permission(tmp_path: Path)
 
     def _hold_permission(_p: dict[str, Any]) -> None:
         perm_seen.set()
-        return None  # 不回包，模拟客户端一直等待用户点击
+        return  # 不回包，模拟客户端一直等待用户点击
 
     h_b.on_permission = _hold_permission
     try:

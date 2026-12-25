@@ -177,7 +177,7 @@ def _isolated_stdout_channel(
             os.close(saved_out_fd)
 
 
-def run_headless_agent(
+def run_headless_agent(  # noqa: C901
     agent: TaskAgent,
     prompt: str,
     *,

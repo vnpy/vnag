@@ -1,0 +1,790 @@
+[
+  {
+    "path": "vnag/acp/config.py",
+    "file_name": "config.py",
+    "functions": [
+      {
+        "name": "derive_session_profile",
+        "complexity": 18
+      },
+      {
+        "name": "_build_model_option",
+        "complexity": 30
+      }
+    ]
+  },
+  {
+    "path": "vnag/acp/mcp_bridge.py",
+    "file_name": "mcp_bridge.py",
+    "functions": [
+      {
+        "name": "_parse_kv_entries",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "vnag/acp/server.py",
+    "file_name": "server.py",
+    "functions": [
+      {
+        "name": "AcpServer::_handle_session_list",
+        "complexity": 19
+      },
+      {
+        "name": "AcpServer::_dispatch_frame",
+        "complexity": 24
+      }
+    ]
+  },
+  {
+    "path": "vnag/acp/session.py",
+    "file_name": "session.py",
+    "functions": [
+      {
+        "name": "AcpSession::_approve_tool",
+        "complexity": 21
+      },
+      {
+        "name": "AcpSession::_admit_prompt_blocks",
+        "complexity": 33
+      },
+      {
+        "name": "AcpSession::execute_reserved_turn",
+        "complexity": 58
+      }
+    ]
+  },
+  {
+    "path": "vnag/acp/transport.py",
+    "file_name": "transport.py",
+    "functions": [
+      {
+        "name": "StdioJsonRpcTransport::send_request",
+        "complexity": 27
+      }
+    ]
+  },
+  {
+    "path": "vnag/acp/updates.py",
+    "file_name": "updates.py",
+    "functions": [
+      {
+        "name": "extract_tool_locations",
+        "complexity": 20
+      },
+      {
+        "name": "build_recovery_summary",
+        "complexity": 34
+      }
+    ]
+  },
+  {
+    "path": "vnag/agent.py",
+    "file_name": "agent.py",
+    "functions": [
+      {
+        "name": "AgentTool::execute",
+        "complexity": 20
+      },
+      {
+        "name": "TaskAgent::fork",
+        "complexity": 21
+      },
+      {
+        "name": "TaskAgent::invoke",
+        "complexity": 22
+      },
+      {
+        "name": "TaskAgent::_stream_summary_text",
+        "complexity": 24
+      },
+      {
+        "name": "TaskAgent::_maybe_compact_session",
+        "complexity": 27
+      },
+      {
+        "name": "TaskAgent::_compact_for_overflow",
+        "complexity": 33
+      },
+      {
+        "name": "TaskAgent::_run_concurrent_tools",
+        "complexity": 33
+      },
+      {
+        "name": "TaskAgent::stream",
+        "complexity": 355
+      }
+    ]
+  },
+  {
+    "path": "vnag/cli/app.py",
+    "file_name": "app.py",
+    "functions": [
+      {
+        "name": "main",
+        "complexity": 29
+      }
+    ]
+  },
+  {
+    "path": "vnag/cli/bootstrap.py",
+    "file_name": "bootstrap.py",
+    "functions": [
+      {
+        "name": "apply_agent_overrides",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "vnag/cli/runner.py",
+    "file_name": "runner.py",
+    "functions": [
+      {
+        "name": "run_headless_agent",
+        "complexity": 55
+      }
+    ]
+  },
+  {
+    "path": "vnag/compaction.py",
+    "file_name": "compaction.py",
+    "functions": [
+      {
+        "name": "_compute_cut_boundaries",
+        "complexity": 16
+      },
+      {
+        "name": "build_plaintext_messages",
+        "complexity": 18
+      },
+      {
+        "name": "resolve_model_info",
+        "complexity": 19
+      },
+      {
+        "name": "parse_retry_after",
+        "complexity": 21
+      },
+      {
+        "name": "prune_tool_results",
+        "complexity": 23
+      },
+      {
+        "name": "select_attachment_cutoff",
+        "complexity": 23
+      },
+      {
+        "name": "split_summary_chunks",
+        "complexity": 26
+      },
+      {
+        "name": "select_compaction_cutoff",
+        "complexity": 34
+      },
+      {
+        "name": "validate_fork_prefix",
+        "complexity": 34
+      }
+    ]
+  },
+  {
+    "path": "vnag/engine.py",
+    "file_name": "engine.py",
+    "functions": [
+      {
+        "name": "AgentEngine::execute_tool",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/anthropic_gateway.py",
+    "file_name": "anthropic_gateway.py",
+    "functions": [
+      {
+        "name": "AnthropicGateway::_build_assistant_reasoning_blocks",
+        "complexity": 18
+      },
+      {
+        "name": "AnthropicGateway::invoke",
+        "complexity": 25
+      },
+      {
+        "name": "AnthropicGateway::_build_attachment_blocks",
+        "complexity": 26
+      },
+      {
+        "name": "AnthropicGateway::_convert_messages",
+        "complexity": 32
+      },
+      {
+        "name": "AnthropicGateway::stream",
+        "complexity": 73
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/bedrock_gateway.py",
+    "file_name": "bedrock_gateway.py",
+    "functions": [
+      {
+        "name": "BedrockGateway::_build_attachment_blocks",
+        "complexity": 27
+      },
+      {
+        "name": "BedrockGateway::stream",
+        "complexity": 34
+      },
+      {
+        "name": "BedrockGateway::_convert_messages",
+        "complexity": 41
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/completion_gateway.py",
+    "file_name": "completion_gateway.py",
+    "functions": [
+      {
+        "name": "CompletionGateway::_convert_messages",
+        "complexity": 25
+      },
+      {
+        "name": "CompletionGateway::stream",
+        "complexity": 56
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/gemini_gateway.py",
+    "file_name": "gemini_gateway.py",
+    "functions": [
+      {
+        "name": "GeminiGateway::_extract_response_parts",
+        "complexity": 27
+      },
+      {
+        "name": "GeminiGateway::_convert_messages",
+        "complexity": 31
+      },
+      {
+        "name": "GeminiGateway::_restore_assistant_parts",
+        "complexity": 49
+      },
+      {
+        "name": "GeminiGateway::stream",
+        "complexity": 63
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/ollama_gateway.py",
+    "file_name": "ollama_gateway.py",
+    "functions": [
+      {
+        "name": "OllamaGateway::stream",
+        "complexity": 22
+      },
+      {
+        "name": "OllamaGateway::_convert_messages",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/openai_gateway.py",
+    "file_name": "openai_gateway.py",
+    "functions": [
+      {
+        "name": "OpenaiGateway::_parse_response",
+        "complexity": 16
+      },
+      {
+        "name": "OpenaiGateway::stream",
+        "complexity": 22
+      },
+      {
+        "name": "OpenaiGateway::_convert_input",
+        "complexity": 23
+      },
+      {
+        "name": "OpenaiGateway::_build_content_parts",
+        "complexity": 27
+      }
+    ]
+  },
+  {
+    "path": "vnag/gateways/openrouter_gateway.py",
+    "file_name": "openrouter_gateway.py",
+    "functions": [
+      {
+        "name": "OpenrouterGateway::_convert_messages",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "vnag/local.py",
+    "file_name": "local.py",
+    "functions": [
+      {
+        "name": "_extract_param_spec",
+        "complexity": 17
+      },
+      {
+        "name": "LocalManager::_load_tools_from_files",
+        "complexity": 20
+      },
+      {
+        "name": "_clean_derived_schema",
+        "complexity": 56
+      }
+    ]
+  },
+  {
+    "path": "vnag/mcp.py",
+    "file_name": "mcp.py",
+    "functions": [
+      {
+        "name": "McpManager::_connect_server",
+        "complexity": 16
+      },
+      {
+        "name": "McpManager::execute_tool",
+        "complexity": 16
+      },
+      {
+        "name": "_parse_server_config",
+        "complexity": 17
+      },
+      {
+        "name": "_canonicalize_schema",
+        "complexity": 20
+      },
+      {
+        "name": "format_mcp_tool_result",
+        "complexity": 24
+      },
+      {
+        "name": "McpManager::_run_loop",
+        "complexity": 26
+      },
+      {
+        "name": "McpManager::reconnect_server",
+        "complexity": 27
+      },
+      {
+        "name": "McpManager::_submit",
+        "complexity": 31
+      },
+      {
+        "name": "McpManager::_startup_servers",
+        "complexity": 35
+      }
+    ]
+  },
+  {
+    "path": "vnag/path_policy.py",
+    "file_name": "path_policy.py",
+    "functions": [
+      {
+        "name": "_validate_raw_path",
+        "complexity": 19
+      },
+      {
+        "name": "PathPolicy::resolve",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "vnag/profile.py",
+    "file_name": "profile.py",
+    "functions": [
+      {
+        "name": "build_tool_contracts",
+        "complexity": 18
+      },
+      {
+        "name": "_detect_host_memory",
+        "complexity": 22
+      },
+      {
+        "name": "_detect_resources",
+        "complexity": 23
+      }
+    ]
+  },
+  {
+    "path": "vnag/storage.py",
+    "file_name": "storage.py",
+    "functions": [
+      {
+        "name": "SessionIndexStore::sync",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/_image.py",
+    "file_name": "_image.py",
+    "functions": [
+      {
+        "name": "_parse_webp",
+        "complexity": 16
+      },
+      {
+        "name": "_parse_jpeg",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/_local_search.py",
+    "file_name": "_local_search.py",
+    "functions": [
+      {
+        "name": "_expand_braces",
+        "complexity": 19
+      },
+      {
+        "name": "_parse_rg_matches",
+        "complexity": 19
+      },
+      {
+        "name": "_glob_python_fallback",
+        "complexity": 23
+      },
+      {
+        "name": "run_glob",
+        "complexity": 26
+      },
+      {
+        "name": "run_grep",
+        "complexity": 26
+      },
+      {
+        "name": "_glob_to_regex",
+        "complexity": 31
+      },
+      {
+        "name": "_grep_python_fallback",
+        "complexity": 47
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/_patch.py",
+    "file_name": "_patch.py",
+    "functions": [
+      {
+        "name": "_read_update_line",
+        "complexity": 25
+      },
+      {
+        "name": "apply_hunks",
+        "complexity": 27
+      },
+      {
+        "name": "parse_patch",
+        "complexity": 31
+      },
+      {
+        "name": "_preflight_patch",
+        "complexity": 44
+      },
+      {
+        "name": "apply_patch",
+        "complexity": 46
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/_search.py",
+    "file_name": "_search.py",
+    "functions": [
+      {
+        "name": "_LazyStringSetting::get",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/file_tools.py",
+    "file_name": "file_tools.py",
+    "functions": [
+      {
+        "name": "_read_lines",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/subagent_tools.py",
+    "file_name": "subagent_tools.py",
+    "functions": [
+      {
+        "name": "_resolve_child_route",
+        "complexity": 18
+      },
+      {
+        "name": "run_subagent",
+        "complexity": 18
+      },
+      {
+        "name": "collect_child_stream",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "vnag/tools/terminal_tools.py",
+    "file_name": "terminal_tools.py",
+    "functions": [
+      {
+        "name": "run_shell",
+        "complexity": 36
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/app.py",
+    "file_name": "app.py",
+    "functions": [
+      {
+        "name": "VnagApp::_start_chat_turn",
+        "complexity": 16
+      },
+      {
+        "name": "VnagApp::_on_composer_changed",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/clipboard.py",
+    "file_name": "clipboard.py",
+    "functions": [
+      {
+        "name": "_try_native_clipboard",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/commands.py",
+    "file_name": "commands.py",
+    "functions": [
+      {
+        "name": "match_command_arguments",
+        "complexity": 16
+      },
+      {
+        "name": "match_workspace_paths",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/history.py",
+    "file_name": "history.py",
+    "functions": [
+      {
+        "name": "detect_git_branch",
+        "complexity": 19
+      },
+      {
+        "name": "PromptHistory::_load",
+        "complexity": 23
+      },
+      {
+        "name": "project_session_history",
+        "complexity": 29
+      },
+      {
+        "name": "export_session_markdown",
+        "complexity": 30
+      },
+      {
+        "name": "extract_latest_todos",
+        "complexity": 30
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/slash_handlers.py",
+    "file_name": "slash_handlers.py",
+    "functions": [
+      {
+        "name": "_cmd_reload",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/widgets.py",
+    "file_name": "widgets.py",
+    "functions": [
+      {
+        "name": "ComposerArea::_on_key",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "vnag/tui/worker.py",
+    "file_name": "worker.py",
+    "functions": [
+      {
+        "name": "_build_raw_tool_diff",
+        "complexity": 16
+      },
+      {
+        "name": "summarize_tool_call",
+        "complexity": 22
+      },
+      {
+        "name": "TurnRunner::_run_chat_worker",
+        "complexity": 48
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/ask.py",
+    "file_name": "ask.py",
+    "functions": [
+      {
+        "name": "AskDialogManager::_drain_next",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/chat_view.py",
+    "file_name": "chat_view.py",
+    "functions": [
+      {
+        "name": "resolve_safe_open_target",
+        "complexity": 18
+      },
+      {
+        "name": "format_tool_arguments",
+        "complexity": 28
+      },
+      {
+        "name": "HistoryPage::acceptNavigationRequest",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/settings_dialog.py",
+    "file_name": "settings_dialog.py",
+    "functions": [
+      {
+        "name": "AiSettingsPage::refresh_overview",
+        "complexity": 18
+      },
+      {
+        "name": "ToolBrowserPage::populate_tree",
+        "complexity": 19
+      },
+      {
+        "name": "GatewaySettingsPage::init_gateway_pages",
+        "complexity": 29
+      },
+      {
+        "name": "ProfileSettingsPage::save_profile",
+        "complexity": 33
+      },
+      {
+        "name": "GatewaySettingsPage::save_setting",
+        "complexity": 60
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/settings_widgets.py",
+    "file_name": "settings_widgets.py",
+    "functions": [
+      {
+        "name": "ProfileCardDelegate::paint",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/sidebar.py",
+    "file_name": "sidebar.py",
+    "functions": [
+      {
+        "name": "SidebarWidget::_rebuild_sectioned_list",
+        "complexity": 17
+      },
+      {
+        "name": "SidebarWidget::apply_filters",
+        "complexity": 20
+      },
+      {
+        "name": "SessionListWidget::mouseMoveEvent",
+        "complexity": 27
+      },
+      {
+        "name": "SessionItemDelegate::_paint_session_row",
+        "complexity": 41
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/widget.py",
+    "file_name": "widget.py",
+    "functions": [
+      {
+        "name": "AgentWidget::_resolve_model_efforts",
+        "complexity": 17
+      },
+      {
+        "name": "AgentWidget::on_stream_finished",
+        "complexity": 18
+      },
+      {
+        "name": "AgentWidget::eventFilter",
+        "complexity": 23
+      },
+      {
+        "name": "AgentWidget::build_markdown_text",
+        "complexity": 28
+      },
+      {
+        "name": "AgentWidget::display_history",
+        "complexity": 80
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/window.py",
+    "file_name": "window.py",
+    "functions": [
+      {
+        "name": "MainWindow::show_settings_dialog",
+        "complexity": 17
+      },
+      {
+        "name": "MainWindow::cleanup",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "vnag/ui/worker.py",
+    "file_name": "worker.py",
+    "functions": [
+      {
+        "name": "StreamWorker::run",
+        "complexity": 36
+      }
+    ]
+  }
+]

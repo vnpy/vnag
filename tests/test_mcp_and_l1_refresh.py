@@ -1027,13 +1027,28 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
     }
 
     class _RaceSession:
-        def __init__(self, server_name: str, tools: list[str]) -> None:
+        def __init__(self, server_name: str, tools: list[str], *, reverse_schema_keys: bool = False) -> None:
             self._server_name: str = server_name
             self._tools: list[str] = list(tools)
+            self._reverse_schema_keys: bool = reverse_schema_keys
 
         async def list_tools(self, cursor: str | None = None) -> Any:
+            schema_a: dict[str, Any] = {
+                "type": "object",
+                "properties": {"alpha": {"type": "string"}, "beta": {"type": "integer"}},
+                "required": ["alpha", "beta"],
+            }
+            schema_b: dict[str, Any] = {
+                "required": ["beta", "alpha"],
+                "properties": {"beta": {"type": "integer"}, "alpha": {"type": "string"}},
+                "type": "object",
+            }
+            schema = schema_b if self._reverse_schema_keys else schema_a
             return SimpleNamespace(
-                tools=[_make_tool_obj(name, desc=f"{self._server_name}:{name}") for name in self._tools],
+                tools=[
+                    SimpleNamespace(name=name, description=f"{self._server_name}:{name}", inputSchema=schema)
+                    for name in self._tools
+                ],
                 nextCursor=None,
             )
 
@@ -1045,11 +1060,13 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
         ) -> Any:
             return SimpleNamespace(isError=False, content=[SimpleNamespace(text="ok")])
 
+    reverse_keys_box: dict[str, bool] = {"reverse": False}
+
     async def _open_race(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         # 让字典序靠前的 srv_a 故意晚于 srv_b 完成连接，验证快照顺序不受并发完成竞态影响
         if config.name == "srv_a":
             await asyncio.sleep(0.04)
-        return _RaceSession(config.name, tool_order_box[config.name])
+        return _RaceSession(config.name, tool_order_box[config.name], reverse_schema_keys=reverse_keys_box["reverse"])
 
     monkeypatch.setattr(mcp_mod, "_open_mcp_session", _open_race)
 
@@ -1112,8 +1129,9 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
         assert "初版 Alpha" not in skill_s1.description
         assert "常驻 Gamma" not in skill_s1.description
 
-        # 2. MCP 单服务重连且服务端换序返回同类工具：请求前缀工具声明保持字节级一致
+        # 2. MCP 单服务重连且服务端换序返回同类工具并倒置 inputSchema 键序：请求前缀工具声明保持字节级一致
         tool_order_box["srv_a"] = ["a_tool", "z_tool"]
+        reverse_keys_box["reverse"] = True
         engine.reconnect_mcp_server("srv_a")
         list(agent.stream("第三轮"))
         req3 = gateway.requests[2]

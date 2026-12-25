@@ -1,5 +1,6 @@
 """PySide6 可折叠现代侧边栏（等待 / 运行 / 收尾三折叠区 ↔ 56px 折叠图标轨）。"""
 
+from contextlib import suppress
 from pathlib import Path
 import time
 from typing import Final
@@ -284,7 +285,7 @@ class SessionItemDelegate(QtWidgets.QStyledItemDelegate):
 
         painter.restore()
 
-    def _paint_session_row(
+    def _paint_session_row(  # noqa: C901
         self,
         painter: QtGui.QPainter,
         option: QtWidgets.QStyleOptionViewItem,
@@ -989,10 +990,8 @@ class SidebarWidget(QtWidgets.QWidget):
             self._collapsed_sections.remove(section_key)
         else:
             self._collapsed_sections.add(section_key)
-        try:
+        with suppress(OSError):
             save_collapsed_sections(sorted(self._collapsed_sections))
-        except OSError:
-            pass
         self.apply_filters()
 
     def is_section_collapsed(self, section_key: str) -> bool:

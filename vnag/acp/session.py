@@ -493,7 +493,7 @@ class AcpSession:
             self._pending_permissions.clear()
         self.agent.abort_stream()
 
-    def execute_reserved_turn(
+    def execute_reserved_turn(  # noqa: C901
         self,
         prompt_blocks: list[dict[str, Any]],
         cancel_event: threading.Event,
@@ -517,9 +517,10 @@ class AcpSession:
 
             # 阶段 2：首次真实 prompt 立刻开启持久化并落盘（按首条提问生成默认标题），防首轮崩溃丢会话
             if should_persist:
-                if not self.agent.session.name or self.agent.session.name == "默认会话":
-                    if snippet := _extract_default_title(prompt_text):
-                        self.agent.session.name = snippet
+                if (
+                    not self.agent.session.name or self.agent.session.name == "默认会话"
+                ) and (snippet := _extract_default_title(prompt_text)):
+                    self.agent.session.name = snippet
                 self.agent._save_session()
 
             # 阶段 3：消费 TaskAgent 流式输出，推送文本/思考块并归类停机原因与致命错误

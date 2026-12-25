@@ -506,7 +506,7 @@ class McpManager:
         self._retiring_tasks.add(task)
         task.add_done_callback(self._retiring_tasks.discard)
 
-    async def _startup_servers(self) -> None:
+    async def _startup_servers(self) -> None:  # noqa: C901
         """并发连接全部配置的服务；增量发布健康快照，暴露名冲突按配置顺序确定性裁决。"""
         config_order: dict[str, int] = {server_name: idx for idx, server_name in enumerate(self._configs)}
 
@@ -603,7 +603,7 @@ class McpManager:
                 raise ToolError(f"MCP 服务启动超时（>{self._start_timeout:g}s），无法{action}")
             self.started_event.wait(timeout=min(remaining, _SUBMIT_POLL_INTERVAL))
 
-    def _submit[T](
+    def _submit[T](  # noqa: C901
         self,
         coro: Coroutine[Any, Any, T],
         timeout: float,
@@ -770,16 +770,54 @@ def format_mcp_tool_result(result: Any) -> str:
     return sanitize_diagnostic(str(result))
 
 
+_SCHEMA_VALUE_KEYS: Final[frozenset[str]] = frozenset({
+    "items", "additionalProperties", "not", "if", "then", "else", "contains",
+    "unevaluatedProperties", "unevaluatedItems", "propertyNames",
+})
+_SCHEMA_MAP_KEYS: Final[frozenset[str]] = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_SCHEMA_LIST_KEYS: Final[frozenset[str]] = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+
+
+def _canonicalize_schema(value: Any, *, in_schema: bool = True) -> Any:
+    """递归按字典键序规整 MCP inputSchema；仅在 Schema 关键字位置排序字符串型 required，绝不改写 const/enum/default 数据数组。"""
+    if isinstance(value, list):
+        return [_canonicalize_schema(item, in_schema=False) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result: dict[str, Any] = {}
+    for key in sorted(value, key=str):
+        item: Any = value[key]
+        if not in_schema:
+            result[key] = _canonicalize_schema(item, in_schema=False)
+        elif key == "required" and isinstance(item, list) and all(isinstance(x, str) for x in item):
+            result[key] = sorted(item)
+        elif key == "dependentRequired" and isinstance(item, dict):
+            result[key] = {
+                k: sorted(v) if isinstance(v, list) and all(isinstance(x, str) for x in v) else _canonicalize_schema(v, in_schema=False)
+                for k, v in sorted(item.items(), key=lambda pair: str(pair[0]))
+            }
+        elif key in _SCHEMA_MAP_KEYS and isinstance(item, dict):
+            result[key] = {k: _canonicalize_schema(v, in_schema=True) for k, v in sorted(item.items(), key=lambda pair: str(pair[0]))}
+        elif key in _SCHEMA_VALUE_KEYS:
+            result[key] = _canonicalize_schema(item, in_schema=True)
+        elif key in _SCHEMA_LIST_KEYS and isinstance(item, list):
+            result[key] = [_canonicalize_schema(sub, in_schema=True) for sub in item]
+        else:
+            result[key] = _canonicalize_schema(item, in_schema=False)
+    return result
+
+
 def build_server_schemas(server_name: str, mcp_tools: list[Any]) -> tuple[tuple[ToolSchema, ...], tuple[str, ...]]:
-    """将单个 MCP 服务返回的原始工具列表转换为按工具名排序的带服务前缀 ToolSchema 与原始名元组。"""
+    """将单个 MCP 服务返回的原始工具列表转换为按工具名排序、Schema 键序规整的带服务前缀 ToolSchema 与原始名元组。"""
     pairs: list[tuple[ToolSchema, str]] = []
     for mcp_tool in mcp_tools:
         raw_name: str = str(mcp_tool.name)
+        raw_schema: Any = getattr(mcp_tool, "inputSchema", None) or {"type": "object", "properties": {}}
         pairs.append((
             ToolSchema(
                 name=f"{server_name}_{raw_name}",
                 description=mcp_tool.description or "",
-                parameters=getattr(mcp_tool, "inputSchema", None) or {"type": "object", "properties": {}},
+                parameters=_canonicalize_schema(raw_schema),
             ),
             raw_name,
         ))

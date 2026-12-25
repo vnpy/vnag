@@ -2,6 +2,7 @@
 
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 import re
 from typing import cast
@@ -284,10 +285,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _flush_sidebar_width(self) -> None:
         """将防抖后的侧边栏展开宽度原子持久化到磁盘。"""
-        try:
+        with suppress(OSError):
             save_sidebar_width(self._saved_sidebar_width)
-        except OSError:
-            pass
 
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
         """记录展开态侧边栏拖拽宽度并经防抖定时器持久化，避免每帧同步写盘。"""
@@ -538,10 +537,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _persist_settled_sessions(self) -> None:
         """原子持久化已收尾会话 ID 集合（容错忽略磁盘只读异常）。"""
-        try:
+        with suppress(OSError):
             save_settled_sessions(sorted(self._settled_ids))
-        except OSError:
-            pass
 
     def _on_session_busy_changed(self, session_id: str, busy: bool) -> None:
         """响应会话开始/结束执行流式或压缩任务并刷新侧栏工作态指示。"""

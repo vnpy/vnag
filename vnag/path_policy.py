@@ -276,7 +276,7 @@ def _validate_raw_path(raw: str) -> None:
 
     # 统一分隔符后检查 UNC（拦截 \\server、//server、\/server、/\server）与设备/NT 命名空间前缀
     slash_normalized: str = raw.replace("\\", "/")
-    if slash_normalized.startswith("//") or slash_normalized.startswith("/??/"):
+    if slash_normalized.startswith(("//", "/??/")):
         raise PathAccessError(raw, "禁止访问 UNC 共享路径或系统设备路径")
 
     # 拒绝 Windows 驱动器相对路径（如 C:foo.txt）与 NTFS 备用数据流（file.txt:stream）

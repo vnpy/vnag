@@ -74,7 +74,7 @@ class StreamWorker(QtCore.QRunnable):
         self.stopped = True
         self.agent.abort_stream()
 
-    def run(self) -> None:
+    def run(self) -> None:  # noqa: C901
         """消费流式响应并在 finished 前按需生成首次标题，避免与下一轮对话并发竞态。"""
         total_input: int = 0
         total_output: int = 0

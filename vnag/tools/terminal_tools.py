@@ -263,7 +263,7 @@ def _join_readers_until(
     return all(not thread.is_alive() for thread in threads)
 
 
-def run_shell(
+def run_shell(  # noqa: C901
     command: str,
     cwd: str = "",
     timeout: int = 300,

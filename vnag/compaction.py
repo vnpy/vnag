@@ -244,7 +244,6 @@ def build_degraded_summary(
     *,
     dropped_start: int,
     dropped_end: int,
-    allow_history_recall: bool = True,
 ) -> str:
     """在被动溢出自愈遭遇摘要失败时保留旧摘要并追加或合并相邻确定性降级标记。"""
     prior: str = previous_summary.strip()
@@ -256,15 +255,10 @@ def build_degraded_summary(
             prior = prior[: match.start()].rstrip()
 
     dropped_count: int = max(0, dropped_end - effective_start)
-    recall_hint: str = (
-        "原始历史仍完整保存在当前会话中，如需核实早期细节请调用 search_history 回查。"
-        if allow_history_recall
-        else "原始历史仍完整保存在当前会话记录中，但本段未经摘要覆盖。"
-    )
     note: str = (
         f"{DEGRADED_COMPACTION_MARKER}\n"
         f"上下文溢出自愈时模型摘要失败，已跳过 msg #{effective_start}..#{dropped_end - 1}"
-        f"（共 {dropped_count} 条历史消息，本段未经摘要覆盖）。{recall_hint}"
+        f"（共 {dropped_count} 条历史消息，本段未经摘要覆盖）。原始历史仍完整保存在当前会话记录中，但本段未经摘要覆盖。"
     )
     return f"{prior}\n\n{note}" if prior else note
 

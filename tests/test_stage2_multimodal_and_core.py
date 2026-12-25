@@ -201,7 +201,6 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         "subagent_tools.py",
         "_local_search.py",
         "_patch.py",
-        "_history.py",
         "_image.py",
         "_search.py",
     }

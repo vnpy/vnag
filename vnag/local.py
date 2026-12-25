@@ -372,7 +372,7 @@ def _harden_annotation(annotation: Any) -> Any:
     return annotation
 
 
-def _clean_derived_schema(schema: dict[str, Any], *, explicit_titles: frozenset[str]) -> dict[str, Any]:
+def _clean_derived_schema(schema: dict[str, Any], *, explicit_titles: frozenset[str]) -> dict[str, Any]:  # noqa: C901
     """规整自动推导的 JSON Schema：展开非递归 $ref、const 转 enum、保留显式 title 并剥离敏感默认值。"""
     defs: dict[str, Any] = schema["$defs"] if isinstance(schema.get("$defs"), dict) else {}
     keep_defs: set[str] = set()

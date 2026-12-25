@@ -36,7 +36,6 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.tools._history import HISTORY_RECALL_TOOL_NAME, register_history_recall_tool
 from vnag.tools.subagent_tools import FATAL_WARNING_CODES, run_subagent
 
 
@@ -428,38 +427,28 @@ def test_initial_save_failure_releases_busy_lock_without_masking_error_or_leakin
 
 
 # ---------------------------------------------------------------------------
-# 3. 被动溢出时的确定性降级压缩（compaction_degraded）与 search_history 回查
+# 3. 被动溢出时的确定性降级压缩（compaction_degraded）
 # ---------------------------------------------------------------------------
 
 
-def test_passive_overflow_degraded_compaction_preserves_prior_summary_and_recalls_via_search_history(
+def test_passive_overflow_degraded_compaction_preserves_prior_summary(
     tmp_path: Path,
 ) -> None:
     # 场景：已有旧摘要 -> 新轮请求触发上下文溢出 -> 摘要请求失败且无可剪枝超长工具 ->
     # 触发确定性降级压缩：保留旧摘要 + 追加降级标记 + 推进 offset + 递增 epoch + 更新 _usage_valid_from +
-    # 发 WARNING(code="compaction_degraded") -> 重试中模型调用 search_history 回查被跳过的原始历史 -> 正常完成！
+    # 发 WARNING(code="compaction_degraded") -> 重试正常完成且原始历史保留于会话与磁盘
     gw = _ScriptedGateway(
         steps=[
             # 1. 主请求首次触发上下文溢出
             RuntimeError("This model's maximum context length is 128000 tokens"),
             # 2. 被动溢出摘要请求失败（空内容 / 报错）
             [Delta(id="sum-err", event=DeltaEvent.ERROR, payload={"message": "摘要服务不可用"}, finish_reason=FinishReason.ERROR)],
-            # 3. 降级自愈后重试成功：调用 search_history 回查被跳过历史中的关键密钥/口令
-            _tool_deltas(
-                ToolCall(
-                    id="recall-1",
-                    name=HISTORY_RECALL_TOOL_NAME,
-                    arguments={"query": "ALPHA_MAGIC_42", "hidden_only": True},
-                ),
-                resp_id="retry-1",
-            ),
-            # 4. 拿到回查结果后正常收尾
-            _stop_deltas("已通过 search_history 找回 ALPHA_MAGIC_42", resp_id="retry-2"),
+            # 3. 降级自愈后重试成功并正常收尾
+            _stop_deltas("已降级恢复并继续回答", resp_id="retry-1"),
         ]
     )
     engine = AgentEngine(gw, home_dir=tmp_path)
-    register_history_recall_tool(engine)
-    profile = Profile(name="overflow-degrade", prompt="sys", tools=[HISTORY_RECALL_TOOL_NAME])
+    profile = Profile(name="overflow-degrade", prompt="sys", tools=[])
     agent = engine.create_agent(profile, save=True)
     agent.set_model("mock")
 
@@ -480,24 +469,16 @@ def test_passive_overflow_degraded_compaction_preserves_prior_summary_and_recall
         warnings = [d.payload for d in deltas if d.event == DeltaEvent.WARNING]
         assert len(warnings) == 1
         assert warnings[0]["code"] == "compaction_degraded"
-        assert "search_history" in warnings[0]["message"]
 
         # 保留旧摘要 + 追加确定性降级标记
         assert agent.session.summary.startswith("既有旧摘要：已完成模块 A 设计。")
         assert DEGRADED_COMPACTION_MARKER in agent.session.summary
-        assert "search_history" in agent.session.summary
         assert agent.session.offset == 3
         assert agent.session.history_epoch == old_epoch + 1
         assert agent._usage_valid_from >= 4  # 屏蔽压缩前旧助手 90_000 usage
 
-        # 原始历史仍在 session.messages 与磁盘中完好无损，且 search_history 成功召回
-        tool_result_msg = next(m for m in agent.messages if m.tool_results)
-        assert tool_result_msg.tool_results[0].is_error is False
-        assert "ALPHA_MAGIC_42" in tool_result_msg.tool_results[0].content
-        assert "summarized" in tool_result_msg.tool_results[0].content
-
-        # 验证降级非致命，最终回复正常交付
-        assert "".join(d.content or "" for d in deltas) == "已通过 search_history 找回 ALPHA_MAGIC_42"
+        # 验证降级非致命，最终回复正常交付，且原始历史仍完整保存在磁盘
+        assert "".join(d.content or "" for d in deltas) == "已降级恢复并继续回答"
         reloaded = Session.model_validate_json((engine.session_dir / f"{agent.id}.json").read_text(encoding="utf-8"))
         assert DEGRADED_COMPACTION_MARKER in reloaded.summary
         assert any("ALPHA_MAGIC_42" in m.content for m in reloaded.messages)
@@ -582,11 +563,11 @@ def test_degraded_compaction_refuses_token_inflation_and_merges_adjacent_ranges(
     finally:
         engine.close()
 
-    # 2. 相邻区间的连续降级自动合并，且未启用 search_history 时不误导模型调用不存在工具
-    first = build_degraded_summary("既有旧摘要", dropped_start=1, dropped_end=4, allow_history_recall=False)
+    # 2. 相邻区间的连续降级自动合并，且不包含已移出的 search_history 提示
+    first = build_degraded_summary("既有旧摘要", dropped_start=1, dropped_end=4)
     assert "search_history" not in first
     assert "msg #1..#3" in first
-    merged = build_degraded_summary(first, dropped_start=4, dropped_end=7, allow_history_recall=False)
+    merged = build_degraded_summary(first, dropped_start=4, dropped_end=7)
     assert merged.count(DEGRADED_COMPACTION_MARKER) == 1
     assert "msg #1..#6" in merged
     assert merged.startswith("既有旧摘要")

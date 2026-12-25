@@ -21,7 +21,7 @@ def _resolve_path(path: str, mode: PathMode) -> Path:
     return resolve_path_policy().resolve(path, mode)
 
 
-def _read_lines(
+def _read_lines(  # noqa: C901
     target: Path,
     display_path: str,
     *,

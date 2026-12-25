@@ -250,7 +250,7 @@ class BedrockGateway(BaseGateway):
             is_tool_result=True,
         )
 
-    def _convert_messages(
+    def _convert_messages(  # noqa: C901
         self, messages: list[Message]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """
@@ -687,7 +687,7 @@ class BedrockGateway(BaseGateway):
             message=message,
         )
 
-    def stream(self, request: Request) -> Generator[Delta]:
+    def stream(self, request: Request) -> Generator[Delta]:  # noqa: C901
         """流式调用 Bedrock ConverseStream，按块拼装工具参数与完整推理项。"""
         if not self.client:
             self.write_log("LLM客户端未初始化，请检查配置")

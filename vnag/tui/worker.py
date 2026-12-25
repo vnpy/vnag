@@ -1025,7 +1025,7 @@ class TurnRunner:
         with self._lock:
             self._clear_active_refs_locked()
 
-    def _run_chat_worker(
+    def _run_chat_worker(  # noqa: C901
         self,
         *,
         turn_id: int,

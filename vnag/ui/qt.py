@@ -22,7 +22,7 @@ if sys.executable.endswith("pythonw.exe"):
     file_name: str = datetime.now().strftime("%Y%m%d_%H%M%S.log")
     file_path: Path = pythonw_log_folder.joinpath(file_name)
 
-    f: TextIO = open(file_path, "w", buffering=1)  # 行缓冲，便于实时查看
+    f: TextIO = open(file_path, "w", buffering=1)  # noqa: SIM115  # 长期绑定至 sys.stdout/stderr，需贯穿进程生命周期保持打开
     sys.stdout = f
     sys.stderr = f
 
