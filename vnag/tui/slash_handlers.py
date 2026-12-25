@@ -372,7 +372,7 @@ async def _apply_permission(app: "VnagApp", raw_mode: str) -> None:
     cleaned: str = raw_mode.strip().lower()
     if cleaned not in _VALID_PERMISSION_MODES:
         await app._append_notice(
-            f"无效权限模式: {raw_mode}（可选: ask / read_only / full_auto）",
+            f"无效权限模式: {raw_mode}（可选: auto_edits / ask / read_only / full_auto）",
             level="error",
         )
         return

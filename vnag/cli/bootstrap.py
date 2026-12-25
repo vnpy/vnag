@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 import os
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ..agent import TaskAgent
 from ..engine import AgentEngine
@@ -15,11 +15,21 @@ from ..mcp import McpServerConfig
 from ..object import ModelInfo, Profile, SessionMeta, ToolCall
 from ..path_policy import PathPolicy
 from ..profile import agentic_profile
+from ..skill import SkillManager
 from ..tools.subagent_tools import SUBAGENT_TOOL_NAME
 from ..utility import get_default_home_dir, load_json, save_json
 
+PermissionMode = Literal["ask", "auto_edits", "read_only", "full_auto"]
+VALID_PERMISSION_MODES: Final[tuple[PermissionMode, ...]] = (
+    "auto_edits",
+    "ask",
+    "read_only",
+    "full_auto",
+)
+
 CLI_SETTING_FILENAME: Final[str] = "cli_setting.json"
 DEFAULT_CLI_PROFILE_NAME: Final[str] = agentic_profile.name
+WORKSPACE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({"write", "edit", "apply_patch"})
 _PROXY_ENV_KEYS: Final[tuple[str, ...]] = (
     "ALL_PROXY",
     "all_proxy",
@@ -198,7 +208,7 @@ def resolve_initial_profile(
     return engine.get_all_profiles()[0]
 
 
-def _same_directory(left: str, right: str) -> bool:
+def same_directory(left: str, right: str) -> bool:
     """规范化符号链接与路径大小写后比较两个目录是否指向同一物理路径。"""
     with suppress(OSError, ValueError):
         return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
@@ -237,7 +247,7 @@ def resolve_resumed_agent(
     ordered: list[SessionMeta] = metas
     if cwd is not None:
         target_cwd: str = str(cwd)
-        same_cwd: list[SessionMeta] = [m for m in metas if m.cwd and _same_directory(m.cwd, target_cwd)]
+        same_cwd: list[SessionMeta] = [m for m in metas if m.cwd and same_directory(m.cwd, target_cwd)]
         if same_cwd:
             same_ids: set[str] = {m.id for m in same_cwd}
             ordered = [*same_cwd, *(m for m in metas if m.id not in same_ids)]
@@ -357,12 +367,20 @@ def bootstrap_engine(
 
 
 def is_read_only_tool_call(engine: AgentEngine, tool_call: ToolCall) -> bool:
-    """判断工具调用是否属于无工作区副作用的本地只读或待办操作（与 ACP 只读规则对齐）。"""
-    if tool_call.name == "write_todos":
+    """判断工具调用是否属于无工作区副作用的本地只读、技能读取或待办操作（与 ACP 只读规则对齐）。"""
+    if tool_call.name in ("write_todos", SkillManager.TOOL_NAME):
         return True
     if tool_call.name == SUBAGENT_TOOL_NAME and tool_call.arguments.get("read_only", True) is not True:
         return False
     return engine.is_tool_concurrency_safe(tool_call.name)
+
+
+def is_workspace_edit_tool_call(engine: AgentEngine, tool_call: ToolCall) -> bool:
+    """判断工具调用是否属于受 PathPolicy 约束在当前工作区内的本地文件编辑操作。"""
+    return (
+        tool_call.name in WORKSPACE_EDIT_TOOLS
+        and tool_call.name in engine.get_local_schemas()
+    )
 
 
 def lookup_model_info(

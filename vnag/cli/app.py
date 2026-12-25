@@ -6,7 +6,7 @@ import sys
 from typing import cast
 
 from .. import __version__
-from .bootstrap import DEFAULT_CLI_PROFILE_NAME
+from .bootstrap import DEFAULT_CLI_PROFILE_NAME, VALID_PERMISSION_MODES
 from .runner import EXIT_USAGE, OutputFormat, PermissionMode, run_headless_cli
 
 
@@ -72,9 +72,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--permission-mode",
-        choices=("ask", "read_only", "full_auto"),
+        choices=VALID_PERMISSION_MODES,
         default=None,
-        help="工具权限模式（交互 TUI 默认 ask；无头模式默认 read_only，写/Shell 需 full_auto）",
+        help="工具权限模式（交互 TUI 默认 auto_edits；无头模式默认 read_only，可选 auto_edits / full_auto）",
     )
     parser.add_argument(
         "-y",
@@ -187,7 +187,7 @@ def main(argv: list[str] | None = None, *, force_tui: bool = False) -> None:
         raise
 
     resolved_cwd: Path | None = Path(args.cwd).expanduser().resolve() if args.cwd else None
-    effective_tui_mode: PermissionMode = permission_mode or "ask"
+    effective_tui_mode: PermissionMode = permission_mode or "auto_edits"
     run_tui(
         home_dir=str(args.home_dir or ""),
         cwd=resolved_cwd,

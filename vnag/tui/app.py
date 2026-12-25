@@ -166,7 +166,7 @@ class VnagApp(App[None]):
         agent: TaskAgent,
         home_dir: Path,
         cwd: Path,
-        permission_mode: TuiPermissionMode = "ask",
+        permission_mode: TuiPermissionMode = "auto_edits",
         owns_engine: bool = False,
         startup_warnings: list[str] | None = None,
     ) -> None:
@@ -1457,7 +1457,7 @@ def run_tui(
     reasoning: str = "",
     session_id: str = "",
     continue_last: bool = False,
-    permission_mode: TuiPermissionMode = "ask",
+    permission_mode: TuiPermissionMode = "auto_edits",
 ) -> None:
     """无头引导多网关引擎并启动全屏 Textual TUI（支持 `--continue`/`--resume` 续接与安全收尾）。"""
     # 1. 关闭控制台日志并引导多网关引擎

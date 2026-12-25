@@ -22,8 +22,9 @@ LIVE_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({
 
 # 会话权限模式及中文说明（供二级补全与 `/permission` 选择器共享）
 PERMISSION_MODE_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("auto_edits", "工作区内文件编辑自动放行，Shell/MCP 弹窗审批"),
     ("ask", "写文件/Shell/MCP 操作前弹窗审批"),
-    ("read_only", "仅放行本地只读与待办工具，拒绝副作用"),
+    ("read_only", "仅放行本地只读、技能与待办工具，拒绝副作用"),
     ("full_auto", "自动放行当前 Profile 允许的全部工具"),
 )
 
@@ -57,7 +58,7 @@ SLASH_COMMANDS: Final[tuple[SlashCommandSpec, ...]] = (
     SlashCommandSpec("/model", "/model [id]", "选择或切换当前网关的模型"),
     SlashCommandSpec("/gateway", "/gateway [name]", "选择或切换已注册厂商网关"),
     SlashCommandSpec("/reasoning", "/reasoning [effort|default]", "设置或重置会话推理强度档位"),
-    SlashCommandSpec("/permission", "/permission [mode]", "切换权限模式（ask / read_only / full_auto）"),
+    SlashCommandSpec("/permission", "/permission [mode]", "切换权限模式（auto_edits / ask / read_only / full_auto）"),
     SlashCommandSpec("/profile", "/profile [name]", "选择或按名称切换智能体 Profile"),
     SlashCommandSpec("/fork", "/fork [name]", "基于当前会话历史创建分支会话"),
     SlashCommandSpec("/compact", "/compact", "手动执行上下文滚动摘要压缩"),

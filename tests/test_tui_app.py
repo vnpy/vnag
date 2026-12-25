@@ -1066,10 +1066,10 @@ def test_tui_p33_banner_status_todo_activity_shortcuts_args_and_image_attachment
             await pilot.pause()
             popup = app.query_one("#slash-popup", OptionList)
             assert composer.slash_popup_visible is True
-            assert "(1/3)" in str(popup.border_title or "")
+            assert "(1/4)" in str(popup.border_title or "")
             await pilot.press("tab")
             await pilot.pause()
-            assert composer.text == "/permission ask"
+            assert composer.text == "/permission auto_edits"
             composer.clear()
 
             # 5. 发送含 @chart.png 与越界 @../outside.png 的消息：合法图片自动挂载，越界被拒
@@ -1401,6 +1401,128 @@ def test_tui_polish_review_regressions(tmp_path: Path) -> None:
         assert agent.tracer is orig_tracer
         assert agent.approve is orig_approve
         assert agent.ask_handler is orig_ask_handler
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        engine.close()
+
+
+def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path) -> None:
+    from vnag.object import ToolError
+    from vnag.tui.worker import ApproveDecision, ApproveRequested, InteractionGate
+
+    ws: Path = (tmp_path / "ws_perm").resolve()
+    ws.mkdir()
+    other_ws: Path = (tmp_path / "other_ws_perm").resolve()
+    other_ws.mkdir()
+    home_dir: Path = (tmp_path / "home_perm").resolve()
+    policy = PathPolicy(cwd=ws, home_dir=home_dir)
+    engine = AgentEngine(_TuiFakeGateway(), home_dir=home_dir, path_policy=policy)
+    engine.init()
+    engine_no_policy = AgentEngine(_TuiFakeGateway(), home_dir=tmp_path / "home_no_policy")
+    engine_no_policy.init()
+    try:
+        profile = engine.get_profile("全能助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=False, path_policy=policy)
+
+        events: list[object] = []
+        next_decision: list[ApproveDecision] = ["deny", "deny", "deny_always", "deny", "deny"]
+
+        def _post(ev: object) -> None:
+            events.append(ev)
+            if isinstance(ev, ApproveRequested):
+                decision: ApproveDecision = next_decision.pop(0) if next_decision else "deny"
+                gate.resolve_approve(ev.request_id, ev.tool_name, decision)
+
+        gate = InteractionGate(cwd=ws, permission_mode="auto_edits", post_event=_post)
+        gate.begin_turn(1)
+        approve = gate.make_approve_callback(agent)
+
+        # auto_edits 自动放行本地工作区编辑、get_skill 与只读 subagent，不触发弹窗
+        assert approve(ToolCall(id="w1", name="write", arguments={"path": "a.txt", "content": "x"})) is True
+        assert approve(ToolCall(id="e1", name="edit", arguments={"path": "a.txt", "old_string": "x", "new_string": "y"})) is True
+        assert approve(ToolCall(id="p1", name="apply_patch", arguments={"patch": ""})) is True
+        assert approve(ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "demo"})) is True
+        assert approve(ToolCall(id="sub_ro", name="subagent", arguments={"task": "inspect", "read_only": True})) is True
+        assert events == []
+
+        # run_shell 与可写 subagent 在 auto_edits 下仍必须弹窗审批
+        assert approve(ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"})) is False
+        assert approve(ToolCall(id="sub_rw", name="subagent", arguments={"task": "edit", "read_only": False})) is False
+        assert len(events) == 2
+        assert isinstance(events[0], ApproveRequested) and events[0].tool_name == "run_shell"
+        assert isinstance(events[1], ApproveRequested) and events[1].tool_name == "subagent"
+
+        # 切到 ask 对 write 选 deny_always 后，再切回 auto_edits 或 full_auto 仍须尊重显式永久拒绝
+        gate.permission_mode = "ask"
+        assert approve(ToolCall(id="w2", name="write", arguments={"path": "b.txt", "content": "x"})) is False
+        assert len(events) == 3
+        gate.permission_mode = "auto_edits"
+        assert approve(ToolCall(id="w3", name="write", arguments={"path": "c.txt", "content": "x"})) is False
+        assert len(events) == 3
+        gate.permission_mode = "full_auto"
+        assert approve(ToolCall(id="w4", name="write", arguments={"path": "d.txt", "content": "x"})) is False
+        assert approve(ToolCall(id="sh2", name="run_shell", arguments={"command": "echo ok"})) is True
+        assert len(events) == 3
+
+        # 外部直接构造的 Agent 若未绑定 PathPolicy 或工作区与 TUI cwd 不一致，auto_edits 不得静默放行
+        gate.reset_session_memory()
+        gate.permission_mode = "auto_edits"
+        agent_no_policy = engine_no_policy.create_agent(profile, save=False)
+        approve_no_policy = gate.make_approve_callback(agent_no_policy)
+        assert approve_no_policy(ToolCall(id="np1", name="write", arguments={"path": "x.txt", "content": "x"})) is False
+        assert len(events) == 4
+
+        agent_other_ws = engine.create_agent(
+            profile,
+            save=False,
+            path_policy=PathPolicy(cwd=other_ws, home_dir=home_dir),
+        )
+        approve_other_ws = gate.make_approve_callback(agent_other_ws)
+        assert approve_other_ws(ToolCall(id="ow1", name="write", arguments={"path": "y.txt", "content": "y"})) is False
+        assert len(events) == 5
+
+        # read_only 放行 get_skill，但对 write 抛出 ToolError
+        gate.permission_mode = "read_only"
+        assert approve(ToolCall(id="sk2", name="get_skill", arguments={"skill_name": "demo"})) is True
+        with pytest.raises(ToolError, match="只读权限模式"):
+            approve(ToolCall(id="w5", name="write", arguments={"path": "e.txt", "content": "x"}))
+    finally:
+        engine_no_policy.close()
+        engine.close()
+
+
+def test_tui_app_default_permission_mode_is_auto_edits(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.status import StatusBar
+
+    ws: Path = (tmp_path / "ws_def_perm").resolve()
+    ws.mkdir()
+    home_dir: Path = (tmp_path / "home_def_perm").resolve()
+    policy = PathPolicy(cwd=ws, home_dir=home_dir)
+    engine = AgentEngine(_TuiFakeGateway(), home_dir=home_dir, path_policy=policy)
+    engine.init()
+
+    async def _scenario() -> None:
+        profile = engine.get_profile("开发助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=False, path_policy=policy)
+        agent.set_model("fake-model-a")
+
+        app = VnagApp(engine=engine, agent=agent, home_dir=home_dir, cwd=ws)
+        assert app.permission_mode == "auto_edits"
+        assert app._gate.permission_mode == "auto_edits"
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            status_bar = app.query_one(StatusBar)
+            assert "auto_edits" in status_bar.metrics_text
+            await app._dispatch_user_input("/permission ask")
+            assert app.permission_mode == "ask"
+            await app._dispatch_user_input("/permission auto_edits")
+            assert app.permission_mode == "auto_edits"
 
     try:
         asyncio.run(_scenario())

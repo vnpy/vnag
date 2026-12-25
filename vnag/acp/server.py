@@ -71,7 +71,7 @@ class AcpServer:
         default_gateway: str = "",
         default_model: str = "",
         default_profile: str = DEFAULT_PROFILE_NAME,
-        permission_mode: PermissionMode = "ask",
+        permission_mode: PermissionMode = "auto_edits",
         enable_image: bool = False,
         owns_engine: bool = False,
         list_page_size: int = _DEFAULT_LIST_PAGE_SIZE,

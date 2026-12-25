@@ -1,7 +1,7 @@
 """
 ACP `configOptions` 模型目录映射、推理档位联动与会话 Profile 派生。
 
-初读建议先看 `derive_session_profile`（能力与 plan 模式派生）与 `build_config_options`（四大选项组装）。
+初读建议先看 `derive_session_profile`（能力与 plan 模式派生）与 `build_config_options`（会话配置选项组装）。
 """
 
 from collections.abc import Sequence
@@ -9,6 +9,10 @@ import hashlib
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from ..cli.bootstrap import (
+    VALID_PERMISSION_MODES as VALID_PERMISSION_MODES,
+    PermissionMode as PermissionMode,
+)
 from ..compaction import resolve_model_info
 from ..engine import AgentEngine
 from ..gateways.catalog import list_static_models
@@ -20,11 +24,13 @@ from ..profile import (
     mark_dynamic_profile,
     resolve_session_prompt,
 )
+from ..skill import SkillManager
 
 # ACP configOptions 标准配置项 ID
 MODEL_CONFIG_ID: Final[str] = "model"
 REASONING_CONFIG_ID: Final[str] = "reasoning_effort"
 MODE_CONFIG_ID: Final[str] = "mode"
+PERMISSION_CONFIG_ID: Final[str] = "permission"
 PROFILE_CONFIG_ID: Final[str] = "profile"
 
 DEFAULT_REASONING_VALUE: Final[str] = "default"  # 未指定推理强度档位时的哨兵值
@@ -35,12 +41,11 @@ MAX_CATALOG_MODELS: Final[int] = 256  # 单次返回的模型选项最大数量
 MAX_OPTION_VALUE_LEN: Final[int] = 128  # 单个选项 value 字符串最大长度
 
 SessionMode = Literal["default", "plan"]
-PermissionMode = Literal["ask", "full_auto"]
 
 type _ConfigOption = dict[str, Any]
 type _ModelChoiceMap = dict[str, tuple[str, str]]  # option value -> (gateway_name, model_id)
 
-# Plan 只读规划模式下允许保留的本地只读与规划工具集合
+# Plan 只读规划模式下允许保留的本地只读、技能与规划工具集合
 _PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
     "read",
     "read_image",
@@ -49,6 +54,7 @@ _PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
     "web_search",
     "web_fetch",
     "list_subagent_models",
+    SkillManager.TOOL_NAME,
     "write_todos",
     "search_history",
 })
@@ -171,6 +177,7 @@ def build_config_options(
     current_model: str,
     current_effort: str | None,
     current_mode: SessionMode,
+    current_permission: PermissionMode = "auto_edits",
     current_profile_name: str,
     profile_locked: bool,
     model_cache: dict[str, list[ModelInfo]] | None = None,
@@ -182,6 +189,7 @@ def build_config_options(
     - `model` 按网关分组（`SessionConfigSelectGroup`），展示名包含网关信息且总数 ≤ 256；
     - `reasoning_effort` 按当前模型静态/缓存能力动态生成，不支持推理档位时省略；
     - `mode` 提供 `default` / `plan` 供 T3 Code 计划模式自动联动；
+    - `permission` 提供 `auto_edits` / `ask` / `read_only` / `full_auto` 对齐宿主权限档位；
     - `profile` 在首轮对话前可切换，进入对话后锁定当前项以保持系统提示词一致。
     """
     options: list[_ConfigOption] = []
@@ -205,6 +213,7 @@ def build_config_options(
         options.append(reasoning_option)
 
     options.append(_build_mode_option(current_mode))
+    options.append(_build_permission_option(current_permission))
     options.append(
         _build_profile_option(engine, current_profile_name, profile_locked=profile_locked)
     )
@@ -346,7 +355,7 @@ def _build_reasoning_option(
 
 
 def _build_mode_option(current_mode: SessionMode) -> _ConfigOption:
-    """构造 `mode` 选项（仅提供 `default` / `plan`，不绕过宿主审批策略）。"""
+    """构造 `mode` 选项（仅提供 `default` / `plan`，不放宽当前权限模式）。"""
     return {
         "id": MODE_CONFIG_ID,
         "name": "Mode",
@@ -357,12 +366,44 @@ def _build_mode_option(current_mode: SessionMode) -> _ConfigOption:
             {
                 "value": "default",
                 "name": "Default",
-                "description": "标准执行模式，写文件与命令执行遵循宿主审批策略",
+                "description": "标准执行模式，工具审批按当前 permission 权限模式生效",
             },
             {
                 "value": "plan",
                 "name": "Plan",
                 "description": "只读规划模式，执行层强制禁止写文件、Shell 与外部写操作",
+            },
+        ],
+    }
+
+
+def _build_permission_option(current_permission: PermissionMode) -> _ConfigOption:
+    """构造 `permission` 选项（不设 category 避免与 mode 抢快捷键，对齐 T3 Code 四档权限）。"""
+    return {
+        "id": PERMISSION_CONFIG_ID,
+        "name": "Permission",
+        "type": "select",
+        "currentValue": current_permission,
+        "options": [
+            {
+                "value": "auto_edits",
+                "name": "Auto-Accept Edits",
+                "description": "工作区内文件编辑自动放行，Shell 与外部工具需审批",
+            },
+            {
+                "value": "ask",
+                "name": "Approval Required",
+                "description": "写文件、Shell 与外部工具均需人工审批",
+            },
+            {
+                "value": "read_only",
+                "name": "Read-Only",
+                "description": "仅放行只读、技能与待办工具，拒绝写文件与命令执行",
+            },
+            {
+                "value": "full_auto",
+                "name": "Full Access",
+                "description": "自动放行当前会话允许的全部工具（本地文件受 PathPolicy 约束，Shell 按宿主权限执行）",
             },
         ],
     }

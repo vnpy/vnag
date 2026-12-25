@@ -677,3 +677,200 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
     )
     assert code_mtime == 0
     assert json.loads(out_mtime.getvalue())["session_id"] == sid_a
+
+
+def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws: Path = (tmp_path / "ws_auto_edits").resolve()
+    ws.mkdir()
+    (ws / "note.txt").write_text("old\n", encoding="utf-8")
+    home_dir: Path = (tmp_path / "home_auto_edits").resolve()
+    skill_dir: Path = home_dir / "skills" / "cli-demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: cli-demo-skill\ndescription: cli skill test\n---\nCLI_SKILL_OK\n",
+        encoding="utf-8",
+    )
+
+    # 1. is_read_only_tool_call / is_workspace_edit_tool_call 判定边界
+    gw_probe = _ScriptGateway(steps=[])
+    eng_probe = AgentEngine(gw_probe, home_dir=home_dir)
+    eng_probe.init()
+    try:
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="1", name="get_skill", arguments={"skill_name": "cli-demo-skill"})) is True
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="2", name="write_todos", arguments={})) is True
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="3", name="subagent", arguments={"task": "x", "read_only": False})) is False
+        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="4", name="write", arguments={})) is True
+        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="5", name="edit", arguments={})) is True
+        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="6", name="apply_patch", arguments={})) is True
+        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="7", name="run_shell", arguments={})) is False
+        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="8", name="mcp_write", arguments={})) is False
+    finally:
+        eng_probe.close()
+
+    # 2. 无头 read_only 放行 get_skill，拒绝工作区编辑时按最小授权优先提示 auto_edits
+    gw_ro = _ScriptGateway(
+        steps=[
+            [
+                Delta(
+                    id="ro1",
+                    tool_calls=[
+                        ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "cli-demo-skill"}),
+                        ToolCall(id="wr1", name="write", arguments={"path": "blocked.txt", "content": "no"}),
+                    ],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="ro2", content="已读取技能", finish_reason=FinishReason.STOP)],
+        ]
+    )
+
+    def _boot_ro(**kwargs: Any) -> tuple[AgentEngine, str]:
+        eng = AgentEngine(gw_ro, home_dir=kwargs["home_dir"], path_policy=kwargs.get("path_policy"))
+        eng.init()
+        return eng, eng.default_gateway_name
+
+    monkeypatch.setattr(cli_runner, "bootstrap_engine", _boot_ro)
+    out_ro = io.StringIO()
+    err_ro = io.StringIO()
+    assert (
+        cli_runner.run_headless_cli(
+            prompt="读技能",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            model="script-model",
+            permission_mode="read_only",
+            output_format="json",
+            save=False,
+            stdout=out_ro,
+            stderr=err_ro,
+        )
+        == 0
+    )
+    ro_results = {r.id: r for r in gw_ro.requests[1].messages[-1].tool_results}
+    assert ro_results["sk1"].is_error is False and "CLI_SKILL_OK" in ro_results["sk1"].content
+    assert ro_results["wr1"].is_error is True
+    assert "--permission-mode auto_edits" in ro_results["wr1"].content
+    assert "--permission-mode auto_edits" in err_ro.getvalue()
+    assert not (ws / "blocked.txt").exists()
+
+    # 3. 无头 auto_edits 放行工作区 write/edit/apply_patch，拦截越界补丁、run_shell 与真实挂载的 MCP 工具
+    from vnag.mcp import McpManager
+    from vnag.object import ToolSchema
+
+    class _FakeMcpManager(McpManager):
+        def __init__(self) -> None:
+            super().__init__(configs={})
+            self._schema = ToolSchema(
+                name="demo_mcp_action",
+                description="fake mcp",
+                parameters={"type": "object", "properties": {}},
+            )
+
+        def list_tools(self) -> list[ToolSchema]:
+            return [self._schema]
+
+        def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
+            return "MCP_EXECUTED"
+
+    valid_patch: str = (
+        "*** Begin Patch\n"
+        "*** Update File: note.txt\n"
+        "@@\n"
+        "-new\n"
+        "+patched\n"
+        "*** End Patch"
+    )
+    escape_patch: str = (
+        "*** Begin Patch\n"
+        "*** Add File: ../outside_patch.txt\n"
+        "+escape\n"
+        "*** End Patch"
+    )
+    gw_ae = _ScriptGateway(
+        steps=[
+            [
+                Delta(
+                    id="ae1",
+                    tool_calls=[
+                        ToolCall(id="w1", name="write", arguments={"path": "ok.txt", "content": "done"}),
+                        ToolCall(id="e1", name="edit", arguments={"path": "note.txt", "old_string": "old", "new_string": "new"}),
+                        ToolCall(id="p_ok", name="apply_patch", arguments={"patch": valid_patch}),
+                        ToolCall(id="p_esc", name="apply_patch", arguments={"patch": escape_patch}),
+                        ToolCall(id="esc", name="write", arguments={"path": "../outside.txt", "content": "bad"}),
+                        ToolCall(id="sh1", name="run_shell", arguments={"command": "echo nope"}),
+                        ToolCall(id="mcp1", name="demo_mcp_action", arguments={}),
+                    ],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="ae2", content="auto_edits完成", finish_reason=FinishReason.STOP)],
+        ]
+    )
+
+    def _boot_ae(**kwargs: Any) -> tuple[AgentEngine, str]:
+        eng = AgentEngine(gw_ae, home_dir=kwargs["home_dir"], path_policy=kwargs.get("path_policy"), mcp_configs={})
+        eng.init()
+        eng.add_profile(
+            Profile(
+                name="MCP编辑测试",
+                prompt="系统",
+                tools=["read", "write", "edit", "apply_patch", "run_shell", "demo_mcp_action"],
+            )
+        )
+        view = eng.with_mcp(_FakeMcpManager())
+        return view, view.default_gateway_name
+
+    monkeypatch.setattr(cli_runner, "bootstrap_engine", _boot_ae)
+    out_ae = io.StringIO()
+    err_ae = io.StringIO()
+    assert (
+        cli_runner.run_headless_cli(
+            prompt="编辑并尝试命令",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            profile="MCP编辑测试",
+            model="script-model",
+            permission_mode="auto_edits",
+            output_format="json",
+            save=False,
+            stdout=out_ae,
+            stderr=err_ae,
+        )
+        == 0
+    )
+    assert (ws / "ok.txt").read_text(encoding="utf-8") == "done"
+    assert (ws / "note.txt").read_text(encoding="utf-8") == "patched\n"
+    assert not (tmp_path / "outside.txt").exists()
+    assert not (tmp_path / "outside_patch.txt").exists()
+    ae_results = {r.id: r for r in gw_ae.requests[1].messages[-1].tool_results}
+    assert ae_results["w1"].is_error is False
+    assert ae_results["e1"].is_error is False
+    assert ae_results["p_ok"].is_error is False
+    assert ae_results["p_esc"].is_error is True
+    assert ae_results["esc"].is_error is True
+    assert ae_results["sh1"].is_error is True and "无头工作区编辑模式" in ae_results["sh1"].content
+    assert ae_results["mcp1"].is_error is True and "无头工作区编辑模式" in ae_results["mcp1"].content
+
+    # 4. CLI 入口默认权限：--task --permission-mode auto_edits 透传，交互模式默认 auto_edits
+    from types import ModuleType
+
+    captured_headless: list[dict[str, Any]] = []
+    captured_tui: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli_app, "run_headless_cli", lambda **kw: (captured_headless.append(kw), 0)[1])
+    cli_app.main(["--task", "测试编辑", "--permission-mode", "auto_edits"])
+    assert captured_headless[-1]["permission_mode"] == "auto_edits"
+
+    fake_tui_app = ModuleType("vnag.tui.app")
+    fake_tui_app.run_tui = lambda **kw: captured_tui.append(kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vnag.tui.app", fake_tui_app)
+
+    class _FakeTty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sys, "stdin", _FakeTty())
+    cli_app.main([])
+    assert captured_tui[-1]["permission_mode"] == "auto_edits"

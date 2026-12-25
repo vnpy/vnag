@@ -18,7 +18,12 @@ import zlib
 
 import pytest
 
-from vnag.acp.config import DEFAULT_PROFILE_NAME, MAX_CATALOG_MODELS, build_config_options
+from vnag.acp.config import (
+    DEFAULT_PROFILE_NAME,
+    MAX_CATALOG_MODELS,
+    PermissionMode,
+    build_config_options,
+)
 from vnag.acp.mcp_bridge import normalize_server_name, parse_acp_mcp_servers
 from vnag.acp.protocol import (
     INTERNAL_ERROR,
@@ -141,7 +146,7 @@ class _AcpTestHarness:
         engine: AgentEngine,
         *,
         default_profile: str = DEFAULT_PROFILE_NAME,
-        permission_mode: str = "ask",
+        permission_mode: PermissionMode | None = "ask",
         enable_image: bool = False,
         list_page_size: int = 100,
     ) -> None:
@@ -149,14 +154,14 @@ class _AcpTestHarness:
         self._s2c = _ByteQueueStream()
         # 内存测试流仅实现测试所需的 readline/write/flush 鸭子类型接口
         self._transport = StdioJsonRpcTransport(self._c2s, self._s2c)  # type: ignore[arg-type]
-        self.server = AcpServer(
-            engine,
-            self._transport,
-            default_profile=default_profile,
-            permission_mode="full_auto" if permission_mode == "full_auto" else "ask",
-            enable_image=enable_image,
-            list_page_size=list_page_size,
-        )
+        server_kwargs: dict[str, Any] = {
+            "default_profile": default_profile,
+            "enable_image": enable_image,
+            "list_page_size": list_page_size,
+        }
+        if permission_mode is not None:
+            server_kwargs["permission_mode"] = permission_mode
+        self.server = AcpServer(engine, self._transport, **server_kwargs)
         self._req_seq: int = 0
         self.updates: list[dict[str, Any]] = []
         self.permission_requests: list[dict[str, Any]] = []
@@ -342,6 +347,14 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
         assert opts["reasoning_effort"]["category"] == "thought_level"
         assert opts["mode"]["category"] == "mode"
         assert [o["value"] for o in opts["mode"]["options"]] == ["default", "plan"]
+        assert "category" not in opts["permission"]
+        assert opts["permission"]["currentValue"] == "ask"
+        assert [o["value"] for o in opts["permission"]["options"]] == [
+            "auto_edits",
+            "ask",
+            "read_only",
+            "full_auto",
+        ]
         assert opts["profile"]["currentValue"] == "全能助手"
         assert [item["value"] for item in opts["profile"]["options"]] == ["全能助手"]
 
@@ -361,7 +374,7 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
         opts_plain = {opt["id"]: opt for opt in set_plain["configOptions"]}
         assert "reasoning_effort" not in opts_plain
 
-        # 同值重设保持幂等
+        # 同值重设保持幂等；探测期切换 permission 同样不递增 history_epoch 且不产生磁盘残留
         agent = engine.get_agent(sid)
         assert agent is not None
         epoch_before = agent.session.history_epoch
@@ -369,6 +382,11 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
             "session/set_config_option",
             {"sessionId": sid, "configId": "model", "value": "DeepSeek/plain-chat"},
         )
+        set_perm = harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "read_only"},
+        )
+        assert {o["id"]: o for o in set_perm["configOptions"]}["permission"]["currentValue"] == "read_only"
         assert agent.session.history_epoch == epoch_before
 
         # 探测期 list 不暴露未落盘会话，close 后 session/ 与 log/ 均零残留
@@ -856,6 +874,12 @@ def test_mid_turn_config_change_rejected_while_turn_active(tmp_path: Path) -> No
             {"sessionId": sid, "configId": "mode", "value": "plan"},
         )
         assert err["code"] == INVALID_PARAMS
+
+        err_perm = harness.request_expect_error(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "full_auto"},
+        )
+        assert err_perm["code"] == INVALID_PARAMS
 
         perm_release.set()
         resp = harness.wait_response(prompt_req, timeout=5.0)
@@ -1648,5 +1672,221 @@ def test_close_timeout_silences_late_tracer_updates_and_returns_cancelled(
         assert harness.updates == []
     finally:
         tool_release.set()
+        harness.close()
+        engine.close()
+
+
+# 20. 默认 auto_edits、四档 permission configOption、get_skill 只读豁免与 Plan/PathPolicy/deny_always 边界
+def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) -> None:
+    from vnag.acp import cli as acp_cli
+
+    assert acp_cli.parse_args([]).permission_mode == "auto_edits"
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "edit_me.txt").write_text("alpha\n", encoding="utf-8")
+
+    # 在隔离 home_dir 下放置一个测试 Skill，验证 get_skill 在各模式下免弹窗
+    home_dir = tmp_path / "vnag_home"
+    skill_dir = home_dir / "skills" / "perm-demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: perm-demo-skill\ndescription: demo skill for permission test\n---\nSKILL_BODY_OK\n",
+        encoding="utf-8",
+    )
+
+    scripts = [
+        # 第 1 轮（默认 auto_edits）：write + edit + get_skill 免弹窗；越界 write 仍受 PathPolicy 阻断；run_shell 仍弹窗
+        [
+            Delta(
+                id="r1-1",
+                tool_calls=[
+                    ToolCall(id="w1", name="write", arguments={"path": "created.txt", "content": "ok"}),
+                    ToolCall(
+                        id="e1",
+                        name="edit",
+                        arguments={"path": "edit_me.txt", "old_string": "alpha", "new_string": "beta"},
+                    ),
+                    ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
+                    ToolCall(id="esc1", name="write", arguments={"path": "../escape.txt", "content": "bad"}),
+                    ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="r1-2", content="第一轮完成", finish_reason=FinishReason.STOP)],
+        # 第 2 轮（切到 ask）：get_skill 免弹窗，write 弹窗并被 reject_always 永久拒绝
+        [
+            Delta(
+                id="r2-1",
+                tool_calls=[
+                    ToolCall(id="sk2", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
+                    ToolCall(id="w2", name="write", arguments={"path": "denied.txt", "content": "no"}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="r2-2", content="第二轮完成", finish_reason=FinishReason.STOP)],
+        # 第 3 轮（切回 auto_edits）：已被 reject_always 的 write 仍须被拒绝，不绕过显式拒绝记忆
+        [
+            Delta(
+                id="r3-1",
+                tool_calls=[
+                    ToolCall(id="w3", name="write", arguments={"path": "still_denied.txt", "content": "no"}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="r3-2", content="第三轮完成", finish_reason=FinishReason.STOP)],
+        # 第 4 轮（切到 read_only）：get_skill 放行，edit 抛出 ToolError 且不弹窗
+        [
+            Delta(
+                id="r4-1",
+                tool_calls=[
+                    ToolCall(id="sk4", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
+                    ToolCall(
+                        id="e4",
+                        name="edit",
+                        arguments={"path": "edit_me.txt", "old_string": "beta", "new_string": "gamma"},
+                    ),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="r4-2", content="第四轮完成", finish_reason=FinishReason.STOP)],
+        # 第 5 轮（mode=default + permission=full_auto）：reject_always 永久拒绝仍高于 full_auto，未拒绝的 run_shell 自动放行
+        [
+            Delta(
+                id="r5-1",
+                tool_calls=[
+                    ToolCall(id="w5", name="write", arguments={"path": "full_auto_denied.txt", "content": "no"}),
+                    ToolCall(
+                        id="sh5",
+                        name="run_shell",
+                        arguments={"command": f'"{sys.executable}" -c "print(\'SHELL_OK\')"'},
+                    ),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="r5-2", content="第五轮完成", finish_reason=FinishReason.STOP)],
+        # 第 6 轮（permission=auto_edits + mode=plan）：plan 仍为最高优先级硬拒 write，但放行 get_skill
+        [
+            Delta(
+                id="r6-1",
+                tool_calls=[
+                    ToolCall(id="sk6", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
+                    ToolCall(id="w6", name="write", arguments={"path": "plan_blocked.txt", "content": "no"}),
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="r6-2", content="第六轮完成", finish_reason=FinishReason.STOP)],
+    ]
+    engine, gw, _ = _build_engine(tmp_path, scripts_a=scripts)
+    # 传入 permission_mode=None 以真实测试 AcpServer 默认权限模式（auto_edits）
+    harness = _AcpTestHarness(engine, default_profile="全能助手", permission_mode=None)
+    perm_replies: list[dict[str, Any]] = [
+        {"outcome": {"outcome": "selected", "optionId": "reject_once"}},  # r1 run_shell
+        {"outcome": {"outcome": "selected", "optionId": "reject_always"}},  # r2 write
+    ]
+    harness.on_permission = lambda _p: perm_replies.pop(0)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        new_res = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})
+        sid = new_res["sessionId"]
+        opts = {opt["id"]: opt for opt in new_res["configOptions"]}
+        assert opts["permission"]["currentValue"] == "auto_edits"
+
+        # 第 1 轮：仅 run_shell 触发 1 次审批；write/edit/get_skill 全部免弹窗成功；../escape.txt 被 PathPolicy 拦截
+        r1 = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第一轮"}]})
+        assert r1["stopReason"] == "end_turn"
+        assert (workspace / "created.txt").read_text(encoding="utf-8") == "ok"
+        assert (workspace / "edit_me.txt").read_text(encoding="utf-8") == "beta\n"
+        assert not (tmp_path / "escape.txt").exists()
+        assert len(harness.permission_requests) == 1
+        assert harness.permission_requests[0]["toolCall"]["kind"] == "execute"
+        r1_results = {r.id: r for r in gw.requests[1].messages[-1].tool_results}
+        assert r1_results["sk1"].is_error is False and "SKILL_BODY_OK" in r1_results["sk1"].content
+        assert r1_results["esc1"].is_error is True
+        assert r1_results["sh1"].is_error is True
+
+        # 第 2 轮：切换为 ask，仅 write 触发 1 次审批（选 reject_always），get_skill 不弹窗
+        set_ask = harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "ask"},
+        )
+        assert {o["id"]: o for o in set_ask["configOptions"]}["permission"]["currentValue"] == "ask"
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第二轮"}]})
+        assert len(harness.permission_requests) == 2
+        assert harness.permission_requests[1]["toolCall"]["kind"] == "edit"
+        assert not (workspace / "denied.txt").exists()
+
+        # 第 3 轮：切回 auto_edits，reject_always 记忆仍优先阻断 write（不弹窗也不写入）
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "auto_edits"},
+        )
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第三轮"}]})
+        assert len(harness.permission_requests) == 2
+        assert not (workspace / "still_denied.txt").exists()
+
+        # 第 4 轮：切换为 read_only，get_skill 成功，edit 直接返回只读错误且不弹窗
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "read_only"},
+        )
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第四轮"}]})
+        assert len(harness.permission_requests) == 2
+        assert (workspace / "edit_me.txt").read_text(encoding="utf-8") == "beta\n"
+        r4_results = {r.id: r for r in gw.requests[-1].messages[-1].tool_results}
+        assert r4_results["sk4"].is_error is False
+        assert r4_results["e4"].is_error is True and "只读权限模式" in r4_results["e4"].content
+
+        # 第 5 轮：mode=default + permission=full_auto，已被 reject_always 的 write 仍须拒绝，run_shell 自动放行
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "full_auto"},
+        )
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第五轮"}]})
+        assert len(harness.permission_requests) == 2
+        assert not (workspace / "full_auto_denied.txt").exists()
+        r5_results = {r.id: r for r in gw.requests[-1].messages[-1].tool_results}
+        assert r5_results["w5"].is_error is True
+        assert r5_results["sh5"].is_error is False and "SHELL_OK" in r5_results["sh5"].content
+
+        # 第 6 轮：切换为 permission=auto_edits + mode=plan，plan 硬守卫仍高于 auto_edits，且放行 get_skill
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "auto_edits"},
+        )
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "mode", "value": "plan"},
+        )
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第六轮"}]})
+        assert len(harness.permission_requests) == 2
+        assert not (workspace / "plan_blocked.txt").exists()
+        r6_results = {r.id: r for r in gw.requests[-1].messages[-1].tool_results}
+        assert r6_results["sk6"].is_error is False and "SKILL_BODY_OK" in r6_results["sk6"].content
+        assert r6_results["w6"].is_error is True and "plan" in r6_results["w6"].content
+
+        # 非法 permission 值必须返回 INVALID_PARAMS
+        bad_err = harness.request_expect_error(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "invalid_mode"},
+        )
+        assert bad_err["code"] == INVALID_PARAMS
+
+        # close -> load 冷恢复后，运行期 permission 重置为服务端默认 auto_edits（不随会话 JSON 持久化）
+        harness.request(
+            "session/set_config_option",
+            {"sessionId": sid, "configId": "permission", "value": "read_only"},
+        )
+        harness.request("session/close", {"sessionId": sid})
+        loaded = harness.request("session/load", {"sessionId": sid, "cwd": str(workspace), "mcpServers": []})
+        loaded_opts = {opt["id"]: opt for opt in loaded["configOptions"]}
+        assert loaded_opts["permission"]["currentValue"] == "auto_edits"
+    finally:
         harness.close()
         engine.close()

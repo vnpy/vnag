@@ -21,16 +21,17 @@ from ..path_policy import PathPolicy
 from ..tools.subagent_tools import FATAL_WARNING_CODES
 from ..tracer import setup_logging
 from .bootstrap import (
+    PermissionMode as PermissionMode,
     apply_agent_overrides,
     bootstrap_engine,
     is_read_only_tool_call,
+    is_workspace_edit_tool_call,
     resolve_home_dir_arg,
     resolve_initial_model,
     resolve_initial_profile,
     resolve_resumed_agent,
 )
 
-PermissionMode = Literal["ask", "read_only", "full_auto"]
 OutputFormat = Literal["text", "json"]
 
 EXIT_OK: int = 0
@@ -87,23 +88,32 @@ def _reject_headless_ask(_payload: AskPayload) -> str:
 def build_headless_approve(
     engine: AgentEngine,
     *,
-    permission_mode: Literal["read_only", "full_auto"],
+    permission_mode: Literal["read_only", "auto_edits", "full_auto"],
     stderr: TextIO,
 ) -> Callable[[ToolCall], bool]:
-    """构造无头模式的同步工具审批回调：full_auto 全放行，read_only 仅放行只读工具与待办。"""
+    """构造无头模式的同步工具审批回调：full_auto 全放行，auto_edits 放行工作区编辑，read_only 仅只读。"""
     def _approve(tool_call: ToolCall) -> bool:
         if tool_call.name == "ask_user":
             return True
         if permission_mode == "full_auto" or is_read_only_tool_call(engine, tool_call):
             return True
+        is_edit: bool = is_workspace_edit_tool_call(engine, tool_call)
+        if permission_mode == "auto_edits" and is_edit:
+            return True
+
+        mode_label: str = "无头工作区编辑模式" if permission_mode == "auto_edits" else "无头只读模式"
+        if permission_mode == "read_only" and is_edit:
+            suggestion: str = "--permission-mode auto_edits（工作区编辑）或 --permission-mode full_auto（或 -y）"
+        else:
+            suggestion = "--permission-mode full_auto（或 -y）"
 
         _write_stderr(
             stderr,
-            f"无头模式已拒绝工具 [{tool_call.name}]：确认副作用后请追加 --permission-mode full_auto（或 -y）",
+            f"无头模式已拒绝工具 [{tool_call.name}]：确认副作用后请追加 {suggestion}",
         )
         raise ToolError(
-            f"工具 [{tool_call.name}] 需要写入或执行权限；"
-            "当前处于无头只读模式，确认副作用后请使用 --permission-mode full_auto 或 -y"
+            f"工具 [{tool_call.name}] 需要更高执行权限；"
+            f"当前处于{mode_label}，确认副作用后请使用 {suggestion}"
         )
 
     return _approve
@@ -335,7 +345,7 @@ def run_headless_cli(
     if permission_mode == "ask":
         _write_stderr(
             err_stream,
-            "无头模式不支持 --permission-mode ask；请使用 read_only（默认）或 full_auto（或 -y）",
+            "无头模式不支持 --permission-mode ask；请使用 read_only（默认）、auto_edits 或 full_auto（或 -y）",
         )
         return EXIT_USAGE
 

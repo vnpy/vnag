@@ -18,6 +18,7 @@ import threading
 from typing import Any, Final, Self
 
 from ..agent import TaskAgent
+from ..cli.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
 from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
 from ..constant import AttachmentKind, DeltaEvent, FinishReason, Role
 from ..engine import AgentEngine
@@ -29,7 +30,6 @@ from ..path_policy import PathPolicy
 from ..tools._image import IMAGE_MAX_BYTES, inspect_image_bytes
 from ..tools.subagent_tools import (
     FATAL_WARNING_CODES,
-    SUBAGENT_TOOL_NAME,
     get_active_subagent_context,
 )
 from .config import (
@@ -37,10 +37,12 @@ from .config import (
     DEFAULT_REASONING_VALUE,
     MODE_CONFIG_ID,
     MODEL_CONFIG_ID,
+    PERMISSION_CONFIG_ID,
     PLAN_MODE_EXIT_NOTICE,
     PLAN_MODE_SUFFIX,
     PROFILE_CONFIG_ID,
     REASONING_CONFIG_ID,
+    VALID_PERMISSION_MODES,
     PermissionMode,
     SessionMode,
     build_config_options,
@@ -404,6 +406,8 @@ class AcpSession:
                     self._apply_reasoning_option_locked(value)
                 elif config_id == MODE_CONFIG_ID:
                     self._apply_mode_option_locked(value)
+                elif config_id == PERMISSION_CONFIG_ID:
+                    self._apply_permission_option_locked(value)
                 elif config_id == PROFILE_CONFIG_ID:
                     self._apply_profile_option_locked(value)
                 else:
@@ -658,6 +662,7 @@ class AcpSession:
             current_model=self.agent.model,
             current_effort=self.agent.session.reasoning_effort,
             current_mode=self._mode,
+            current_permission=self._permission_mode,
             current_profile_name=self._base_profile.name,
             profile_locked=self._has_user_turns(),
             model_cache=self._model_cache,
@@ -714,6 +719,18 @@ class AcpSession:
         if new_mode != self._mode:
             self._mode = new_mode
             self._refresh_agent_profile_locked(mode_changed=True)
+
+    def _apply_permission_option_locked(self, value: str) -> None:
+        """
+        切换当前会话运行期权限模式（不影响历史与前缀缓存）。
+
+        该配置仅保存在内存会话实例中，不写入磁盘会话 JSON；经 `session/load` / `session/resume`
+        冷恢复时将重置为服务端启动时的默认 `permission_mode`。
+        """
+        if value not in VALID_PERMISSION_MODES:
+            raise AcpRpcError(INVALID_PARAMS, f"不支持的权限模式: {value}")
+
+        self._permission_mode = value
 
     def _apply_profile_option_locked(self, value: str) -> None:
         """在首轮用户发言前切换基础 Profile，进入对话后拒绝变更以保护上下文一致性。"""
@@ -980,30 +997,20 @@ class AcpSession:
         )
 
     def _approve_tool(self, tool_call: ToolCall) -> bool:
-        """桥接 `TaskAgent.approve`：执行 Plan 硬守卫、只读直放或发起 `session/request_permission`。"""
+        """桥接 `TaskAgent.approve`：执行 Plan 硬守卫、只读/工作区编辑策略或发起 `session/request_permission`。"""
         # ask_user 走独立 elicitation 表单通道，豁免工具审批防二次弹窗
         if tool_call.name == "ask_user":
             return True
 
         acp_id: str = self._tracer.current_tool_call_id(tool_call)
-        is_writable_subagent: bool = (
-            tool_call.name == SUBAGENT_TOOL_NAME and tool_call.arguments.get("read_only", True) is not True
-        )
-        is_read_only_local: bool = (
-            self._session_engine.is_tool_concurrency_safe(tool_call.name) and not is_writable_subagent
-        )
+        is_read_only_local: bool = is_read_only_tool_call(self._session_engine, tool_call)
 
-        # write_todos 仅更新任务待办清单，无工作区副作用，默认与 plan 模式均直接放行
-        if tool_call.name == "write_todos":
-            self._tracer.mark_in_progress(acp_id)
-            return True
-
-        # Plan 模式下在执行层硬拒绝所有非只读规划白名单工具（写文件、命令执行、技能、外部 MCP 与子代理）
+        # Plan 模式下在执行层硬拒绝所有非只读规划白名单工具（写文件、命令执行、外部 MCP 与可写子代理）
         if self._mode == "plan" and (not is_read_only_local or tool_call.name not in _PLAN_READ_ONLY_TOOLS):
             raise ToolError("当前处于 plan 只读规划模式，禁止执行写文件、命令执行或外部写操作")
 
-        # 本地只读并发安全工具（排除可写子代理）或 full_auto 模式直接放行
-        if is_read_only_local or self._permission_mode == "full_auto":
+        # 本地只读安全工具、技能读取与待办清单直接放行
+        if is_read_only_local:
             self._tracer.mark_in_progress(acp_id)
             return True
 
@@ -1013,6 +1020,7 @@ class AcpSession:
             return False
 
         approval_token: object = object()
+        auto_allowed: bool = False
         with self._turn_lock:
             if (
                 self._closed
@@ -1022,14 +1030,26 @@ class AcpSession:
                 or (sub_aborted is not None and sub_aborted())
             ):
                 return False
+
+            mode: PermissionMode = self._permission_mode
+            if mode == "read_only":
+                raise ToolError("当前处于只读权限模式，禁止执行写文件、命令执行或外部写操作")
             if tool_call.name in self._denied_tools:
                 return False
-            already_approved: bool = tool_call.name in self._approved_tools
-            cancel_event: threading.Event = self._turn_cancel
-            if not already_approved:
+            if (
+                mode == "full_auto"
+                or tool_call.name in self._approved_tools
+                or (
+                    mode == "auto_edits"
+                    and is_workspace_edit_tool_call(self._session_engine, tool_call)
+                )
+            ):
+                auto_allowed = True
+            else:
+                cancel_event: threading.Event = self._turn_cancel
                 self._pending_permissions[approval_token] = cancel_event
 
-        if already_approved:
+        if auto_allowed:
             self._tracer.mark_in_progress(acp_id)
             return True
 

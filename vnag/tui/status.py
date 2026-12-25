@@ -39,6 +39,7 @@ _STYLE_PROFILE: Final[str] = "#c5b2f7"
 # 权限模式徽标配色映射
 _PERMISSION_STYLES: Final[dict[str, str]] = {
     "full_auto": _STYLE_WARN_BOLD,
+    "auto_edits": _STYLE_CACHE,
     "read_only": _STYLE_TOKENS,
     "ask": _STYLE_EFFORT,
 }

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import signal
 import sys
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from .. import __version__
 from ..cli.bootstrap import (
@@ -20,7 +20,7 @@ from ..cli.bootstrap import (
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..tracer import setup_logging
-from .config import DEFAULT_PROFILE_NAME, PermissionMode
+from .config import DEFAULT_PROFILE_NAME, VALID_PERMISSION_MODES, PermissionMode
 from .server import AcpServer
 from .transport import StdioJsonRpcTransport
 
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     transport = StdioJsonRpcTransport(read_stream, write_stream)
-    permission_mode: PermissionMode = "full_auto" if args.permission_mode == "full_auto" else "ask"
+    permission_mode: PermissionMode = cast(PermissionMode, args.permission_mode)
     server = AcpServer(
         engine,
         transport,
@@ -100,9 +100,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--permission-mode",
-        choices=("ask", "full_auto"),
-        default="ask",
-        help="权限审批模式（默认 ask 交由宿主裁决；full_auto 仅用于无交互自动客户端）",
+        choices=VALID_PERMISSION_MODES,
+        default="auto_edits",
+        help="权限审批模式（默认 auto_edits 工作区编辑自动放行；可选 ask / read_only / full_auto）",
     )
     parser.add_argument(
         "--enable-image",
