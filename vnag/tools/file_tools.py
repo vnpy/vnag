@@ -21,6 +21,19 @@ def _resolve_path(path: str, mode: PathMode) -> Path:
     return resolve_path_policy().resolve(path, mode)
 
 
+def _line_prefix(line_number: int) -> str:
+    """生成计入正文预算的行号前缀。"""
+    return f"{line_number}: "
+
+
+def _capped_footer(offset: int, end_line: int) -> str:
+    """字节预算不足时，提示从最后显示行的下一行续读。"""
+    return (
+        f"(Output capped. Showing lines {offset}-{end_line}. "
+        f"Use offset={end_line + 1} to continue.)"
+    )
+
+
 def _read_lines(  # noqa: C901
     target: Path,
     display_path: str,
@@ -30,134 +43,90 @@ def _read_lines(  # noqa: C901
     max_line_length: int = READ_MAX_LINE_CHARS,
     max_bytes: int = READ_MAX_BYTES,
 ) -> tuple[list[tuple[int, str]], int, bool]:
-    """
-    按有界流式窗口读取 UTF-8 文本行并严格控制最终渲染输出不超过 max_bytes。
-
-    预留路径头与最坏续读页脚的 UTF-8 字节预算，每行按 `{line_no}: {text}` 渲染字节累计。
-    """
+    """分块扫描 UTF-8 文本，返回选中的行号与正文、文件总行数和是否因字节预算截断。"""
     file_patch.check_not_binary(target, display_path)
 
-    # 预留顶部路径行、正文与页脚分隔空行及最坏续读页脚的字节预算
-    worst_end: int = offset + limit
-    worst_footer: str = (
-        f"\n\n(Output capped. Showing lines {offset}-{worst_end}. "
-        f"Use offset={worst_end + 1} to continue.)"
-    )
-    overhead_bytes: int = (
-        len(f"{display_path}\n".encode())
-        + len(worst_footer.encode())
-        + 16
-    )
-    body_budget: int = max(0, max_bytes - overhead_bytes)
-
-    # 窗口计数状态
+    # 为路径、正文前后的换行和续读页脚预留空间，另留 16 字节余量。
+    reserved_footer: str = _capped_footer(offset, offset + limit)
+    overhead_bytes: int = len(f"{display_path}\n".encode()) + len(f"\n\n{reserved_footer}".encode()) + 16
+    remaining_bytes: int = max(0, max_bytes - overhead_bytes)
     selected: list[tuple[int, str]] = []
     total_lines: int = 0
-    output_bytes: int = 0
     truncated_by_bytes: bool = False
 
-    # 单行受限缓冲（+2 字符：兼容行尾 \r 并区分是否严格超长）
+    # 多存两个字符，区分恰好到达上限的 CRLF 行和真正超长的行。
     line_cap: int = max_line_length + 2
     line_buffer: list[str] = []
-    line_buffer_len: int = 0
-    line_has_text: bool = False
+    buffered_chars: int = 0
 
     def _wants_next() -> bool:
-        return (
-            not truncated_by_bytes
-            and total_lines + 1 >= offset
-            and len(selected) < limit
-        )
+        return not truncated_by_bytes and total_lines + 1 >= offset and len(selected) < limit
+
+    def _append_piece(chunk: str, start: int, stop: int) -> None:
+        """只保留当前页内每行的有限前缀，跨块时继续填充。"""
+        nonlocal buffered_chars
+        if not _wants_next() or buffered_chars >= line_cap:
+            return
+
+        piece: str = chunk[start : min(stop, start + line_cap - buffered_chars)]
+        if piece:
+            line_buffer.append(piece)
+            buffered_chars += len(piece)
 
     def _flush_line() -> None:
-        """结算当前缓冲行：在窗口外仅计数，在窗口内按单行字符与总字节预算截断入窗。"""
-        nonlocal total_lines, output_bytes, truncated_by_bytes
-        nonlocal line_buffer, line_buffer_len
+        """每个换行或文件末尾的残行只结算一次，页外的行只计数。"""
+        nonlocal total_lines, remaining_bytes, truncated_by_bytes, buffered_chars
 
+        # 计数前判断，和追加片段时指向同一行。
         wanted: bool = _wants_next()
         total_lines += 1
-        raw_line: str = "".join(line_buffer)
-        line_buffer = []
-        line_buffer_len = 0
-
         if not wanted:
             return
 
-        if raw_line.endswith("\r"):
-            raw_line = raw_line[:-1]
+        text: str = "".join(line_buffer).removesuffix("\r")
+        line_buffer.clear()
+        buffered_chars = 0
+        if len(text) > max_line_length:
+            text = f"{text[:max_line_length]}... (line truncated to {max_line_length} chars)"
 
-        if len(raw_line) > max_line_length:
-            text: str = (
-                f"{raw_line[:max_line_length]}... "
-                f"(line truncated to {max_line_length} chars)"
-            )
-        else:
-            text = raw_line
-
-        prefix: str = f"{total_lines}: "
-        prefix_bytes: int = len(prefix.encode())
-        rendered_bytes: int = len(f"{prefix}{text}".encode()) + (
-            1 if selected else 0
-        )
-        if output_bytes + rendered_bytes > body_budget:
-            # 窗口首行即超出剩余预算时，截断首行文本以保证续读 offset 严格递增
-            if not selected and body_budget > prefix_bytes + 20:
-                allowed_text_bytes: int = body_budget - prefix_bytes - 18
-                clipped: str = (
-                    slice_utf8_head(text, allowed_text_bytes) + "... (truncated)"
-                )
-                output_bytes += len(f"{prefix}{clipped}".encode())
-                selected.append((total_lines, clipped))
-            truncated_by_bytes = True
+        # 行间换行占一个字节，首行前的换行已计入路径开销。
+        prefix_bytes: int = len(_line_prefix(total_lines).encode())
+        line_bytes: int = prefix_bytes + len(text.encode()) + (1 if selected else 0)
+        if line_bytes <= remaining_bytes:
+            selected.append((total_lines, text))
+            remaining_bytes -= line_bytes
             return
 
-        output_bytes += rendered_bytes
-        selected.append((total_lines, text))
+        # 后续行留给下一页。首行扣除行号后若剩余超过 20 字节，才截短正文并为提示预留 18 字节。
+        truncated_by_bytes = True
+        if not selected and remaining_bytes > prefix_bytes + 20:
+            clipped: str = slice_utf8_head(text, remaining_bytes - prefix_bytes - 18)
+            selected.append((total_lines, clipped + "... (truncated)"))
 
-    def _append_piece(chunk: str, start: int, stop: int) -> None:
-        """仅在目标窗口内且缓冲未满时追加当前行片段，避免缓存超长行冗余文本。"""
-        nonlocal line_buffer_len
-        if _wants_next() and line_buffer_len < line_cap:
-            piece: str = chunk[start : min(stop, start + line_cap - line_buffer_len)]
-            if piece:
-                line_buffer.append(piece)
-                line_buffer_len += len(piece)
-
-    # 分块流式扫描：在目标窗口外只计行数不缓存正文，防止超大单行撑爆内存
+    # 文本流按字符分块。页满后仍读到文件末尾，以统计总行数并校验 UTF-8。
+    has_unfinished_line: bool = False
     try:
         with target.open("r", encoding="utf-8", newline="\n") as f:
-            while True:
-                chunk: str = f.read(65_536)
-                if not chunk:
-                    break
-
+            while chunk := f.read(65_536):
                 start: int = 0
-                while True:
-                    newline_index: int = chunk.find("\n", start)
-                    if newline_index == -1:
-                        break
+                while (newline_index := chunk.find("\n", start)) != -1:
                     _append_piece(chunk, start, newline_index)
                     _flush_line()
-                    line_has_text = False
                     start = newline_index + 1
 
-                # 保存跨 64 KiB 块边界的残行片段，待遇到下一个换行或 EOF 时冲刷
-                if start < len(chunk):
-                    line_has_text = True
+                has_unfinished_line = start < len(chunk)
+                if has_unfinished_line:
                     _append_piece(chunk, start, len(chunk))
     except UnicodeDecodeError as exc:
         raise ToolError(f'无法读取 "{display_path}": 文件不是有效的 UTF-8 文本。') from exc
     except OSError as exc:
         raise ToolError(f'读取文件失败 "{display_path}": {exc}') from exc
 
-    # 文件末尾无换行时冲刷最后一段残行
-    if line_has_text:
+    if has_unfinished_line:
         _flush_line()
 
     # 空文件（0 行）允许 offset=1 正常返回空页提示，其余越界 offset 显式报错
-    if not truncated_by_bytes and offset > total_lines and not (
-        total_lines == 0 and offset == 1
-    ):
+    if not truncated_by_bytes and offset > total_lines and not (total_lines == 0 and offset == 1):
         raise ToolError(
             f'offset={offset} 超出文件 "{display_path}" 总行数范围（共 {total_lines} 行）。'
         )
@@ -177,10 +146,7 @@ def _format_read(
     end_line: int = lines[-1][0] if lines else max(0, offset - 1)
 
     if truncated_by_bytes:
-        footer: str = (
-            f"(Output capped. Showing lines {offset}-{end_line}. "
-            f"Use offset={end_line + 1} to continue.)"
-        )
+        footer: str = _capped_footer(offset, end_line)
     elif end_line < total_lines:
         footer = (
             f"(Showing lines {offset}-{end_line} of {total_lines}. "
@@ -190,7 +156,7 @@ def _format_read(
         footer = f"(End of file - total {total_lines} lines)"
 
     if lines:
-        numbered: str = "\n".join(f"{num}: {text}" for num, text in lines)
+        numbered: str = "\n".join(_line_prefix(num) + text for num, text in lines)
         return f"{display_path}\n{numbered}\n\n{footer}"
     return f"{display_path}\n{footer}"
 

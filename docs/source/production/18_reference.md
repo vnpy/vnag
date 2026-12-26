@@ -52,6 +52,10 @@
 | `subagent` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 派发临时子代理；仅 `read_only=True` 的调用并发执行 |
 | `list_subagent_models` | `vnag/tools/subagent_tools.py` | 是 | 无 | 列出已注册网关、模型与推理档位 |
 
+使用 `read` 续读时，请用页脚给出的 `offset`。行号从 1 开始，路径、行号、换行和页脚也占用 50 KiB 的输出预算，所以一页可能少于 `limit` 行。单行超过 2000 个字符时只显示前 2000 个字符和截断提示，下一行仍按原文件行号计数。
+
+即使只读第一页，工具也会扫描到文件末尾来统计总行数并校验 UTF-8。文件后半段编码无效时，本次读取也会报错。
+
 `apply_patch` 保留在 1.0 的代码与核心工具集中，本书主线以 `write` / `edit` 讲解文件修改，不展开补丁格式。`Profile.use_skills=True` 时引擎还会追加保留工具 `get_skill`（第 9 章），它不在上表中。
 
 ## 流式事件

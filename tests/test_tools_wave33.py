@@ -120,14 +120,16 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
     assert "End of file - total 4 lines" in page2
 
     # 空文件在 offset=1 时允许返回 EOF 页脚；越界或非法参数抛出 ToolError
-    (workspace / "empty.txt").write_text("", encoding="utf-8")
-    assert "End of file - total 0 lines" in file_tools.read("empty.txt")
+    empty: Path = workspace / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    assert file_tools.read(empty.name) == f"{empty}\n(End of file - total 0 lines)"
     with pytest.raises(ToolError, match="超出"):
         file_tools.read("sample.txt", offset=5)
-    with pytest.raises(ToolError, match="offset"):
-        file_tools.read("sample.txt", offset=0)
-    with pytest.raises(ToolError, match="limit"):
-        file_tools.read("sample.txt", limit=0)
+    for invalid in (0, True):
+        with pytest.raises(ToolError, match="offset"):
+            file_tools.read("sample.txt", offset=invalid)
+        with pytest.raises(ToolError, match="limit"):
+            file_tools.read("sample.txt", limit=invalid)
 
     # 单行超 2000 字符截断
     (workspace / "long.txt").write_text("a" * 2500 + "\nsecond\n", encoding="utf-8")
@@ -161,6 +163,46 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
     for target in ("sub", "missing.txt", "bin.dat", "bad_utf8.txt"):
         with pytest.raises(ToolError):
             file_tools.read(target)
+
+
+def test_read_counts_complete_lines_across_character_chunks(workspace: Path) -> None:
+    target: Path = workspace / "wrapped.txt"
+    # 长行跨过第一个块边界，第二个块在 CR 与 LF 之间结束。
+    target.write_bytes(("汉" * (2 * 65_536 - 3) + "\n甲\r\n\r\n末行").encode())
+
+    excerpt: str = "汉" * 2000
+    assert file_tools.read(target.name, limit=1) == (
+        f"{target}\n1: {excerpt}... (line truncated to 2000 chars)\n\n"
+        "(Showing lines 1-1 of 4. Use offset=2 to continue.)"
+    )
+    assert file_tools.read(target.name, offset=2, limit=3) == (
+        f"{target}\n2: 甲\n3: \n4: 末行\n\n(End of file - total 4 lines)"
+    )
+
+
+def test_read_rejects_invalid_utf8_in_later_chunk_after_page_is_full(workspace: Path) -> None:
+    target: Path = workspace / "late_invalid.txt"
+    target.write_bytes(b"first\n" + b"x" * 70_000 + b"\xff\n")
+
+    with pytest.raises(ToolError, match="不是有效的 UTF-8 文本"):
+        file_tools.read(target.name, limit=1)
+
+
+def test_read_byte_budget_at_three_digit_line_number(workspace: Path) -> None:
+    target: Path = workspace / "numbered.txt"
+    target.write_bytes(b"a\n" * 98 + "甲\n🙂\n末".encode())
+
+    # 固定显示路径，第 100 行连同行号和分隔符恰好耗尽剩余预算。
+    assert file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=108) == (
+        [(99, "甲"), (100, "🙂")], 101, False,
+    )
+    lines, total, capped = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=107)
+    assert (lines, total, capped) == ([(99, "甲")], 101, True)
+    page = file_tools._format_read("sample", lines, offset=99, total_lines=total, truncated_by_bytes=capped)
+    assert page == (
+        "sample\n99: 甲\n\n"
+        "(Output capped. Showing lines 99-99. Use offset=100 to continue.)"
+    )
 
 
 def test_edit_strict_matching_crlf_preservation_and_write_errors(
