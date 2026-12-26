@@ -10,7 +10,7 @@ import inspect
 from pathlib import Path
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from uuid import uuid4
 
 from .compaction import (
@@ -216,6 +216,18 @@ def _validate_callback(callback: object, name: str) -> None:
         raise TypeError(f"{name} 仅支持同步可调用对象，不支持 async 协程或异步生成器")
 
 
+class _SummaryAnchor(NamedTuple):
+    """将摘要窗口与原始用户目标绑定在内存中，供后续请求沿用。"""
+
+    summary: str
+    offset: int  # 保留后缀的首条消息下标
+    goal_index: int  # 被摘要覆盖的原始用户输入下标
+
+    def matches(self, summary: str, offset: int) -> bool:
+        """判断摘要正文和保留起点是否仍与记录一致。"""
+        return self.summary == summary and self.offset == offset
+
+
 class TaskAgent:
     """标准任务智能体：编排单个会话的 ReAct 流式对话、工具调度、上下文压缩与持久化。"""
 
@@ -254,7 +266,7 @@ class TaskAgent:
         # 轮次锚点、出站剪枝水位与压缩后用量有效水位
         self.round_prompt: str = ""
         self.round_start: int = 0  # 最后一轮用户输入在 session.messages 中的起始下标
-        self._summary_anchor: tuple[str, int, int] | None = None  # 绑定 `(summary, offset, anchor_idx)`，防跨轮改写或手工改摘要后残留旧锚点
+        self._summary_anchor: _SummaryAnchor | None = None
         self._pruned_until_index: int = 0  # 出站投影已截断长工具文本的消息下标水位
         self._pruned_attachments_until_index: int = 0  # 出站投影已剥离旧工具附件的消息下标水位
         self._usage_valid_from: int = 0  # 压缩提交时的消息长度水位，屏蔽压缩前旧助手 usage
@@ -1004,14 +1016,14 @@ class TaskAgent:
             child._pruned_until_index = min(self._pruned_until_index, prefix_len)
             child._pruned_attachments_until_index = min(self._pruned_attachments_until_index, prefix_len)
             child._usage_valid_from = min(self._usage_valid_from, prefix_len)
+            anchor: _SummaryAnchor | None = self._summary_anchor
             if (
-                self._summary_anchor is not None
-                and self._summary_anchor[0] == new_summary
-                and self._summary_anchor[1] == new_offset
+                anchor is not None
+                and anchor.matches(new_summary, new_offset)
                 and prefix_len > new_offset
-                and self._summary_anchor[2] < new_offset
+                and anchor.goal_index < new_offset
             ):
-                child._summary_anchor = self._summary_anchor
+                child._summary_anchor = anchor
             else:
                 child._summary_anchor = child._infer_summary_anchor()
 
@@ -1087,7 +1099,7 @@ class TaskAgent:
         messages: list[Message] = self.session.messages
         return index > 1 and has_user_input(messages[index]) and bool(messages[index - 1].tool_results)
 
-    def _infer_summary_anchor(self) -> tuple[str, int, int] | None:
+    def _infer_summary_anchor(self) -> _SummaryAnchor | None:
         """会话加载时若存在切入某轮内部的摘要偏移，跳过工具后轮中转向并推导该轮原始用户起点。"""
         messages: list[Message] = self.session.messages
         offset: int = self.session.offset
@@ -1098,7 +1110,7 @@ class TaskAgent:
             return None
         for index in range(offset - 1, 0, -1):
             if has_user_input(messages[index]) and messages[index].content and not self._is_post_tool_steer(index):
-                return (self.session.summary, offset, index)
+                return _SummaryAnchor(summary=self.session.summary, offset=offset, goal_index=index)
         return None
 
     def _ensure_system_message(self) -> None:
@@ -1158,7 +1170,8 @@ class TaskAgent:
         self._pruned_until_index = min(self._pruned_until_index, limit)
         self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, limit)
         self._usage_valid_from = min(self._usage_valid_from, limit)
-        if self._summary_anchor is not None and (self._summary_anchor[1] >= limit or self._summary_anchor[2] >= limit):
+        anchor: _SummaryAnchor | None = self._summary_anchor
+        if anchor is not None and (anchor.offset >= limit or anchor.goal_index >= limit):
             self._summary_anchor = None
 
     def _last_input_tokens(self) -> int:
@@ -1284,15 +1297,16 @@ class TaskAgent:
     def _format_summary_window_message(self, summary: str, offset: int) -> str:
         """拼装摘要窗口首条提示文本，在活跃轮跨偏移时保留原始目标及已被跨过的最新轮中转向约束。"""
         messages: list[Message] = self.session.messages
-        anchor: int | None = None
-        if self._summary_anchor is not None and self._summary_anchor[:2] == (summary, offset):
-            anchor = self._summary_anchor[2]
+        anchor: _SummaryAnchor | None = self._summary_anchor
+        goal_index: int | None = None
+        if anchor is not None and anchor.matches(summary, offset):
+            goal_index = anchor.goal_index
         elif self.round_start < offset < len(messages) and self.round_prompt:
-            anchor = self.round_start
-        if anchor is None or not (0 < anchor < offset < len(messages)):
+            goal_index = self.round_start
+        if goal_index is None or not (0 < goal_index < offset < len(messages)):
             return f"{SUMMARY_PREFIX}\n{summary}"
 
-        goal_text: str = messages[anchor].content
+        goal_text: str = messages[goal_index].content
         if not goal_text:
             return f"{SUMMARY_PREFIX}\n{summary}"
         if len(goal_text) > 4_000:
@@ -1301,7 +1315,7 @@ class TaskAgent:
         sections: list[str] = [f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}"]
         skipped_steers: list[str] = [
             msg.content.strip()
-            for msg in messages[anchor + 1 : offset]
+            for msg in messages[goal_index + 1 : offset]
             if has_user_input(msg) and msg.content.strip()
         ]
         if skipped_steers:
@@ -1474,7 +1488,7 @@ class TaskAgent:
         self.session.summary = summary
         self.session.offset = preserve_start
         self._summary_anchor = (
-            (summary, preserve_start, self.round_start)
+            _SummaryAnchor(summary=summary, offset=preserve_start, goal_index=self.round_start)
             if self.round_start < preserve_start < len(self.session.messages) and self.round_prompt
             else None
         )

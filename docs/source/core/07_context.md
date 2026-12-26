@@ -77,10 +77,12 @@ summary=已复核两份报告 offset=13
 :pyobject: TaskAgent._get_request_messages
 ```
 
-- 没有摘要时，出站窗口是完整历史经 `_project_messages()` 投影后的副本。
+- 没有摘要时，出站窗口由 `_project_messages()` 投影完整历史得到。
 - 有摘要时，出站窗口是 `[系统消息, 摘要消息, 从 offset 起的尾部历史]`。摘要消息以 `[vnag:session_summary]` 开头。
 
-`_project_messages()` 只修改副本：剪掉旧工具结果的中段、剥离跨网关或跨模型的推理签名（第 16 章）、为空的助手消息补占位文本。`Session.messages` 永远保持原样。
+`offset` 是第一条保留消息的下标。假设你先要求“比较两份报告”，工具返回后又补充“只看费用”。如果切点落在这两条要求之后、任务尚未结束，摘要消息会在正文前列出原始目标和优先采用的转向要求。这样，模型仍能看见你的两条原话。切点如果正好落在普通新一轮的提问上，新问题直接出现在尾部。
+
+`_project_messages()` 遇到需要剪枝的工具结果、不能回放的推理签名或需要占位的空回复时，只修改出站副本。生成窗口不会改写 `Session.messages`。
 
 ### 第一道闸：Spill 溢写
 
@@ -105,9 +107,9 @@ summary=已复核两份报告 offset=13
 :pyobject: advance_prune_watermarks
 ```
 
-**水位只前进，不后退。** 服务端的提示词缓存（Prompt KV Cache）按请求前缀命中。如果每次请求都按“只保留最近 N 步”重新计算哪些消息要剪，每多一步工具调用，就会有一条旧消息从“完整”变成“剪过”，前缀随之改变，缓存每次都失效。单调水位保证一条消息一旦被剪，之后每次请求里它都是同一个样子。
+**在同一段保留历史中，剪枝水位只向前推进。** 已经剪过的消息会继续使用相同的预览，有助于复用服务端的提示词缓存。水位只保存在内存中。提交摘要后，已被摘要覆盖的水位会清零。重载时水位归零，后续触发剪枝时重新推进。
 
-Demo 第 2 轮输入达到 13,000 token，超过 10,000 的阈值，剪掉第一份报告后估算降到阈值以下，于是不再生成摘要；第 3 轮两份报告都被剪掉。
+Demo 第 2 轮检查时，上次输入为 13,000 token，超过 10,000 的固定阈值。剪掉第一份报告的中段后，从上次输入扣除估算节省量，结果已不超过阈值，因此跳过摘要。第 3 轮两份报告都经过了剪枝。
 
 ### 第三道闸：滚动摘要
 
@@ -120,17 +122,21 @@ Demo 第 2 轮输入达到 13,000 token，超过 10,000 的阈值，剪掉第一
 
 | 配置（`Profile` 字段） | 含义 |
 | :--- | :--- |
-| `compaction_threshold` | 上一步输入 token 超过此值时触发；0 表示不按固定阈值触发 |
+| `compaction_threshold` | 单独使用时，仅在轮前检查上次有效输入用量，严格超过阈值才触发。0 表示关闭固定阈值 |
 | `compaction_turns` | 固定阈值模式下保留最近几轮完整原文 |
-| `compaction_ratio` | 按模型窗口比例触发（需要模型元数据里有 `context_window`），与固定阈值同时配置时取较小值；配置后还会在单轮的工具步之间检查 |
+| `compaction_ratio` | 能算出窗口预算时，轮前和工具步之间都检查。上次有效输入用量与请求估算取较大值，达到预算阈值即触发。若同时设置正的固定阈值，取两个阈值中较小的一个 |
 
-触发后先剪枝；剪枝能把估算降到阈值以下就停止。仍然超出时，在用户轮的平衡边界切一刀，把切点之前的历史连同旧摘要发给模型，提示词是 `COMPACTION_PROMPT`，输出上限 1,024 token。成功后写入 `Session.summary`，`offset` 推进到切点，`history_epoch` 加一。Demo 第 4 轮生成了“已导出两份报告”，`offset` 从 1 跳到 11；第 5 轮在旧摘要基础上滚动更新。
+触发后先剪枝，再按估算节省的 token 调低上次输入用量。固定模式下，调整后不超过阈值就停止。窗口模式下，调整后的用量和新的请求估算都低于阈值才停止。
 
-摘要请求失败时发出 `compaction_failed` 告警（非致命），本轮继续；单轮连续失败 2 次后，本轮只剪枝不再尝试摘要（`MAX_COMPACTION_FAIL_STREAK`）。
+仍需压缩时，优先在历史轮次间选择工具调用与结果配对完整的切点。步间如果没有可压缩的旧轮，可以压缩本轮较早的工具步骤。模型根据旧摘要和待压缩的历史生成新摘要。`COMPACTION_PROMPT` 要求控制在 1,024 token 以内，实际请求的输出上限由 `_resolve_max_tokens()` 决定。
+
+所有批次成功后才写入 `Session.summary`，把 `offset` 推进到切点，并将 `history_epoch` 加一。Demo 第 4 轮生成了“已导出两份报告”，`offset` 从 1 推进到 11。第 5 轮在旧摘要基础上滚动更新。
+
+主动摘要失败时发出 `compaction_failed` 告警，本轮继续。单轮连续失败 2 次后，后续主动压缩只剪枝（`MAX_COMPACTION_FAIL_STREAK`）。
 
 ### 上下文溢出自愈
 
-即使提前压缩，厂商仍可能返回“上下文过长”的错误。`vnag/retry.py` 的 `is_context_overflow_error()` 识别这类异常后，`_compact_for_overflow()` 先强力剪枝（只保留最近 1 轮），同一批消息重试仍溢出时才摘要本轮早期步骤；每步最多两次溢出重试。这一切只在首帧前发生（第 5 章）。
+如果在首帧前收到“上下文过长”的异常，`is_context_overflow_error()` 识别后，`_compact_for_overflow()` 会先加强剪枝，同一次处理也可以摘要旧轮。没有旧轮可压且本次剪枝没有新增效果时，才尝试摘要本轮早期步骤。每步最多因溢出重试两次（第 5 章）。
 
 1.0 早期开发快照中的“按 85% 二次重算”和“确定性跳段降级”两条分支已移除，摘要失败会显式告警，不再静默丢弃历史。
 
@@ -149,7 +155,7 @@ Demo 第 2 轮输入达到 13,000 token，超过 10,000 的阈值，剪掉第一
 | 符号 | 位置 | 看什么 |
 | :--- | :--- | :--- |
 | `spill_tool_output`、`resolve_session_spill_dir`、`DEFAULT_MAX_INLINE_TOKENS` | `vnag/spill.py` | 溢写条件、目录与预览格式 |
-| `TaskAgent._get_request_messages`、`_project_messages` | `vnag/agent.py` | 两套视图的分界 |
+| `TaskAgent._get_request_messages`、`_format_summary_window_message`、`_project_messages` | `vnag/agent.py` | 两套视图的分界 |
 | `TaskAgent._prune_context`、`_maybe_compact_session`、`_summarize_context`、`_commit_compaction`、`_compact_for_overflow` | `vnag/agent.py` | 剪枝、摘要与溢出自愈 |
 | `advance_prune_watermarks`、`prune_tool_results`、`select_compaction_cutoff`、`COMPACTION_PROMPT`、`SUMMARY_PREFIX` | `vnag/compaction.py` | 纯函数部分，可单独调用测试 |
 | `is_context_overflow_error` | `vnag/retry.py` | 溢出识别 |

@@ -1126,13 +1126,18 @@ def test_m2_m3_summary_anchor_with_steer_reload_fork_and_manual_override(tmp_pat
         assert "[最新轮中转向要求（优先级高于原始目标）]\n转向约束 B" in in_mem_summary
         assert "步间摘要正文" in in_mem_summary
 
-        # fork 边界：offset-1 清空摘要；offset 处不带锚点且重载一致；offset+2（工具对闭合点）保留锚点
+        # 下标 5 和 9 都是工具配对边界。下标 7 恰好等于摘要偏移，出站仅包含系统提示与摘要。
         f_before = ag.fork(message_count=5, save=False)
         f_exact = ag.fork(message_count=7, save=True)
         f_after = ag.fork(message_count=9, save=True)
         try:
             assert f_before.session.summary == ""
             assert f_exact._summary_anchor is None
+            exact_messages = f_exact._get_request_messages()
+            assert [(msg.role, msg.content) for msg in exact_messages] == [
+                (Role.SYSTEM, "系统提示"),
+                (Role.USER, "[vnag:session_summary]\n步间摘要正文"),
+            ]
             assert f_after._get_request_messages()[1].content == in_mem_summary
             f_exact_id, f_after_id = f_exact.id, f_after.id
         finally:
@@ -1140,11 +1145,10 @@ def test_m2_m3_summary_anchor_with_steer_reload_fork_and_manual_override(tmp_pat
             f_exact.close()
             f_after.close()
 
-        # 手工覆写 session.summary 后旧锚点自动失效
+        # 如果当前轮起点已在保留窗口内，手改摘要后只发送摘要正文。
         ag.session.summary = "手工替换后的新摘要"
         ag.round_start = 9
         assert ag._get_request_messages()[1].content == "[vnag:session_summary]\n手工替换后的新摘要"
-        # 恢复磁盘已保存的原摘要以便重载测试
         sid: str = ag.id
     finally:
         if ag is not None:
@@ -1164,10 +1168,27 @@ def test_m2_m3_summary_anchor_with_steer_reload_fork_and_manual_override(tmp_pat
         assert r_exact is not None and r_after is not None
         try:
             assert r_exact._summary_anchor is None
+            assert r_exact._get_request_messages() == exact_messages
             assert r_after._get_request_messages()[1].content == in_mem_summary
         finally:
             r_exact.close()
             r_after.close()
+
+        # 分别改动摘要与偏移，出站都应回退到重载时识别的当前轮输入 B。
+        reloaded.session.summary = "手工替换后的新摘要"
+        assert reloaded._get_request_messages()[1].content == (
+            "[vnag:session_summary]\n[当前任务原始目标]\n转向约束 B\n\n[历史进展摘要]\n手工替换后的新摘要"
+        )
+
+        reloaded.session.summary = "步间摘要正文"
+        assert reloaded._get_request_messages()[1].content == in_mem_summary
+
+        reloaded.session.offset = 5
+        offset_messages = reloaded._get_request_messages()
+        assert offset_messages[1].content == (
+            "[vnag:session_summary]\n[当前任务原始目标]\n转向约束 B\n\n[历史进展摘要]\n步间摘要正文"
+        )
+        assert offset_messages[2].tool_calls[0].id == "c2"
     finally:
         if reloaded is not None:
             reloaded.close()
