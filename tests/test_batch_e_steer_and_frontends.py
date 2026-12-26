@@ -24,11 +24,12 @@ from vnag.object import (
     Profile,
     Request,
     Response,
+    Session,
     ToolCall,
     Usage,
 )
 from vnag.tui.worker import InteractionGate, SteerInjected, TuiTurnTracer, TurnFinished, TurnNotice, TurnRunner, WorkerEvent
-from vnag.utility import use_home_dir
+from vnag.utility import use_home_dir, write_text_atomic
 
 
 class _ScriptedGateway(BaseGateway):
@@ -210,6 +211,59 @@ def test_steer_mid_tool_and_pre_stop_injection_as_independent_user_messages_and_
             assert len(agent.messages) == 8
         finally:
             forked.close()
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    ("failed_write", "expected_writes"),
+    [
+        ("results", ["task", "results", "results"]),  # 结果写入失败，收尾再试一次
+        ("steer", ["task", "results", "steer"]),  # 转向写入失败，撤回转向后不再写盘
+    ],
+)
+def test_tool_results_survive_session_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_write: str, expected_writes: list[str]
+) -> None:
+    @tool
+    def work() -> str:
+        return "已完成"
+
+    call = ToolCall(id="c1", name="work", arguments={})
+    gateway = _ScriptedGateway(steps=[_tool_deltas(call)])
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.register_tool(work)
+    agent = engine.create_agent(Profile(name="steer", prompt="系统", tools=["work"]), save=True)
+    agent.set_model("steer-model")
+    session_path = engine.session_dir / f"{agent.id}.json"
+    writes: list[str] = []
+
+    def fail_once(path: str | Path, content: str) -> None:
+        if Path(path) == session_path:
+            last = Session.model_validate_json(content).messages[-1]
+            stage = "results" if last.tool_results else last.content
+            writes.append(stage)
+            if stage == failed_write and writes.count(stage) == 1:
+                raise OSError("会话正文写入失败")
+        write_text_atomic(path, content)
+
+    monkeypatch.setattr("vnag.engine.write_text_atomic", fail_once)
+    events: list[DeltaEvent] = []
+    try:
+        with pytest.raises(OSError, match="会话正文写入失败"):
+            for delta in agent.stream("task"):
+                if delta.event is not None:
+                    events.append(delta.event)
+                if delta.event == DeltaEvent.TOOL_START:
+                    assert agent.steer("steer")
+
+        assert writes == expected_writes
+        assert events == [DeltaEvent.TOOL_START, DeltaEvent.TOOL_END]
+        assert len(gateway.requests) == 1
+        assert agent.messages[-2].tool_calls == [call]
+        results = agent.messages[-1].tool_results
+        assert [(result.id, result.content, result.is_error) for result in results] == [("c1", "已完成", False)]
+        assert Session.model_validate_json(session_path.read_bytes()).messages == agent.messages
     finally:
         engine.close()
 
