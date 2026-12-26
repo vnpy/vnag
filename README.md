@@ -145,6 +145,7 @@ VNAG 自带一个 Profile「全能助手」，作为图形界面、命令行、�
 | **Gateway<br/>网关** | `run_completion_gateway.py`<br/>`run_anthropic_gateway.py` | 测试与不同大模型提供商的 API 连接 |
 | **Tool<br/>工具** | `run_local_tool.py`<br/>`run_mcp_tool.py` | 本地工具和 MCP 远程工具调用 |
 | **Agent<br/>智能体** | `run_task_agent.py`<br/>`run_agent_tool.py`<br/>`run_multi_model_subagent.py`<br/>`run_fork_and_effort.py` | 创建配置 `TaskAgent`、主从 `AgentTool`、多网关并发只读咨询 `consult` 与一等 `fork()` / `reasoning_effort` |
+| **宿主调度** | `examples/agent/run_background_tasks_offline.py` | 离线演示后台任务的受理、只读咨询与跨轮汇报 |
 | **UI<br/>界面** | `examples/gui/run_chat_gui.py` | 图形化智能体管理和调试界面 |
 
 运行示例：

@@ -20,6 +20,7 @@ python examples/agent/run_minimal_offline.py
 | 第 7 章 | `python examples/agent/run_compaction_and_spill_offline.py` | 报告溢写、剪枝水位和滚动摘要 |
 | 第二篇 · 第 8 章 | `python examples/agent/run_policy_and_approval_offline.py` | 路径硬拒绝、四档审批和交互回答 |
 | 第 10 章 | `python examples/agent/run_multi_model_subagent.py --offline` | 两个只读子代理并行提供意见 |
+| 第 10 章 | `python examples/agent/run_background_tasks_offline.py` | 主会话连续接单，后台任务按完成顺序分轮汇报 |
 | 第三篇 · 第 11、12 章 | `python examples/cli/run_headless_cli_offline.py` | 回答、诊断和退出码分离 |
 | 第 15 章 | `python examples/acp/run_acp_stdio_offline.py` | 从握手到收到最终响应 |
 

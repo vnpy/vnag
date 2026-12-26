@@ -47,6 +47,10 @@ EXAMPLES: Final[Path] = ROOT / "examples"
             ),
         ),
         (
+            "agent/run_background_tasks_offline.py", (),
+            ("A 已受理 #1", "B 已受理 #2", "#2 已完成 建议保留旧配置", "#1 已完成 已更新配置", "limit=10"),
+        ),
+        (
             "agent/run_multi_model_subagent.py", ("--offline",),
             (
                 "已查询两个候选网关的模型", "综合多模型并行圆桌意见",

@@ -10,6 +10,7 @@ python examples/agent/run_fork_and_effort.py
 python examples/agent/run_compaction_and_spill_offline.py
 python examples/agent/run_policy_and_approval_offline.py
 python examples/agent/run_multi_model_subagent.py --offline
+python examples/agent/run_background_tasks_offline.py
 ```
 
 - 第 1、2、5 章沿着 `add_numbers` 看工具调用和结果如何配对，再读 `vnag/agent.py` 的 `TaskAgent.stream`。
@@ -17,6 +18,7 @@ python examples/agent/run_multi_model_subagent.py --offline
 - 第 7 章先看报告原文的只读路径，再比较两份报告被剪枝的顺序。会话历史保留每轮消息和工具预览，完整报告另存于会话目录。摘要更新后，对照 `offset` 和网关实际收到的消息数。
 - 第 8 章先检查 `vnag/policy.py` 的路径边界。四种模式下都能回答 `ask_user`，示例在需要人工审批时选择拒绝写入。
 - 第 10 章先用 `list_models` 查询两个网关的模型，再看主智能体如何汇总并发的 `consult` 结果。
+- 在后台任务示例中，从 `main()` 看 A 读完后暂停，B 先汇报，再看 `TaskHost` 如何限制同一工作区的写任务、传递取消信号和回收会话。
 
 ## 需 API Key 的实网示例
 

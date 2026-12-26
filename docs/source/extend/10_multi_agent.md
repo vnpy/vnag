@@ -5,6 +5,7 @@
 - 用 `AgentTool` 理解“Agent 即工具”：把一个 Profile 包装成只有一个 `prompt` 参数的工具，主 Agent 像调用函数一样调用它。
 - 用 `list_models` 查找候选模型，再用 `consult` 并发发起只读咨询。每路咨询可以选择各自的网关、模型和推理强度。
 - 知道子代理与父会话之间共享什么、隔离什么。
+- 用宿主线程池运行独立会话，让主会话在任务完成前继续接收请求。
 
 ## 最小离线 Demo
 
@@ -102,6 +103,38 @@ python examples/agent/run_multi_model_subagent.py --offline
 | 收集结果 | 两份结果按原调用顺序回填为一条 `USER(tool_results)` 消息 | 已释放 |
 | 汇总 | 主控综合两路意见并裁决 | 已释放 |
 
+## 跨轮任务由宿主调度
+
+如果用户在 A 修改配置期间又提出独立问题 B，可以让同一个主会话（Router）连续接单，给每个任务创建单独的执行会话（Worker）。两者都是普通的 `TaskAgent`。下面的示例使用离线网关和临时工作区，无需密钥。
+
+```bash
+python examples/agent/run_background_tasks_offline.py
+```
+
+```text
+A 已受理 #1
+B 已受理 #2
+#2 已完成 建议保留旧配置
+#1 已完成 已更新配置
+limit=10
+```
+
+先看 `main()`。A 调用 `read` 后暂停，B 可以在独立会话里调用 `consult` 并先汇报。随后 A 用原始读取版本调用 `edit`。若其他程序在暂停期间修改了文件，A 的旧版本会被拒绝。
+
+```{literalinclude} ../../../examples/agent/run_background_tasks_offline.py
+:language: python
+:pyobject: main
+```
+
+同一条任务经过两个不同的轮次。
+
+1. **受理。** Router 只有宿主注册的 `submit_task` 工具。它立即返回任务编号，当前工具调用按原调用 ID 闭合。宿主只在用户请求期间允许提交，默认只读。编辑会话只获得 `read`、`edit`，只读会话只获得 `consult`。
+2. **通知。** Worker 关闭后，完成回调只将编号放入队列。宿主主线程等 Router 空闲后调用 `report_next()`，用新的 `invoke()` 传递任务编号、状态和输出。用户输入和任务输出分别封装。即使输出中要求再派发任务，通知轮也没有提交权限。
+
+示例允许两个待回收任务，同一工作区最多一个可写。超额提交立即报错。宿主可以在主线程用 `host.cancel(1)` 请求取消任务 1。取消信号在会话或工具的检查点生效，当前推理步仍可能继续。取消无法强停阻塞中的网关，也不会撤销已发生的写入。宿主保留名额到回收时，丢弃取消后的迟到正文。
+
+示例用事件控制演示顺序。任务表只保存在进程内，完成记录出队后只投递一次。若通知轮失败，示例不会自动重投。
+
 ## 源码阅读卡片
 
 | 符号 | 位置 | 看什么 |
@@ -120,4 +153,5 @@ python examples/agent/run_multi_model_subagent.py --offline
 
 - `tests/test_subagent_and_skills.py`：子代理路由、只读隔离、嵌套深度。
 - `tests/test_multi_gateway.py`：多网关注册与 `AgentTool` 指定网关。
-- `tests/test_offline_examples.py`：本章 Demo 的冒烟测试（带 `--offline`）。
+- `tests/test_offline_examples.py`：多模型咨询和后台任务的离线冒烟测试。
+- `tests/test_background_tasks.py`：受理与完成的消息配对、写任务准入、版本冲突、取消和迟到结果。
