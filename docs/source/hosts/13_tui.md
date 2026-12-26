@@ -1,0 +1,104 @@
+# 第 13 章：全屏 TUI（选读）
+
+## 学习目标
+
+- 了解 Textual 全屏终端界面 `VnagApp` 的文件组织。
+- 理解 `TurnRunner` 如何把同步的 `stream()` 桥接到 Textual 的异步事件循环。
+- 掌握斜杠命令与快捷键，知道它们分别落到内核的哪个方法。
+
+## 运行
+
+TUI 需要 Textual：
+
+```bash
+python -m pip install -e ".[tui]"
+vnag cli          # 交互模式，等价于 vnag tui
+```
+
+它与无头 CLI 共用 `--home-dir`、`--cwd`、`--gateway`、`--model`、`--profile`、`--reasoning`、`--continue`、`--resume` 等参数（第 12 章），权限模式默认 `auto_edits`。未安装 Textual 时会提示 `pip install "vnag[tui]"` 并以退出码 2 退出。
+
+TUI 需要真实模型配置，本章没有离线 Demo；界面行为由 `tests/test_tui_app.py` 用 Textual 的无头测试驱动覆盖。
+
+## 原理
+
+### 文件组织
+
+| 文件 | 职责 |
+| :--- | :--- |
+| `vnag/tui/app.py` | `VnagApp` 主应用、布局、快捷键，以及启动入口 `run_tui()` |
+| `vnag/tui/worker.py` | `TurnRunner`（工作线程）、`TuiTurnTracer`（工具卡片）、`InteractionGate`（审批与提问握手），以及线程到界面的消息类型 |
+| `vnag/tui/handlers.py` | 斜杠命令的具体实现，入口 `dispatch_slash_command()` |
+| `vnag/tui/commands.py` | 命令清单 `SlashCommandSpec`、补全、`@` 路径补全与图片附件解析 |
+| `vnag/tui/modals.py` | 审批、提问、选择器三种模态框 |
+| `vnag/tui/widgets.py`、`status.py`、`banner.py` | 对话区控件、状态栏、欢迎头 |
+| `vnag/tui/history.py`、`clipboard.py` | 输入历史与剪贴板 |
+| `vnag/tui/theme.tcss` | Textual 样式表 |
+
+整个包只在交互模式下才被导入，`vnag cli --task` 与核心模块不依赖 Textual。
+
+### 同步内核与异步界面的桥
+
+Textual 运行在 `asyncio` 事件循环上，`TaskAgent.stream()` 却是会阻塞的同步生成器。`TurnRunner.start_chat_turn()` 为每轮启动一个工作线程迭代 `stream()`，把每一帧转换成小型消息对象（`StreamTextChunk`、`ToolCardStarted`、`ToolCardFinished`、`TurnNotice`、`SteerInjected`、`TurnFinished` 等），经 `post_message()` 投递给事件循环。界面只在事件循环里更新，工作线程从不直接操作控件。
+
+工具审批和 `ask_user` 提问需要反方向等待：工作线程里的回调把请求（`ApproveRequested`、`AskUserRequested`）投递给界面，再阻塞等待 `InteractionGate` 里对应的 Future；界面弹出模态框，用户作答后完成 Future，工作线程继续执行。审批框提供 `allow_once`、`allow_always`、`deny`、`deny_always` 四种选择，后两种“总是”会写入会话级的允许或拒绝集合（第 8 章的 `approved_tools`、`denied_tools`）。
+
+`TuiTurnTracer` 继承 `LogTracer`，在 `on_tool_start()` 拿到完整 `ToolCall`，为 `write`、`edit`、`apply_patch` 渲染拟议 Diff，在 `on_tool_end()` 闭合卡片。
+
+### 斜杠命令
+
+| 命令 | 落到内核 |
+| :--- | :--- |
+| `/new`、`/sessions [id]` | `create_agent()`、`get_agent()` |
+| `/model [id]`、`/gateway [name]`、`/reasoning [effort\|default]` | `set_model()`、`set_gateway()`、`set_reasoning_effort()` |
+| `/permission [mode]` | 切换四档权限模式 |
+| `/profile [name]` | 切换 Profile，新建会话 |
+| `/fork [name]` | `TaskAgent.fork()` |
+| `/compact` | `TaskAgent.compact()` |
+| `/reload [mcp <server>]` | `reload_skills()` 或 `reconnect_mcp_server()` |
+| `/export [path]` | 导出为工作区 Markdown 文件 |
+| `/title` | `generate_title()` |
+| `/stats` | 会话统计、Token 与窗口占用 |
+| `/copy [n]`、`/clear`、`/help`、`/exit` | 界面操作 |
+
+### 快捷键
+
+| 快捷键 | 作用 |
+| :--- | :--- |
+| `Ctrl+C` | 有选中内容时复制；生成中时中止（`abort_stream()`）；否则清空输入 |
+| `Esc` | 取消补全或中止当前轮 |
+| `Shift+Tab` | 循环切换推理档位 |
+| `Ctrl+R` | 搜索输入历史 |
+| `Ctrl+O` / `Ctrl+T` | 折叠或展开工具卡片 / 思考块 |
+| `Ctrl+L` | 清屏（不删除会话） |
+| `Ctrl+Q` | 退出并释放引擎 |
+
+生成过程中继续输入并发送，内容会通过 `steer()` 作为转向消息排队（第 6 章）。
+
+## 关键帧：一次需要审批的写入
+
+| 线程 | 事件 |
+| :--- | :--- |
+| 工作线程 | `stream()` 进入 Action，`TuiTurnTracer.on_tool_start()` 发出 `ToolCardStarted`，界面画出 Diff 卡片 |
+| 工作线程 | 审批回调判定为 `ask`，投递 `ApproveRequested` 后阻塞在 `InteractionGate` |
+| 事件循环 | 弹出 `ApproveModal`，用户选择 `allow_once` |
+| 工作线程 | Future 完成，工具执行，`on_tool_end()` 发出 `ToolCardFinished` |
+| 事件循环 | 卡片显示结果；轮次结束后收到 `TurnFinished` |
+
+## 源码阅读卡片
+
+| 符号 | 位置 | 看什么 |
+| :--- | :--- | :--- |
+| `VnagApp`、`run_tui` | `vnag/tui/app.py` | 启动、绑定、消息处理 |
+| `TurnRunner`、`TuiTurnTracer`、`InteractionGate` | `vnag/tui/worker.py` | 线程桥接 |
+| `dispatch_slash_command` | `vnag/tui/handlers.py` | 命令分派 |
+| `SlashCommandSpec`、`match_workspace_paths` | `vnag/tui/commands.py` | 命令清单与 `@` 路径补全（GUI 也复用后者） |
+| `ApproveModal`、`AskUserModal`、`PickerModal` | `vnag/tui/modals.py` | 模态框 |
+
+## 断点观察点
+
+- `TurnRunner._run_chat_worker`：在工作线程里逐帧观察 `delta`。
+- `InteractionGate` 的等待处：观察工作线程如何阻塞、何时被唤醒。
+
+## 对应离线测试
+
+- `tests/test_tui_app.py`：应用启动、命令、审批与提问交互。

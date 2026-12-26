@@ -46,7 +46,7 @@ def _is_safe_segment(session_id: str) -> bool:
 
 def resolve_session_spill_dir(home_dir: object, session_id: str) -> Path | None:
     """
-    安全推导会话私有溢写目录 `home_dir/spill/<session_id>`（不创建目录）。
+    安全推导会话私有溢写目录 `home_dir/spill/<session_id>`，不创建目录。
 
     若 session_id 非法，或 `spill` 目录 / 会话目录已指向符号链接或 Windows junction
     导致真实路径偏离预期，则返回 None 以安全降级关闭 Spill，避免扩大只读白名单。

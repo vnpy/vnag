@@ -27,7 +27,7 @@ class DeltaEvent(StrEnum):
 
     TOOL_START = "tool_start"  # TaskAgent 产出（工具执行前），供 UI/CLI 展示调用进度
     TOOL_END = "tool_end"  # TaskAgent 产出（工具结算后），供 UI/CLI 展示成功或失败状态
-    ASK_USER = "ask_user"  # CLI AskCoordinator 产出，通知交互层向用户展示提问并等待答复
+    ASK_USER = "ask_user"  # 保留枚举（当前交互提问经 ask_handler 回调执行）
     WARNING = "warning"  # TaskAgent 产出（截断/压缩失败/迭代上限/熔断），供上层提示或致命判定
     ERROR = "error"  # 网关产出（推理异常），供 TaskAgent 终止本轮并供上层展示错误
     STEER = "steer"  # TaskAgent 产出（轮中转向消息已注入历史），供宿主刷新排队状态与对话流

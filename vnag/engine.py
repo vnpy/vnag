@@ -373,7 +373,7 @@ class AgentEngine:
         self._load_agents()
 
     def list_persisted_sessions(self, *, sync: bool = False) -> list[tuple[SessionMeta, int]]:
-        """返回已持久化到磁盘的可见会话 `(SessionMeta, mtime_ns)`（排除未落盘内存会话）。"""
+        """返回已持久化到磁盘的可见会话 `(SessionMeta, mtime_ns)` 列表（排除未落盘内存会话）。"""
         if sync:
             self.sync_sessions()
         return sorted(

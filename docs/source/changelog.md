@@ -2,9 +2,30 @@
 
 本页面记录 VNAG 的版本更新历史。
 
-## v0.9.1
+## 1.0（开发中，尚未发布）
 
-最新版本。
+当前开发分支的 `vnag.__version__` 仍为 `0.9.1`。从 0.9.1 升级请阅读 [0.9 → 1.0 迁移指南](production/18_migration.md)。
+
+### 新功能
+
+- 纯同步 ReAct 主循环 `TaskAgent.stream()`：只读工具并发执行、写工具串行屏障、审批回调、协作取消与 `finally` 统一回滚
+- 一个引擎注册多个网关，会话级 `reasoning_effort`，一等 `fork()` 分支与轮中转向 `steer()`
+- 内置 `subagent` 工具，支持异构多模型并发只读子代理
+- `PathPolicy` 路径安全边界与 `auto_edits`、`ask`、`read_only`、`full_auto` 四档权限
+- 超长工具输出溢写、单调剪枝水位与滚动摘要，首帧前上下文溢出自愈与瞬态故障重试
+- 统一命令行 `vnag`：无头 CLI、Textual 全屏终端、PySide6 桌面界面与 ACP v1 stdio 服务端
+- 模型能力静态目录 `vnag/catalog.py`
+- 零 API Key 离线教学示例与对应冒烟测试，官方文档按四篇十八章重写
+
+### 调整
+
+- 最低 Python 版本提升至 3.13，厂商 SDK 与界面依赖改为可选安装
+- 桌面界面包由 `ui` 改名为 `gui`，保留 `[ui]` 安装选项、`vnag ui` 命令与 `ui_setting.json`
+- 内置工具改为 14 个扁平名称，工具参数坏 JSON 以 `parse_error` 显式回传
+- MCP 客户端改用官方 `mcp` SDK
+- 移除 RAG 套件、DashScope 与 LiteLLM 网关
+
+## v0.9.1
 
 ### 新功能
 
@@ -242,6 +263,10 @@
 - 整理新的代码开发示例目录
 
 ---
+
+## 0.9.x 时期的模块概览（历史记录）
+
+以下为 0.9.x 版本的模块与工具构成，仅供查阅历史，1.0 的现状见[第 18 章参考手册](production/18_reference.md)。
 
 ### 核心模块
 

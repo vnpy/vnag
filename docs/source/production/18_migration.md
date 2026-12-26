@@ -1,0 +1,112 @@
+# 0.9 → 1.0 迁移指南
+
+本页面向两类读者：
+
+- 使用 **0.9.1 正式版**（PyPI 或 `0.9.1` 标签）的用户；
+- 跟随过 **1.0 开发分支早期快照**（`dev` / `new` 分支）的用户。早期快照里出现过一批后来又被改名或移除的模块，本页单独列出，0.9.1 用户可以跳过这些条目。
+
+1.0 尚未发布，`vnag.__version__` 仍为 `0.9.1`。以下内容按开发分支当前源码整理。
+
+## 升级前先做三件事
+
+1. **备份运行目录。** 退出所有正在使用该目录的程序，把整个 `.vnag/`（至少包括 `session/`、`profile/` 和会话引用的附件）复制一份。1.0 首次打开旧目录时会写入会话索引 `session/_index.json`，0.9.1 无法再直接读取这个目录，见下文“会话数据”。
+2. **准备 Python 3.13。** 1.0 要求 `requires-python >= 3.13`，0.9.1 支持 3.10 起的版本。
+3. **按需重新安装可选依赖。** 0.9.1 把 PySide6 与全部厂商 SDK 都放在核心依赖里；1.0 的核心安装只包含 OpenAI 协议栈，其他按 extra 安装（首页有安装表）。
+
+## 名称与路径对照表
+
+下表列出全部需要修改代码或配置的旧名称。“来源”列为“0.9.1”表示正式版用户需要处理，“开发快照”表示只影响跟随过 1.0 开发分支的用户。
+
+% parity:legacy-names:start
+
+| 来源 | 旧名称 | 1.0 名称 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 0.9.1 | `pip install vnag` 即带 PySide6、QDarkStyle 与全部厂商 SDK | `pip install vnag` 加按需 extra：`[gui]`、`[tui]`、`[mcp]`、`[acp]`、`[gateways]`、`[all]` | 核心安装不再拉起 GUI 与可选 SDK |
+| 0.9.1 | 桌面界面包 `vnag.ui.*`（如 `vnag.ui.window.MainWindow`、`vnag.ui.qt.create_qapp`、`vnag.ui.factory`、`vnag.ui.setting`、`vnag.ui.widget`、`vnag.ui.worker`） | `vnag.gui.*`（`vnag.gui.window.MainWindow`、`vnag.gui.qt.create_qapp`、`vnag.gui.factory`、`vnag.gui.setting`、`vnag.gui.widget`、`vnag.gui.worker`） | 旧目录不再保留，导入必须改写 |
+| 0.9.1 | QDarkStyle 深色主题 | `vnag/gui/style.py` 内置主题 | 无需安装第三方主题包 |
+| 0.9.1 | 知识库界面 `vnag.ui.knowledge`、`vnag.ui.tools.knowledge_tools` | 已移除 | 随 RAG 一并移除 |
+| 0.9.1 | 交互终端 `python -m vnag.cli`（基于 prompt_toolkit 与 rich） | `vnag cli` / `vnag tui`（基于 `textual>=8.0.0`），`vnag cli --task` 为无头模式 | 需安装 `vnag[tui]`；旧的 `vnag/cli/` 交互模块已重写 |
+| 0.9.1 | RAG 模块 `vnag.segmenter`、`vnag.segmenters.*`、`vnag.embedder`、`vnag.embedders.*`、`vnag.vector`、`vnag.vectors.*`（ChromaDB、Qdrant、DuckDB），数据目录 `chroma_db/`、`qdrant_db/`，`[rag]` extra | 已移除，无内置替代 | 需要检索能力时，以本地工具或 MCP 服务的形式接入 |
+| 0.9.1 | `DashscopeGateway`、`LitellmGateway` | 已移除 | 阿里云百炼改用 `BaiLian`，LiteLLM 代理改用 `Completion` |
+| 0.9.1 | 本地工具自动命名 `<模块名>_<函数名>`（下划线转连字符，如 `file-tools_read-file`） | 默认取函数名，内置工具为扁平名称 `read`、`write`、`run_shell` 等 | 旧 Profile 的 `tools` 白名单不会自动映射，需要改写 |
+| 0.9.1 | 内置工具模块 `code_tools`、`datetime_tools`、`network_tools`、`search_tools` | 已移除；联网搜索改为 `web_tools` 中的 `web_search` | 当前 14 个内置工具见第 18 章工具表 |
+| 0.9.1 | MCP 客户端依赖 `fastmcp` | 官方 `mcp` SDK（`vnag[mcp]`） | `mcp_config.json` 的 `mcpServers` 格式不变 |
+| 0.9.1 | 导入 `vnag.utility` 时自动创建 `.vnag/profile/`、`.vnag/session/` | 导入无副作用；`WORKING_DIR`、`TEMP_DIR`、`PROFILE_DIR`、`SESSION_DIR` 仍可导入，访问时才解析路径 | 目录在首次写入时创建 |
+| 0.9.1 | `.vnag/tool_filesystem.json` 中的 `read_allowed`、`write_allowed` | `PathPolicy(cwd=..., read_allowlist=...)` | 不再读取旧配置，额外目录只可授权读取 |
+| 0.9.1 | `TaskAgent.delete_round()`、`TaskAgent.pop_round()` | 已移除 | 如需从早先的历史继续，用 `fork(message_count=...)` 在完整轮次边界另起分支，原会话历史保留 |
+| 0.9.1 | `Profile.max_iterations` 默认值为 `10` | 默认值为 `200` | 要保留原上限，请显式设置为 `10` |
+| 0.9.1 | `TaskAgent._save_session()` | `TaskAgent.save_session()` | 已公开 |
+| 开发快照 | `vnag.path_policy` | `vnag.policy` | 类名 `PathPolicy`、`PathAccessError` 与参数不变 |
+| 开发快照 | `vnag.gateways.catalog` | `vnag.catalog` | `get_model_info`、`list_static_models` 等函数名不变 |
+| 开发快照 | `vnag.compaction` 中的 `is_context_overflow_error`、`is_transient_error`、`parse_retry_after`、`compute_retry_delay` 及重试常量 | `vnag.retry`；常量改名为 `MAX_RETRY_DELAY_SECONDS`、`RETRY_BASE_DELAY_SECONDS`，`MAX_TRANSIENT_RETRIES` 也在此 | 剪枝与摘要仍在 `vnag.compaction` |
+| 开发快照 | `vnag.gui.settings_dialog`、`vnag.gui.settings_widgets`、`vnag.gui._tool_tree` | `vnag.gui.dialog` 子包：`SettingsDialog` 在 `vnag.gui.dialog.settings`，卡片控件在 `card`，工具树在 `tree` | `vnag.gui.widget` 继续重导出 `SettingsDialog` |
+| 开发快照 | `vnag.gui.chat_view` | `vnag.gui.chat` | |
+| 开发快照 | `AskDialogManager.make_handler()` | `AskDialogManager.create_handler()` | 参数不变 |
+| 开发快照 | `vnag.mcp` 的 `DEFAULT_START_TIMEOUT`、`DEFAULT_CALL_TIMEOUT`、`DEFAULT_CLOSE_TIMEOUT` | `DEFAULT_START_TIMEOUT_SECONDS`、`DEFAULT_CALL_TIMEOUT_SECONDS`、`DEFAULT_CLOSE_TIMEOUT_SECONDS` | 数值不变 |
+| 开发快照 | `vnag.tui.slash_handlers`、`vnag.acp.mcp_bridge` | `vnag.tui.handlers`、`vnag.acp.bridge` | |
+| 开发快照 | `vnag.tools._image`、`_patch`、`_local_search`、`_search` | `vnag.tools.helpers.file_image`、`file_patch`、`file_search`、`web_search` | 内部辅助模块 |
+| 开发快照 | `vnag.cli.bootstrap.discover_gateway_models`、`lookup_model_info`，`vnag.acp.config.find_profile`，`same_directory`，`vnag.gateway.non_neg_int` | `list_gateway_models`、`vnag.compaction.resolve_model_info`、`vnag.acp.config.resolve_profile`、`vnag.policy.is_same_directory`、`vnag.gateway.coerce_non_negative_int` | 按 1.0 命名词典统一动词 |
+
+% parity:legacy-names:end
+
+## 保留的兼容入口
+
+桌面界面包改名为 `vnag.gui` 时保留了三项兼容，已有脚本和本地设置不需要修改：
+
+1. `pip install "vnag[ui]"` 仍然有效，等价于 `vnag[gui]`；
+2. `vnag ui` 命令仍然有效，等价于 `vnag gui`；
+3. 桌面界面继续读写 `.vnag/ui_setting.json`，不会丢失已保存的网关类型、常用模型和字体设置。
+
+`AgentEngine.get_all_profiles()` 与 `get_all_agents()` 保持不变；`vnag.gui.widget` 继续重导出 `ErrorDialog`、`GatewayDialog`、`ModelDialog`、`ProfileDialog`、`ToolDialog`。
+
+## 需要改代码的行为变化
+
+### 自定义 `AgentEngine.create_agent()` 的签名
+
+0.9.1 的 `AgentTool.execute()` 以 `create_agent(profile, save=False)` 调用引擎。1.0 总是额外传入关键字参数 `register=False`，需要时还会传 `gateway_name`、`approve`、`path_policy`。如果你继承 `AgentEngine` 并把 `create_agent` 覆写成只接受 `(profile, save)`，`AgentTool` 调用时会抛出 `TypeError`，并以 `is_error=True` 的工具结果回传给模型。1.0 开发早期曾用 `inspect.signature` 探测签名后静默降级，这一探测已经移除。请让覆写方法接受并转发 `**kwargs`。
+
+### 工具参数坏 JSON 不再静默变空字典
+
+网关解析到非法的工具参数 JSON 时，`ToolCall.arguments` 为空字典，同时 `parse_error` 写明原因；引擎不执行该工具，回传 `is_error=True` 的结果让模型自纠。自定义网关请用 `vnag.gateway.build_tool_call()` 构造工具调用（第 3 章）。
+
+### 文件工具的读写范围
+
+把可写工作区设为 `PathPolicy` 的 `cwd`，将额外的只读目录列入 `read_allowlist`，再通过 `AgentEngine(..., path_policy=...)` 传入。文件工具只能在工作区内写入，凭据等受保护路径仍然禁止访问。桌面 GUI 默认没有审批回调，已启用的写入或执行工具不会逐次弹窗确认。升级前请核对启动目录和 Profile 工具白名单，尤其是 `run_shell`，路径策略只校验它的工作目录，无法限制命令进程的文件访问。
+
+### 工具白名单与内置 Profile
+
+- 新的内置 Profile “全能助手”是 GUI、CLI、TUI、ACP 的默认配置，启用 14 个内置工具与技能系统。
+- 旧的“聊天助手”仍是零工具配置，旧会话可以继续打开。
+- 自定义 Profile 中的旧工具名不会自动映射为新名称。实测白名单只含 `file-tools_read-file` 的旧 Profile 可以恢复会话，但下一轮发给模型的工具列表为空。请按第 18 章工具表改写 `tools` 字段。
+
+### 运行目录的确定方式
+
+库调用与 GUI 仍是“当前目录已存在 `.vnag/` 则优先，否则用户主目录”。新的 `vnag cli` / `vnag tui` / `vnag acp` 默认**固定**使用 `~/.vnag/`。旧会话放在项目内 `.vnag/` 的，用命令行打开时需要加 `--home-dir <项目>/.vnag`。
+
+## 会话数据
+
+- **向前兼容**：0.9.1 的 `Session` 字段在 1.0 都保留，新字段有默认值，旧会话 JSON 可以直接打开、续聊和保存。旧会话没有记录网关，空的 `gateway_name` 跟随当前主网关。
+- **不支持来回切换**：1.0 初始化时可能写出 `session/_index.json`，0.9.1 会把它当作会话文件校验并在初始化时失败；0.9.1 重新保存 1.0 会话时也会丢弃新字段。需要回退时，请在独立目录恢复升级前的备份。
+- **ACP 列表**：ACP 只列出记录了绝对 `cwd` 的会话，0.9.1 创建的会话不会出现在 `session/list` 中。
+
+## 1.0 开发快照中被移除的实验行为
+
+以下行为只在 1.0 开发分支早期出现过，0.9.1 中不存在。它们在 1.0 收口阶段被删除，以保持核心源码可读：
+
+| 行为 | 1.0 的处理 |
+| :--- | :--- |
+| 运行时缓存诊断模块 `cache_diag` 与引擎 `cache_diagnostics` 参数 | 移除；前缀稳定性由离线测试守护 |
+| 会话历史回查工具原型 `search_history` | 移除 |
+| `FinishReason.LENGTH` 后注入 `[vnag:continue]` 自动续写 | 移除；改为发出 `length_truncation` 告警并结束本轮。历史中的旧续写消息只读兼容 |
+| 软性 `<system-reminder>` 提醒注入 | 移除；迭代上限、重复调用与协议错误熔断等硬护栏全部保留 |
+| 溢出压缩的 85% 二次重算与确定性跳段降级 | 移除；保留单调剪枝水位与滚动摘要，摘要失败显式告警 |
+
+## 检查清单
+
+- [ ] Python 版本不低于 3.13，按需安装了 `[gui]`、`[tui]`、`[mcp]`、`[gateways]` 等 extra
+- [ ] 代码中的 GUI 导入已改为 `vnag.gui.*`
+- [ ] 不再使用已移除的 RAG 模块、DashScope 与 LiteLLM 网关
+- [ ] 自定义 Profile 的 `tools` 白名单已改为新的工具名
+- [ ] 继承 `AgentEngine` 时，覆写的 `create_agent` 接受 `**kwargs`
+- [ ] 命令行宿主的运行目录符合预期（需要时传 `--home-dir`）
+- [ ] 升级前的 `.vnag/` 备份已妥善保存

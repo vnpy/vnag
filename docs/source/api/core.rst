@@ -1,0 +1,153 @@
+核心模块
+========
+
+顶层 ``vnag/`` 下的 18 个业务模块，按第一篇到第四篇的阅读顺序排列。
+
+vnag
+----
+
+.. automodule:: vnag
+
+数据契约
+--------
+
+vnag.constant
+~~~~~~~~~~~~~
+
+.. automodule:: vnag.constant
+   :members:
+   :show-inheritance:
+
+vnag.object
+~~~~~~~~~~~
+
+.. automodule:: vnag.object
+   :members:
+   :show-inheritance:
+
+模型网关
+--------
+
+vnag.gateway
+~~~~~~~~~~~~
+
+.. automodule:: vnag.gateway
+   :members:
+   :show-inheritance:
+
+vnag.catalog
+~~~~~~~~~~~~
+
+.. automodule:: vnag.catalog
+   :members:
+   :show-inheritance:
+
+工具与引擎
+----------
+
+vnag.local
+~~~~~~~~~~
+
+.. automodule:: vnag.local
+   :members:
+   :show-inheritance:
+
+vnag.engine
+~~~~~~~~~~~
+
+.. automodule:: vnag.engine
+   :members:
+   :show-inheritance:
+
+vnag.agent
+~~~~~~~~~~
+
+.. automodule:: vnag.agent
+   :members:
+   :show-inheritance:
+
+vnag.profile
+~~~~~~~~~~~~
+
+.. automodule:: vnag.profile
+   :members:
+   :show-inheritance:
+
+会话与上下文
+------------
+
+vnag.storage
+~~~~~~~~~~~~
+
+.. automodule:: vnag.storage
+   :members:
+   :show-inheritance:
+
+vnag.spill
+~~~~~~~~~~
+
+.. automodule:: vnag.spill
+   :members:
+   :show-inheritance:
+
+vnag.compaction
+~~~~~~~~~~~~~~~
+
+.. automodule:: vnag.compaction
+   :members:
+   :show-inheritance:
+
+vnag.retry
+~~~~~~~~~~
+
+.. automodule:: vnag.retry
+   :members:
+   :show-inheritance:
+
+安全与扩展
+----------
+
+vnag.policy
+~~~~~~~~~~~
+
+.. automodule:: vnag.policy
+   :members:
+   :show-inheritance:
+
+vnag.interaction
+~~~~~~~~~~~~~~~~
+
+.. automodule:: vnag.interaction
+   :members:
+   :show-inheritance:
+
+vnag.mcp
+~~~~~~~~
+
+.. automodule:: vnag.mcp
+   :members:
+   :show-inheritance:
+
+vnag.skill
+~~~~~~~~~~
+
+.. automodule:: vnag.skill
+   :members:
+   :show-inheritance:
+
+调试与通用工具
+--------------
+
+vnag.tracer
+~~~~~~~~~~~
+
+.. automodule:: vnag.tracer
+   :members:
+   :show-inheritance:
+
+vnag.utility
+~~~~~~~~~~~~
+
+.. automodule:: vnag.utility
+   :members:
+   :show-inheritance:

@@ -1,0 +1,75 @@
+# 常见问题
+
+## 入门
+
+### 没有 API Key 能学吗？
+
+能。第一篇 7 章和第二篇的 Demo 全部使用离线网关，不联网、不产生费用。`examples/README.md` 列出了全部离线入口与对应章节。
+
+### 怎么接入一个 OpenAI 兼容的模型服务？
+
+用 `Completion` 网关。在运行目录写 `connect_completion.json`，填入 `base_url`、`api_key`，需要时再填 `proxy`，然后在界面里选择 `Completion`，或启动命令行时加 `--gateway Completion`。`OpenAI` 网关对接的是 OpenAI 官方 Responses API，不是通用兼容协议。
+
+### 运行目录到底在哪里？
+
+命令行宿主（`vnag cli`、`vnag tui`、`vnag acp`）默认固定用 `~/.vnag/`，可用 `--home-dir` 改。库调用和桌面 GUI 优先用当前目录下已存在的 `.vnag/`，没有时用 `~/.vnag/`。完整规则见第 18 章参考手册的“运行目录”一节。
+
+### 必须用 `async` 吗？
+
+不需要。VNAG 的公开接口全部是同步的。在异步程序里，用 `asyncio.to_thread()` 或线程池包一层 `agent.invoke()` / 迭代 `agent.stream()` 即可（第 17 章）。
+
+## 运行行为
+
+### 模型从来不调用我注册的工具？
+
+依次检查：
+
+1. 工具名是否写进了 `Profile.tools` 白名单。只注册不授权，工具 Schema 不会发给模型。
+2. 所选模型是否支持工具调用（Function Calling）。
+3. 打开 `<运行目录>/log/<会话ID>.log`，看 `LLM -> 完整请求数据` 里的 `tool_schemas` 是否包含你的工具。
+
+### 工具返回“路径访问被拒绝”？
+
+这是 `PathPolicy` 的安全边界（第 8 章）。写入只能落在工作区 `cwd` 内；读取可以落在 `cwd` 或构造时传入的 `read_allowlist` 内；`.vnag/` 运行目录与任何 `connect_*.json` 一律拒绝。需要读工作区外的目录时，构造 `PathPolicy(cwd=..., read_allowlist=(目录,))` 并传给引擎或会话。
+
+### 无头 CLI 为什么不写文件？
+
+无头模式默认 `--permission-mode read_only`。允许在工作区内编辑文件用 `--permission-mode auto_edits`，允许执行命令等全部操作用 `-y`。stderr 中的拒绝提示会写明该加哪个参数。
+
+### 回答说到一半就停了，还出现“模型输出因长度限制被截断”？
+
+模型达到了 `max_tokens` 上限，本轮发出 `length_truncation` 告警后结束，1.0 不会自动续写。可以在 Profile 里调大 `max_tokens`，或直接在下一轮让模型继续。
+
+### 长任务越跑越慢、费用越来越高？
+
+在 Profile 中配置上下文压缩：`compaction_threshold`（按上一步输入 token 数触发）或 `compaction_ratio`（按模型窗口比例触发）。超长工具输出本身会自动溢写，只把首尾预览交给模型（第 7 章）。
+
+### 怎么看模型实际收到和返回了什么？
+
+每个会话的完整请求与响应 JSON 写在 `<运行目录>/log/<会话ID>.log`（`DEBUG` 级别）。也可以继承 `LogTracer`，在 `on_llm_start()` 里打印 `Request`（第 17 章）。
+
+### `ask_user` 没有弹出提问？
+
+`ask_user` 需要宿主提供 `ask_handler`。TUI、GUI 与支持表单的 ACP 客户端都已接好；无头 CLI 没有人可以回答，会以错误结果返回；自己写宿主时请在 `create_agent(..., ask_handler=...)` 传入回调（第 8 章）。
+
+### 可以让 GUI 和 CLI 同时打开同一个会话吗？
+
+不建议。会话文件是原子写入的，但没有跨进程锁。两个进程基于各自的旧快照保存同一会话时，后写的一方会覆盖先写的一方（第 6 章）。
+
+## 安装与环境
+
+### 启动 GUI 提示缺少 AI 服务依赖？
+
+所选网关需要的 SDK 没有安装。按提示执行，例如 `pip install "vnag[anthropic]"`，或用 `pip install "vnag[gateways]"` 一次装全 4 个可选 SDK；也可以在弹出的配置窗口里切换到已安装依赖的服务。
+
+### 怎么配置网络代理？
+
+在对应的 `connect_*.json` 中填写 `proxy` 字段，例如 `"proxy": "http://127.0.0.1:7890"`。命令行宿主与 GUI 在创建网关前会把代理环境变量里的 `socks://` 规范化为 `socks5://`。联网搜索与网页抓取工具分别在 `tool_search.json`、`tool_web.json` 中配置 `proxy`。
+
+### Windows 上 `run_shell` 执行的是什么？
+
+是 PowerShell（优先 `pwsh`，其次 Windows PowerShell）。工具名保持 `run_shell` 不变，系统提示词的“运行环境”块会写明当前操作系统。
+
+### 自定义工具和技能放在哪里？
+
+见第 4 章与第 9 章：显式传入 `home_dir` 时分别是 `<home_dir>/tools/` 和 `<home_dir>/skills/`（命令行宿主默认即 `~/.vnag/tools/`、`~/.vnag/skills/`）；未传时位于 `get_working_dir()` 下。也可以在代码里直接 `engine.register_tool(...)`。

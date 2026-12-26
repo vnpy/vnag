@@ -23,8 +23,7 @@ class ZhipuGateway(CompletionGateway):
     注意事项：
     - 智谱使用 reasoning_content 字段（字符串），与 DeepSeek 格式相同
     - 工具调用过程中必须回传 reasoning_content 以保持推理连贯性（交错式思考）
-    - 始终使用 clear_thinking=false（保留式思考）：服务端跨轮保留推理上下文，
-      有助于提高缓存命中率和推理连贯性，适合 Agent 和编码场景
+    - 始终使用 clear_thinking=false（保留式思考）：服务端跨轮保留推理上下文，有助于提高缓存命中率和推理连贯性，适合 Agent 和编码场景
     """
 
     default_name: str = "ZhiPu"

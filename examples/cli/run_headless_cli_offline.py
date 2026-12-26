@@ -30,7 +30,7 @@ class WriteGateway(BaseGateway):
         return [ModelInfo(id="writer")]
 
     def invoke(self, request: Request) -> Response:
-        """为会话标题提供固定回复。"""
+        """为单步阻塞调用返回固定回复，示例主流程使用 stream()。"""
         return Response(id="title", content="写入示例", usage=Usage(), finish_reason=FinishReason.STOP)
 
     def stream(self, request: Request) -> Generator[Delta]:

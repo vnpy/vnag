@@ -3,6 +3,7 @@
 # For the full list of built-in configuration values, see the documentation:
 # https://www.sphinx-doc.org/en/master/usage/configuration.html
 
+from contextlib import suppress
 import os
 import sys
 
@@ -12,18 +13,26 @@ sys.path.insert(0, os.path.abspath('../..'))
 
 # -- Project information -----------------------------------------------------
 from vnag import __version__ as vnag_version
+from vnag.gateways import get_gateway_class, get_gateway_names
 
 project = 'VNAG'
 copyright = '2025, VeighNa Team'
 author = 'VeighNa Team'
 release = vnag_version
+version = vnag_version
+
+# 先按注册表导入全部网关模块。autodoc 读取 Pydantic 模型字段后再首次导入 anthropic，
+# 其 SDK 内部泛型模型重建会失败（Sphinx 9.2、myst-parser 5.2 与 pydantic 2.14 下实测复现）。
+# 缺少可选依赖的网关在此跳过，仍由 autodoc 按正常导入失败报告。
+for _gateway_name in get_gateway_names():
+    with suppress(ImportError):
+        get_gateway_class(_gateway_name)
 
 # -- General configuration ---------------------------------------------------
 extensions = [
     'sphinx.ext.autodoc',           # 自动从 docstring 生成文档
     'sphinx.ext.viewcode',          # 添加源码链接
     'sphinx.ext.napoleon',          # 支持 Google/NumPy 风格 docstring
-    'sphinx_autodoc_typehints',     # 类型提示支持
     'sphinx_copybutton',            # 代码块复制按钮
     'myst_parser',                  # Markdown 支持
 ]
@@ -34,6 +43,7 @@ myst_enable_extensions = [
     "deflist",          # 定义列表
     "tasklist",         # 任务列表
 ]
+myst_heading_anchors = 3
 
 # 源文件后缀
 source_suffix = {
@@ -94,10 +104,9 @@ autodoc_default_options = {
     'private-members': False,       # 不显示私有成员
     'special-members': '__init__',  # 只显示 __init__
     'show-inheritance': True,
+    'exclude-members': 'model_config, model_fields, model_computed_fields',  # Pydantic 自动生成的类属性
 }
 autodoc_member_order = 'bysource'
 
-# 类型提示配置
+# 类型提示写入参数说明
 autodoc_typehints = 'description'
-always_document_param_types = True
-

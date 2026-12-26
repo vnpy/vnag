@@ -6,6 +6,9 @@ on:
       - main
       - dev
     paths:
+      - 'README.md'
+      - 'pyproject.toml'
+      - 'skills/**'
       - 'docs/**'
       - 'examples/**'
       - 'vnag/**'
@@ -15,6 +18,9 @@ on:
       - main
       - dev
     paths:
+      - 'README.md'
+      - 'pyproject.toml'
+      - 'skills/**'
       - 'docs/**'
       - 'examples/**'
       - 'vnag/**'

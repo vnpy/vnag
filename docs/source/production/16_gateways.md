@@ -1,0 +1,121 @@
+# 第 16 章：多网关、推理签名与多模态
+
+## 学习目标
+
+- 了解 13 家内置网关的两大协议族与懒加载注册表，知道缺少可选 SDK 时会发生什么。
+- 会在一个引擎里注册多个网关，并为会话、分支、子代理分别路由。
+- 理解模型能力目录、`reasoning_effort` 的三级优先级与 `max_tokens` 的推导规则。
+- 理解 `history_epoch` 为什么能防止把旧推理签名回放给另一个模型。
+- 知道图片与文件附件如何进入请求、如何在长对话中被剪掉。
+
+## 最小离线 Demo
+
+第 6 章的 `examples/agent/run_fork_and_effort.py` 同时演示了多网关和推理强度。演示网关在 `list_models()` 中声明了支持的推理档位：
+
+```{literalinclude} ../../../examples/agent/run_fork_and_effort.py
+:language: python
+:pyobject: _DemoGateway.list_models
+```
+
+`stream()` 把收到的网关、模型、推理强度和消息条数原样回显，便于观察路由结果：
+
+```{literalinclude} ../../../examples/agent/run_fork_and_effort.py
+:language: python
+:pyobject: _DemoGateway.stream
+```
+
+## 原理
+
+### 13 家网关与懒加载
+
+| 协议族 | 网关 | 说明 |
+| :--- | :--- | :--- |
+| 原生协议（直接继承 `BaseGateway`） | `OpenAI`、`Completion`、`Anthropic`、`Bedrock`、`Gemini`、`Ollama` | 分别对接 OpenAI Responses、Chat Completions、Anthropic Messages、AWS Bedrock Converse、`google-genai`、Ollama |
+| Completion 派生（继承 `CompletionGateway`） | `DeepSeek`、`MiniMax`、`BaiLian`、`OpenRouter`、`Moonshot`、`ZhiPu`、`Volcengine` | 只覆写思考字段解析与扩展请求体等钩子 |
+
+逐家的类名、模块、可选依赖与配置字段见第 18 章的网关表。
+
+`vnag.gateways` 是一个懒加载注册表：`get_gateway_names()`、`len(GATEWAY_CLASSES)`、`"Anthropic" in GATEWAY_CLASSES` 都只读静态元数据，不导入任何厂商 SDK；只有 `get_gateway_class("Anthropic")` 或 `from vnag.gateways import AnthropicGateway` 才真正导入子模块。缺少 SDK 时抛出 `ImportError`，消息里带 `pip install vnag[anthropic]` 之类的安装提示。`get_gateway_class()` 遇到未知名称时回退到 `CompletionGateway`，便于接入自定义 OpenAI 兼容端点。
+
+### 一个引擎，多个网关
+
+```python
+engine = AgentEngine(fast_gateway, gateway_name="fast_gw")
+engine.add_gateway("deep_gw", deep_gateway)
+engine.list_gateways()                      # ['fast_gw', 'deep_gw']
+agent = engine.create_agent(profile, gateway_name="deep_gw")
+agent.set_gateway("fast_gw")                # 切回，持久化到 Session.gateway_name
+```
+
+`Session.gateway_name` 为空表示跟随引擎的默认主网关。CLI、TUI、ACP 启动时会把所有存在 `connect_*.json` 的网关都注册上，名称就是网关名（如 `DeepSeek`）。`AgentTool` 可以用 `gateway_name=` 固定子智能体的网关，`subagent` 工具可以在调用参数里临时指定（第 10 章）。
+
+`engine.list_models(gateway_name)` 联网查询并按网关缓存，`engine.get_cached_models()` 只读缓存。
+
+### 模型能力目录
+
+`vnag/catalog.py` 内置一张静态模型能力表，记录常见模型的 `context_window`、`max_output_tokens`、`reasoning_efforts` 与 `default_reasoning_effort`。`BaseGateway.get_model_info()` 与 `get_model_info()` 零网络查询这张表，带日期后缀的快照 ID 会回退匹配基线模型。
+
+1.0 的大部分路径只查静态目录和缓存，不在热路径上发起 `list_models()`：只有按窗口比例压缩、生成摘要、子代理查单个模型详情、TUI 切换推理档位以及启动时显式指定推理档位时，才按需联网发现模型。
+
+### 推理强度与 `max_tokens`
+
+推理强度按三级优先级解析（`TaskAgent._resolve_reasoning_effort`）：
+
+1. 会话级 `Session.reasoning_effort`，由 `set_reasoning_effort()` 或 `--reasoning` 设置；
+2. `Profile.reasoning_effort`；
+3. 都为空时传 `None`，由网关使用自己的默认值（如 `connect_*.json` 里的 `reasoning_effort`）。
+
+`max_tokens` 的规则（`resolve_max_tokens`）：`Profile.max_tokens` 为正整数时直接使用；否则取模型声明的 `max_output_tokens` 与 32,768 的较小值，模型未声明时用 16,384；固定思考预算吃满上限时再为正文额外预留空间。Anthropic 协议要求必须给出 `max_tokens`，这条规则保证它总有值。
+
+### 推理签名与 `history_epoch`
+
+部分厂商会在助手消息里返回加密的推理块或签名（存放在 `Message.reasoning`），下一轮必须原样回传，且只对同一个模型有效。把 A 模型的签名发给 B 模型，往往直接被服务端拒绝。
+
+VNAG 的做法是给每条助手消息打上 `source_gateway`、`source_model` 与 `history_epoch`，出站投影时，`TaskAgent._can_replay_reasoning()` 要求 `history_epoch` 一致。网关和模型分别比较，只有消息来源与当前值都非空时才检查该项。旧消息若缺少 `source_gateway` 或 `source_model`，就跳过对应比较。代际不同或任一已知来源冲突时，从出站副本剥离 `reasoning` 与 `thinking`。
+
+会话的 `history_epoch` 在这些时刻加一：
+
+| 时刻 | 方法 |
+| :--- | :--- |
+| 切换到不同模型 | `set_model()` |
+| 切换到实际不同的网关 | `set_gateway()` |
+| 创建分支 | `fork()` |
+| 提交滚动摘要 | `_commit_compaction()`，保留窗口内仍有效的签名会被结转到新代际 |
+
+持久化历史里的推理数据不会被删除，切回原模型后的新消息照常工作。
+
+### 多模态附件
+
+`Attachment` 有 `kind`（`image` 或 `file`）、`path` 或 `url`（二选一）、`mime`、`name`、`sha256` 字段。附件可以来自用户（`agent.stream(prompt, attachments=[...])`），也可以来自工具：`read_image` 返回 `ToolOutput`，其中的图片附件随工具结果交给模型。本地路径同样受 `PathPolicy` 约束，工具附件禁止内联 `data:` URL。
+
+各网关在出站时把附件转换成自己的多模态格式。长对话中，出站剪枝只保留最近 2 条带附件的工具结果中的原图（`KEEP_RECENT_IMAGES`），更早的替换为省略说明（第 7 章）。
+
+## 关键帧：分支切换模型后的出站投影
+
+| 消息 | `source_model` | `history_epoch` | 发往 `deep-reasoner` 时 |
+| :--- | :--- | :--- | :--- |
+| 主会话第 1 轮助手回复 | `fast-model` | 旧值 | 剥离 `reasoning` / `thinking`，保留正文 |
+| 分支第 1 轮助手回复 | `deep-reasoner` | 当前值 | 原样回放 |
+
+## 源码阅读卡片
+
+| 符号 | 位置 | 看什么 |
+| :--- | :--- | :--- |
+| `GATEWAY_CLASSES`、`get_gateway_names`、`get_gateway_class`、`_GATEWAY_SPECS` | `vnag/gateways/__init__.py` | 懒加载注册表与安装提示 |
+| `AgentEngine.add_gateway`、`get_gateway`、`list_gateways`、`list_models`、`get_cached_models` | `vnag/engine.py` | 多网关注册与模型缓存 |
+| `get_model_info`、`list_static_models`、`merge_model_infos` | `vnag/catalog.py` | 静态能力表 |
+| `resolve_model_info`、`resolve_max_tokens`、`resolve_thinking_budget` | `vnag/compaction.py` | 模型元数据与输出预算 |
+| `TaskAgent._resolve_reasoning_effort`、`_can_replay_reasoning`、`_project_messages`、`set_gateway`、`set_model` | `vnag/agent.py` | 推理强度与签名隔离 |
+| `AnthropicGateway`、`BedrockGateway`、`GeminiGateway` | `vnag/gateways/` 下对应模块 | 原生推理块的转换 |
+
+## 断点观察点
+
+- `TaskAgent._can_replay_reasoning`：切换模型后观察返回值。
+- 各网关把 `Message.attachments` 转换为厂商格式的函数：观察图片如何编码。
+
+## 对应离线测试
+
+- `tests/test_multi_gateway.py`：多网关注册、路由与切换。
+- `tests/test_catalog_effort_and_anthropic.py`：能力目录、推理档位与 Anthropic 输出预算。
+- `tests/test_bedrock_reasoning.py`、`tests/test_gemini_stream.py`：原生推理块与流式解析。
+- `tests/test_message_attachments.py`：附件与多模态转换。

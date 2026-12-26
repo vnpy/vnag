@@ -1,125 +1,17 @@
 API 参考
 ========
 
-本节提供 VNAG 所有公开模块和类的详细 API 文档。
+本节由 ``sphinx.ext.autodoc`` 直接读取源码 docstring 生成，与 ``vnag/`` 当前代码保持同步。
+教程章节只写模块路径与符号名，需要查看完整签名时回到这里。
+
+阅读顺序建议与正文一致：先看数据契约与网关基类，再看引擎、智能体与工具，最后按需查阅宿主层。
+PySide6 图形界面（``vnag.gui``）和 Textual 终端界面（``vnag.tui``）依赖较重且以界面控件为主，
+未收录在自动 API 中，结构说明见第 13、14 章。
 
 .. toctree::
    :maxdepth: 2
 
-概述
-----
-
-VNAG 的主要模块结构如下：
-
-- ``vnag.agent`` - 智能体模块
-- ``vnag.engine`` - 引擎模块
-- ``vnag.gateway`` - 网关基类
-- ``vnag.gateways`` - 网关实现
-- ``vnag.object`` - 数据对象
-- ``vnag.constant`` - 常量定义
-- ``vnag.local`` - 本地工具
-- ``vnag.mcp`` - MCP 工具
-- ``vnag.tracer`` - 追踪器
-- ``vnag.utility`` - 工具函数
-
-vnag
-----
-
-.. automodule:: vnag
-   :members:
-   :show-inheritance:
-
-vnag.agent
-----------
-
-.. automodule:: vnag.agent
-   :members:
-   :show-inheritance:
-
-vnag.engine
------------
-
-.. automodule:: vnag.engine
-   :members:
-   :show-inheritance:
-
-vnag.gateway
-------------
-
-.. automodule:: vnag.gateway
-   :members:
-   :show-inheritance:
-
-vnag.object
------------
-
-.. automodule:: vnag.object
-   :members:
-   :show-inheritance:
-
-vnag.constant
--------------
-
-.. automodule:: vnag.constant
-   :members:
-   :show-inheritance:
-
-vnag.local
-----------
-
-.. automodule:: vnag.local
-   :members:
-   :show-inheritance:
-
-vnag.mcp
---------
-
-.. automodule:: vnag.mcp
-   :members:
-   :show-inheritance:
-
-vnag.tracer
------------
-
-.. automodule:: vnag.tracer
-   :members:
-   :show-inheritance:
-
-vnag.utility
-------------
-
-.. automodule:: vnag.utility
-   :members:
-   :show-inheritance:
-
-网关实现
---------
-
-vnag.gateways.openai_gateway
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. automodule:: vnag.gateways.openai_gateway
-   :members:
-   :show-inheritance:
-
-vnag.gateways.completion_gateway
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. automodule:: vnag.gateways.completion_gateway
-   :members:
-   :show-inheritance:
-
-vnag.gateways.anthropic_gateway
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. automodule:: vnag.gateways.anthropic_gateway
-   :members:
-   :show-inheritance:
-
-vnag.gateways.deepseek_gateway
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. automodule:: vnag.gateways.deepseek_gateway
-   :members:
-   :show-inheritance:
-
+   core
+   gateways
+   tools
+   hosts
