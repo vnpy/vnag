@@ -1,9 +1,27 @@
-# Agent Engine 示例
+# 智能体与会话
 
-该目录下的脚本用于演示 `AgentEngine` 与 `TaskAgent` 的核心能力：
+## 离线零密钥可运行
 
-- `run_minimal_offline.py`：零 API Key、零网络最小闭环示例（推荐第一课），在临时目录内演示 `Profile → AgentEngine → TaskAgent.stream()` 与自定义 `@tool`。
-- `run_task_agent.py`：演示初始化 `AgentEngine`、创建 `Profile` 并结合本地与 MCP 工具对话。
-- `run_agent_tool.py`：演示将子智能体封装为 `AgentTool` 供主智能体调用。
-- `run_multi_model_subagent.py`：演示单引擎多 Gateway 注册表与并发只读 `subagent` 编排（`--offline` 免密钥运行离线并行演示；实网模式配合 `--model` 与运行目录 `skills/` 中的 `ask-all` / `dev-flow` 技能使用）。
-- `run_fork_and_effort.py`：免密钥离线演示会话级 `reasoning_effort`、一等分支 `fork_agent()`、跨网关切换与 `PathPolicy` 路径安全边界。
+在仓库根目录运行以下命令。每个脚本都使用临时目录。
+
+```bash
+python examples/agent/run_minimal_offline.py
+python examples/agent/run_fork_and_effort.py
+python examples/agent/run_compaction_and_spill_offline.py
+python examples/agent/run_policy_and_approval_offline.py
+python examples/agent/run_multi_model_subagent.py --offline
+```
+
+- 第 1、2、5 章沿着 `add_numbers` 看工具调用和结果如何配对，再读 `vnag/agent.py` 的 `TaskAgent.stream`。
+- 第 6 章对照主分支和子分支的模型名、推理强度及历史条数。
+- 第 7 章先看报告原文的只读路径，再比较两份报告被剪枝的顺序。会话历史保留每轮消息和工具预览，完整报告另存于会话目录。摘要更新后，对照 `offset` 和网关实际收到的消息数。
+- 第 8 章先检查 `vnag/policy.py` 的路径边界。四种模式下都能回答 `ask_user`，示例在需要人工审批时选择拒绝写入。
+- 第 10 章查找两个子代理的网关名，再看主代理如何汇总结果。
+
+## 需 API Key 的实网示例
+
+准备 `.vnag/connect_openai.json`，按服务商修改模型名。建议在独立测试工作区运行，并先检查允许调用的工具。
+
+- `python examples/agent/run_task_agent.py` 会列出模型、配置和会话，允许执行 Shell 命令。文件系统 MCP 工具还需配置 `.vnag/mcp_config.json`。
+- `python examples/agent/run_agent_tool.py` 将翻译助手注册为 `agent_translator`，供主智能体调用。
+- `python examples/agent/run_multi_model_subagent.py --model 模型名` 使用支持工具调用的主模型。请将所需技能放入工作目录的 `skills/`，可另配 `connect_deepseek.json` 注册第二个网关。

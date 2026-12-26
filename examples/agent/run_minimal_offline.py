@@ -6,6 +6,7 @@
 """
 
 from collections.abc import Generator
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -14,6 +15,7 @@ from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import tool
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
+from vnag.policy import PathPolicy
 
 
 @tool(concurrency_safe=True)
@@ -62,7 +64,10 @@ def main() -> None:
     gateway.init({})
 
     with TemporaryDirectory(prefix="vnag_minimal_offline_") as temp_dir:
-        engine = AgentEngine(gateway, home_dir=temp_dir)
+        workspace = Path(temp_dir)
+        home = workspace / "home"
+        policy = PathPolicy(cwd=workspace, home_dir=home)
+        engine = AgentEngine(gateway, home_dir=home, path_policy=policy)
         try:
             engine.init()
             engine.register_tool(add_numbers)

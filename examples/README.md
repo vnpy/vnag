@@ -1,92 +1,34 @@
-# VeighNa Agent 代码开发示例
+# 从离线闭环开始学习 VNAG
 
-该目录包含了 `vnag` 项目的各类功能代码示例，旨在帮助用户快速理解和使用 `vnag` 的核心组件。
+使用 Python 3.13 或更高版本，在 vnag 仓库根目录执行以下命令。第一课会打印工具开始、工具结束和答案 42。
 
-每个子目录都聚焦于一个特定的功能模块，并提供了可直接运行的脚本。
+```bash
+python -m pip install -e .
+python examples/agent/run_minimal_offline.py
+```
 
+## 离线零密钥可运行
 
-## 快速开始
+下表中的命令都从仓库根目录执行。离线网关给出确定的回复，需要保存会话或文件的示例会自行清理临时目录。多模型脚本请保留 `--offline`。
 
-### 1. 安装依赖
+| 学习路线 | 命令 | 观察点 |
+| --- | --- | --- |
+| 第一篇 · 第 1、2、5 章 | `python examples/agent/run_minimal_offline.py` | 从消息到工具回填，再到最终回答 |
+| 第 3 章 | `python examples/gateway/run_gateway_offline.py` | 完整回复、增量帧和参数解析错误 |
+| 第 4 章 | `python examples/tool/run_local_tool_offline.py` | 函数签名生成的 JSON Schema、并发标记和错误回传 |
+| 第 6 章 | `python examples/agent/run_fork_and_effort.py` | 分支继承历史后切换网关和推理强度 |
+| 第 7 章 | `python examples/agent/run_compaction_and_spill_offline.py` | 报告溢写、剪枝水位和滚动摘要 |
+| 第二篇 · 第 8 章 | `python examples/agent/run_policy_and_approval_offline.py` | 路径硬拒绝、四档审批和交互回答 |
+| 第 10 章 | `python examples/agent/run_multi_model_subagent.py --offline` | 两个只读子代理并行提供意见 |
+| 第三篇 · 第 11、12 章 | `python examples/cli/run_headless_cli_offline.py` | 回答、诊断和退出码分离 |
+| 第 15 章 | `python examples/acp/run_acp_stdio_offline.py` | 从握手到收到最终响应 |
 
-运行示例前，请确保已安装 `vnag` 及其依赖：
+第 9 章的 MCP 服务需单独配置，见[工具示例](tool/README.md)。第 13 章的交互终端使用 Textual，安装 `python -m pip install -e ".[tui]"` 后可阅读 `vnag/tui/app.py`。第 14 章见[桌面示例](gui/README.md)。
 
-部分示例需要额外的可选依赖（推荐通过 `pyproject.toml` 定义的 extras 按需安装）：
+第四篇第 16–18 章可回看分支和多模型示例，对照 `vnag/catalog.py` 的模型能力、`vnag/retry.py` 的重试判断与 `vnag/constant.py` 的事件表。用 `python -m pytest tests/test_minimal_offline_example.py tests/test_offline_examples.py` 复查离线示例，需先安装 pytest。
 
-- **UI 示例**：`pip install -e ".[ui]"`（PySide6、PySide6-Addons、QDarkStyle）
-- **CLI 示例**：`pip install -e ".[tui]"`（prompt_toolkit、rich）
-- **MCP Tool 示例**：`pip install -e ".[mcp]"`（官方 `mcp` SDK）以及 Node.js 环境（用于 `npx` 类 MCP 服务）
-- **其他厂商网关示例**：`pip install -e ".[gateways]"`（或单独安装 `[anthropic]`/`[bedrock]`/`[gemini]`/`[ollama]`）
+## 需 API Key 的实网示例
 
-如果遇到缺少依赖的错误，可以根据提示安装对应的包。
+[网关](gateway/README.md)、[智能体](agent/README.md)和 [GUI](gui/README.md) 中的实网脚本会访问模型服务，可能产生费用。先检查脚本里的模型名和工具权限。配置文件优先从当前工作目录下已有的 `.vnag/` 读取，否则使用用户主目录下的 `.vnag/`。请勿提交配置。
 
-
-## 目录说明
-
-- **agent**: 演示如何使用 `AgentEngine` 驱动大模型，并结合工具调用来完成复杂任务。
-- **gateway**: 演示如何通过各类 `Gateway` 接口与不同的大模型服务（如 OpenAI、Anthropic、阿里云百炼）进行交互。
-- **tool**: 演示如何使用 `LocalManager` 和 `McpManager` 来管理和执行本地或外部的工具。
-- **ui**: 演示如何启动一个基于 `vnag` 的图形化聊天界面，用于与大模型进行交互。
-
-
-## 示例说明
-
-### Gateway 示例
-
-- **run_completion_gateway**: 演示如何使用 `CompletionGateway` 调用 OpenAI Chat Completions 风格的 API 接口，例如 OpenAI 官方服务、OpenRouter 聚合路由服务等。
-
-    - 使用时需要将 `connect_openai.json` 文件放置在用户目录下的 `.vnag` 文件夹中
-
-- **run_anthropic_gateway**: 演示如何使用 `AnthropicGateway` 调用 Anthropic 风格的 API 接口，例如 Anthropic 官方服务、Kimi-K2 服务等。
-
-    - 使用时需要将 `connect_anthropic.json` 文件放置在用户目录下的 `.vnag` 文件夹中
-
-### Tool 示例
-
-- **run_local_tool**: 演示如何使用 `LocalManager` 列出并执行 14 个扁平短名内置本地工具（含 `read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`/`run_shell`/`web_search`/`web_fetch`/`write_todos`/`ask_user`/`subagent`/`list_subagent_models`）及通过 `@tool` 装饰器注册自定义只读并发安全工具。
-
-    - 文件与本地搜索工具默认受 `PathPolicy` 保护，读写边界自动锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接（不再使用旧版 `tool_filesystem.json`）；终端工具 `run_shell` 同样校验工作目录 `cwd`
-
-- **run_mcp_tool**: 演示如何使用 `with McpManager() as manager:` 通过官方 `mcp` SDK 发现和调用外部 MCP 工具，并在退出时显式关闭后台连接。
-
-    - 使用时需要在用户目录下的 `.vnag` 文件夹中创建 `mcp_config.json` 文件
-    - 配置格式示例：
-    ```json
-    {
-      "mcpServers": {
-        "filesystem": {
-          "command": "npx",
-          "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
-        },
-        "sequential-thinking": {
-          "command": "npx",
-          "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"]
-        }
-      }
-    }
-    ```
-    - **server_name 说明**：`filesystem`、`sequential-thinking` 等是服务器的自定义名称，用于在配置中标识不同的 MCP 服务器。实际暴露给引擎的工具名称由 `<server_name>_<tool_name>` 构成，例如 `filesystem` 服务器提供的目录列举工具名为 `filesystem_list_directory`（区别于 VNAG 扁平短名内置本地工具如 `glob`/`read`）
-    - **文件系统路径参数**：`filesystem` 服务器的 args 中最后一个参数 `"."` 指定了允许访问的根目录。`"."` 表示当前目录，也可以指定绝对路径如 `"D:/project"` 来限制访问范围
-    - **重要提示（Windows）**：MCP filesystem 工具会严格比对路径大小写。在 Windows 上，请确保使用与实际文件夹名大小写一致的路径进入目录。例如，如果文件夹是 `D:\GitHub\vnag`，请使用 `cd D:\GitHub\vnag`（大写 GitHub）而不是 `cd D:\github\vnag`（小写 github），否则会导致 "Access denied" 错误。在 JSON 配置文件中，建议使用正斜杠如 `"D:/GitHub/vnag"`
-    - 需要确保已安装 Node.js（MCP 工具通过 npx 命令执行）
-
-### Agent 示例
-
-- **run_minimal_offline**（推荐第一课）：零 API Key、零网络、隔离临时目录的最小可运行闭环，演示 `Profile → AgentEngine → TaskAgent.stream()` 与自定义 `@tool` 工具调用，不触碰 `~/.vnag/`。
-
-- **run_task_agent**: 演示如何初始化 `AgentEngine`，创建智能体配置（Profile），并通过调用本地工具（`glob`/`read`/`run_shell`）和 MCP 工具（`filesystem_list_directory`）处理用户请求。
-
-    - 使用时需要将 `connect_openai.json` 放置在 `.vnag/` 目录，并按需配置 `mcp_config.json`
-    - 脚本演示使用 `list_session_metas()` 读取轻量元数据列表，并在退出时调用 `engine.close()`
-
-- **run_agent_tool**: 演示如何将子智能体封装为 `AgentTool` 注册到主智能体，实现主从 Multi-Agent 协作。
-
-- **run_multi_model_subagent**: 演示单引擎多 Gateway 注册表与并发只读 `subagent` 编排（`--offline` 免密钥直接运行离线多网关并行演示；实网模式配合 `--model` 与运行目录 `skills/` 中的 `ask-all` / `dev-flow` 技能使用）。
-
-- **run_fork_and_effort**: 离线演示会话级 `reasoning_effort` 动态切换、一等分支 `fork_agent()`、跨网关切换与 `PathPolicy` 路径安全边界。
-
-### UI 示例
-
-- **run_chat_ui**: 演示如何初始化 `CompletionGateway` 并启动 `MainWindow`，从而运行一个可以与大模型进行交互的聊天应用。
-
-    - 使用时需要将 `connect_openai.json` 文件放置在用户目录下的 `.vnag` 文件夹中
+另有[本地工具与 MCP 示例](tool/README.md)会访问网页或调用外部服务，不要求模型 API Key。

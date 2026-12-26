@@ -1,5 +1,16 @@
-# GUI 界面示例
+# 第 14 章 · PySide6 桌面宿主
 
-该目录下的脚本用于演示如何启动一个基于 `vnag` 的图形化聊天界面。
+## 需 API Key 的实网示例
 
-- `run_chat_gui.py`: 演示了如何初始化 `CompletionGateway` 并启动 `MainWindow`，从而运行一个可以与大模型进行交互的聊天应用。
+在有图形桌面的环境中准备 `.vnag/connect_openai.json`，然后从仓库根目录运行以下命令。
+
+```bash
+python -m pip install -e ".[gui]"
+python examples/gui/run_chat_gui.py
+```
+
+观察 `vnag/gui/qt.py` 的 `create_qapp` 如何创建应用，`vnag/gui/window.py` 的 `MainWindow` 如何接收引擎。退出时由 `aboutToQuit` 触发清理。
+
+## 离线检查
+
+`python -m pytest tests/test_offline_examples.py -k gui` 仅检查脚本语法和导入路径，无需启动 Qt 或配置密钥。

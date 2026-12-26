@@ -3,18 +3,13 @@
 from typing import Any
 
 from vnag.utility import load_json
-from vnag.object import Message, Request, Response, Role, ToolSchema, ModelInfo
+from vnag.constant import Role
+from vnag.object import Message, ModelInfo, Request, Response, ToolSchema
 from vnag.gateways.completion_gateway import CompletionGateway
 
 
 def main() -> None:
     """加载配置并依次演示模型列举、阻塞调用、工具调用与流式输出。"""
-    # 直接写入配置
-    # setting: dict[str, Any] = {
-    #     "base_url": "https://openrouter.ai/api/v1",
-    #     "api_key": "123456"
-    # }
-
     # 读取配置文件
     setting: dict[str, Any] = load_json("connect_openai.json")
     if not setting:
@@ -80,10 +75,13 @@ def main() -> None:
     # 打印工具调用结果
     if tool_response.message and tool_response.message.tool_calls:
         print("工具调用:")
-        for tc in tool_response.message.tool_calls:
-            print(f"  ID: {tc.id}")
-            print(f"  Name: {tc.name}")
-            print(f"  Arguments: {tc.arguments}")
+        for call in tool_response.message.tool_calls:
+            print(f"  ID: {call.id}")
+            print(f"  Name: {call.name}")
+            if call.parse_error:
+                print(f"  参数解析失败: {call.parse_error}")
+            else:
+                print(f"  Arguments: {call.arguments}")
     else:
         print("模型回复:")
         print(tool_response.content)

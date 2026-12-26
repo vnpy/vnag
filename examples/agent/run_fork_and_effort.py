@@ -12,6 +12,7 @@ from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, Usage
 from vnag.policy import PathAccessError, PathPolicy
+from vnag.tracer import setup_logging
 
 
 @contextmanager
@@ -92,6 +93,7 @@ class _DemoGateway(BaseGateway):
 
 def run_demo() -> None:
     """在完全隔离的临时目录演示 reasoning_effort、fork()、跨网关切换与 PathPolicy。"""
+    setup_logging(enable_console=False)
     with tempfile.TemporaryDirectory(prefix="vnag_fork_demo_", ignore_cleanup_errors=True) as tmp_dir:
         base: Path = Path(tmp_dir)
         workspace: Path = base / "workspace"

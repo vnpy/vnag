@@ -11,8 +11,8 @@ from typing import Any
 from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
-from vnag.gateways.completion_gateway import CompletionGateway
 from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, ToolCall, Usage
+from vnag.tracer import setup_logging
 from vnag.utility import load_json
 
 
@@ -134,6 +134,7 @@ class _OfflineDemoGateway(BaseGateway):
 
 def run_offline_demo() -> None:
     """在隔离临时目录运行纯离线多网关并发只读 subagent 演示（不触碰 ~/.vnag）。"""
+    setup_logging(enable_console=False)
     with tempfile.TemporaryDirectory(prefix="vnag_multi_model_", ignore_cleanup_errors=True) as tmp_dir:
         base: Path = Path(tmp_dir)
         workspace: Path = base / "workspace"
@@ -175,6 +176,8 @@ def run_offline_demo() -> None:
 
 def run_live_demo(model_name: str) -> None:
     """使用 .vnag 下的真实网关配置演示多模型 subagent（需在运行目录 skills/ 中提供 ask-all / dev-flow）。"""
+    from vnag.gateways.completion_gateway import CompletionGateway
+
     openai_setting: dict[str, Any] = load_json("connect_openai.json")
     if not openai_setting:
         print("未找到有效 .vnag/connect_openai.json；可先运行 `--offline` 体验离线多模型并发演示。")

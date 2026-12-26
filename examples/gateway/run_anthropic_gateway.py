@@ -1,24 +1,25 @@
+"""演示通过 Anthropic Messages 接口获取普通回复和工具请求。"""
+
+from typing import Any
+
 from vnag.utility import load_json
-from vnag.object import Message, Request, Response, Role, ToolSchema, ModelInfo
+from vnag.constant import Role
+from vnag.object import Message, ModelInfo, Request, Response, ToolSchema
 from vnag.gateways.anthropic_gateway import AnthropicGateway
 
 
 def main() -> None:
-    """"""
-    # 直接写入配置
-    # setting: dict = {
-    #     "base_url": "",
-    #     "api_key": ""
-    # }
-
+    """加载实网配置，列举模型并发送两次请求。"""
     # 读取配置文件
-    setting: dict = load_json("connect_anthropic.json")
+    setting: dict[str, Any] = load_json("connect_anthropic.json")
 
     # 创建接口实例
     gateway: AnthropicGateway = AnthropicGateway()
 
     # 初始化接口
-    gateway.init(setting)
+    if not setting or not gateway.init(setting):
+        print("请检查 .vnag/connect_anthropic.json 配置。")
+        return
 
     # 列出支持模型
     model_infos: list[ModelInfo] = gateway.list_models()
@@ -71,10 +72,13 @@ def main() -> None:
     # 打印工具调用结果
     if tool_response.message and tool_response.message.tool_calls:
         print("工具调用:")
-        for tc in tool_response.message.tool_calls:
-            print(f"  ID: {tc.id}")
-            print(f"  Name: {tc.name}")
-            print(f"  Arguments: {tc.arguments}")
+        for call in tool_response.message.tool_calls:
+            print(f"  ID: {call.id}")
+            print(f"  Name: {call.name}")
+            if call.parse_error:
+                print(f"  参数解析失败: {call.parse_error}")
+            else:
+                print(f"  Arguments: {call.arguments}")
     else:
         print("模型回复:")
         print(tool_response.content)
