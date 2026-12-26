@@ -303,21 +303,6 @@ def resolve_thinking_budget(
     return budget if is_positive_int(budget) else None
 
 
-def _merge_model_info(primary: ModelInfo | None, fallback: ModelInfo | None) -> ModelInfo | None:
-    """合并两组模型元数据，保留两侧已知的正数上下文窗口、输出上限与推理档位。"""
-    if primary is None or fallback is None:
-        return primary or fallback
-    return ModelInfo(
-        id=primary.id or fallback.id,
-        provider=primary.provider or fallback.provider,
-        name=primary.name or fallback.name,
-        context_window=primary.context_window if primary.context_window > 0 else fallback.context_window,
-        max_output_tokens=primary.max_output_tokens if primary.max_output_tokens > 0 else fallback.max_output_tokens,
-        reasoning_efforts=list(primary.reasoning_efforts or fallback.reasoning_efforts),
-        default_reasoning_effort=primary.default_reasoning_effort if primary.default_reasoning_effort is not None else fallback.default_reasoning_effort,
-    )
-
-
 def resolve_model_info(
     engine: "AgentEngine",
     gateway_name: str,
@@ -329,31 +314,44 @@ def resolve_model_info(
     if not model:
         return None
 
-    # 1. 优先查询网关内置静态模型目录（零网络）
+    # 静态目录先读，合并时优先采用缓存中已知的字段。
     static_info: ModelInfo | None = None
     with suppress(Exception):
         static_info = engine.get_gateway(gateway_name or None).get_model_info(model)
 
-    # 2. 合并引擎已缓存的模型列表互补字段
-    cached_models: list[ModelInfo] | None = engine.get_cached_models(gateway_name or None)
-    cached_info: ModelInfo | None = (
-        next((info for info in cached_models if info.id == model), None)
-        if cached_models is not None
-        else None
-    )
-    merged: ModelInfo | None = _merge_model_info(cached_info, static_info)
+    cached_models: Sequence[ModelInfo] = engine.get_cached_models(gateway_name or None) or ()
+    known: ModelInfo | None = _merge_matching_model(model, cached_models, fallback=static_info)
+    if not allow_list_models or (known is not None and known.context_window > 0 and known.max_output_tokens > 0):
+        return known
 
-    if not allow_list_models or (
-        merged is not None and merged.context_window > 0 and merged.max_output_tokens > 0
-    ):
-        return merged
-
-    # 3. 仍缺少关键窗口/输出元数据时，按需回退动态拉取模型列表
+    # 引擎按网关缓存整份列表，即使缺少目标模型也可能直接返回缓存。
     try:
         models: list[ModelInfo] = engine.list_models(gateway_name or None)
     except Exception:
-        return merged
-    return _merge_model_info(next((info for info in models if info.id == model), None), merged)
+        return known
+    return _merge_matching_model(model, models, fallback=known)
+
+
+def _merge_matching_model(
+    model: str, models: Sequence[ModelInfo], *, fallback: ModelInfo | None
+) -> ModelInfo | None:
+    """取列表中首个同 ID 的模型，缺失字段沿用已有信息。"""
+    primary: ModelInfo | None = next((info for info in models if info.id == model), None)
+    if primary is None or fallback is None:
+        return primary or fallback
+    return ModelInfo(
+        id=primary.id or fallback.id,
+        provider=primary.provider or fallback.provider,
+        name=primary.name or fallback.name,
+        context_window=primary.context_window if primary.context_window > 0 else fallback.context_window,
+        max_output_tokens=primary.max_output_tokens if primary.max_output_tokens > 0 else fallback.max_output_tokens,
+        reasoning_efforts=list(primary.reasoning_efforts or fallback.reasoning_efforts),
+        default_reasoning_effort=(
+            primary.default_reasoning_effort
+            if primary.default_reasoning_effort is not None
+            else fallback.default_reasoning_effort
+        ),
+    )
 
 
 def _resolve_window(

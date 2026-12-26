@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from .completion_gateway import CompletionGateway
+from .completion_gateway import CompletionGateway, _extract_reasoning_content
 
 
 class MoonshotGateway(CompletionGateway):
@@ -31,14 +31,8 @@ class MoonshotGateway(CompletionGateway):
     }
 
     def _extract_thinking(self, message: Any) -> str:
-        """
-        从消息对象中提取 thinking 内容。
-
-        Moonshot 使用 reasoning_content 字段（字符串，与 content 同级）。
-        """
-        if hasattr(message, "reasoning_content") and message.reasoning_content:
-            return str(message.reasoning_content)
-        return ""
+        """从完整消息的 reasoning_content 提取思考文本。"""
+        return _extract_reasoning_content(message)
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any]:
         """
@@ -54,12 +48,5 @@ class MoonshotGateway(CompletionGateway):
         return {"reasoning_content": thinking}
 
     def _extract_thinking_delta(self, delta: Any) -> str:
-        """
-        从流式 delta 对象中提取 thinking 增量。
-
-        处理流式响应中的 reasoning_content 增量数据。
-        reasoning_content 必定先于 content 出现。
-        """
-        if hasattr(delta, "reasoning_content") and delta.reasoning_content:
-            return str(delta.reasoning_content)
-        return ""
+        """从流式分片的 reasoning_content 提取思考增量。"""
+        return _extract_reasoning_content(delta)

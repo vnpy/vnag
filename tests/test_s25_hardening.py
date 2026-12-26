@@ -2,6 +2,7 @@ import ast
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 from pydantic import ValidationError
 import pytest
@@ -770,24 +771,46 @@ def test_rolling_summary_failure_truncation_and_abort_guards(tmp_path: Path) -> 
     ag_abort.close()
 
 
-def test_resolve_model_info_requires_opt_in_for_discovery(tmp_path: Path) -> None:
+def test_resolve_model_info_requires_opt_in_for_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     partial = ModelInfo(id="partial", context_window=32_768)
+    static_only = ModelInfo(id="static-only", context_window=16_384)
+    static = ModelInfo(id="conflict", name="静态模型", context_window=32_768, default_reasoning_effort="high")
+    cached = ModelInfo(id=static.id, context_window=65_536, default_reasoning_effort="")
     gateway = _ScriptedGateway(
         steps=[],
-        static_models={partial.id: partial},
-        models=[ModelInfo(id=partial.id, max_output_tokens=4096)],
+        static_models={partial.id: partial, static.id: static, static_only.id: static_only},
+        models=[ModelInfo(id=partial.id, max_output_tokens=4096), cached],
     )
     engine = AgentEngine(gateway, home_dir=tmp_path)
+    list_models = Mock(wraps=engine.list_models)
+    monkeypatch.setattr(engine, "list_models", list_models)
+
     try:
         assert resolve_model_info(engine, "", "unknown-model") is None
         assert resolve_model_info(engine, "", partial.id) == partial
         assert is_valid_reasoning_effort(engine, "", partial.id, "high")
+        list_models.assert_not_called()
         assert gateway.list_models_calls == 0
 
         merged = resolve_model_info(engine, "", partial.id, allow_list_models=True)
         assert merged == partial.model_copy(update={"max_output_tokens": 4096})
         assert resolve_model_info(engine, "", partial.id) == merged
+        assert resolve_model_info(engine, "", partial.id, allow_list_models=True) == merged
+
+        # 缓存提供窗口和显式空档位，静态目录补上名称。
+        expected = cached.model_copy(update={"name": static.name})
+        assert resolve_model_info(engine, "", static.id) == expected
+        list_models.assert_called_once_with(None)
         assert gateway.list_models_calls == 1
+
+        # 缺少输出上限或目标模型时，允许查列表也只会读到引擎已缓存的整张表。
+        for model_id, info in ((static.id, expected), (static_only.id, static_only), ("unknown-model", None)):
+            list_models.reset_mock()
+            assert resolve_model_info(engine, "", model_id, allow_list_models=True) == info
+            list_models.assert_called_once_with(None)
+            assert gateway.list_models_calls == 1
     finally:
         engine.close()
 

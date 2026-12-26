@@ -3,7 +3,7 @@
 from typing import Any
 
 from ..object import Request
-from .completion_gateway import CompletionGateway
+from .completion_gateway import CompletionGateway, _extract_reasoning_content
 
 
 class DeepseekGateway(CompletionGateway):
@@ -43,24 +43,12 @@ class DeepseekGateway(CompletionGateway):
         return super().init(setting)
 
     def _extract_thinking(self, message: Any) -> str:
-        """
-        从消息对象中提取 thinking 内容。
-
-        DeepSeek 使用 reasoning_content 字段（与 content 同级）。
-        """
-        if hasattr(message, "reasoning_content") and message.reasoning_content:
-            return str(message.reasoning_content)
-        return ""
+        """从完整消息的 reasoning_content 提取思考文本。"""
+        return _extract_reasoning_content(message)
 
     def _extract_thinking_delta(self, delta: Any) -> str:
-        """
-        从流式 delta 对象中提取 thinking 增量。
-
-        处理流式响应中的 reasoning_content 增量数据。
-        """
-        if hasattr(delta, "reasoning_content") and delta.reasoning_content:
-            return str(delta.reasoning_content)
-        return ""
+        """从流式分片的 reasoning_content 提取思考增量。"""
+        return _extract_reasoning_content(delta)
 
     def _build_thinking_extra_body(self, effort: str) -> dict[str, Any] | None:
         """按目标推理强度构造 DeepSeek Chat Completions 的额外载荷（顶层 reasoning_effort + thinking）。"""

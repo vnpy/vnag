@@ -49,13 +49,15 @@ agent.set_gateway("fast_gw")                # 切回，持久化到 Session.gate
 
 `Session.gateway_name` 为空表示跟随引擎的默认主网关。CLI、TUI、ACP 启动时会把所有存在 `connect_*.json` 的网关都注册上，名称就是网关名（如 `DeepSeek`）。`AgentTool` 可以用 `gateway_name=` 固定子智能体的网关，`subagent` 工具可以在调用参数里临时指定（第 10 章）。
 
-`engine.list_models(gateway_name)` 联网查询并按网关缓存，`engine.get_cached_models()` 只读缓存。
+`engine.get_cached_models()` 只读缓存。`engine.list_models(gateway_name)` 先查该网关的缓存，未命中才调用网关，且只缓存非空列表。即使你要找的模型不在表中，已有的非空缓存也会直接返回。
 
 ### 模型能力目录
 
 `vnag/catalog.py` 内置一张静态模型能力表，记录常见模型的 `context_window`、`max_output_tokens`、`reasoning_efforts` 与 `default_reasoning_effort`。`BaseGateway.get_model_info()` 与 `get_model_info()` 零网络查询这张表，带日期后缀的快照 ID 会回退匹配基线模型。
 
-1.0 的大部分路径只查静态目录和缓存，不在热路径上发起 `list_models()`：只有按窗口比例压缩、生成摘要、子代理查单个模型详情、TUI 切换推理档位以及启动时显式指定推理档位时，才按需联网发现模型。
+查询单个模型时，`vnag.compaction.resolve_model_info()` 默认先读网关静态信息，再查引擎缓存。两者同时命中时，窗口和输出上限优先取缓存中的正数。比如静态窗口是 32,768，缓存窗口是 65,536，就按 65,536 计算。
+
+只有显式传入 `allow_list_models=True`，且合并后仍缺窗口或输出上限，才会调用 `engine.list_models()`。仅缺推理档位不会触发查询。普通推理默认使用已有信息，按窗口比例压缩、生成摘要或查询子代理模型详情时可以按需查列表。
 
 ### 推理强度与 `max_tokens`
 
@@ -66,6 +68,10 @@ agent.set_gateway("fast_gw")                # 切回，持久化到 Session.gate
 3. 都为空时传 `None`，由网关使用自己的默认值（如 `connect_*.json` 里的 `reasoning_effort`）。
 
 `max_tokens` 的规则（`resolve_max_tokens`）：`Profile.max_tokens` 为正整数时直接使用；否则取模型声明的 `max_output_tokens` 与 32,768 的较小值，模型未声明时用 16,384；固定思考预算吃满上限时再为正文额外预留空间。Anthropic 协议要求必须给出 `max_tokens`，这条规则保证它总有值。
+
+### 思考文本的来源
+
+同一条响应可能同时带有 `reasoning_content` 和 `reasoning_details`。DeepSeek、BaiLian、Moonshot、Volcengine 和 ZhiPu 从前者提取思考文本。MiniMax 和 OpenRouter 从后者读取推理块。普通 Completion 默认忽略这两个扩展字段。完整响应和流式分片采用相同的字段选择规则。
 
 ### 推理签名与 `history_epoch`
 
@@ -80,7 +86,7 @@ VNAG 的做法是给每条助手消息打上 `source_gateway`、`source_model` �
 | 切换到不同模型 | `set_model()` |
 | 切换到实际不同的网关 | `set_gateway()` |
 | 创建分支 | `fork()` |
-| 提交滚动摘要 | `_commit_compaction()`，保留窗口内仍有效的签名会被结转到新代际 |
+| 提交滚动摘要 | `_commit_compaction()`，仅结转保留窗口与活跃轮次交集内仍可回放的推理信息 |
 
 持久化历史里的推理数据不会被删除，切回原模型后的新消息照常工作。
 
@@ -110,12 +116,14 @@ VNAG 的做法是给每条助手消息打上 `source_gateway`、`source_model` �
 
 ## 断点观察点
 
+- 在 `resolve_model_info`、`AgentEngine.list_models` 和目标网关的 `list_models` 处设断点，观察缓存命中后哪一步会跳过。
 - `TaskAgent._can_replay_reasoning`：切换模型后观察返回值。
 - 各网关把 `Message.attachments` 转换为厂商格式的函数：观察图片如何编码。
 
 ## 对应离线测试
 
 - `tests/test_multi_gateway.py`：多网关注册、路由与切换。
+- `tests/test_s25_hardening.py` 与 `tests/test_stage2_multimodal_and_core.py` 覆盖模型查询和思考字段选择。
 - `tests/test_catalog_effort_and_anthropic.py`：能力目录、推理档位与 Anthropic 输出预算。
 - `tests/test_bedrock_reasoning.py`、`tests/test_gemini_stream.py`：原生推理块与流式解析。
 - `tests/test_message_attachments.py`：附件与多模态转换。

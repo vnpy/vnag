@@ -557,6 +557,13 @@ def parse_openai_model(model: OpenAIModel) -> ModelInfo:
     return ModelInfo(id=model_id, provider=owned_by, name=model_id)
 
 
+def _extract_reasoning_content(payload: Any) -> str:
+    """从兼容网关的完整消息或流式增量中读取 reasoning_content，缺失或为空时返回空串。"""
+    if hasattr(payload, "reasoning_content") and payload.reasoning_content:
+        return str(payload.reasoning_content)
+    return ""
+
+
 def _extract_completion_usage(raw_usage: Any) -> Usage:
     """从 Chat Completions usage 提取非重叠四桶用量（支持缓存读写明细）。"""
     prompt_tokens: int = coerce_non_negative_int(getattr(raw_usage, "prompt_tokens", None))

@@ -1209,6 +1209,26 @@ def test_openai_responses_gateway_tool_result_image_and_file_projection(tmp_path
 
 
 @pytest.mark.parametrize(
+    ("gateway_cls", "expected"),
+    [
+        (CompletionGateway, ""),
+        (BailianGateway, "文本思考"),
+        (DeepseekGateway, "文本思考"),
+        (MoonshotGateway, "文本思考"),
+        (VolcengineGateway, "文本思考"),
+        (ZhipuGateway, "文本思考"),
+        (MinimaxGateway, "分块思考"),
+        (OpenrouterGateway, "分块思考"),
+    ],
+)
+def test_completion_family_thinking_source(gateway_cls: type[CompletionGateway], expected: str) -> None:
+    gateway = gateway_cls()
+    payload = SimpleNamespace(reasoning_content="文本思考", reasoning_details=[{"text": "分块思考"}])
+    assert gateway._extract_thinking(payload) == expected
+    assert gateway._extract_thinking_delta(payload) == expected
+
+
+@pytest.mark.parametrize(
     "gateway_cls",
     [
         CompletionGateway,
