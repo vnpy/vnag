@@ -9,6 +9,7 @@ from typing import Any, Final, Never
 from .object import Delta, ModelInfo, Request, Response, ToolCall, ToolError
 
 _MAX_DIAGNOSTIC_CHARS: Final[int] = 512  # 错误诊断脱敏后的最大字符数
+_MAX_ARGUMENT_DEPTH: Final[int] = 128  # 工具参数嵌套深度上限（显式限制，不依赖解释器递归栈）
 
 # 诊断文本脱敏正则：依次覆盖认证头/Bearer、常见凭据键值对、sk- 令牌与控制字符
 _AUTH_SCHEME_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -141,7 +142,19 @@ def _reject_json_constant(token: str) -> Never:
 
 
 def _validate_arguments_dict(tool_name: str, parsed: dict[str, Any]) -> None:
-    """校验参数字典仅包含有限标准 JSON 值与合法 UTF-8 字符。"""
+    """校验参数字典嵌套深度不超过上限，且仅包含有限标准 JSON 值与合法 UTF-8 字符。"""
+    stack: list[tuple[dict[Any, Any] | list[Any] | tuple[Any, ...], int]] = [(parsed, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_ARGUMENT_DEPTH:
+            raise ToolError(
+                sanitize_diagnostic(f"工具 [{tool_name}] 参数嵌套深度超过上限 ({_MAX_ARGUMENT_DEPTH})")
+            )
+        children = current.values() if isinstance(current, dict) else current
+        for item in children:
+            if isinstance(item, (dict, list, tuple)):
+                stack.append((item, depth + 1))
+
     try:
         # allow_nan=False 拦截 NaN/Infinity，.encode("utf-8") 同步拦截无法编码的孤立代理码位
         json.dumps(parsed, allow_nan=False, ensure_ascii=False).encode("utf-8")

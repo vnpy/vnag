@@ -162,6 +162,32 @@ def test_parse_tool_arguments_rejects_invalid_payloads_and_stays_serializable(
     assert '"raw_arguments"' not in serialized
 
 
+def test_parse_tool_arguments_enforces_explicit_nesting_depth_limit() -> None:
+    """嵌套深度限制须独立于解释器 C 递归栈，精确放行边界并拒绝超深字符串与字典。"""
+    ok_raw: str = '{"a": ' + "[" * 128 + "]" * 128 + "}"
+    parsed: dict[str, Any] = parse_tool_arguments("depth_tool", ok_raw)
+    assert isinstance(parsed["a"], list)
+
+    ok_call: ToolCall = build_tool_call("c-depth-ok", "depth_tool", parsed)
+    assert ok_call.parse_error is None
+    assert ok_call.arguments == parsed
+
+    too_deep_raw: str = '{"a": ' + "[" * 129 + "]" * 129 + "}"
+    with pytest.raises(ToolError, match="嵌套深度超过上限"):
+        parse_tool_arguments("depth_tool", too_deep_raw)
+
+    deep_list: list[Any] = []
+    node: list[Any] = deep_list
+    for _ in range(128):
+        nxt: list[Any] = []
+        node.append(nxt)
+        node = nxt
+    bad_call: ToolCall = build_tool_call("c-depth-bad", "depth_tool", {"a": deep_list})
+    assert bad_call.arguments == {}
+    assert bad_call.parse_error is not None
+    assert "嵌套深度超过上限" in bad_call.parse_error
+
+
 def test_build_tool_call_valid_non_string_and_secret_exclusion() -> None:
     assert parse_tool_arguments("calc", '{"x": 1}') == {"x": 1}
     assert parse_tool_arguments("noop", "{}") == {}
