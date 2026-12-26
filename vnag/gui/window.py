@@ -636,7 +636,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def add_agent_widget(self, agent: TaskAgent) -> AgentWidget:
         """为已物化智能体注入会话级非阻塞提问回调并创建会话窗口。"""
-        agent.ask_handler = self.ask_manager.make_handler(
+        agent.ask_handler = self.ask_manager.create_handler(
             agent.id,
             is_cancelled=lambda: agent.aborted,
         )

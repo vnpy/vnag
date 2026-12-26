@@ -72,15 +72,15 @@ from .updates import (
 )
 
 # 初筛 base64 字符集与填充格式（拒绝空白与非规范填充），后续由 b64decode 复核
-_CANONICAL_BASE64_RE: Final[re.Pattern[str]] = re.compile(
+_CANONICAL_BASE64_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
 )
 # 从宿主封装的首轮 prompt 中剥离 `<t3_code_instructions>` 与提取 `<user_request>`
-_USER_REQUEST_RE: Final[re.Pattern[str]] = re.compile(
+_USER_REQUEST_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"<user_request>\s*(.*?)\s*</user_request>",
     re.DOTALL,
 )
-_HOST_INSTRUCTIONS_RE: Final[re.Pattern[str]] = re.compile(
+_HOST_INSTRUCTIONS_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\s*<t3_code_instructions>.*?</t3_code_instructions>\s*",
     re.DOTALL,
 )
@@ -946,7 +946,7 @@ class AcpSession:
         data_b64: Any = block.get("data")
         if not isinstance(mime, str) or mime not in _IMAGE_MIME_TO_EXT:
             raise AcpRpcError(INVALID_PARAMS, "image mimeType 仅支持 png/jpeg/webp/gif")
-        if not isinstance(data_b64, str) or not data_b64 or not _CANONICAL_BASE64_RE.match(data_b64):
+        if not isinstance(data_b64, str) or not data_b64 or not _CANONICAL_BASE64_PATTERN.match(data_b64):
             raise AcpRpcError(INVALID_PARAMS, "image data 必须为规范 RFC 4648 base64")
 
         # 先按 base64 长度做前置守卫，防超大载荷解码撑爆内存
@@ -1008,10 +1008,8 @@ class AcpSession:
             self._tracer.mark_in_progress(acp_id)
             return True
 
-        sub_ctx = get_active_subagent_context()
-        sub_aborted = sub_ctx.aborted_check if sub_ctx is not None else None
-        if sub_aborted is not None and sub_aborted():
-            return False
+        subagent_context = get_active_subagent_context()
+        parent_aborted = subagent_context.aborted_check if subagent_context is not None else None
 
         approval_token: object = object()
         auto_allowed: bool = False
@@ -1021,7 +1019,7 @@ class AcpSession:
                 or not self._turn_active
                 or self._turn_cancel is None
                 or self._turn_cancel.is_set()
-                or (sub_aborted is not None and sub_aborted())
+                or (parent_aborted is not None and parent_aborted())
             ):
                 return False
 
@@ -1079,7 +1077,7 @@ class AcpSession:
             raise
 
         return self._commit_permission_decision(
-            tool_call.name, acp_id, cancel_event, response, token=approval_token, sub_aborted=sub_aborted
+            tool_call.name, acp_id, cancel_event, response, token=approval_token, sub_aborted=parent_aborted
         )
 
     def _commit_permission_decision(
@@ -1196,10 +1194,10 @@ def _extract_permission_option(response: Any) -> str | None:
 def _extract_default_title(prompt_text: str) -> str:
     """从首轮 prompt 提取默认会话标题（剥离宿主前置指令标签，保留真实用户提问）。"""
     cleaned: str = prompt_text
-    if match := _USER_REQUEST_RE.search(cleaned):
+    if match := _USER_REQUEST_PATTERN.search(cleaned):
         cleaned = match.group(1)
     else:
-        cleaned = _HOST_INSTRUCTIONS_RE.sub("", cleaned)
+        cleaned = _HOST_INSTRUCTIONS_PATTERN.sub("", cleaned)
     return " ".join(cleaned.split())[:48]
 
 

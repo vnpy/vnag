@@ -22,10 +22,10 @@ _PATCH_DELETE: Final[str] = "*** Delete File: "
 _PATCH_UPDATE: Final[str] = "*** Update File: "
 
 # 末级容错匹配用：常见 Unicode 破折号、弯引号与特殊空白归一化正则
-_DASH_RE: Final[re.Pattern[str]] = re.compile(r"[\u2010-\u2015\u2212]")
-_SQUOTE_RE: Final[re.Pattern[str]] = re.compile(r"[\u2018-\u201B]")
-_DQUOTE_RE: Final[re.Pattern[str]] = re.compile(r"[\u201C-\u201F]")
-_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\u00A0\u2002-\u200A\u202F\u205F\u3000]")
+_DASH_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\u2010-\u2015\u2212]")
+_SINGLE_QUOTE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\u2018-\u201B]")
+_DOUBLE_QUOTE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\u201C-\u201F]")
+_SPACE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\u00A0\u2002-\u200A\u202F\u205F\u3000]")
 
 
 @dataclass
@@ -62,10 +62,10 @@ _PATCH_HEADERS: Final[
 
 
 @dataclass(frozen=True)
-class _PlannedPatchOp:
+class _PlannedPatchOperation:
     """全量预检阶段计算出的单条可写盘补丁计划。"""
 
-    op: PatchOperation
+    operation: PatchOperation
     src: Path
     dest: Path | None
     after: str = ""
@@ -177,10 +177,10 @@ def _identity_line(text: str) -> str:
 def _normalize_punctuation(value: str) -> str:
     """归一化常见 Unicode 破折号、引号与空白字符以支持补丁末级容错定位。"""
     text: str = value.strip()
-    text = _DASH_RE.sub("-", text)
-    text = _SQUOTE_RE.sub("'", text)
-    text = _DQUOTE_RE.sub('"', text)
-    return _SPACE_RE.sub(" ", text)
+    text = _DASH_PATTERN.sub("-", text)
+    text = _SINGLE_QUOTE_PATTERN.sub("'", text)
+    text = _DOUBLE_QUOTE_PATTERN.sub('"', text)
+    return _SPACE_PATTERN.sub(" ", text)
 
 
 # 补丁片段定位的 4 级逐层放宽归一化策略：精确匹配 -> 去尾空白 -> 去首尾空白 -> Unicode 标点与空白归一化
@@ -241,10 +241,10 @@ def _parse_file_header(header: str, line_no: int) -> PatchOperation | None:
     return None
 
 
-def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
+def _read_update_line(operation: PatchOperation, line_no: int, line_text: str) -> None:
     """将单行更新内容解析并追加到当前 PatchOperation 的 hunks 列表中。"""
     trimmed: str = line_text.rstrip()
-    previous: PatchHunk | None = op.hunks[-1] if op.hunks else None
+    previous: PatchHunk | None = operation.hunks[-1] if operation.hunks else None
     is_marker: bool = trimmed == "@@" or trimmed.startswith("@@ ")
 
     # End of File 标记后的同一文件内仅允许忽略空行或开启新的 @@ hunk
@@ -257,19 +257,19 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
             )
 
     # Move to 指令仅允许出现在首个 hunk 之前，且每条更新操作最多声明一次
-    if previous is None and op.move_to is None and trimmed.startswith(_PATCH_MOVE):
+    if previous is None and operation.move_to is None and trimmed.startswith(_PATCH_MOVE):
         dest: str = trimmed[len(_PATCH_MOVE) :].strip()
         if not dest:
             raise ToolError(
                 f"补丁语法错误（第 {line_no} 行）: Move 目标路径不能为空"
             )
-        op.move_to = dest
+        operation.move_to = dest
         return
 
     if is_marker:
         if previous is not None:
             _require_hunk_lines(previous, line_no)
-        op.hunks.append(
+        operation.hunks.append(
             PatchHunk(
                 line_number=line_no,
                 context=trimmed[3:] if trimmed.startswith("@@ ") else None,
@@ -292,7 +292,7 @@ def _read_update_line(op: PatchOperation, line_no: int, line_text: str) -> None:
 
     if previous is None:
         previous = PatchHunk(line_number=line_no)
-        op.hunks.append(previous)
+        operation.hunks.append(previous)
 
     body: str = line_text[1:] if line_text else ""
     match prefix:
@@ -346,15 +346,15 @@ def parse_patch(patch_text: str) -> list[PatchOperation]:
     ended: bool = False
     last_idx: int = len(numbered) - 1
 
-    def _ensure_update_complete(op: PatchOperation | None, line_no: int) -> None:
+    def _ensure_update_complete(operation: PatchOperation | None, line_no: int) -> None:
         """校验当前更新操作至少包含一个非空 hunk，否则抛出语法错误。"""
-        if op is None or op.kind != "update":
+        if operation is None or operation.kind != "update":
             return
-        if not op.hunks:
+        if not operation.hunks:
             raise ToolError(
-                f"补丁语法错误（第 {op.line_number} 行）: 更新 '{op.path}' 至少需要一个 hunk"
+                f"补丁语法错误（第 {operation.line_number} 行）: 更新 '{operation.path}' 至少需要一个 hunk"
             )
-        _require_hunk_lines(op.hunks[-1], line_no)
+        _require_hunk_lines(operation.hunks[-1], line_no)
 
     for idx in range(1, len(numbered)):
         line_no, line_text = numbered[idx]
@@ -529,10 +529,10 @@ def _norm_key(path: Path) -> str:
 def _preflight_patch(  # noqa: C901
     operations: list[PatchOperation],
     policy: PathPolicy,
-) -> list[_PlannedPatchOp]:
+) -> list[_PlannedPatchOperation]:
     """全量预检全部补丁路径写权限、文件/目录冲突与 hunk 推演，任一失败零落盘。"""
     # 在内存虚拟视图中顺序推演全部操作并汇总所有错误，确保预检阶段零磁盘写入
-    planned: list[_PlannedPatchOp] = []
+    planned: list[_PlannedPatchOperation] = []
     virtual: dict[Path, str | None] = {}
     touched_file_keys: set[str] = set()
     touched_dir_keys: set[str] = set()
@@ -580,51 +580,51 @@ def _preflight_patch(  # noqa: C901
         return resolved
 
     # 逐条推演新增、删除与更新/移动操作，收集全部异常后统一报错
-    for idx, op in enumerate(operations):
+    for idx, operation in enumerate(operations):
         try:
             src: Path = _resolve_target(
-                op.path, "禁止通过 apply_patch 直接修改符号链接"
+                operation.path, "禁止通过 apply_patch 直接修改符号链接"
             )
             dest: Path | None = (
                 _resolve_target(
-                    op.move_to, "禁止通过 apply_patch 将目标移动到符号链接"
+                    operation.move_to, "禁止通过 apply_patch 将目标移动到符号链接"
                 )
-                if op.move_to is not None
+                if operation.move_to is not None
                 else None
             )
 
-            match op.kind:
+            match operation.kind:
                 case "add":
                     if _load_virtual(src) is not None:
-                        raise ToolError(f"无法新增 '{op.path}': 文件已存在")
-                    virtual[src] = op.content
-                    planned.append(_PlannedPatchOp(op, src, None, op.content))
+                        raise ToolError(f"无法新增 '{operation.path}': 文件已存在")
+                    virtual[src] = operation.content
+                    planned.append(_PlannedPatchOperation(operation, src, None, operation.content))
 
                 case "delete":
                     existing: str | None = _load_virtual(src)
                     if existing is None:
-                        raise ToolError(f"无法删除 '{op.path}': 文件不存在")
+                        raise ToolError(f"无法删除 '{operation.path}': 文件不存在")
                     virtual[src] = None
-                    planned.append(_PlannedPatchOp(op, src, None))
+                    planned.append(_PlannedPatchOperation(operation, src, None))
 
                 case "update":
                     existing = _load_virtual(src)
                     if existing is None:
-                        raise ToolError(f"无法更新 '{op.path}': 文件不存在")
-                    updated: str = apply_hunks(existing, op.hunks)
+                        raise ToolError(f"无法更新 '{operation.path}': 文件不存在")
+                    updated: str = apply_hunks(existing, operation.hunks)
                     if dest is not None and dest != src:
                         if _load_virtual(dest) is not None:
                             raise ToolError(
-                                f"无法移动 '{op.path}' 到 '{op.move_to}': 目标文件已存在"
+                                f"无法移动 '{operation.path}' 到 '{operation.move_to}': 目标文件已存在"
                             )
                         virtual[src] = None
                         virtual[dest] = updated
                     else:
                         virtual[src] = updated
-                    planned.append(_PlannedPatchOp(op, src, dest, updated))
+                    planned.append(_PlannedPatchOperation(operation, src, dest, updated))
         except Exception as exc:
             errors.append(
-                f"- 操作 {idx + 1} ({op.kind} {op.path}, 补丁第 {op.line_number} 行): {exc}"
+                f"- 操作 {idx + 1} ({operation.kind} {operation.path}, 补丁第 {operation.line_number} 行): {exc}"
             )
 
     if errors:
@@ -641,7 +641,7 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:  # noqa: C901
     if not operations:
         return "补丁未包含任何文件操作。"
 
-    planned: list[_PlannedPatchOp] = _preflight_patch(operations, policy)
+    planned: list[_PlannedPatchOperation] = _preflight_patch(operations, policy)
 
     # 写盘前记录全部触及路径的原始字节与 POSIX 权限位，供中途失败时尽力逆序回滚
     originals: dict[Path, tuple[bytes, int | None] | None] = {}
@@ -667,7 +667,7 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:  # noqa: C901
     # 仅在实际写盘/删除成功后登记 modified_paths，避免回滚触碰未实际修改的失败目标
     try:
         for item in planned:
-            match item.op.kind:
+            match item.operation.kind:
                 case "add":
                     atomic_write_text(item.src, item.after)
                     _mark_modified(item.src)
@@ -715,7 +715,7 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:  # noqa: C901
     summary_lines: list[str] = ["补丁应用成功，已更新以下文件:"]
     for group_kind, prefix in (("add", "A"), ("update", "M"), ("delete", "D")):
         for item in planned:
-            if item.op.kind != group_kind:
+            if item.operation.kind != group_kind:
                 continue
             target: Path = item.dest if item.dest is not None else item.src
             summary_lines.append(

@@ -9,7 +9,7 @@ import sys
 from typing import Any, Final
 
 # 匹配 Markdown 围栏代码块（提取首行信息串之后的正文）
-_CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
+_CODE_FENCE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"```[^\n]*\n(.*?)```",
     re.DOTALL,
 )
@@ -22,7 +22,7 @@ def extract_code_blocks(markdown_text: str) -> list[str]:
     """按出现顺序提取 Markdown 文本中的围栏代码块正文。"""
     return [
         match.group(1).rstrip("\n")
-        for match in _CODE_FENCE_RE.finditer(markdown_text)
+        for match in _CODE_FENCE_PATTERN.finditer(markdown_text)
     ]
 
 

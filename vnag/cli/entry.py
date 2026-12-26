@@ -1,10 +1,11 @@
 """VNAG 统一命令行分发入口（`vnag acp` / `vnag cli` / `vnag tui` / `vnag gui` / `vnag --task`），保持零重依赖导入副作用。"""
 
 import sys
+from typing import Final
 
 from .. import __version__
 
-_USAGE: str = (
+_USAGE: Final[str] = (
     "用法: vnag <命令> [选项]\n"
     "      vnag --task <任务内容> [选项]\n\n"
     "可用命令:\n"

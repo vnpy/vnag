@@ -7,7 +7,7 @@ from ...object import ToolSchema
 from ..qt import QtCore, QtGui, QtWidgets
 from ..setting import load_ui_font_px
 from ..style import COLOR_TEXT_SECONDARY, create_vector_icon
-from .card import SettingsCard, make_page_header
+from .card import SettingsCard, create_page_header
 from .tree import group_mcp_tool_schemas, sort_local_tool_schemas
 
 
@@ -22,7 +22,7 @@ class ToolBrowserPage(QtWidgets.QWidget):
 
     def _init_ui(self) -> None:
         """构建页头、技能状态行、左侧单列工具树与右侧等宽 Schema 详情区。"""
-        header = make_page_header("工具与技能", "浏览内置本地工具、已连接 MCP 服务工具定义与技能目录")
+        header = create_page_header("工具与技能", "浏览内置本地工具、已连接 MCP 服务工具定义与技能目录")
 
         # 顶部技能状态卡片（SettingsRow）
         skill_card = SettingsCard()

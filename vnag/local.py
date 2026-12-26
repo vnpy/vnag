@@ -520,5 +520,5 @@ def _build_args_validator(func: Callable[..., Any]) -> tuple[TypeAdapter[Any], t
         **field_specs,
     )
     validator: TypeAdapter[Any] = TypeAdapter(args_model)
-    derived_schema: dict[str, Any] = _clean_derived_schema(validator.json_schema(), explicit_titles=frozenset(explicit_titles))
+    derived_schema = _clean_derived_schema(validator.json_schema(), explicit_titles=frozenset(explicit_titles))
     return validator, tuple(field_specs.keys()), derived_schema

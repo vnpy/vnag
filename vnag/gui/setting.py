@@ -2,27 +2,27 @@
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from ..utility import TEMP_DIR, get_file_path, write_json_atomic
 
 
 # UI 偏好配置文件名及默认路径（落盘于 .vnag/ui_setting.json）
-SETTING_FILENAME: str = "ui_setting.json"
-SETTING_FILEPATH: Path = TEMP_DIR.joinpath(SETTING_FILENAME)
+SETTING_FILENAME: Final[str] = "ui_setting.json"
+SETTING_FILEPATH: Final[Path] = TEMP_DIR.joinpath(SETTING_FILENAME)
 
 # 侧边栏展开宽度默认与边界约束
-DEFAULT_SIDEBAR_WIDTH: int = 280
-MIN_SIDEBAR_WIDTH: int = 240
-MAX_SIDEBAR_WIDTH: int = 420
+DEFAULT_SIDEBAR_WIDTH: Final[int] = 280
+MIN_SIDEBAR_WIDTH: Final[int] = 240
+MAX_SIDEBAR_WIDTH: Final[int] = 420
 
 # 界面铬层像素字号默认与边界约束（独立于旧版 pt 单位 font_size，避免旧配置撑爆紧凑布局）
-DEFAULT_UI_FONT_PX: int = 15
-MIN_UI_FONT_PX: int = 12
-MAX_UI_FONT_PX: int = 24
+DEFAULT_UI_FONT_PX: Final[int] = 15
+MIN_UI_FONT_PX: Final[int] = 12
+MAX_UI_FONT_PX: Final[int] = 24
 
 # 左侧边栏允许持久化的合法折叠分区键集合
-_VALID_SIDEBAR_SECTIONS: frozenset[str] = frozenset({"running", "waiting", "settled"})
+_VALID_SIDEBAR_SECTIONS: Final[frozenset[str]] = frozenset({"running", "waiting", "settled"})
 
 
 def get_setting(key: str, default: Any = None) -> Any:

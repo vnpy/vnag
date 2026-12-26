@@ -9,7 +9,7 @@ from pathlib import Path
 import signal
 import sys
 import threading
-from typing import Any, Literal, TextIO
+from typing import Any, Final, Literal, TextIO
 
 from ..agent import TaskAgent
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
@@ -38,10 +38,10 @@ from .bootstrap import (
 
 OutputFormat = Literal["text", "json"]
 
-EXIT_OK: int = 0
-EXIT_ERROR: int = 1
-EXIT_USAGE: int = 2
-EXIT_INTERRUPTED: int = 130
+EXIT_OK: Final[int] = 0
+EXIT_ERROR: Final[int] = 1
+EXIT_USAGE: Final[int] = 2
+EXIT_INTERRUPTED: Final[int] = 130
 
 
 @dataclass

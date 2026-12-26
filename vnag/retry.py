@@ -124,7 +124,7 @@ def parse_retry_after(exc: BaseException, *, max_delay: float = MAX_RETRY_DELAY_
             metadata.get("HTTPHeaders") if isinstance(metadata, dict) else None,
             getattr(current, "headers", None),
         ):
-            if not isinstance(headers, Mapping) or not (raw_value := _find_retry_after_value(headers)):
+            if not isinstance(headers, Mapping) or not (raw_value := _extract_retry_after_value(headers)):
                 continue
             if _RETRY_AFTER_SECONDS_PATTERN.fullmatch(raw_value):
                 return min(float(raw_value), cap)
@@ -250,7 +250,7 @@ def _extract_status_code(exc: BaseException) -> int | None:
     return None
 
 
-def _find_retry_after_value(headers: Mapping[Any, Any]) -> str:
+def _extract_retry_after_value(headers: Mapping[Any, Any]) -> str:
     """大小写无关地查找首个非空 `Retry-After` 头值，未找到时返回空串。"""
     for key, value in headers.items():
         if not isinstance(key, str) or key.lower() != "retry-after" or value is None or isinstance(value, bool):

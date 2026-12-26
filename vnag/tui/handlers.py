@@ -233,7 +233,7 @@ async def _apply_model(app: "VnagApp", model_id: str) -> None:
 
     set_cli_value("gateway_name", gateway_name, home_dir=app.home_dir)
     set_cli_value("model_name", model_id, home_dir=app.home_dir)
-    app._context_window, app._model_efforts = app._lookup_model_caps()
+    app._context_window, app._model_efforts = app._resolve_model_caps()
     app._refresh_hud()
     await app._append_notice(f"模型已切换为: {gateway_name}/{model_id}", level="info")
 
@@ -289,7 +289,7 @@ async def _apply_gateway(app: "VnagApp", gateway_name: str) -> None:
         app.agent.set_reasoning_effort(None)
 
     set_cli_value("gateway_name", gateway_name, home_dir=app.home_dir)
-    app._context_window, app._model_efforts = app._lookup_model_caps()
+    app._context_window, app._model_efforts = app._resolve_model_caps()
     app._refresh_hud()
     await app._append_notice(
         f"网关已切换为: {gateway_name}（当前模型: {app.agent.model or '未设置'}）",

@@ -54,7 +54,7 @@ UNAVAILABLE_MARKERS: tuple[str, ...] = (
 )
 
 
-class ModelUnavailable(Exception):
+class ModelUnavailableError(Exception):
     pass
 
 
@@ -239,7 +239,7 @@ def _run_once(
         raise
     except ClientError as exc:
         if _is_unavailable(exc):
-            raise ModelUnavailable(_error_text(exc)) from exc
+            raise ModelUnavailableError(_error_text(exc)) from exc
         raise AssertionError(f"{model_id}: {_error_text(exc)}") from exc
     return agent
 
@@ -273,7 +273,7 @@ def test_multiturn_set_targets_against_bedrock(
                 agent = _run_once(gateway, model_id, tool, sink)
                 if not sink.calls:
                     agent = _run_once(gateway, model_id, tool, sink)
-            except ModelUnavailable as exc:
+            except ModelUnavailableError as exc:
                 group_unavailable.append(f"{model_id}: {exc}")
                 continue
             except Exception as exc:

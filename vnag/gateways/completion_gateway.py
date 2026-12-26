@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 import mimetypes
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 from openai import OpenAI, Stream
@@ -33,7 +33,7 @@ from ..catalog import merge_model_infos
 
 
 # OpenAI Chat Completions 常见 finish_reason 到内部 FinishReason 的映射
-FINISH_REASON_MAP: dict[str, FinishReason] = {
+FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
     "stop": FinishReason.STOP,
     "length": FinishReason.LENGTH,
     "tool_calls": FinishReason.TOOL_CALLS,

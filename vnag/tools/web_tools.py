@@ -13,7 +13,7 @@ from .helpers.web_search import (
     run_web_search,
 )
 
-SETTING_NAME: str = "tool_web.json"
+SETTING_NAME: Final[str] = "tool_web.json"
 
 _DEFAULT_SETTING: Final[dict[str, str]] = {
     "proxy": "",

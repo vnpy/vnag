@@ -64,7 +64,7 @@ class AskDialogManager(QtCore.QObject):
             QtCore.Qt.ConnectionType.QueuedConnection,
         )
 
-    def make_handler(
+    def create_handler(
         self,
         session_id: str,
         *,

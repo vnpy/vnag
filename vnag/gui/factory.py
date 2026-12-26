@@ -45,9 +45,9 @@ def create_gateway_by_type(
     """按指定厂商类型与连接配置实例化并初始化 Gateway；require_init=True 时初始化失败抛 ValueError。"""
     _normalize_socks_proxy_env()
     gateway_cls: type[BaseGateway] = get_gateway_class(gateway_type)
-    cfg: dict[str, Any] = load_gateway_setting(gateway_type) if setting is None else dict(setting)
+    config: dict[str, Any] = load_gateway_setting(gateway_type) if setting is None else dict(setting)
     gateway: BaseGateway = gateway_cls()
-    ok: bool = bool(gateway.init(cfg))
+    ok: bool = bool(gateway.init(config))
     if require_init and not ok:
         raise ValueError(f"网关 [{gateway_type}] 初始化未通过，请检查必填连接参数")
     return gateway
@@ -101,14 +101,14 @@ def _normalize_socks_proxy_env() -> None:
     """
     has_socksio: bool = importlib.util.find_spec("socksio") is not None
     for key in _PROXY_ENV_KEYS:
-        val: str | None = os.environ.get(key)
-        if not val:
+        value: str | None = os.environ.get(key)
+        if not value:
             continue
 
-        lowered: str = val.lower()
+        lowered: str = value.lower()
         if lowered.startswith("socks://"):
             if has_socksio:
-                os.environ[key] = "socks5://" + val[len("socks://") :]
+                os.environ[key] = "socks5://" + value[len("socks://") :]
             elif key in _ALL_PROXY_KEYS:
                 os.environ.pop(key, None)
         elif (

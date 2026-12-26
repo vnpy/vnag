@@ -81,8 +81,8 @@ _BEDROCK_IMAGE_MAX_BYTES: Final[int] = 3_932_160
 _BEDROCK_IMAGE_MAX_DIMENSION: Final[int] = 8000
 
 # Bedrock document.name 合法字符清洗与连续空白折叠正则
-_BEDROCK_DOC_NAME_INVALID_RE: Final[re.Pattern[str]] = re.compile(r"[^0-9A-Za-z\s\-\(\)\[\]]+")
-_BEDROCK_MULTI_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
+_BEDROCK_DOC_NAME_INVALID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^0-9A-Za-z\s\-\(\)\[\]]+")
+_BEDROCK_MULTI_SPACE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\s+")
 
 
 def _extract_bedrock_usage(raw_usage: dict[str, Any] | None) -> Usage:
@@ -147,8 +147,8 @@ class BedrockGateway(BaseGateway):
     def _resolve_attachment_name(self, attachment: Attachment) -> str:
         """推断并清洗符合 Bedrock Converse 字符集与长度约束的文档名称。"""
         raw: str = attachment.name or (Path(attachment.path).stem if attachment.path else "")
-        cleaned: str = _BEDROCK_DOC_NAME_INVALID_RE.sub("-", raw)
-        cleaned = _BEDROCK_MULTI_SPACE_RE.sub(" ", cleaned).strip(" -")[:200].strip(" -")
+        cleaned: str = _BEDROCK_DOC_NAME_INVALID_PATTERN.sub("-", raw)
+        cleaned = _BEDROCK_MULTI_SPACE_PATTERN.sub(" ", cleaned).strip(" -")[:200].strip(" -")
         return cleaned or "attachment"
 
     def _build_attachment_blocks(
@@ -279,13 +279,13 @@ class BedrockGateway(BaseGateway):
             # 工具结果：合并为一条 user 消息
             if msg.tool_results:
                 content_blocks: list[dict[str, Any]] = []
-                for tr in msg.tool_results:
+                for tool_result in msg.tool_results:
                     tool_result_block: dict[str, Any] = {
-                        "toolUseId": tr.id,
-                        "content": self._build_tool_result_content(tr),
+                        "toolUseId": tool_result.id,
+                        "content": self._build_tool_result_content(tool_result),
                     }
                     # 仅工具执行失败时附带 status="error"（省略即默认成功）
-                    if tr.is_error:
+                    if tool_result.is_error:
                         tool_result_block["status"] = "error"
                     content_blocks.append({"toolResult": tool_result_block})
 

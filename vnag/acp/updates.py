@@ -36,12 +36,12 @@ _TOOL_KINDS: Final[dict[str, str]] = {
     "subagent": "think",
 }
 
-_PATCH_PATH_RE: Final[re.Pattern[str]] = re.compile(
+_PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
     re.MULTILINE,
 )  # 提取 apply_patch 补丁头中的受影响路径
-_EXIT_CODE_RE: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")  # 提取 run_shell 输出中的退出码标记
-_SENSITIVE_KEY_RE: Final[re.Pattern[str]] = re.compile(
+_EXIT_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")  # 提取 run_shell 输出中的退出码标记
+_SENSITIVE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)",
     re.IGNORECASE,
 )  # 审批 rawInput 脱敏用的敏感字段名匹配
@@ -68,7 +68,7 @@ def extract_tool_locations(
     if tool_name == "apply_patch":
         patch_text: Any = arguments.get("patch")
         if isinstance(patch_text, str):
-            for match in _PATCH_PATH_RE.finditer(patch_text):
+            for match in _PATCH_PATH_PATTERN.finditer(patch_text):
                 if resolved := _resolve_display_path(match.group(1), cwd):
                     paths.append(resolved)
     elif tool_name == "run_shell":
@@ -241,7 +241,7 @@ def build_recovery_summary(session: Session, *, cwd: Path) -> str:
                     changed_files.append(location["path"])
             elif origin is not None and result.name == "run_shell":
                 command_preview: str = _preview_text(origin.arguments.get("command", ""), max_len=60)
-                match = _EXIT_CODE_RE.search(result.content)
+                match = _EXIT_CODE_PATTERN.search(result.content)
                 code_str: str = f"exit={match.group(1)}" if match else "done"
                 shell_checks.append(f"`{command_preview}` ({code_str})")
 
@@ -519,7 +519,7 @@ def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
         sanitized: dict[str, Any] = {}
         for raw_key, raw_value in value.items():
             key_str: str = str(raw_key)
-            if _SENSITIVE_KEY_RE.search(key_str):
+            if _SENSITIVE_KEY_PATTERN.search(key_str):
                 sanitized[key_str] = "***"
             else:
                 sanitized[key_str] = _sanitize_value(raw_value, depth=depth + 1)

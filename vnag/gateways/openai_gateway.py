@@ -291,15 +291,15 @@ class OpenaiGateway(BaseGateway):
                 continue
 
             if msg.tool_results:
-                for tr in msg.tool_results:
+                for tool_result in msg.tool_results:
                     output: str | list[dict[str, Any]] = (
-                        self._build_content_parts(tr.content, tr.attachments, is_tool_result=True)
-                        if tr.attachments
-                        else tr.content
+                        self._build_content_parts(tool_result.content, tool_result.attachments, is_tool_result=True)
+                        if tool_result.attachments
+                        else tool_result.content
                     )
                     input_items.append({
                         "type": "function_call_output",
-                        "call_id": tr.id,
+                        "call_id": tool_result.id,
                         "output": output,
                     })
                 continue

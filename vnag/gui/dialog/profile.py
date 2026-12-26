@@ -24,8 +24,8 @@ from .card import (
     ProfileCardListWidget,
     SettingsCard,
     install_scroll_wheel_guard,
-    make_page_header,
-    make_status_badge,
+    create_page_header,
+    create_status_badge,
 )
 from .tree import group_mcp_tool_schemas, sort_local_tool_schemas
 
@@ -63,7 +63,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         overview_vbox.setSpacing(14)
 
         overview_vbox.addWidget(
-            make_page_header(
+            create_page_header(
                 "智能体",
                 "点击卡片查看或编辑提示词与工具权限；内置预设支持一键复制为自定义智能体",
             )
@@ -101,7 +101,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         self._editor_title_label: QtWidgets.QLabel = QtWidgets.QLabel("新建智能体")
         self._editor_title_label.setObjectName("vnagSettingsSectionTitle")
 
-        self._editor_badge_label: QtWidgets.QLabel = make_status_badge("自定义", "success")
+        self._editor_badge_label: QtWidgets.QLabel = create_status_badge("自定义", "success")
 
         self.duplicate_button: QtWidgets.QPushButton = QtWidgets.QPushButton("复制为自定义")
         self.duplicate_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -460,7 +460,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
             | QtCore.Qt.ItemFlag.ItemIsAutoTristate
         )
 
-        def _make_group_item(
+        def _create_group_item(
             parent: QtWidgets.QTreeWidget | QtWidgets.QTreeWidgetItem,
             label: str,
         ) -> QtWidgets.QTreeWidgetItem:
@@ -469,7 +469,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
             group_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
             return group_item
 
-        def _make_tool_item(parent: QtWidgets.QTreeWidgetItem, tool_name: str) -> None:
+        def _create_tool_item(parent: QtWidgets.QTreeWidgetItem, tool_name: str) -> None:
             tool_item = QtWidgets.QTreeWidgetItem(parent, [tool_name])
             tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
             tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
@@ -477,17 +477,17 @@ class ProfileSettingsPage(QtWidgets.QWidget):
 
         local_tools: dict[str, ToolSchema] = self.engine.get_local_schemas()
         if local_tools:
-            local_root = _make_group_item(self.tool_tree, "本地工具")
+            local_root = _create_group_item(self.tool_tree, "本地工具")
             for schema in sort_local_tool_schemas(local_tools):
-                _make_tool_item(local_root, schema.name)
+                _create_tool_item(local_root, schema.name)
 
         mcp_tools: dict[str, ToolSchema] = self.engine.get_mcp_schemas()
         if mcp_tools:
             mcp_root = QtWidgets.QTreeWidgetItem(self.tool_tree, ["MCP工具"])
             for server, server_entries in group_mcp_tool_schemas(mcp_tools):
-                server_item = _make_group_item(mcp_root, server)
+                server_item = _create_group_item(mcp_root, server)
                 for _, schema in server_entries:
-                    _make_tool_item(server_item, schema.name)
+                    _create_tool_item(server_item, schema.name)
 
         self.tool_tree.expandAll()
 

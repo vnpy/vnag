@@ -289,13 +289,14 @@ def resolve_max_tokens(profile: Profile, model_info: ModelInfo | None = None, *,
     return base
 
 
-def resolve_thinking_budget(engine: "AgentEngine", gateway_name: str, model: str, reasoning_effort: str | None = None) -> int | None:
+def resolve_thinking_budget(
+    engine: "AgentEngine", gateway_name: str, model: str, reasoning_effort: str | None = None
+) -> int | None:
     """查询目标网关对当前模型与推理档位启用的固定思考预算；不适用时返回 None。"""
-    get_gateway = getattr(engine, "get_gateway", None)
-    if not model or not callable(get_gateway):
+    if not model:
         return None
     try:
-        resolver = getattr(get_gateway(gateway_name or None), "resolve_thinking_budget", None)
+        resolver = getattr(engine.get_gateway(gateway_name or None), "resolve_thinking_budget", None)
         budget: Any = resolver(model, reasoning_effort) if callable(resolver) else None
     except Exception:
         return None
@@ -388,7 +389,7 @@ def resolve_compaction_budget(
     if profile.compaction_ratio is None:
         return None
     window_spec = _resolve_window(engine, profile, gateway_name, model, model_info=model_info, reasoning_effort=reasoning_effort)
-    return compute_compaction_budget(window_spec[0], window_spec[1], threshold_ratio=profile.compaction_ratio) if window_spec else None
+    return compute_compaction_budget(*window_spec, threshold_ratio=profile.compaction_ratio) if window_spec else None
 
 
 def resolve_summary_budget(
@@ -413,7 +414,8 @@ def count_prunable_results(messages: Sequence[Message], start: int, end: int) ->
     upper: int = min(end, len(messages))
     if upper <= start:
         return 0
-    return sum(1 for idx in range(max(0, start), upper) for result in messages[idx].tool_results if len(result.content) > PRUNE_THRESHOLD_CHARS)
+    results = (result for index in range(max(0, start), upper) for result in messages[index].tool_results)
+    return sum(1 for result in results if len(result.content) > PRUNE_THRESHOLD_CHARS)
 
 
 def count_prunable_attachments(messages: Sequence[Message], start: int, end: int) -> int:
@@ -510,7 +512,7 @@ def advance_prune_watermarks(
         messages, offset=offset, end=end, keep_turns=max(1, keep_turns), keep_recent_images=keep_recent_images
     )
     attachments_pruned: int = count_prunable_attachments(messages, max(offset, attachment_watermark), attachment_cutoff)
-    next_attachment: int = max(attachment_watermark, attachment_cutoff) if attachments_pruned > 0 else attachment_watermark
+    next_attachment = max(attachment_watermark, attachment_cutoff) if attachments_pruned > 0 else attachment_watermark
 
     return next_text, next_attachment, text_pruned + attachments_pruned
 
@@ -545,7 +547,8 @@ def estimate_request_tokens(messages: Sequence[Message], tool_schemas: Sequence[
     """估算完整请求（消息列表与可见工具 Schema）的总 Token 占用。"""
     total: int = sum(estimate_message_tokens(msg) for msg in messages)
     for schema in tool_schemas:
-        total += estimate_tokens(schema.name) + estimate_tokens(schema.description) + estimate_tokens(canonical_json(schema.parameters)) + 8
+        schema_parts: tuple[str, ...] = (schema.name, schema.description, canonical_json(schema.parameters))
+        total += sum(estimate_tokens(part) for part in schema_parts) + 8  # 8：单个工具定义的结构开销
     return total
 
 
@@ -654,7 +657,7 @@ def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bo
     return cuttable
 
 
-def _find_round_tail(messages: Sequence[Message], *, offset: int) -> int:
+def _select_round_tail(messages: Sequence[Message], *, offset: int) -> int:
     """逆向定位活动窗口内末尾最近一个助手步的起始下标，保护当前最新步。"""
     if offset < 1 or offset >= len(messages):
         return len(messages)
@@ -678,7 +681,7 @@ def select_round_cutoff(
     `max_preserve_start`（如保护近期轮中转向输入），且仅当待压缩切片包含至少一条已完成助手步时
     返回 `(messages_to_compact, preserve_start)`，避免空压单条用户输入。
     """
-    tail_upper: int = _find_round_tail(messages, offset=offset)
+    tail_upper: int = _select_round_tail(messages, offset=offset)
     if max_preserve_start is not None:
         tail_upper = min(tail_upper, max_preserve_start)
     if tail_upper <= offset:

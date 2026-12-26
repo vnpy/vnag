@@ -18,7 +18,7 @@ _PROC_MEMINFO: Final[Path] = Path("/proc/meminfo")
 _MEM_UNLIMITED_SENTINEL: Final[int] = 1 << 60  # cgroup v1 无限制常表现为极大页对齐数（~8 EiB），达 1 EiB 视为不限额
 
 # 匹配提示词中的静态“运行环境:”块：分组 1 为整块文本，分组 2 为当前 cwd 路径
-_RUNTIME_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
+_RUNTIME_BLOCK_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:^|\n)(运行环境:\n- cwd: ([^\n]+)(?:\n- [^\n]+)*)(?=\n|$)"
 )
 
@@ -292,10 +292,12 @@ CODING_SYSTEM_PROMPT: Final[str] = build_system_prompt(CODING_CORE_TOOLS, includ
 AGENTIC_SYSTEM_PROMPT: Final[str] = build_system_prompt(AGENTIC_TOOLS, include_runtime_context=False)
 
 coding_profile: Profile = mark_dynamic_profile(
-    Profile(name="开发助手", prompt=CODING_SYSTEM_PROMPT, tools=list(CODING_CORE_TOOLS), max_iterations=200, compaction_ratio=0.8)
+    Profile(name="开发助手", prompt=CODING_SYSTEM_PROMPT, tools=list(CODING_CORE_TOOLS),
+            max_iterations=200, compaction_ratio=0.8)
 )
 agentic_profile: Profile = mark_dynamic_profile(
-    Profile(name="全能助手", prompt=AGENTIC_SYSTEM_PROMPT, tools=list(AGENTIC_TOOLS), use_skills=True, max_iterations=200, compaction_ratio=0.8)
+    Profile(name="全能助手", prompt=AGENTIC_SYSTEM_PROMPT, tools=list(AGENTIC_TOOLS), use_skills=True,
+            max_iterations=200, compaction_ratio=0.8)
 )
 
 # 旧名称只用于显式查找和会话恢复，不进入新建会话的预设列表。
@@ -311,7 +313,7 @@ def is_builtin_profile(profile: Profile | None) -> bool:
 
 def extract_runtime_cwd(content: str) -> tuple[str, bool] | None:
     """从系统提示词或覆盖通知中提取静态运行环境块的 `(cwd 路径, 是否含日期行)`，缺失返回 None。"""
-    match: re.Match[str] | None = _RUNTIME_BLOCK_RE.search(content)
+    match: re.Match[str] | None = _RUNTIME_BLOCK_PATTERN.search(content)
     if match is None:
         return None
     return match.group(2), "\n- date:" in match.group(1)
@@ -319,7 +321,7 @@ def extract_runtime_cwd(content: str) -> tuple[str, bool] | None:
 
 def sync_runtime_context(content: str, cwd: str | Path) -> str:
     """跨工作区恢复或分叉时定向替换提示词中的静态环境块；同工作区原样返回以保前缀缓存。"""
-    match: re.Match[str] | None = _RUNTIME_BLOCK_RE.search(content)
+    match: re.Match[str] | None = _RUNTIME_BLOCK_PATTERN.search(content)
     if match is None:
         return content
 
@@ -339,7 +341,7 @@ def resolve_session_prompt(profile: Profile, cwd: str | Path | None = None) -> s
 
     # 未显式传入 PathPolicy/cwd 时，若预设 prompt 已固化环境块则沿用原 cwd
     target_cwd: str | Path | None = cwd
-    if target_cwd is None and (match := _RUNTIME_BLOCK_RE.search(profile.prompt)) is not None:
+    if target_cwd is None and (match := _RUNTIME_BLOCK_PATTERN.search(profile.prompt)) is not None:
         target_cwd = match.group(2)
     return f"{build_system_prompt(profile.tools, cwd=target_cwd)}{dynamic_prompt[1]}"
 
@@ -401,8 +403,8 @@ def build_coding_profile(
     """构造工程开发 Profile（默认核心 7 工具与 200 步上限，可选 `read_image`）；`cwd` 仅用于提示词环境块，工具实际边界由 `PathPolicy` 决定。"""
     tools: list[str] = [*CODING_CORE_TOOLS, IMAGE_READ_TOOL] if include_image_read else list(CODING_CORE_TOOLS)
     return _build_preset_profile(
-        tools, cwd, name=name, max_iterations=max_iterations,
-        temperature=temperature, max_tokens=max_tokens, compaction_ratio=compaction_ratio, reasoning_effort=reasoning_effort,
+        tools, cwd, name=name, max_iterations=max_iterations, temperature=temperature,
+        max_tokens=max_tokens, compaction_ratio=compaction_ratio, reasoning_effort=reasoning_effort,
     )
 
 
@@ -420,5 +422,6 @@ def build_agentic_profile(
     """构造启用全套 14 个扁平核心工具与技能系统的全能任务 Profile。"""
     return _build_preset_profile(
         list(AGENTIC_TOOLS), cwd, name=name, use_skills=use_skills, max_iterations=max_iterations,
-        temperature=temperature, max_tokens=max_tokens, compaction_ratio=compaction_ratio, reasoning_effort=reasoning_effort,
+        temperature=temperature, max_tokens=max_tokens, compaction_ratio=compaction_ratio,
+        reasoning_effort=reasoning_effort,
     )

@@ -5,7 +5,7 @@ from contextlib import suppress
 from pathlib import Path
 import sys
 import threading
-from typing import TYPE_CHECKING
+from typing import Final, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from loguru import Logger, Record
@@ -15,14 +15,14 @@ from .object import Request, Delta, Message, ToolCall, ToolResult
 from .utility import get_folder_path
 
 
-_CONSOLE_FORMAT: str = (
+_CONSOLE_FORMAT: Final[str] = (
     "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
     "<level>{level: <8}</level> | "
     "<cyan>{extra[profile_name]}</cyan> | "
     "<level>{message}</level>"
 )
 
-_FILE_FORMAT: str = (
+_FILE_FORMAT: Final[str] = (
     "{time:YYYY-MM-DD HH:mm:ss.SSS} | "
     "{level: <8} | "
     "{extra[profile_name]} | "
@@ -52,7 +52,7 @@ def _is_session_record(record: "Record", session_id: str, log_file: str) -> bool
     )
 
 
-def _make_session_filter(
+def _create_session_filter(
     session_id: str,
     log_file: str,
 ) -> Callable[["Record"], bool]:
@@ -114,7 +114,7 @@ def _add_file_sink(session_id: str, *, log_dir: Path | None = None) -> Path:
         handler_id: int = logger.add(
             file_path,
             level="DEBUG",
-            filter=_make_session_filter(session_id, str(file_path)),
+            filter=_create_session_filter(session_id, str(file_path)),
             format=_FILE_FORMAT,
         )
         _file_sink_map[sink_key] = handler_id

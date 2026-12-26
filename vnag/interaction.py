@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 
 @dataclass
@@ -26,7 +26,7 @@ class AskPayload:
 
 AskHandler = Callable[[AskPayload], str]  # 同步交互回调契约：接收提问载荷并返回用户文本答复
 
-_UNSET: object = object()  # 哨兵值，区分上下文未绑定与显式绑定 None（屏蔽进程级默认回调）
+_UNSET: Final[object] = object()  # 哨兵值，区分上下文未绑定与显式绑定 None（屏蔽进程级默认回调）
 _ask_handler: AskHandler | None = None  # 进程级回退处理器，供未绑定上下文的旧宿主使用
 _active_ask_handler: ContextVar[AskHandler | None | object] = ContextVar(
     "vnag_active_ask_handler",

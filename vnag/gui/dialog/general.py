@@ -20,7 +20,7 @@ from ..setting import (
     save_zoom_factor,
 )
 from ..style import apply_theme
-from .card import SettingsCard, install_scroll_wheel_guard, make_page_header, make_status_badge
+from .card import SettingsCard, install_scroll_wheel_guard, create_page_header, create_status_badge
 
 
 # 主窗口常用快捷键速查表
@@ -77,7 +77,7 @@ class GeneralSettingsPage(QtWidgets.QWidget):
         vbox.setContentsMargins(24, 6, 24, 24)
         vbox.setSpacing(20)
 
-        vbox.addWidget(make_page_header("通用", "配置界面外观、工作区项目目录与版本信息"))
+        vbox.addWidget(create_page_header("通用", "配置界面外观、工作区项目目录与版本信息"))
 
         # 1. 外观卡片（字体与字号自动防抖生效，缩放一键复位）
         appearance_card = SettingsCard("外观")
@@ -166,7 +166,7 @@ class GeneralSettingsPage(QtWidgets.QWidget):
         for row_idx, (keys, desc) in enumerate(_SHORTCUT_REFERENCE):
             desc_lbl = QtWidgets.QLabel(desc)
             desc_lbl.setObjectName("vnagSettingsRowDesc")
-            key_badge = make_status_badge(keys, "muted")
+            key_badge = create_status_badge(keys, "muted")
             shortcut_grid.addWidget(desc_lbl, row_idx, 0)
             shortcut_grid.addWidget(key_badge, row_idx, 1, QtCore.Qt.AlignmentFlag.AlignRight)
         shortcut_grid.setColumnStretch(0, 1)

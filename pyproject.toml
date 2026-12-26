@@ -94,10 +94,12 @@ output-format = "full"
 
 [tool.ruff.lint]
 select = [
+    "A",       # flake8-builtins 禁止遮蔽内置名
     "B",       # flake8-bugbear
     "C901",    # mccabe 圈复杂度
     "E",       # pycodestyle error
     "F",       # pyflakes
+    "N",       # pep8-naming
     "PIE",     # flake8-pie 常见冗余
     "RET",     # flake8-return 早返回与冗余分支
     "RUF100",  # 清理失效的 noqa（兼作存量复杂度豁免回收）
@@ -119,6 +121,9 @@ max-complexity = 15
 "asyncio".msg = "asyncio 严格限定在 vnag/mcp.py 与 vnag/tui/，禁止泄露到其余同步模块"
 
 [tool.ruff.lint.per-file-ignores]
+"vnag/acp/protocol.py" = ["N815"]  # ACP JSON-RPC 协议字段为 camelCase（sessionId、toolCallId 等）
+"vnag/gui/**/*.py" = ["N802"]  # 重写 Qt 虚函数须沿用 camelCase 方法名（paintEvent、eventFilter 等）
+"docs/source/conf.py" = ["A001"]  # Sphinx 约定的 copyright 配置变量
 "vnag/mcp.py" = ["TID251"]
 "vnag/tui/*.py" = ["TID251"]
 "tests/*.py" = ["C901", "SIM117", "SIM300", "TID251"]

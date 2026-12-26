@@ -9,7 +9,7 @@ from ...utility import get_file_path
 from ..factory import load_gateway_setting
 from ..qt import QtCore, QtWidgets
 from ..setting import load_favorite_models, load_gateway_type, save_gateway_type
-from .card import SettingsCard, make_page_header, make_status_badge
+from .card import SettingsCard, create_page_header, create_status_badge
 from .gateway import OPTIONAL_API_KEY_GATEWAYS, GatewaySettingsPage
 from .model import ModelSettingsPage
 
@@ -38,7 +38,7 @@ class AiSettingsPage(QtWidgets.QWidget):
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(12)
         header_row.addWidget(
-            make_page_header("AI 服务与模型", "管理各厂商连接参数与对话中可直接切换的常用模型"),
+            create_page_header("AI 服务与模型", "管理各厂商连接参数与对话中可直接切换的常用模型"),
             1,
         )
 
@@ -168,33 +168,33 @@ class AiSettingsPage(QtWidgets.QWidget):
 
     def _list_configured_gateways(self) -> list[str]:
         """返回已配置、已注册或当前主服务的网关名称列表（主服务置顶）。"""
-        primary_gw: str = load_gateway_type()
+        primary_gateway: str = load_gateway_type()
         registered: set[str] = set(self._engine.list_gateways())
         configured: list[str] = []
-        for gw_type in sorted(GATEWAY_CLASSES.keys()):
-            cfg_file: Path = get_file_path(f"connect_{gw_type.lower()}.json")
-            if gw_type == primary_gw or gw_type in registered or cfg_file.exists():
-                configured.append(gw_type)
-        if primary_gw in configured:
-            configured.remove(primary_gw)
-            configured.insert(0, primary_gw)
+        for gateway_type in sorted(GATEWAY_CLASSES.keys()):
+            config_file: Path = get_file_path(f"connect_{gateway_type.lower()}.json")
+            if gateway_type == primary_gateway or gateway_type in registered or config_file.exists():
+                configured.append(gateway_type)
+        if primary_gateway in configured:
+            configured.remove(primary_gateway)
+            configured.insert(0, primary_gateway)
         return configured
 
-    def _describe_gateway_summary(self, gw_type: str, registered: set[str]) -> str:
+    def _describe_gateway_summary(self, gateway_type: str, registered: set[str]) -> str:
         """生成不含敏感凭据的紧凑服务连接摘要文案。"""
-        if gw_type in self.gateway_page._missing_sdk_gateways:
+        if gateway_type in self.gateway_page._missing_sdk_gateways:
             return "未安装该服务商所需可选依赖包，点击编辑查看安装指引"
-        if gw_type in self.gateway_page._corrupt_gateways:
+        if gateway_type in self.gateway_page._corrupt_gateways:
             return "配置文件损坏或格式异常，请点击编辑重新保存修复"
 
-        cfg_file: Path = get_file_path(f"connect_{gw_type.lower()}.json")
-        if not cfg_file.exists():
-            if gw_type in registered:
+        config_file: Path = get_file_path(f"connect_{gateway_type.lower()}.json")
+        if not config_file.exists():
+            if gateway_type in registered:
                 return "当前运行期已注册（尚无独立连接配置文件）"
             return "尚未配置连接参数，点击编辑填写密钥或服务地址"
 
         try:
-            raw: Any = load_gateway_setting(gw_type)
+            raw: Any = load_gateway_setting(gateway_type)
             if isinstance(raw, dict):
                 endpoint: str = str(raw.get("base_url") or raw.get("host") or raw.get("region_name") or "").strip()
                 has_key: bool = bool(str(raw.get("api_key") or "").strip())
@@ -202,7 +202,7 @@ class AiSettingsPage(QtWidgets.QWidget):
                     return f"连接地址：{endpoint}"
                 if has_key:
                     return "API 密钥已配置"
-                if gw_type in OPTIONAL_API_KEY_GATEWAYS:
+                if gateway_type in OPTIONAL_API_KEY_GATEWAYS:
                     return "使用本地服务或默认环境凭证"
                 return "尚未填写 API 密钥"
         except Exception:
@@ -218,21 +218,21 @@ class AiSettingsPage(QtWidgets.QWidget):
 
     def _resolve_gateway_status_badge(
         self,
-        gw_type: str,
+        gateway_type: str,
         *,
-        primary_gw: str,
+        primary_gateway: str,
         registered: set[str],
     ) -> tuple[str, str] | None:
         """按优先级解析单家服务商在总览卡片上的状态徽标 `(文案, 样式变体)`。"""
-        if gw_type in self.gateway_page._missing_sdk_gateways:
+        if gateway_type in self.gateway_page._missing_sdk_gateways:
             return "缺少依赖", "warn"
-        if gw_type in self.gateway_page._corrupt_gateways:
+        if gateway_type in self.gateway_page._corrupt_gateways:
             return "配置损坏", "danger"
-        if gw_type in self._restart_required_gateways or (
-            gw_type == primary_gw and primary_gw != self._initial_primary_gateway
+        if gateway_type in self._restart_required_gateways or (
+            gateway_type == primary_gateway and primary_gateway != self._initial_primary_gateway
         ):
             return "重启后生效", "warn"
-        if gw_type in registered:
+        if gateway_type in registered:
             return "已就绪", "success"
         return None
 
@@ -240,11 +240,11 @@ class AiSettingsPage(QtWidgets.QWidget):
         """重建已配置服务商摘要卡片、添加按钮状态与常用模型计数。"""
         self._clear_cards()
 
-        primary_gw: str = load_gateway_type()
+        primary_gateway: str = load_gateway_type()
         registered: set[str] = set(self._engine.list_gateways())
         configured: list[str] = self._list_configured_gateways()
 
-        for gw_type in configured:
+        for gateway_type in configured:
             card = QtWidgets.QFrame()
             card.setObjectName("vnagProviderCard")
 
@@ -260,23 +260,23 @@ class AiSettingsPage(QtWidgets.QWidget):
             title_row.setContentsMargins(0, 0, 0, 0)
             title_row.setSpacing(6)
 
-            name_lbl = QtWidgets.QLabel(gw_type)
+            name_lbl = QtWidgets.QLabel(gateway_type)
             name_lbl.setObjectName("vnagSettingsSectionTitle")
             title_row.addWidget(name_lbl)
 
-            if gw_type == primary_gw:
-                title_row.addWidget(make_status_badge("主服务", "primary"))
+            if gateway_type == primary_gateway:
+                title_row.addWidget(create_status_badge("主服务", "primary"))
 
             status_badge = self._resolve_gateway_status_badge(
-                gw_type,
-                primary_gw=primary_gw,
+                gateway_type,
+                primary_gateway=primary_gateway,
                 registered=registered,
             )
             if status_badge is not None:
-                title_row.addWidget(make_status_badge(*status_badge))
+                title_row.addWidget(create_status_badge(*status_badge))
             title_row.addStretch()
 
-            summary_lbl = QtWidgets.QLabel(self._describe_gateway_summary(gw_type, registered))
+            summary_lbl = QtWidgets.QLabel(self._describe_gateway_summary(gateway_type, registered))
             summary_lbl.setObjectName("vnagSettingsRowDesc")
             summary_lbl.setWordWrap(True)
 
@@ -285,22 +285,22 @@ class AiSettingsPage(QtWidgets.QWidget):
             card_hbox.addLayout(info_vbox, 1)
 
             if (
-                gw_type != primary_gw
-                and gw_type not in self.gateway_page._missing_sdk_gateways
-                and gw_type not in self.gateway_page._corrupt_gateways
+                gateway_type != primary_gateway
+                and gateway_type not in self.gateway_page._missing_sdk_gateways
+                and gateway_type not in self.gateway_page._corrupt_gateways
             ):
                 set_primary_btn = QtWidgets.QPushButton("设为主服务")
                 set_primary_btn.setProperty("vnagGhostButton", True)
                 set_primary_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
                 set_primary_btn.clicked.connect(
-                    lambda _checked=False, g=gw_type: self.set_primary_gateway(g)
+                    lambda _checked=False, g=gateway_type: self.set_primary_gateway(g)
                 )
                 card_hbox.addWidget(set_primary_btn)
 
             edit_btn = QtWidgets.QPushButton("编辑")
             edit_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             edit_btn.clicked.connect(
-                lambda _checked=False, g=gw_type: self.open_gateway_editor(g)
+                lambda _checked=False, g=gateway_type: self.open_gateway_editor(g)
             )
             card_hbox.addWidget(edit_btn)
 
@@ -337,10 +337,10 @@ class AiSettingsPage(QtWidgets.QWidget):
             return
 
         menu = QtWidgets.QMenu(self)
-        for gw_type in unconfigured:
-            act = menu.addAction(gw_type)
+        for gateway_type in unconfigured:
+            act = menu.addAction(gateway_type)
             act.triggered.connect(
-                lambda _checked=False, g=gw_type: self.open_gateway_editor(g)
+                lambda _checked=False, g=gateway_type: self.open_gateway_editor(g)
             )
         try:
             menu.exec(self.add_service_button.mapToGlobal(QtCore.QPoint(0, self.add_service_button.height() + 4)))

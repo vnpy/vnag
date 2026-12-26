@@ -457,7 +457,7 @@ class AgentEngine:
 
         if error_message is None:
             try:
-                local_policy: PathPolicy = self._local_path_policy(path_policy=validated_policy, spill_dir=requested_spill)
+                local_policy = self._local_path_policy(path_policy=validated_policy, spill_dir=requested_spill)
                 effective_spill = local_policy.spill_dir
 
                 # 按固定优先级四路分发：本地工具 → MCP 工具 → 智能体工具 → 技能入口
@@ -466,7 +466,7 @@ class AgentEngine:
                     # 通过 ContextVar 向无状态本地工具函数隐式注入运行目录、路径策略与溢写边界
                     home_context = use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext()
                     with home_context, use_path_policy(local_policy), use_spill_dir(effective_spill):
-                        raw_output: str | ToolOutput = self._local_manager.execute_tool(tool_call.name, tool_call.arguments)
+                        raw_output = self._local_manager.execute_tool(tool_call.name, tool_call.arguments)
                     if isinstance(raw_output, ToolOutput):
                         result_content, result_attachments = raw_output.content, list(raw_output.attachments)
                     else:

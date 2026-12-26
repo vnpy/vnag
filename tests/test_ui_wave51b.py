@@ -103,8 +103,8 @@ def test_ask_dialog_manager_serializes_cancels_and_guards_late_requests(
     )
 
     cancelled_flag: list[bool] = [False]
-    handler_a = manager.make_handler("sess-a", is_cancelled=lambda: cancelled_flag[0])
-    handler_b = manager.make_handler("sess-b")
+    handler_a = manager.create_handler("sess-a", is_cancelled=lambda: cancelled_flag[0])
+    handler_b = manager.create_handler("sess-b")
     answers: dict[str, str] = {}
 
     t_a = threading.Thread(

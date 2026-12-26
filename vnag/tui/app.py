@@ -202,7 +202,7 @@ class VnagApp(App[None]):
         self._last_assistant_text: str = ""
         self._input_tokens, self._output_tokens = self._sum_session_tokens(agent)
         self._context_tokens: int = self._latest_context_tokens(agent)
-        self._context_window, self._model_efforts = self._lookup_model_caps()
+        self._context_window, self._model_efforts = self._resolve_model_caps()
         self._cache_hit_rate: float | None = self._latest_cache_hit_rate(agent)
         self._git_branch: str = detect_git_branch(cwd)
 
@@ -375,7 +375,7 @@ class VnagApp(App[None]):
             next_effort: str | None = cycle[next_index]
 
             # 后台发现可能补齐了启动时未知的窗口和档位，同步更新状态栏与命令补全。
-            self._context_window, self._model_efforts = self._lookup_model_caps()
+            self._context_window, self._model_efforts = self._resolve_model_caps()
             self.agent.set_reasoning_effort(next_effort)
             self._refresh_hud()
             self.notify(f"推理强度: {next_effort or '默认'}", timeout=2.0)
@@ -1274,7 +1274,7 @@ class VnagApp(App[None]):
 
         self._input_tokens, self._output_tokens = self._sum_session_tokens(next_agent)
         self._context_tokens = self._latest_context_tokens(next_agent)
-        self._context_window, self._model_efforts = self._lookup_model_caps()
+        self._context_window, self._model_efforts = self._resolve_model_caps()
         self._cache_hit_rate = self._latest_cache_hit_rate(next_agent)
         self._git_branch = detect_git_branch(self.cwd)
 
@@ -1405,7 +1405,7 @@ class VnagApp(App[None]):
             self._auto_follow = True
             self._set_jump_hint(False)
 
-    def _lookup_model_caps(self) -> tuple[int, list[str]]:
+    def _resolve_model_caps(self) -> tuple[int, list[str]]:
         """查询当前模型的上下文窗口上限与受支持推理强度列表（本地静态优先，供补全零阻塞读取）。"""
         gateway_name: str = self.agent.gateway_name or self.engine.default_gateway_name
         info: ModelInfo | None = resolve_model_info(self.engine, gateway_name, self.agent.model)

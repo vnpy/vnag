@@ -23,11 +23,11 @@ from .gateway import sanitize_diagnostic
 from .object import ToolError, ToolSchema
 from .utility import load_json
 
-# 默认超时（秒）、分页上限与传输协议别名
-DEFAULT_START_TIMEOUT: Final[float] = 30.0  # 服务启动与重连默认超时（秒）
-DEFAULT_CALL_TIMEOUT: Final[float] = 60.0  # 单次工具调用默认超时（秒）
-DEFAULT_CLOSE_TIMEOUT: Final[float] = 10.0  # 关闭阶段等待后台线程退出超时（秒）
-_SUBMIT_POLL_INTERVAL: Final[float] = 0.05  # 协作取消短超时轮询间隔（秒）
+# 默认超时、分页上限与传输协议别名
+DEFAULT_START_TIMEOUT_SECONDS: Final[float] = 30.0  # 服务启动与重连默认超时
+DEFAULT_CALL_TIMEOUT_SECONDS: Final[float] = 60.0  # 单次工具调用默认超时
+DEFAULT_CLOSE_TIMEOUT_SECONDS: Final[float] = 10.0  # 关闭阶段等待后台线程退出超时
+_SUBMIT_POLL_INTERVAL_SECONDS: Final[float] = 0.05  # 协作取消短超时轮询间隔
 MAX_TOOL_LIST_PAGES: Final[int] = 100  # tools/list 最大分页次数上限
 
 McpTransport = Literal["stdio", "streamable_http", "sse"]
@@ -125,9 +125,9 @@ class McpManager:
         *,
         home_dir: str | Path | None = None,
         configs: Mapping[str, McpServerConfig] | None = None,
-        start_timeout: float = DEFAULT_START_TIMEOUT,
-        call_timeout: float = DEFAULT_CALL_TIMEOUT,
-        close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
+        start_timeout: float = DEFAULT_START_TIMEOUT_SECONDS,
+        call_timeout: float = DEFAULT_CALL_TIMEOUT_SECONDS,
+        close_timeout: float = DEFAULT_CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         """初始化 MCP 管理器；传入 configs 时直接内存注入（不读磁盘），仅配置非空时启动后台循环线程。"""
         # 1. 基础路径与超时配置
@@ -240,7 +240,8 @@ class McpManager:
             except ToolError:
                 raise
             except Exception as exc:
-                raise ToolError(sanitize_diagnostic(f"MCP 工具 [{tool_name}] 执行失败: {type(exc).__name__}: {exc}")) from None
+                failure: str = sanitize_diagnostic(f"MCP 工具 [{tool_name}] 执行失败: {type(exc).__name__}: {exc}")
+                raise ToolError(failure) from None
             finally:
                 runtime.in_flight -= 1
                 if runtime.retired and runtime.in_flight == 0:  # 旧连接最后一笔在途调用结束后通知排空完成
@@ -306,7 +307,7 @@ class McpManager:
                     except ValueError as exc:
                         raise ToolError(sanitize_diagnostic(f"MCP 服务 [{name}] 重连失败: {exc}")) from None
 
-                    candidate_schemas: tuple[ToolSchema, ...] = tuple(s.model_copy(deep=True) for s in candidate.schemas.values())
+                    candidate_schemas = tuple(schema.model_copy(deep=True) for schema in candidate.schemas.values())
                     if validate_schemas is not None:
                         validate_schemas(candidate_schemas)
 
@@ -357,7 +358,7 @@ class McpManager:
     def _clear_server_error(self, name: str) -> None:
         """从错误摘要字典中移除已恢复的服务条目。"""
         if name in self._server_errors:
-            self._server_errors = {key: val for key, val in self._server_errors.items() if key != name}
+            self._server_errors = {key: value for key, value in self._server_errors.items() if key != name}
 
     def _run_loop(self) -> None:
         """在单一后台线程运行独立 asyncio 事件循环，确保初始化、运行与退场全路径安全收敛。"""
@@ -379,7 +380,7 @@ class McpManager:
         async def _main() -> None:
             try:
                 if not already_closed:
-                    startup_task: asyncio.Task[None] = asyncio.create_task(self._startup_servers(), name="vnag-mcp-startup")
+                    startup_task = asyncio.create_task(self._startup_servers(), name="vnag-mcp-startup")
 
                     def _cancel_startup(_: asyncio.Future[None]) -> None:
                         startup_task.cancel()
@@ -601,7 +602,7 @@ class McpManager:
             remaining: float = deadline - time.monotonic()
             if remaining <= 0.0:
                 raise ToolError(f"MCP 服务启动超时（>{self._start_timeout:g}s），无法{action}")
-            self.started_event.wait(timeout=min(remaining, _SUBMIT_POLL_INTERVAL))
+            self.started_event.wait(timeout=min(remaining, _SUBMIT_POLL_INTERVAL_SECONDS))
 
     def _submit[T](  # noqa: C901
         self,
@@ -664,7 +665,7 @@ class McpManager:
                 if remaining <= 0.0:
                     raise FutureTimeoutError()
                 try:
-                    return future.result(timeout=min(remaining, _SUBMIT_POLL_INTERVAL))
+                    return future.result(timeout=min(remaining, _SUBMIT_POLL_INTERVAL_SECONDS))
                 except FutureTimeoutError:
                     continue
         except FutureTimeoutError:
@@ -933,10 +934,10 @@ def _validate_str_dict(value: Any, field_name: str, server_name: str) -> dict[st
     if not isinstance(value, dict):
         raise ValueError(f"MCP 服务 [{server_name}] 的 {field_name} 必须为对象")
     cleaned: dict[str, str] = {}
-    for key, val in value.items():
-        if not isinstance(key, str) or not isinstance(val, str):
+    for key, entry in value.items():
+        if not isinstance(key, str) or not isinstance(entry, str):
             raise ValueError(f"MCP 服务 [{server_name}] 的 {field_name} 键值必须为字符串")
-        cleaned[key] = val
+        cleaned[key] = entry
     return cleaned
 
 
@@ -1047,9 +1048,9 @@ async def _open_mcp_session(stack: AsyncExitStack, config: McpServerConfig, sdk:
             )
         case "sse":
             sse_kwargs: dict[str, Any] = {
-                key: val
-                for key, val in (("headers", config.headers), ("timeout", config.timeout), ("sse_read_timeout", config.sse_read_timeout))
-                if val is not None
+                key: value
+                for key, value in (("headers", config.headers), ("timeout", config.timeout), ("sse_read_timeout", config.sse_read_timeout))
+                if value is not None
             }
             read_stream, write_stream = await stack.enter_async_context(sdk.sse_client(config.url, **sse_kwargs))
 

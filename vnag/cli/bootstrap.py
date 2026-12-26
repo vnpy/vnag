@@ -41,9 +41,9 @@ _PROXY_ENV_KEYS: Final[tuple[str, ...]] = (
 def _normalize_socks_proxy_env() -> None:
     """将 Ubuntu/GNOME 代理导出的 `socks://` 规范化为 `httpx` 支持的 `socks5://`。"""
     for key in _PROXY_ENV_KEYS:
-        val: str | None = os.environ.get(key)
-        if val and val.lower().startswith("socks://"):
-            os.environ[key] = "socks5://" + val[len("socks://") :]
+        value: str | None = os.environ.get(key)
+        if value and value.lower().startswith("socks://"):
+            os.environ[key] = "socks5://" + value[len("socks://") :]
 
 
 def resolve_home_dir_arg(raw_home_dir: str = "") -> Path:
@@ -128,8 +128,8 @@ def load_saved_cli_model(
         cli_setting = load_json(CLI_SETTING_FILENAME, home_dir=home_dir)
         saved_gateway: Any = cli_setting.get("gateway_name")
         saved_model: Any = cli_setting.get("model_name")
-        has_saved_gw: bool = isinstance(saved_gateway, str) and bool(saved_gateway.strip())
-        if has_saved_gw:
+        has_saved_gateway: bool = isinstance(saved_gateway, str) and bool(saved_gateway.strip())
+        if has_saved_gateway:
             gateway_matches: bool = (
                 not primary_gateway or canonical_gateway_name(saved_gateway) == primary_gateway
             )

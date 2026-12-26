@@ -9,7 +9,7 @@ from collections.abc import Callable
 import mimetypes
 from pathlib import Path
 import time
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from ..agent import TaskAgent
 from ..compaction import is_internal_user_message, validate_fork_prefix
@@ -47,15 +47,15 @@ from .style import COLOR_TEXT_SECONDARY, create_vector_icon
 from .worker import CompactWorker, StreamWorker
 
 
-_DEFAULT_EFFORT_CHOICES: tuple[str, ...] = ("off", "low", "medium", "high", "max")
-_GUI_SLASH_COMMANDS: list[tuple[str, str]] = [
+_DEFAULT_EFFORT_CHOICES: Final[tuple[str, ...]] = ("off", "low", "medium", "high", "max")
+_GUI_SLASH_COMMANDS: Final[list[tuple[str, str]]] = [
     ("/compact", "压缩早期对话历史为摘要"),
     ("/fork", "基于当前会话创建分支"),
     ("/new", "在当前项目下新建会话"),
     ("/settle", "切换当前会话收尾状态"),
     ("/export", "导出当前会话为 Markdown"),
 ]
-_GUI_SLASH_COMMAND_SET: frozenset[str] = frozenset(command for command, _ in _GUI_SLASH_COMMANDS)
+_GUI_SLASH_COMMAND_SET: Final[frozenset[str]] = frozenset(command for command, _ in _GUI_SLASH_COMMANDS)
 
 
 class SessionHeaderBar(QtWidgets.QFrame):
@@ -570,11 +570,11 @@ class AgentWidget(QtWidgets.QWidget):
 
             if message.role is Role.USER:
                 if message.tool_results:
-                    for tr in message.tool_results:
-                        summary, detail = format_tool_arguments(call_args_by_id.get(tr.id))
-                        _append_tool_segment(tr.name, not tr.is_error, summary, detail)
-                        if tr.id in pending_tool_ids:
-                            pending_tool_ids.remove(tr.id)
+                    for tool_result in message.tool_results:
+                        summary, detail = format_tool_arguments(call_args_by_id.get(tool_result.id))
+                        _append_tool_segment(tool_result.name, not tool_result.is_error, summary, detail)
+                        if tool_result.id in pending_tool_ids:
+                            pending_tool_ids.remove(tool_result.id)
                         else:
                             balanced_so_far = False
                     if pending_tool_ids and (message.content or message.attachments):

@@ -16,7 +16,7 @@ DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read", "run_shell"
 
 # 预览分隔符、文件名安全约束与上下文状态
 _SPILL_GAP: Final[str] = "\n\n[...]\n\n"
-_MAX_SEGMENT_LEN: Final[int] = 64  # 编码后溢写文件名片段最大字符数
+_MAX_SEGMENT_CHARS: Final[int] = 64  # 编码后溢写文件名片段最大字符数
 _WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({
     "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -128,8 +128,8 @@ def _encode_segment(raw: str) -> str:
     ).strip(" .")
     if not cleaned:
         return "output.txt"
-    if len(cleaned) > _MAX_SEGMENT_LEN:
-        cleaned = cleaned[-_MAX_SEGMENT_LEN:].lstrip(" .")
+    if len(cleaned) > _MAX_SEGMENT_CHARS:
+        cleaned = cleaned[-_MAX_SEGMENT_CHARS:].lstrip(" .")
     return cleaned or "output.txt"
 
 

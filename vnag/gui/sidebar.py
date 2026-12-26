@@ -797,7 +797,7 @@ class SidebarWidget(QtWidgets.QWidget):
         rail = QtWidgets.QWidget()
         rail.setObjectName("vnagIconRail")
 
-        def _make_rail_button(icon_name: str, tooltip: str) -> QtWidgets.QToolButton:
+        def _create_rail_button(icon_name: str, tooltip: str) -> QtWidgets.QToolButton:
             btn = QtWidgets.QToolButton()
             btn.setProperty("vnagIconButton", True)
             btn.setIcon(create_vector_icon(icon_name, color=COLOR_TEXT_SECONDARY, size=20))
@@ -818,20 +818,20 @@ class SidebarWidget(QtWidgets.QWidget):
         self.rail_expand_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.rail_expand_button.clicked.connect(lambda: self.set_collapsed(False))
 
-        self.rail_new_button: QtWidgets.QToolButton = _make_rail_button("plus", "新建会话 (Ctrl+N)")
+        self.rail_new_button: QtWidgets.QToolButton = _create_rail_button("plus", "新建会话 (Ctrl+N)")
         self.rail_new_button.clicked.connect(self.new_session_requested.emit)
 
-        self.rail_search_button: QtWidgets.QToolButton = _make_rail_button(
+        self.rail_search_button: QtWidgets.QToolButton = _create_rail_button(
             "search", "搜索会话 (Ctrl+K)"
         )
         self.rail_search_button.clicked.connect(self.focus_search)
 
-        self.rail_settings_button: QtWidgets.QToolButton = _make_rail_button(
+        self.rail_settings_button: QtWidgets.QToolButton = _create_rail_button(
             "settings", "设置 (Ctrl+,)"
         )
         self.rail_settings_button.clicked.connect(lambda: self.settings_requested.emit("general"))
 
-        self.rail_more_button: QtWidgets.QToolButton = _make_rail_button("more", "更多选项")
+        self.rail_more_button: QtWidgets.QToolButton = _create_rail_button("more", "更多选项")
         self.rail_more_button.clicked.connect(lambda: self._show_app_menu(self.rail_more_button))
 
         vbox = QtWidgets.QVBoxLayout(rail)

@@ -836,7 +836,7 @@ def test_three_state_real_stream_races_composer_and_history_page(
             )
 
             # 10. ask_user 正常交互与“发射后、主线程未处理前立即取消”竞态校验
-            handler = window.ask_manager.make_handler(sid2)
+            handler = window.ask_manager.create_handler(sid2)
             answers: list[str] = []
             t = threading.Thread(target=lambda: answers.append(handler(AskPayload("确认继续？"))))
             t.start()

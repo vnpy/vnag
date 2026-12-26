@@ -38,7 +38,7 @@ DEFAULT_PROFILE_NAME: Final[str] = agentic_profile.name
 
 # T3 Code ACP 探测与 UI 兼容上限
 MAX_CATALOG_MODELS: Final[int] = 256  # 单次返回的模型选项最大数量
-MAX_OPTION_VALUE_LEN: Final[int] = 128  # 单个选项 value 字符串最大长度
+MAX_OPTION_VALUE_CHARS: Final[int] = 128  # 单个选项 value 字符串最大长度
 
 SessionMode = Literal["default", "plan"]
 
@@ -74,7 +74,7 @@ def encode_model_value(gateway_name: str, model_id: str) -> str:
     """生成不歧义且长度 ≤ 128 字符的模型选项值（网关不含斜杠且不超长时采用 `gateway/model`）。"""
     if "/" not in gateway_name:
         candidate: str = f"{gateway_name}/{model_id}"
-        if len(candidate) <= MAX_OPTION_VALUE_LEN:
+        if len(candidate) <= MAX_OPTION_VALUE_CHARS:
             return candidate
 
     digest: str = hashlib.sha256(f"{gateway_name}\x00{model_id}".encode()).hexdigest()[:16]

@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 import uuid
 
 from ..object import Attachment
@@ -12,7 +13,7 @@ from .qt import QtCore, QtGui, QtWidgets
 from .style import COLOR_PRIMARY_FG, COLOR_TEXT_SECONDARY, create_vector_icon
 
 # 与 WebEngine 820px 正文阅读列对齐的卡片最大宽度
-COMPOSER_BASE_MAX_WIDTH: int = 820
+COMPOSER_BASE_MAX_WIDTH: Final[int] = 820
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,12 +528,12 @@ class ComposerWidget(QtWidgets.QWidget):
             gw_menu = menu.addMenu(f"AI 服务 ({self.gateway_combo.currentText()})")
             current_gw: str = self.gateway_combo.currentText()
             for idx in range(self.gateway_combo.count()):
-                gw_name: str = self.gateway_combo.itemText(idx)
-                act = gw_menu.addAction(gw_name)
+                gateway_name: str = self.gateway_combo.itemText(idx)
+                act = gw_menu.addAction(gateway_name)
                 act.setCheckable(True)
-                act.setChecked(gw_name == current_gw)
+                act.setChecked(gateway_name == current_gw)
                 act.triggered.connect(
-                    lambda _checked=False, g=gw_name: self._select_combo_text(self.gateway_combo, g)
+                    lambda _checked=False, g=gateway_name: self._select_combo_text(self.gateway_combo, g)
                 )
 
         return menu

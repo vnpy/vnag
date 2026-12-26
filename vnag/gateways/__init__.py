@@ -15,7 +15,7 @@ Gateway 懒加载注册表。
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 import importlib
-from typing import TYPE_CHECKING, cast
+from typing import Final, TYPE_CHECKING, cast
 
 # 仅供静态类型检查可见，运行时不触发任何网关子模块与可选 SDK 的导入
 if TYPE_CHECKING:
@@ -46,12 +46,12 @@ class _GatewaySpec:
     packages: tuple[str, ...]  # 该网关声明依赖的第三方包前缀
 
 
-_OPENAI_PACKAGES: tuple[str, ...] = ("openai", "httpx")
+_OPENAI_PACKAGES: Final[tuple[str, ...]] = ("openai", "httpx")
 
 # 网关名称到延迟加载元数据的有序注册表：
 # - 键序决定 get_gateway_names() 与界面列表顺序，严禁随意变更
 # - 增删条目时须同步更新 TYPE_CHECKING 与 __all__
-_GATEWAY_SPECS: dict[str, _GatewaySpec] = {
+_GATEWAY_SPECS: Final[dict[str, _GatewaySpec]] = {
     "OpenAI": _GatewaySpec("openai_gateway", "OpenaiGateway", "", _OPENAI_PACKAGES),
     "Completion": _GatewaySpec("completion_gateway", "CompletionGateway", "", _OPENAI_PACKAGES),
     "Anthropic": _GatewaySpec("anthropic_gateway", "AnthropicGateway", "anthropic", ("anthropic", "httpx")),
@@ -68,7 +68,7 @@ _GATEWAY_SPECS: dict[str, _GatewaySpec] = {
 }
 
 # 类名到注册网关名的反查表，供模块级 __getattr__ 与 __dir__ 按需导出使用
-_CLASS_TO_GATEWAY: dict[str, str] = {
+_CLASS_TO_GATEWAY: Final[dict[str, str]] = {
     spec.class_name: gateway_name
     for gateway_name, spec in _GATEWAY_SPECS.items()
 }
@@ -141,7 +141,7 @@ class _LazyGatewayRegistry(Mapping[str, type["BaseGateway"]]):
 
 
 # Gateway 类型名称到类的懒加载只读映射（保持既有 GATEWAY_CLASSES 契约兼容）
-GATEWAY_CLASSES: Mapping[str, type["BaseGateway"]] = _LazyGatewayRegistry()
+GATEWAY_CLASSES: Final[Mapping[str, type["BaseGateway"]]] = _LazyGatewayRegistry()
 
 
 def get_gateway_names() -> list[str]:

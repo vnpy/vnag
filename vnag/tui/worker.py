@@ -35,12 +35,12 @@ TuiPermissionMode = PermissionMode
 type _ToolKey = tuple[str, str]  # (tool_call.id, tool_call.name)
 
 # 工具参数脱敏与摘要解析正则
-_SENSITIVE_KEY_RE: Final[re.Pattern[str]] = re.compile(
+_SENSITIVE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)",
     re.IGNORECASE,
 )
-_EXIT_CODE_RE: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")
-_PATCH_PATH_RE: Final[re.Pattern[str]] = re.compile(
+_EXIT_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")
+_PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
     re.MULTILINE,
 )
@@ -50,9 +50,9 @@ _MAX_INPUT_PREVIEW_CHARS: Final[int] = 6_000  # 工具输入/Diff 预览保留�
 _MAX_OUTPUT_PREVIEW_CHARS: Final[int] = 6_000  # 工具输出预览保留正文字符数（超长时追加截断提示）
 _MAX_ARG_VALUE_CHARS: Final[int] = 2_000  # 单个字符串参数值脱敏后保留正文字符数（超长时追加截断提示）
 _MAX_SUMMARY_CHARS: Final[int] = 88  # 工具卡片标题单行摘要最大字符数
-_STREAM_COALESCE_INTERVAL: Final[float] = 0.025  # 高频流式增量合并窗口（秒，约 40fps）
+_STREAM_COALESCE_INTERVAL_SECONDS: Final[float] = 0.025  # 高频流式增量合并窗口（约 40fps）
 _AUTO_TITLE_MIN_MESSAGES: Final[int] = 3  # 默认名称会话触发自动命名的最小消息条数（未改名时后续轮次仍可重试）
-_AUTO_TITLE_MAX_LENGTH: Final[int] = 12  # 向模型请求生成的目标标题长度（提示词软约束）
+_AUTO_TITLE_MAX_CHARS: Final[int] = 12  # 向模型请求生成的目标标题长度（提示词软约束）
 
 
 # --- 跨线程只读事件载荷（工作线程投递，UI 线程消费） ---
@@ -213,7 +213,7 @@ def sanitize_tool_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for key, value in arguments.items():
         key_text: str = str(key)
-        if _SENSITIVE_KEY_RE.search(key_text):
+        if _SENSITIVE_KEY_PATTERN.search(key_text):
             cleaned[key_text] = "***"
         else:
             cleaned[key_text] = _sanitize_value(value)
@@ -237,7 +237,7 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
             if isinstance(patch_text, str):
                 files: list[str] = [
                     _display_path(match.group(1), cwd)
-                    for match in _PATCH_PATH_RE.finditer(patch_text)
+                    for match in _PATCH_PATH_PATTERN.finditer(patch_text)
                 ]
                 if files:
                     unique_files: list[str] = list(dict.fromkeys(files))
@@ -268,7 +268,7 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
 def summarize_tool_result(tool_name: str, result: ToolResult) -> str:
     """从工具执行结果中提取紧凑状态尾标（如 `run_shell` 退出码）。"""
     if tool_name == "run_shell":
-        match = _EXIT_CODE_RE.search(result.content)
+        match = _EXIT_CODE_PATTERN.search(result.content)
         if match:
             return f"[exit={match.group(1)}]"
     return ""
@@ -834,7 +834,7 @@ class TurnRunner:
             tracer.begin_turn(turn_id)
             gate.begin_turn(turn_id)
 
-        def _make_worker(turn_id: int) -> Callable[[], None]:
+        def _create_worker(turn_id: int) -> Callable[[], None]:
             def _worker() -> None:
                 self._run_chat_worker(
                     turn_id=turn_id,
@@ -852,12 +852,12 @@ class TurnRunner:
             kind="chat",
             thread_name_prefix="vnag-tui-turn",
             prepare=_prepare,
-            worker_factory=_make_worker,
+            worker_factory=_create_worker,
         )
 
     def start_compact(self, agent: TaskAgent) -> int:
         """在后台非 daemon 线程中执行手动 `agent.compact()`，避免阻塞 TUI 事件循环。"""
-        def _make_worker(turn_id: int) -> Callable[[], None]:
+        def _create_worker(turn_id: int) -> Callable[[], None]:
             def _worker() -> None:
                 usage = Usage()
                 compacted: bool = False
@@ -885,12 +885,12 @@ class TurnRunner:
             gate=None,
             kind="compact",
             thread_name_prefix="vnag-tui-compact",
-            worker_factory=_make_worker,
+            worker_factory=_create_worker,
         )
 
     def start_title(self, agent: TaskAgent) -> int:
         """在后台非 daemon 线程中执行 `agent.generate_title()`，避免同步请求冻结 UI。"""
-        def _make_worker(turn_id: int) -> Callable[[], None]:
+        def _create_worker(turn_id: int) -> Callable[[], None]:
             def _worker() -> None:
                 title: str = ""
                 error: str | None = None
@@ -919,7 +919,7 @@ class TurnRunner:
             gate=None,
             kind="title",
             thread_name_prefix="vnag-tui-title",
-            worker_factory=_make_worker,
+            worker_factory=_create_worker,
         )
 
     def abort_current(self) -> bool:
@@ -1063,7 +1063,7 @@ class TurnRunner:
                 _flush_text()
             pending_kind = kind
             pending_parts.append(chunk)
-            if time.monotonic() - last_flush >= _STREAM_COALESCE_INTERVAL:
+            if time.monotonic() - last_flush >= _STREAM_COALESCE_INTERVAL_SECONDS:
                 _flush_text()
 
         try:
@@ -1142,7 +1142,7 @@ class TurnRunner:
                 and len(agent.messages) >= _AUTO_TITLE_MIN_MESSAGES
             ):
                 with suppress(Exception):
-                    title: str = agent.generate_title(max_length=_AUTO_TITLE_MAX_LENGTH)
+                    title: str = agent.generate_title(max_length=_AUTO_TITLE_MAX_CHARS)
                     was_aborted = self._is_explicitly_aborted()
                     if title and not was_aborted and not agent.aborted:
                         agent.rename(title)

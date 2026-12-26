@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, NamedTuple
+from typing import Any, Final, NamedTuple
 from urllib.parse import unquote
 import uuid
 
@@ -23,15 +23,15 @@ from .setting import load_zoom_factor, save_zoom_factor
 from .style import COLOR_CANVAS
 
 # 安全文件打开过滤后缀（仅定位父目录不直接执行）与行号锚点正则
-_NON_EXEC_OPEN_SUFFIXES: frozenset[str] = frozenset({
+_NON_EXEC_OPEN_SUFFIXES: Final[frozenset[str]] = frozenset({
     ".exe", ".bat", ".cmd", ".com", ".msi", ".ps1",
     ".sh", ".bash", ".zsh", ".csh", ".ksh",
     ".py", ".pyw", ".rb", ".pl", ".vbs", ".appimage", ".run", ".bin",
 })
-_LINE_ANCHOR_RE: re.Pattern[str] = re.compile(r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$")
+_LINE_ANCHOR_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$")
 
 # 工具参数脱敏敏感键、单行主参数优先级与展示字符上限
-_SENSITIVE_ARG_TOKENS: tuple[str, ...] = (
+_SENSITIVE_ARG_TOKENS: Final[tuple[str, ...]] = (
     "api_key",
     "apikey",
     "token",
@@ -46,7 +46,7 @@ _SENSITIVE_ARG_TOKENS: tuple[str, ...] = (
     "session_key",
     "webhook",
 )
-_PRIMARY_ARG_KEYS: tuple[str, ...] = (
+_PRIMARY_ARG_KEYS: Final[tuple[str, ...]] = (
     "command",
     "path",
     "file_path",
@@ -59,8 +59,8 @@ _PRIMARY_ARG_KEYS: tuple[str, ...] = (
     "patch",
     "todos",
 )
-_MAX_SUMMARY_LEN: int = 96
-_MAX_DETAIL_JSON_LEN: int = 4000
+_MAX_SUMMARY_CHARS: Final[int] = 96
+_MAX_DETAIL_JSON_CHARS: Final[int] = 4000
 
 
 def resolve_safe_open_target(
@@ -81,7 +81,7 @@ def resolve_safe_open_target(
 
     if cleaned.startswith("file://"):
         cleaned = QtCore.QUrl(cleaned).toLocalFile()
-    cleaned = _LINE_ANCHOR_RE.sub("", cleaned).strip()
+    cleaned = _LINE_ANCHOR_PATTERN.sub("", cleaned).strip()
     if not cleaned:
         return None, False
 
@@ -138,11 +138,11 @@ def format_tool_arguments(arguments: dict[str, Any] | None) -> tuple[str, str]:
     if primary_key:
         parts.append(_compact_scalar(sanitized[primary_key], limit=68))
         extras: list[str] = []
-        for key, val in sanitized.items():
-            if key == primary_key or val in (None, ""):
+        for key, value in sanitized.items():
+            if key == primary_key or value in (None, ""):
                 continue
-            if isinstance(val, (str, int, float, bool)):
-                extras.append(f"{key}={_compact_scalar(val, limit=24)}")
+            if isinstance(value, (str, int, float, bool)):
+                extras.append(f"{key}={_compact_scalar(value, limit=24)}")
             if len(extras) >= 2:
                 break
         if extras:
@@ -150,20 +150,20 @@ def format_tool_arguments(arguments: dict[str, Any] | None) -> tuple[str, str]:
         summary: str = " ".join(parts)
     else:
         kv_parts: list[str] = []
-        for key, val in list(sanitized.items())[:3]:
-            kv_parts.append(f"{key}={_compact_scalar(val, limit=28)}")
+        for key, value in list(sanitized.items())[:3]:
+            kv_parts.append(f"{key}={_compact_scalar(value, limit=28)}")
         summary = ", ".join(kv_parts)
 
-    if len(summary) > _MAX_SUMMARY_LEN:
-        summary = summary[: _MAX_SUMMARY_LEN - 1] + "…"
+    if len(summary) > _MAX_SUMMARY_CHARS:
+        summary = summary[: _MAX_SUMMARY_CHARS - 1] + "…"
 
     try:
         detail_json: str = json.dumps(sanitized, ensure_ascii=False, indent=2)
     except TypeError:
         detail_json = str(sanitized)
 
-    if len(detail_json) > _MAX_DETAIL_JSON_LEN:
-        detail_json = detail_json[:_MAX_DETAIL_JSON_LEN] + "\n... (已截断)"
+    if len(detail_json) > _MAX_DETAIL_JSON_CHARS:
+        detail_json = detail_json[:_MAX_DETAIL_JSON_CHARS] + "\n... (已截断)"
 
     return summary, detail_json
 

@@ -221,7 +221,7 @@ class SessionIndexStore:
     def hide_profile(self, profile_name: str) -> None:
         """当 Profile 被删除后，将依赖该 Profile 的未物化条目移出可见元数据（保留磁盘正文）。"""
         with self._lock:
-            stale_ids: list[str] = [session_id for session_id, meta in self._metas.items() if meta.profile == profile_name]
+            stale_ids = [session_id for session_id, meta in self._metas.items() if meta.profile == profile_name]
             for session_id in stale_ids:
                 self._metas.pop(session_id, None)
                 self._paths.pop(session_id, None)

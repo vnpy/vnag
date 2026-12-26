@@ -11,7 +11,7 @@ from ..factory import create_gateway_by_type, load_gateway_setting, save_gateway
 from ..qt import QtCore, QtGui, QtWidgets
 from ..setting import load_gateway_type, save_gateway_type
 from ..style import COLOR_TEXT_SECONDARY, create_vector_icon
-from .card import install_scroll_wheel_guard, make_page_header
+from .card import install_scroll_wheel_guard, create_page_header
 
 
 # 明确需要密码掩码的凭据字段集合（避免误伤 thinking_budget_tokens 等整数配置项）
@@ -105,7 +105,7 @@ class GatewaySettingsPage(QtWidgets.QWidget):
         main_vbox = QtWidgets.QVBoxLayout(self)
         if self._show_header:
             main_vbox.setContentsMargins(24, 16, 24, 20)
-            main_vbox.addWidget(make_page_header("AI 服务", "配置大模型服务商连接参数与凭据"))
+            main_vbox.addWidget(create_page_header("AI 服务", "配置大模型服务商连接参数与凭据"))
         else:
             main_vbox.setContentsMargins(0, 0, 0, 0)
         main_vbox.setSpacing(14)
@@ -256,28 +256,28 @@ class GatewaySettingsPage(QtWidgets.QWidget):
         gateway_cls = get_gateway_class(gateway_type)
         if gateway_cls:
             for key, default_value in gateway_cls.default_setting.items():
-                val: str = str(setting.get(key, ""))
+                value: str = str(setting.get(key, ""))
                 if (
                     key == "api_key"
                     and gateway_type not in OPTIONAL_API_KEY_GATEWAYS
-                    and not val
+                    and not value
                 ):
                     QtWidgets.QMessageBox.warning(self, "配置错误", "API 密钥不能为空")
                     return False
-                if key == "base_url" and gateway_type == "OpenAI" and not val:
+                if key == "base_url" and gateway_type == "OpenAI" and not value:
                     QtWidgets.QMessageBox.warning(self, "配置错误", "OpenAI 的 API 地址不能为空")
                     return False
-                if key == "host" and gateway_type == "Ollama" and not val:
+                if key == "host" and gateway_type == "Ollama" and not value:
                     QtWidgets.QMessageBox.warning(self, "配置错误", "Ollama 服务地址不能为空")
                     return False
                 if key.endswith("_tokens") or (
                     isinstance(default_value, int) and not isinstance(default_value, bool)
                 ):
-                    if not val:
+                    if not value:
                         setting[key] = str(default_value) if default_value else "0"
                     else:
                         try:
-                            parsed_int: int = int(val)
+                            parsed_int: int = int(value)
                         except ValueError:
                             QtWidgets.QMessageBox.warning(
                                 self,
@@ -325,8 +325,8 @@ class GatewaySettingsPage(QtWidgets.QWidget):
         if self._engine is not None:
             if gateway_type not in self._engine.list_gateways():
                 try:
-                    gw = create_gateway_by_type(gateway_type, merged_setting, require_init=True)
-                    self._engine.add_gateway(gateway_type, gw)
+                    gateway = create_gateway_by_type(gateway_type, merged_setting, require_init=True)
+                    self._engine.add_gateway(gateway_type, gateway)
                     self.hot_registered_gateway = gateway_type
                     self.hot_register_error = ""
                 except Exception as exc:

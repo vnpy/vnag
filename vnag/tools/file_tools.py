@@ -12,7 +12,7 @@ from .helpers import file_image, file_patch, file_search
 # 文本分页读取默认窗口与输出预算
 READ_DEFAULT_OFFSET: Final[int] = 1  # 单位：1-based 行号
 READ_DEFAULT_LIMIT: Final[int] = 2000  # 单位：行
-READ_MAX_LINE_LENGTH: Final[int] = 2000  # 单位：字符
+READ_MAX_LINE_CHARS: Final[int] = 2000  # 单位：字符
 READ_MAX_BYTES: Final[int] = 50 * 1024  # 单位：字节（50 KiB）
 
 
@@ -27,7 +27,7 @@ def _read_lines(  # noqa: C901
     *,
     offset: int,
     limit: int,
-    max_line_length: int = READ_MAX_LINE_LENGTH,
+    max_line_length: int = READ_MAX_LINE_CHARS,
     max_bytes: int = READ_MAX_BYTES,
 ) -> tuple[list[tuple[int, str]], int, bool]:
     """

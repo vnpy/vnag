@@ -32,8 +32,8 @@ _LOCK_STALE_SECONDS: Final[float] = 10.0  # 锁文件超过该秒数视为残留
 _LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.01  # 锁竞争轮询间隔（秒）
 
 # Markdown 导出与 Git 短 SHA 格式常量
-_BACKTICK_RUN_RE: Final[re.Pattern[str]] = re.compile(r"`+")
-_GIT_SHORT_SHA_LEN: Final[int] = 7
+_BACKTICK_RUN_PATTERN: Final[re.Pattern[str]] = re.compile(r"`+")
+_GIT_SHORT_SHA_CHARS: Final[int] = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +274,7 @@ def detect_git_branch(cwd: Path) -> str:
                 return head_text[len("ref: refs/heads/") :].strip()
             if head_text.startswith("ref:"):
                 return head_text.rsplit("/", 1)[-1].strip()
-            return head_text[:_GIT_SHORT_SHA_LEN] if len(head_text) >= _GIT_SHORT_SHA_LEN else head_text
+            return head_text[:_GIT_SHORT_SHA_CHARS] if len(head_text) >= _GIT_SHORT_SHA_CHARS else head_text
 
     return ""
 
@@ -458,7 +458,7 @@ def _file_lock(target_path: Path, *, timeout: float = 1.0) -> Iterator[bool]:
 
 def _markdown_fence(text: str) -> str:
     """按正文中最长连续反引号动态生成更长的 Markdown 围栏，避免嵌套代码块提前闭合。"""
-    longest: int = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    longest: int = max((len(match.group(0)) for match in _BACKTICK_RUN_PATTERN.finditer(text)), default=0)
     return "`" * max(3, longest + 1)
 
 

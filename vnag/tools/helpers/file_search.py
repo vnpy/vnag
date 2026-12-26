@@ -40,7 +40,7 @@ _MAX_BRACE_VARIANTS: Final[int] = 64  # 单位：展开分支数
 _SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0  # 单位：秒
 _MAX_STDOUT_BYTES: Final[int] = 16 * 1024 * 1024  # 单位：字节（16 MiB）
 _MAX_STDERR_BYTES: Final[int] = 64 * 1024  # 单位：字节（64 KiB）
-_GLOB_META_RE: Final[re.Pattern[str]] = re.compile(r"([*?\[\]{}!])")
+_GLOB_META_PATTERN: Final[re.Pattern[str]] = re.compile(r"([*?\[\]{}!])")
 
 
 @dataclass(frozen=True)
@@ -217,7 +217,7 @@ def _to_display_path(target: Path, cwd: Path) -> str:
 
 def _escape_rg_glob(path_rel: str) -> str:
     """转义动态路径中的 ripgrep glob 元字符，防止受保护目录排除规则失效。"""
-    return _GLOB_META_RE.sub(r"[\1]", path_rel)
+    return _GLOB_META_PATTERN.sub(r"[\1]", path_rel)
 
 
 def _build_rg_excludes(

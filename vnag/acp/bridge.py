@@ -14,9 +14,9 @@ from ..gateway import sanitize_diagnostic
 from ..mcp import McpManager, McpServerConfig, McpTransport
 from .protocol import INVALID_PARAMS, AcpRpcError
 
-_VALID_SERVER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,32}$")  # 合法 MCP 工具前缀白名单
-_CONTROL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")  # 禁止出现在服务名中的控制字符
-_HEADER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")  # RFC 9110 HTTP Header 名
+_VALID_SERVER_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,32}$")  # 合法 MCP 工具前缀白名单
+_CONTROL_CHARS_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")  # 禁止出现在服务名中的控制字符
+_HEADER_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")  # RFC 9110 HTTP Header 名
 
 
 def is_mcp_sdk_available() -> bool:
@@ -26,10 +26,10 @@ def is_mcp_sdk_available() -> bool:
 
 def normalize_server_name(raw_name: Any) -> str:
     """将 ACP 人类可读服务名规范化为稳定、模型安全的短工具前缀（长度 ≤ 32）。"""
-    if not isinstance(raw_name, str) or not raw_name.strip() or _CONTROL_CHARS_RE.search(raw_name):
+    if not isinstance(raw_name, str) or not raw_name.strip() or _CONTROL_CHARS_PATTERN.search(raw_name):
         raise AcpRpcError(INVALID_PARAMS, "mcpServers 包含非法的服务名称")
 
-    if _VALID_SERVER_NAME_RE.match(raw_name):
+    if _VALID_SERVER_NAME_PATTERN.match(raw_name):
         return raw_name
 
     # 非 ASCII 或超长服务名折叠为安全 slug + 短摘要，兼顾可读性与确定性防碰撞
@@ -211,7 +211,7 @@ def _parse_kv_entries(
             raise AcpRpcError(INVALID_PARAMS, f"{field_label} 的 name 和 value 必须为字符串")
 
         if kind == "header":
-            if not _HEADER_NAME_RE.match(raw_key) or "\r" in raw_value or "\n" in raw_value or "\x00" in raw_value:
+            if not _HEADER_NAME_PATTERN.match(raw_key) or "\r" in raw_value or "\n" in raw_value or "\x00" in raw_value:
                 raise AcpRpcError(INVALID_PARAMS, f"{field_label} 包含非法的 HTTP 头字段")
             identity: str = raw_key.lower()  # HTTP 头名大小写无关去重
         else:

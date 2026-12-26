@@ -11,7 +11,7 @@ import requests
 from ...object import ToolError
 from ...utility import get_active_home_dir, load_json
 
-SETTING_NAME: str = "tool_search.json"
+SETTING_NAME: Final[str] = "tool_search.json"
 
 # 默认搜索配置与提供方密钥字段映射
 _DEFAULT_SETTING: Final[dict[str, str]] = {

@@ -203,7 +203,7 @@ class _ToolImageCache:
         self._total_bytes: int = 0
 
     @staticmethod
-    def _make_key(abs_path: Path, sha256: str) -> tuple[str, str]:
+    def _build_key(abs_path: Path, sha256: str) -> tuple[str, str]:
         """构造按平台大小写归一的 `(normcase_path, sha256)` 复合键。"""
         return os.path.normcase(str(abs_path)), sha256
 
@@ -212,7 +212,7 @@ class _ToolImageCache:
         if not sha256:
             return None
 
-        key: tuple[str, str] = self._make_key(abs_path, sha256)
+        key: tuple[str, str] = self._build_key(abs_path, sha256)
         with self._lock:
             snapshot: ToolImageSnapshot | None = self._entries.get(key)
             if snapshot is not None:
@@ -225,7 +225,7 @@ class _ToolImageCache:
         if not snapshot.sha256 or self._max_items <= 0 or size > self._max_bytes:
             return
 
-        key: tuple[str, str] = self._make_key(abs_path, snapshot.sha256)
+        key: tuple[str, str] = self._build_key(abs_path, snapshot.sha256)
         with self._lock:
             existing: ToolImageSnapshot | None = self._entries.pop(key, None)
             if existing is not None:
@@ -247,7 +247,7 @@ class _ToolImageCache:
             self._total_bytes = 0
 
 
-_TOOL_IMAGE_CACHE: _ToolImageCache = _ToolImageCache()
+_TOOL_IMAGE_CACHE: Final[_ToolImageCache] = _ToolImageCache()
 
 
 def _validate_image_limits(

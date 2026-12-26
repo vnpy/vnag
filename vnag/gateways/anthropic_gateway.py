@@ -185,7 +185,7 @@ def _read_non_neg_int(obj: Any, attr: str) -> int | None:
     return None
 
 
-def _make_base64_block(block_type: str, media_type: str, raw_bytes: bytes) -> dict[str, Any]:
+def _build_base64_block(block_type: str, media_type: str, raw_bytes: bytes) -> dict[str, Any]:
     """构造 Anthropic base64 编码的 image / document 内容块。"""
     return {
         "type": block_type,
@@ -358,14 +358,14 @@ class AnthropicGateway(BaseGateway):
                     mime = mime.lower()
                     if mime not in _ANTHROPIC_IMAGE_MIMES:
                         raise ValueError(f"Anthropic 不支持的图片 MIME 类型: {mime}")
-                    content_blocks.append(_make_base64_block("image", mime, raw_bytes))
+                    content_blocks.append(_build_base64_block("image", mime, raw_bytes))
 
                 case AttachmentKind.FILE:
                     raw_bytes, mime = self._read_attachment_bytes(attachment)
                     # Anthropic document 块当前仅接收 PDF 二进制内容
                     if mime != "application/pdf":
                         raise ValueError("Anthropic 网关当前仅支持 PDF 文件附件")
-                    content_blocks.append(_make_base64_block("document", mime, raw_bytes))
+                    content_blocks.append(_build_base64_block("document", mime, raw_bytes))
 
                 case _:
                     raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
@@ -467,15 +467,15 @@ class AnthropicGateway(BaseGateway):
                 content_blocks: list[dict[str, Any]] = [
                     {
                         "type": "tool_result",
-                        "tool_use_id": tr.id,
+                        "tool_use_id": tool_result.id,
                         "content": self._build_content(
-                            tr.content,
-                            tr.attachments,
+                            tool_result.content,
+                            tool_result.attachments,
                             is_tool_result=True,
                         ),
-                        "is_error": tr.is_error,
+                        "is_error": tool_result.is_error,
                     }
-                    for tr in msg.tool_results
+                    for tool_result in msg.tool_results
                 ]
                 _append_user(content_blocks)
                 continue

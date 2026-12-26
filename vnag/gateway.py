@@ -8,7 +8,7 @@ from typing import Any, Final, Never
 
 from .object import Delta, ModelInfo, Request, Response, ToolCall, ToolError
 
-_MAX_DIAGNOSTIC_LEN: Final[int] = 512  # 错误诊断脱敏后的最大字符数
+_MAX_DIAGNOSTIC_CHARS: Final[int] = 512  # 错误诊断脱敏后的最大字符数
 
 # 诊断文本脱敏正则：依次覆盖认证头/Bearer、常见凭据键值对、sk- 令牌与控制字符
 _AUTH_SCHEME_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -76,7 +76,7 @@ def redact_diagnostic_text(text: str) -> str:
     return _SK_TOKEN_PATTERN.sub(r"\1***", cleaned)
 
 
-def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_LEN) -> str:
+def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_CHARS) -> str:
     """脱敏并截断错误诊断文本，确保合法 UTF-8 且避免凭据泄露或日志膨胀。"""
     cleaned: str = redact_diagnostic_text(text)
 

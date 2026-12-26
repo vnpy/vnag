@@ -7,9 +7,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import TYPE_CHECKING, Any
+from typing import Any, Final, TYPE_CHECKING
 
-DEFAULT_HOME_DIR_NAME: str = ".vnag"  # 默认运行数据目录名
+DEFAULT_HOME_DIR_NAME: Final[str] = ".vnag"  # 默认运行数据目录名
 
 _active_home_dir: ContextVar[Path | None] = ContextVar(  # 当前调用上下文激活的隔离运行目录
     "vnag_active_home_dir",
@@ -197,7 +197,7 @@ def write_text_file(path: str | Path, content: str) -> None:
     p.write_text(content, encoding="utf-8")
 
 
-_COMPAT_DIR_GETTERS: dict[str, Callable[[], Path]] = {  # 旧版模块级目录常量到延迟解析函数的兼容映射
+_COMPAT_DIR_GETTERS: Final[dict[str, Callable[[], Path]]] = {  # 旧版模块级目录常量到延迟解析函数的兼容映射
     "WORKING_DIR": get_working_dir,
     "TEMP_DIR": resolve_home_dir,
     "PROFILE_DIR": get_profile_dir,

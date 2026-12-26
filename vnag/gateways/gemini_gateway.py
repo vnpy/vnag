@@ -190,17 +190,17 @@ class GeminiGateway(BaseGateway):
             # 工具结果：转为 user 角色的 function_response parts
             if msg.tool_results:
                 parts: list[types.Part] = []
-                for tr in msg.tool_results:
-                    if tr.attachments:
+                for tool_result in msg.tool_results:
+                    if tool_result.attachments:
                         raise ValueError("Gemini 网关当前不支持在工具结果中回传附件")
                     # Gemini 协议按函数名关联 function_response，以 error/result 键区分执行状态
                     response_data: dict[str, Any] = (
-                        {"error": tr.content}
-                        if tr.is_error
-                        else {"result": tr.content}
+                        {"error": tool_result.content}
+                        if tool_result.is_error
+                        else {"result": tool_result.content}
                     )
                     parts.append(types.Part.from_function_response(
-                        name=tr.name,
+                        name=tool_result.name,
                         response=response_data,
                     ))
                 _append_user_parts(parts)

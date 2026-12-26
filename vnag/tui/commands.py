@@ -32,8 +32,8 @@ PERMISSION_MODE_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
 DEFAULT_REASONING_EFFORTS: Final[tuple[str, ...]] = ("low", "medium", "high")
 
 # `@` 路径与图片扫描正则
-_AT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|\s)@([^\s]*)$")
-_AT_SCAN_RE: Final[re.Pattern[str]] = re.compile(
+_AT_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:^|\s)@([^\s]*)$")
+_AT_SCAN_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"""(?:^|[\s(\[{"'（【「『])@(?:(?:"([^"\n]+)")|(?:'([^'\n]+)')|([^\s,;!?()\[\]{}"'，。；：！？（）【】「」『』]+))"""
 )
 
@@ -174,7 +174,7 @@ def extract_image_attachments(
     warnings: list[str] = []
     seen_paths: set[str] = set()
 
-    for match in _AT_SCAN_RE.finditer(prompt):
+    for match in _AT_SCAN_PATTERN.finditer(prompt):
         quoted: str | None = match.group(1) or match.group(2)
         raw_token: str = quoted if quoted is not None else match.group(3).rstrip(".:")
         if not raw_token or Path(raw_token).suffix.lower() not in _IMAGE_SUFFIXES:
@@ -231,7 +231,7 @@ def revalidate_image_attachments(
 
 def extract_at_path_partial(text_before_cursor: str) -> tuple[int, str] | None:
     """从光标前文本末尾提取 `@<partial>` 片段，返回 `(@ 字符偏移, partial)`。"""
-    match: re.Match[str] | None = _AT_TOKEN_RE.search(text_before_cursor)
+    match: re.Match[str] | None = _AT_TOKEN_PATTERN.search(text_before_cursor)
     if match is None:
         return None
 

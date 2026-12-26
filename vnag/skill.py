@@ -9,6 +9,7 @@ import re
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Final
 
 import yaml
 
@@ -16,20 +17,22 @@ from .object import ToolError, ToolSchema
 from .utility import get_working_dir
 
 # SKILL.md 正文相对路径改写正则（子目录脚本、文档引用与 Markdown 链接）
-_PATTERN_DIRS: re.Pattern[str] = re.compile(r"(python\s+|`)((?:scripts|examples|templates|reference)/[^\s`\)]+)")
+_SCRIPT_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(python\s+|`)((?:scripts|examples|templates|reference)/[^\s`\)]+)"
+)
 
-_PATTERN_DOCS: re.Pattern[str] = re.compile(
+_DOC_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(see|read|refer to|check)\s+([a-zA-Z0-9_-]+\.(?:md|txt|json|yaml))([.,;\s])", re.IGNORECASE
 )
 
-_PATTERN_MARKDOWN: re.Pattern[str] = re.compile(
+_MARKDOWN_LINK_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:(Read|See|Check|Refer to|Load|View)\s+)?\[(`?[^`\]]+`?)\]\(((?:\./)?[^)]+\.(?:md|txt|json|yaml|js|py|html))\)",
     re.IGNORECASE,
 )
 
-_CATALOG_HEADING: str = "## 可用技能"
-_CATALOG_ITEM_PATTERN: re.Pattern[str] = re.compile(r"^- `([^`]+)`:\s*(.+)$")
-_SKILL_TOOL_DESCRIPTION: str = "加载指定技能的完整操作指南。执行技能任务前必须先调用。"
+_CATALOG_HEADING: Final[str] = "## 可用技能"
+_CATALOG_ITEM_PATTERN: Final[re.Pattern[str]] = re.compile(r"^- `([^`]+)`:\s*(.+)$")
+_SKILL_TOOL_DESCRIPTION: Final[str] = "加载指定技能的完整操作指南。执行技能任务前必须先调用。"
 
 
 @dataclass
@@ -134,9 +137,9 @@ class SkillManager:
             abs_path: Path = skill_dir / m.group(3).removeprefix("./")
             return f"{m.group(1) or ''}[{m.group(2)}](`{abs_path}`) (use read to access)" if abs_path.exists() else m.group(0)
 
-        content = _PATTERN_DIRS.sub(replace_dir_path, content)
-        content = _PATTERN_DOCS.sub(replace_doc_path, content)
-        return _PATTERN_MARKDOWN.sub(replace_markdown_link, content)
+        content = _SCRIPT_PATH_PATTERN.sub(replace_dir_path, content)
+        content = _DOC_PATH_PATTERN.sub(replace_doc_path, content)
+        return _MARKDOWN_LINK_PATTERN.sub(replace_markdown_link, content)
 
     def get_skill(self, name: str) -> Skill | None:
         """按名称获取 Skill 对象。"""

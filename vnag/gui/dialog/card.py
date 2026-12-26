@@ -47,7 +47,7 @@ def install_scroll_wheel_guard(widget: QtWidgets.QWidget) -> WheelGuardFilter:
     return guard
 
 
-def make_status_badge(text: str, variant: str = "muted") -> QtWidgets.QLabel:
+def create_status_badge(text: str, variant: str = "muted") -> QtWidgets.QLabel:
     """创建紧凑状态徽标（variant: primary | success | warn | danger | muted）。"""
     label = QtWidgets.QLabel(text)
     label.setProperty("vnagBadge", variant)
@@ -58,7 +58,7 @@ def make_status_badge(text: str, variant: str = "muted") -> QtWidgets.QLabel:
     return label
 
 
-def make_page_header(
+def create_page_header(
     title: str,
     subtitle: str = "",
 ) -> QtWidgets.QWidget:

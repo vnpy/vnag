@@ -8,7 +8,7 @@ from ...object import ModelInfo
 from ..qt import QtCore, QtGui, QtWidgets
 from ..setting import load_favorite_models, save_favorite_models
 from ..worker import ModelListWorker
-from .card import install_scroll_wheel_guard, make_page_header
+from .card import install_scroll_wheel_guard, create_page_header
 
 
 _MODEL_FETCH_POOL: QtCore.QThreadPool | None = None
@@ -143,7 +143,7 @@ class ModelSettingsPage(QtWidgets.QWidget):
         vbox = QtWidgets.QVBoxLayout(self)
         if self._show_header:
             vbox.setContentsMargins(24, 16, 24, 20)
-            vbox.addWidget(make_page_header("常用模型", "从已连接的 AI 服务挑选并排序常用模型"))
+            vbox.addWidget(create_page_header("常用模型", "从已连接的 AI 服务挑选并排序常用模型"))
         else:
             vbox.setContentsMargins(0, 0, 0, 0)
         vbox.setSpacing(12)
