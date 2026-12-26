@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from hashlib import sha256
 import io
 import json
 import os
@@ -781,9 +782,12 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
         def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
             return "MCP_EXECUTED"
 
+    original = (ws / "note.txt").read_bytes()
+    edited_version = sha256(original.replace(b"old", b"new", 1)).hexdigest()
     valid_patch: str = (
         "*** Begin Patch\n"
         "*** Update File: note.txt\n"
+        f"*** Expected Version: {edited_version}\n"
         "@@\n"
         "-new\n"
         "+patched\n"
@@ -802,7 +806,16 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
                     id="ae1",
                     tool_calls=[
                         ToolCall(id="w1", name="write", arguments={"path": "ok.txt", "content": "done"}),
-                        ToolCall(id="e1", name="edit", arguments={"path": "note.txt", "old_string": "old", "new_string": "new"}),
+                        ToolCall(
+                            id="e1",
+                            name="edit",
+                            arguments={
+                                "path": "note.txt",
+                                "old_string": "old",
+                                "new_string": "new",
+                                "expected_version": sha256(original).hexdigest(),
+                            },
+                        ),
                         ToolCall(id="p_ok", name="apply_patch", arguments={"patch": valid_patch}),
                         ToolCall(id="p_esc", name="apply_patch", arguments={"patch": escape_patch}),
                         ToolCall(id="esc", name="write", arguments={"path": "../outside.txt", "content": "bad"}),

@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Generator
+from hashlib import sha256
 from pathlib import Path
 import threading
 from typing import Any
@@ -288,7 +289,12 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
                         ToolCall(
                             id="e1",
                             name="edit",
-                            arguments={"path": "app.py", "old_string": "value = 1", "new_string": "value = 2"},
+                            arguments={
+                                "path": "app.py",
+                                "old_string": "value = 1",
+                                "new_string": "value = 2",
+                                "expected_version": sha256(target_file.read_bytes()).hexdigest(),
+                            },
                         )
                     ],
                     usage=Usage(input_tokens=40, output_tokens=15),
@@ -1017,7 +1023,12 @@ def test_tui_p33_banner_status_todo_activity_shortcuts_args_and_image_attachment
                         ToolCall(
                             id="ed1",
                             name="edit",
-                            arguments={"path": "demo.py", "old_string": "x = 1", "new_string": "x = 2"},
+                            arguments={
+                                "path": "demo.py",
+                                "old_string": "x = 1",
+                                "new_string": "x = 2",
+                                "expected_version": sha256((ws / "demo.py").read_bytes()).hexdigest(),
+                            },
                         ),
                         ToolCall(
                             id="rd1",

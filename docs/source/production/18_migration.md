@@ -92,6 +92,12 @@
 
 把可写工作区设为 `PathPolicy` 的 `cwd`，将额外的只读目录列入 `read_allowlist`，再通过 `AgentEngine(..., path_policy=...)` 传入。文件工具只能在工作区内写入，凭据等受保护路径仍然禁止访问。桌面 GUI 默认没有审批回调，已启用的写入或执行工具不会逐次弹窗确认。升级前请核对启动目录和 Profile 工具白名单，尤其是 `run_shell`，路径策略只校验它的工作目录，无法限制命令进程的文件访问。
 
+### 文件工具调用携带内容版本
+
+请同步更新手写工具调用和自定义 Skill。`read` 多返回一行 `version: <摘要>`，解析正文的脚本应从第三行起寻找编号行。创建文件继续使用 `write(path, content)`。若之前用它覆盖已有文件，改为 `write(path, content, expected_version=version)`，其中 `version` 取自生成 `content` 所依据的读取结果。`edit` 同样需要 `expected_version=version`。
+
+补丁中对已有文件执行更新、删除或移动时，在操作头之后添加 `*** Expected Version: <摘要>`。旧会话保留原始历史，若需重做历史里的旧格式操作，请重新读取并生成带版本的新调用。冲突时使用新内容重做修改。工具拒绝省略版本的覆盖，也拒绝新增或移动到已存在的目标。调用示例见[第 18 章参考手册](18_reference.md)。
+
 ### 工具白名单与内置 Profile
 
 - 新的内置 Profile “全能助手”是 GUI、CLI、TUI、ACP 的默认配置，启用 14 个内置工具与技能系统。
@@ -126,6 +132,7 @@
 - [ ] 代码中的 GUI 导入已改为 `vnag.gui.*`
 - [ ] 不再使用已移除的 RAG 模块、DashScope 与 LiteLLM 网关
 - [ ] 自定义 Profile 的 `tools` 白名单已改为新的工具名
+- [ ] 自定义文件修改和补丁调用传入原始读取结果中的版本
 - [ ] 继承 `AgentEngine` 时，覆写的 `create_agent` 接受 `**kwargs`
 - [ ] 命令行宿主的运行目录符合预期（需要时传 `--home-dir`）
 - [ ] 升级前的 `.vnag/` 备份已妥善保存

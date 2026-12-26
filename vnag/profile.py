@@ -1,5 +1,6 @@
 """内置默认 Profile、动态工具契约系统提示词与静态运行环境上下文构造器。"""
 
+
 from collections.abc import Callable, Iterable
 from datetime import date
 import os
@@ -50,6 +51,9 @@ _INSPECT_HINTS: Final[tuple[tuple[str, str], ...]] = (
     ("grep", "`grep`（代 `rg`）"),
 )
 _TOOL_CONTRACTS: Final[dict[str, str]] = {
+    "write": "- `write` 无版本仅新建，覆盖传 expected_version。",
+    "edit": "- `edit` 必传 expected_version。",
+    "apply_patch": "- `apply_patch` 更新或删除时逐项加 *** Expected Version: <摘要>。",
     "run_shell": "- 用 `run_shell` 构建、测试与执行命令，每次核查 `[exit code: N]` 与 stderr；后台服务须重定向（如 `</dev/null >/tmp/svc.log 2>&1 &`）。",
     IMAGE_READ_TOOL: "- 查看本地图片用 `read_image`。",
     "write_todos": "- 复杂多阶段任务用 `write_todos` 维护进度，简单任务勿建待办。",
@@ -79,12 +83,9 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
     if inspect_parts := [desc for key, desc in _INSPECT_HINTS if key in enabled]:
         lines.append(f"- 文件读取检索用 {'、'.join(inspect_parts)}。")
 
-    mutate_parts: list[str] = ["`write` 写新/整文件"] if "write" in enabled else []
-    if edit_names := [tool_name for tool_name in ("edit", "apply_patch") if tool_name in enabled]:
-        verb: str = "补丁改已有文件" if edit_names == ["apply_patch"] else "定向改已有文件"
-        mutate_parts.append(f"{'/'.join(f'`{tool_name}`' for tool_name in edit_names)} {verb}")
-    if mutate_parts:
-        lines.append(f"- 写入用 {'；'.join(mutate_parts)}，改前先核实原内容。")
+    if changes := [_TOOL_CONTRACTS[name] for name in ("write", "edit", "apply_patch") if name in enabled]:
+        lines.extend(changes)
+        lines.append("- 用读取时的版本，冲突后重读重做。")
 
     if enabled & _FS_TOOLS:
         lines.append("- 路径被拒属安全策略，勿绕过。")

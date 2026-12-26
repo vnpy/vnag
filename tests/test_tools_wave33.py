@@ -1,4 +1,5 @@
 from contextlib import suppress
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -122,7 +123,7 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
     # 空文件在 offset=1 时允许返回 EOF 页脚；越界或非法参数抛出 ToolError
     empty: Path = workspace / "empty.txt"
     empty.write_text("", encoding="utf-8")
-    assert file_tools.read(empty.name) == f"{empty}\n(End of file - total 0 lines)"
+    assert file_tools.read(empty.name) == f"{empty}\nversion: {sha256(b'').hexdigest()}\n(End of file - total 0 lines)"
     with pytest.raises(ToolError, match="超出"):
         file_tools.read("sample.txt", offset=5)
     for invalid in (0, True):
@@ -171,12 +172,24 @@ def test_read_counts_complete_lines_across_character_chunks(workspace: Path) -> 
     target.write_bytes(("汉" * (2 * 65_536 - 3) + "\n甲\r\n\r\n末行").encode())
 
     excerpt: str = "汉" * 2000
+    version = sha256(target.read_bytes()).hexdigest()
     assert file_tools.read(target.name, limit=1) == (
-        f"{target}\n1: {excerpt}... (line truncated to 2000 chars)\n\n"
+        f"{target}\nversion: {version}\n1: {excerpt}... (line truncated to 2000 chars)\n\n"
         "(Showing lines 1-1 of 4. Use offset=2 to continue.)"
     )
     assert file_tools.read(target.name, offset=2, limit=3) == (
-        f"{target}\n2: 甲\n3: \n4: 末行\n\n(End of file - total 4 lines)"
+        f"{target}\nversion: {version}\n2: 甲\n3: \n4: 末行\n\n(End of file - total 4 lines)"
+    )
+
+
+def test_read_skips_dense_chunks_on_both_sides_of_page(workspace: Path) -> None:
+    target = workspace / "dense.txt"
+    data = b"x\n" * 65_536 + "甲\r\n乙\n".encode() + b"\n" * 65_536 + b"last"
+    target.write_bytes(data)
+
+    assert file_tools.read(target.name, offset=65_537, limit=2) == (
+        f"{target}\nversion: {sha256(data).hexdigest()}\n65537: 甲\n65538: 乙\n\n"
+        "(Showing lines 65537-65538 of 131075. Use offset=65539 to continue.)"
     )
 
 
@@ -192,15 +205,19 @@ def test_read_byte_budget_at_three_digit_line_number(workspace: Path) -> None:
     target: Path = workspace / "numbered.txt"
     target.write_bytes(b"a\n" * 98 + "甲\n🙂\n末".encode())
 
-    # 固定显示路径，第 100 行连同行号和分隔符恰好耗尽剩余预算。
-    assert file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=108) == (
-        [(99, "甲"), (100, "🙂")], 101, False,
-    )
-    lines, total, capped = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=107)
-    assert (lines, total, capped) == ([(99, "甲")], 101, True)
-    page = file_tools._format_read("sample", lines, offset=99, total_lines=total, truncated_by_bytes=capped)
-    assert page == (
-        "sample\n99: 甲\n\n"
+    # 固定显示路径并预留版本行，第 100 行连同行号和分隔符恰好耗尽剩余预算。
+    expected_version = sha256(target.read_bytes()).hexdigest()
+    full = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=182)
+    assert full.lines == [(99, "甲"), (100, "🙂")]
+    assert full.total_lines == 101 and full.version == expected_version
+    assert not full.truncated_by_bytes
+
+    page = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=181)
+    assert page.lines == [(99, "甲")]
+    assert page.total_lines == 101 and page.version == expected_version
+    assert page.truncated_by_bytes
+    assert file_tools._format_read("sample", page, offset=99) == (
+        f"sample\nversion: {expected_version}\n99: 甲\n\n"
         "(Output capped. Showing lines 99-99. Use offset=100 to continue.)"
     )
 
@@ -212,28 +229,34 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     target: Path = workspace / "code.py"
     target.write_bytes(b"alpha = 1\r\nbeta = 2\r\nalpha = 1\r\n")
 
+    version = sha256(target.read_bytes()).hexdigest()
+
     # edit 的 replace_all 必须为 keyword-only 参数
-    with pytest.raises(TypeError):
-        file_tools.edit("code.py", "alpha = 1", "alpha = 9", True)  # type: ignore[misc]
+    with pytest.raises(TypeError, match="positional"):
+        file_tools.edit(  # type: ignore[misc]  # 故意以位置参数传入 replace_all
+            "code.py", "alpha = 1", "alpha = 9", True,  # type: ignore[arg-type]
+            expected_version=version,
+        )
 
     # 0 命中与未设 replace_all 的多命中一律抛 ToolError 且不修改文件
     with pytest.raises(ToolError, match="未在文件"):
-        file_tools.edit("code.py", "missing", "x")
+        file_tools.edit("code.py", "missing", "x", expected_version=version)
     with pytest.raises(ToolError, match="匹配了 2 处"):
-        file_tools.edit("code.py", "alpha = 1", "alpha = 9")
+        file_tools.edit("code.py", "alpha = 1", "alpha = 9", expected_version=version)
     with pytest.raises(ToolError, match="不能为空"):
-        file_tools.edit("code.py", "", "x")
+        file_tools.edit("code.py", "", "x", expected_version=version)
     with pytest.raises(ToolError, match="不能相同"):
-        file_tools.edit("code.py", "beta = 2", "beta = 2")
+        file_tools.edit("code.py", "beta = 2", "beta = 2", expected_version=version)
     assert target.read_bytes() == b"alpha = 1\r\nbeta = 2\r\nalpha = 1\r\n"
 
     # 唯一替换成功并保留 CRLF
-    ok_single: str = file_tools.edit("code.py", "beta = 2", "beta = 20")
+    ok_single: str = file_tools.edit("code.py", "beta = 2", "beta = 20", expected_version=version)
     assert "唯一替换 1 处" in ok_single
     assert target.read_bytes() == b"alpha = 1\r\nbeta = 20\r\nalpha = 1\r\n"
 
     # replace_all=True 替换全部
-    ok_all: str = file_tools.edit("code.py", "alpha = 1", "alpha = 9", replace_all=True)
+    version = sha256(target.read_bytes()).hexdigest()
+    ok_all: str = file_tools.edit("code.py", "alpha = 1", "alpha = 9", expected_version=version, replace_all=True)
     assert "全部 2 处" in ok_all
     assert target.read_bytes() == b"alpha = 9\r\nbeta = 20\r\nalpha = 9\r\n"
 
@@ -241,22 +264,41 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     def _boom_write(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
+    version = sha256(target.read_bytes()).hexdigest()
     monkeypatch.setattr(file_tools.file_patch, "atomic_write_text", _boom_write)
     with pytest.raises(ToolError, match="disk full"):
-        file_tools.write("code.py", "x")
+        file_tools.write("code.py", "x", expected_version=version)
     with pytest.raises(ToolError, match="disk full"):
-        file_tools.edit("code.py", "beta = 20", "beta = 30")
+        file_tools.edit("code.py", "beta = 20", "beta = 30", expected_version=version)
+
+
+def test_patch_additions_keep_file_boundaries_and_original_line_numbers() -> None:
+    patch = (
+        "\n<<'EOF'\n*** Begin Patch\n*** Add File: a\n+one\n+\n"
+        "*** Add File: empty\n*** Add File: b\n+two\n*** End Patch\nEOF"
+    )
+    operations = _patch.parse_patch(patch)
+    assert [(op.path, op.line_number, op.content) for op in operations] == [
+        ("a", 4, "one\n\n"), ("empty", 7, ""), ("b", 8, "two\n"),
+    ]
+
+    with pytest.raises(ToolError, match="第 11 行.*多余内容"):
+        _patch.parse_patch(patch.replace("+two", "+two\n*** End Patch\n+extra"))
 
 
 def test_apply_patch_edge_cases_preflight_and_rollback(
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def expected_version_line(path: str) -> str:
+        return f"*** Expected Version: {sha256((workspace / path).read_bytes()).hexdigest()}"
+
     # 1. 验证 apply_hunks 全部 5 处边界（原始字节断言）
     # (a) @@ one 后纯新增 +between 精准插在锚点后而非文件尾
     (workspace / "anchor.txt").write_bytes(b"one\ntwo\n")
     file_tools.apply_patch(
-        "*** Begin Patch\n*** Update File: anchor.txt\n@@ one\n+between\n*** End Patch"
+        f"*** Begin Patch\n*** Update File: anchor.txt\n{expected_version_line('anchor.txt')}\n"
+        "@@ one\n+between\n*** End Patch"
     )
     assert (workspace / "anchor.txt").read_bytes() == b"one\nbetween\ntwo\n"
 
@@ -264,14 +306,16 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
     (workspace / "no_blank.txt").write_bytes(b"one\ntwo\n")
     with pytest.raises(ToolError, match="预检失败"):
         file_tools.apply_patch(
-            "*** Begin Patch\n*** Update File: no_blank.txt\n@@\n-\n+changed\n*** End Patch"
+            f"*** Begin Patch\n*** Update File: no_blank.txt\n{expected_version_line('no_blank.txt')}\n"
+            "@@\n-\n+changed\n*** End Patch"
         )
     assert (workspace / "no_blank.txt").read_bytes() == b"one\ntwo\n"
 
     # (c) 容错匹配上下文时保留源文件原有缩进
     (workspace / "indent.py").write_bytes(b"def f():\n    if x:\n        return 1\n")
     file_tools.apply_patch(
-        "*** Begin Patch\n*** Update File: indent.py\n@@\n if x:\n-        return 1\n+        return 2\n*** End Patch"
+        f"*** Begin Patch\n*** Update File: indent.py\n{expected_version_line('indent.py')}\n"
+        "@@\n if x:\n-        return 1\n+        return 2\n*** End Patch"
     )
     assert (workspace / "indent.py").read_bytes() == b"def f():\n    if x:\n        return 2\n"
 
@@ -283,10 +327,12 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
             [
                 "*** Begin Patch",
                 "*** Update File: trail_blank.txt",
+                expected_version_line("trail_blank.txt"),
                 "@@",
                 "-one",
                 "+ONE",
                 "*** Update File: no_eof_nl.txt",
+                expected_version_line("no_eof_nl.txt"),
                 "@@",
                 "-one",
                 "+ONE",
@@ -310,10 +356,12 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
                 "+hello",
                 "+world",
                 "*** Update File: keep.txt",
+                expected_version_line("keep.txt"),
                 "@@ line1",
                 "-line2",
                 "+line2-updated",
                 "*** Update File: old.txt",
+                expected_version_line("old.txt"),
                 "*** Move to: moved/renamed.txt",
                 "@@",
                 "-before",
@@ -321,6 +369,7 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
                 " end",
                 "*** End of File",
                 "*** Delete File: drop.txt",
+                expected_version_line("drop.txt"),
                 "*** End Patch",
             ]
         )
@@ -341,7 +390,8 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
     for rejected_patch in (
         "*** Begin Patch\n*** Add File: no_write.txt\n+x\n*** Add File: ../escape.txt\n+bad\n*** End Patch",
         "*** Begin Patch\n*** Add File: .git/hooks/post-checkout\n+#!/bin/sh\n*** End Patch",
-        "*** Begin Patch\n*** Delete File: role_node\n*** Add File: role_node/child.txt\n+x\n*** End Patch",
+        f"*** Begin Patch\n*** Delete File: role_node\n{expected_version_line('role_node')}\n"
+        "*** Add File: role_node/child.txt\n+x\n*** End Patch",
     ):
         with pytest.raises(ToolError, match="预检失败"):
             file_tools.apply_patch(rejected_patch)
@@ -381,10 +431,12 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
                     "*** Add File: temp_added.txt",
                     "+transient",
                     "*** Update File: first.txt",
+                    expected_version_line("first.txt"),
                     "@@",
                     "-orig-first",
                     "+mutated-first",
                     "*** Update File: second.txt",
+                    expected_version_line("second.txt"),
                     "@@",
                     "-orig-second",
                     "+mutated-second",

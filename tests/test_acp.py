@@ -2,6 +2,7 @@
 
 import base64
 from collections.abc import Callable, Generator
+from hashlib import sha256
 import io
 import json
 import os
@@ -1697,7 +1698,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    (workspace / "edit_me.txt").write_text("alpha\n", encoding="utf-8")
+    (workspace / "edit_me.txt").write_bytes(b"alpha\n")
 
     # 在隔离 home_dir 下放置一个测试 Skill，验证 get_skill 在各模式下免弹窗
     home_dir = tmp_path / "vnag_home"
@@ -1718,7 +1719,12 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                     ToolCall(
                         id="e1",
                         name="edit",
-                        arguments={"path": "edit_me.txt", "old_string": "alpha", "new_string": "beta"},
+                        arguments={
+                            "path": "edit_me.txt",
+                            "old_string": "alpha",
+                            "new_string": "beta",
+                            "expected_version": sha256(b"alpha\n").hexdigest(),
+                        },
                     ),
                     ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
                     ToolCall(id="esc1", name="write", arguments={"path": "../escape.txt", "content": "bad"}),
@@ -1760,7 +1766,12 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                     ToolCall(
                         id="e4",
                         name="edit",
-                        arguments={"path": "edit_me.txt", "old_string": "beta", "new_string": "gamma"},
+                        arguments={
+                            "path": "edit_me.txt",
+                            "old_string": "beta",
+                            "new_string": "gamma",
+                            "expected_version": sha256(b"beta\n").hexdigest(),
+                        },
                     ),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,

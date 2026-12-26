@@ -38,10 +38,10 @@
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
 | `run_shell` | `vnag/tools/terminal_tools.py` | 否 | 仅校验工作目录 | 在工作区执行 Shell 命令，返回尾部输出与 `[exit code: N]` |
-| `read` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 1-based 行号分页读取 UTF-8 文本，默认最多 2000 行、50 KiB |
-| `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 新建文件或整文件覆盖写入，原子落盘 |
-| `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 精确替换字面片段；0 处命中或意外多处命中显式报错 |
-| `apply_patch` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 按 `*** Begin Patch` 格式一次完成多文件增删改移，全量预检后逐文件原子写入 |
+| `read` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 1-based 行号分页读取 UTF-8 文本并返回内容版本，默认最多 2000 行、50 KiB |
+| `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 创建 UTF-8 文件，或按指定版本整篇覆盖 |
+| `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 核对版本后精确替换字面片段，零命中或意外多处命中时报错 |
+| `apply_patch` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 按 `*** Begin Patch` 格式执行多文件增删改移，核对已有文件的版本后逐文件提交 |
 | `glob` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 glob 模式查找文件 |
 | `grep` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按正则搜索文件内容 |
 | `read_image` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 读取 PNG、JPEG、GIF、WebP 图片并以附件回传，单图上限 5 MiB |
@@ -52,11 +52,57 @@
 | `consult` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 用临时子会话并发收集只读咨询意见 |
 | `list_models` | `vnag/tools/subagent_tools.py` | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
 
-使用 `read` 续读时，请用页脚给出的 `offset`。行号从 1 开始，路径、行号、换行和页脚也占用 50 KiB 的输出预算，所以一页可能少于 `limit` 行。单行超过 2000 个字符时只显示前 2000 个字符和截断提示，下一行仍按原文件行号计数。
+`Profile.use_skills=True` 时引擎还会追加保留工具 `get_skill`（第 9 章），它不在上表中。
 
-即使只读第一页，工具也会扫描到文件末尾来统计总行数并校验 UTF-8。文件后半段编码无效时，本次读取也会报错。
+### 文件读取与内容版本
 
-`apply_patch` 保留在 1.0 的代码与核心工具集中，本书主线以 `write` / `edit` 讲解文件修改，不展开补丁格式。`Profile.use_skills=True` 时引擎还会追加保留工具 `get_skill`（第 9 章），它不在上表中。
+`read` 首行显示绝对路径，路径中的回车和换行以 `\r` 和 `\n` 显示。第二行是 `version: <摘要>`，随后是带行号的正文及页脚。用整个文件的原始字节（包括 BOM 和换行）计算 SHA-256 版本，显示为 64 个小写十六进制字符。工具扫描到文件末尾，统计总行数、校验 UTF-8 并计算版本。内容相同的各页返回同一版本，若续读期间版本变化，应重新读取相关内容。
+
+续读请使用页脚给出的 `offset`。路径、版本、行号、换行和页脚都计入 50 KiB 输出预算。一页可能少于 `limit` 行，超过 2000 字符的单行会截断，下一行仍按原文件行号计数。
+
+### 修改已有文件
+
+同一 Python 进程的 `write`、`edit` 和 `apply_patch` 共用一把写锁，跨会话、跨引擎和不同目录的修改也会排队。等待时可以取消。开始写盘后，工具会完成本次修改，补丁中途失败时会尽力回滚。普通读取不排队，可能看到多文件补丁的中间状态。
+
+- `write(path, content)` 只创建新文件，`expected_version=None` 同样表示仅创建。整篇覆盖已有文件时，须传入 `expected_version`。
+- `edit(path, old_string, new_string, *, expected_version, replace_all=False)` 校验版本后按字面匹配替换。即使指定 `replace_all=True`，也须提供版本。
+
+`expected_version` 应来自生成修改所依据的那次 `read`。工具在写锁内复算当前版本。冲突时，直接调用 Python 函数会抛出 `ToolError`，经引擎执行会返回 `is_error=True` 的工具结果。请重新读取并根据新内容生成修改。宿主应原样传递调用方提交的版本。写锁只约束同一进程内的这三个工具，Shell、MCP 或外部进程仍可能在校验与提交之间改动文件。版本也不能代替路径权限或审批。
+
+以下示例在 `sample.txt` 尚不存在的工作区运行。
+
+```python
+from vnag.tools.file_tools import edit, read, write
+
+write("sample.txt", "mode=off\n")
+snapshot = read("sample.txt")
+print(snapshot)
+version = snapshot.split("\n", 2)[1].removeprefix("version: ")
+edit("sample.txt", "mode=off", "mode=on", expected_version=version)
+```
+
+### 多文件补丁
+
+`apply_patch` 仍接收单个 `patch` 字符串。更新、删除或移动批次开始时已存在的文件，在对应的 `*** Update File:` 或 `*** Delete File:` 行后紧跟 `*** Expected Version: <摘要>`。移动时，版本行放在 `*** Move to:` 前。同一路径有多条修改时，使用该批次开始前的同一版本，工具核对基线后按顺序推演各操作。任一必需版本缺失、矛盾或过期，预检会拒绝整批修改。
+
+假设工作区内的 `settings.ini` 包含一行 `mode=off`，且 `renamed.ini` 尚不存在。以下示例读取设置、更新该行并移动文件。
+
+```python
+from vnag.tools.file_tools import apply_patch, read
+
+snapshot = read("settings.ini")
+version = snapshot.split("\n", 2)[1].removeprefix("version: ")
+apply_patch(f"""*** Begin Patch
+*** Update File: settings.ini
+*** Expected Version: {version}
+*** Move to: renamed.ini
+@@
+-mode=off
++mode=on
+*** End Patch""")
+```
+
+补丁新增和移动目标必须不存在，不能先删除已有路径再新增同一路径。创建文件时，工具使用同目录的临时文件和硬链接发布。目标被抢先创建或文件系统不支持硬链接时会报错。
 
 ## 流式事件
 

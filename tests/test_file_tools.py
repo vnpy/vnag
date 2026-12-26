@@ -1,15 +1,22 @@
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Event
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from vnag.engine import AgentEngine
+from vnag.interaction import ToolContext, use_tool_context
 from vnag.object import ToolError
-from vnag.policy import PathAccessError, PathPolicy, use_path_policy
+from vnag.policy import PathAccessError, PathMode, PathPolicy, use_path_policy
 from vnag.tools import file_tools
+from vnag.tools.helpers import file_patch
 
 
 @pytest.fixture
@@ -54,12 +61,158 @@ def test_write_creates_overwrites_utf8_and_rejects_directory(allowed_root: Path)
     assert "1: ascii-only" in file_tools.read("nested/note.txt")
 
     # 覆盖写入包含中文的 UTF-8 文本不因旧文件纯 ASCII 报错
-    assert "成功将内容写入" in file_tools.write("nested/note.txt", "中文内容\n第二行\n")
+    version = sha256((allowed_root / "nested/note.txt").read_bytes()).hexdigest()
+    assert "成功将内容写入" in file_tools.write("nested/note.txt", "中文内容\n第二行\n", expected_version=version)
     assert "1: 中文内容\n2: 第二行" in file_tools.read("nested/note.txt")
 
     (allowed_root / "a_dir").mkdir()
-    with pytest.raises(ToolError, match="写入文件"):
+    with pytest.raises(ToolError, match="已存在|不是普通文件"):
         file_tools.write("a_dir", "cannot overwrite dir")
+
+
+def test_waiting_write_cancels_without_blocking_read(allowed_root: Path) -> None:
+    (allowed_root / "note").write_bytes(b"original")
+    waiting = Event()
+    cancelled = Event()
+
+    def cancel_check() -> bool:
+        waiting.set()
+        return cancelled.is_set()
+
+    def write() -> str:
+        with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, cancel_check)):
+            return file_tools.write("nested/new", "late")
+
+    # 等待者必须在持锁方释放之前自行退出，读取不排队。
+    with ThreadPoolExecutor(max_workers=2) as pool, file_patch._WRITE_LOCK:
+        result = pool.submit(write)
+        assert waiting.wait(2)
+        assert "original" in pool.submit(file_tools.read, "note").result(timeout=2)
+        cancelled.set()
+        with pytest.raises(ToolError, match="取消"):
+            result.result(timeout=2)
+
+    assert not (allowed_root / "nested").exists()
+    assert "成功" in file_tools.write("note", "next", expected_version=sha256(b"original").hexdigest())
+
+
+def test_cancelled_write_exits_before_resolving_target(allowed_root: Path) -> None:
+    context = ToolContext(Mock(spec=AgentEngine), None, lambda: True)
+    with use_tool_context(context), pytest.raises(ToolError, match="取消"):
+        file_tools.write("../forbidden", "late")
+    assert not file_patch._WRITE_LOCK.locked()
+
+
+@pytest.mark.parametrize("tool", ["write", "edit", "apply_patch"])
+def test_cancel_after_path_check_prevents_first_mutation(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
+) -> None:
+    target = allowed_root / "note"
+    target.write_bytes(b"before\n")
+    version = sha256(target.read_bytes()).hexdigest()
+    policy = PathPolicy(cwd=allowed_root)
+    cancelled = Event()
+    resolve = policy.resolve
+
+    def cancel_after_resolve(path: str | Path, mode: PathMode) -> Path:
+        assert file_patch._WRITE_LOCK.locked()
+        resolved = resolve(path, mode)
+        cancelled.set()
+        return resolved
+
+    monkeypatch.setattr(policy, "resolve", cancel_after_resolve)
+    context = ToolContext(Mock(spec=AgentEngine), policy, cancelled.is_set)
+    with use_tool_context(context), use_path_policy(policy), pytest.raises(ToolError, match="取消"):
+        if tool == "write":
+            file_tools.write("nested/new", "late")
+        elif tool == "edit":
+            file_tools.edit("note", "before", "after", expected_version=version)
+        else:
+            file_tools.apply_patch(
+                f"*** Begin Patch\n*** Delete File: note\n*** Expected Version: {version}\n*** End Patch"
+            )
+
+    assert not (allowed_root / "nested").exists()
+    assert target.read_bytes() == b"before\n"
+    assert "成功" in file_tools.edit("note", "before", "after", expected_version=version)
+
+
+@pytest.mark.parametrize("failure", ["none", "commit", "rollback"])
+def test_patch_finishes_commit_or_rollback_after_cancellation(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    first = allowed_root / "first"
+    first.write_bytes(b"before\n")
+    version = sha256(first.read_bytes()).hexdigest()
+    patch = (
+        f"*** Begin Patch\n*** Update File: first\n*** Expected Version: {version}\n@@\n-before\n+after\n"
+        "*** Add File: second\n+new\n*** End Patch"
+    )
+    cancelled = Event()
+    replace = os.replace
+    link = os.link
+
+    def replace_and_cancel(source: Path, target: Path) -> None:
+        assert file_patch._WRITE_LOCK.locked()
+        if cancelled.is_set() and failure == "rollback":
+            raise OSError("恢复失败")
+        replace(source, target)
+        cancelled.set()
+
+    def link_after_cancel(source: Path, target: Path, **kwargs: Any) -> None:
+        assert file_patch._WRITE_LOCK.locked() and cancelled.is_set()
+        if failure != "none":
+            raise OSError("写盘失败" + "." * 512)
+        link(source, target, **kwargs)
+
+    context = ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)
+    with monkeypatch.context() as writes, use_tool_context(context):
+        writes.setattr(os, "replace", replace_and_cancel)
+        writes.setattr(os, "link", link_after_cancel)
+        if failure == "none":
+            assert "成功" in file_tools.apply_patch(patch)
+        else:
+            expected = "部分失败.*first" if failure == "rollback" else "已尽力回滚"
+            with pytest.raises(ToolError, match=expected):
+                file_tools.apply_patch_tool.execute({"patch": patch})
+
+    assert first.read_bytes() == (b"before\n" if failure == "commit" else b"after\n")
+    assert (allowed_root / "second").exists() == (failure == "none")
+    assert not list(allowed_root.glob(".*.tmp"))
+    assert not file_patch._WRITE_LOCK.locked()
+    assert "成功" in file_tools.write("next", "ok")
+
+
+def test_patch_move_removes_destination_when_source_delete_fails(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = allowed_root / "first"
+    source.write_bytes(b"before\n")
+    unlink = Path.unlink
+
+    def fail_source_delete(path: Path, *, missing_ok: bool = False) -> None:
+        if path == source:
+            raise OSError("源文件无法删除")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_source_delete)
+    version = sha256(source.read_bytes()).hexdigest()
+    patch = (
+        f"*** Begin Patch\n*** Update File: first\n*** Expected Version: {version}\n"
+        "*** Move to: second\n@@\n-before\n+after\n*** End Patch"
+    )
+    with pytest.raises(ToolError, match="源文件无法删除"):
+        file_tools.apply_patch(patch)
+    assert source.read_bytes() == b"before\n"
+    assert not (allowed_root / "second").exists()
+    assert not file_patch._WRITE_LOCK.locked()
+
+
+def test_patch_rolls_back_on_invalid_utf8_from_python(allowed_root: Path) -> None:
+    patch = "*** Begin Patch\n*** Add File: first\n+ok\n*** Add File: second\n+\ud800\n*** End Patch"
+    with pytest.raises(ToolError, match="回滚"):
+        file_tools.apply_patch(patch)
+    assert not list(allowed_root.iterdir())
 
 
 def test_file_tools_default_anchor_ignores_legacy_filesystem_json(
@@ -109,10 +262,10 @@ def test_file_tools_blocks_credentials_git_hooks_and_invalid_raw_paths(
     none_arg: Any = None
     for op in (
         lambda: file_tools.write(str(hook), "pwn"),
-        lambda: file_tools.edit(str(hook), "ok", "bad"),
+        lambda: file_tools.edit(str(hook), "ok", "bad", expected_version="0" * 64),
         lambda: file_tools.read(str(cred)),
         lambda: file_tools.write(str(cred), "{}"),
-        lambda: file_tools.edit(str(cred), "sk-123", "x"),
+        lambda: file_tools.edit(str(cred), "sk-123", "x", expected_version="0" * 64),
         lambda: file_tools.read(r"\\server\share\file.txt"),
         lambda: file_tools.read("sample.txt:ads"),
         lambda: file_tools.write("CON", "x"),
