@@ -1117,13 +1117,8 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
     _require_qt()
     from vnag.gui.qt import QtCore, QtGui, QtWidgets
     from vnag.gui.setting import load_gateway_type
-    from vnag.gui.settings_dialog import (
-        GatewayDialog,
-        ModelDialog,
-        ProfileDialog,
-        SettingsDialog,
-        ToolDialog,
-    )
+    from vnag.gui.dialog.legacy import GatewayDialog, ModelDialog, ProfileDialog, ToolDialog
+    from vnag.gui.dialog.settings import SettingsDialog
     from vnag.gui.window import MainWindow
 
     home_dir: Path = tmp_path / "settings_home"
@@ -1251,7 +1246,7 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             ollama_widgets = dlg.gateway_page.setting_widgets.get("Ollama")
             if ollama_widgets:
                 monkeypatch.setattr(
-                    "vnag.gui.settings_dialog.create_gateway_by_type",
+                    "vnag.gui.dialog.gateway.create_gateway_by_type",
                     lambda gw_type, _setting, require_init=True: _FakePhase4Gateway(name=gw_type),
                 )
                 dlg.gateway_page.type_combo.setCurrentText("Ollama")
@@ -2058,7 +2053,7 @@ def test_codex_review_regression_guards(
     _require_qt()
     from vnag.gui.qt import QtWidgets
     from vnag.gui.setting import SETTING_FILENAME, get_setting, load_gateway_type
-    from vnag.gui.settings_dialog import SettingsDialog
+    from vnag.gui.dialog.settings import SettingsDialog
     from vnag.gui.widget import AgentWidget
     from vnag.gui.worker import StreamWorker
 

@@ -31,9 +31,9 @@ from vnag.compaction import (
     PRUNE_THRESHOLD_CHARS,
     compute_compaction_budget,
     estimate_request_tokens,
-    is_context_overflow_error,
     select_compaction_cutoff,
 )
+from vnag.retry import is_context_overflow_error
 
 
 class _CompactionGateway(BaseGateway):

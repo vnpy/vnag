@@ -10,9 +10,10 @@ import httpx
 import pytest
 import requests
 
-from vnag.agent import COMPACTION_PROMPT, MAX_TRANSIENT_RETRIES
-from vnag.compaction import (
-    MAX_RETRY_DELAY,
+from vnag.agent import COMPACTION_PROMPT
+from vnag.retry import (
+    MAX_RETRY_DELAY_SECONDS,
+    MAX_TRANSIENT_RETRIES,
     compute_retry_delay,
     is_context_overflow_error,
     is_transient_error,
@@ -291,12 +292,12 @@ def test_parse_retry_after_and_compute_retry_delay_matrix(monkeypatch: pytest.Mo
         def now(cls, tz: Any = None) -> "_FrozenDateTime":
             return cls(2026, 12, 25, 7, 0, 0, tzinfo=UTC if tz is not None else None)
 
-    monkeypatch.setattr("vnag.compaction.datetime", _FrozenDateTime)
+    monkeypatch.setattr("vnag.retry.datetime", _FrozenDateTime)
 
     assert parse_retry_after(_FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "Fri, 25 Dec 2026 07:00:15 GMT"}))) == 15.0
     assert parse_retry_after(_FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "Friday, 25-Dec-26 07:00:12 GMT"}))) == 12.0
     assert parse_retry_after(_FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "Fri Dec 25 07:00:10 2026"}))) == 10.0
-    assert parse_retry_after(_FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "Fri, 25 Dec 2026 07:05:00 GMT"}))) == MAX_RETRY_DELAY
+    assert parse_retry_after(_FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "Fri, 25 Dec 2026 07:05:00 GMT"}))) == MAX_RETRY_DELAY_SECONDS
     assert parse_retry_after(_FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "Fri, 25 Dec 2026 06:59:00 GMT"}))) == 0.0
 
     # 3. 上限封顶（默认 60s、自定义 <= 60s 生效、超过 60s 仍受 60s 硬上限约束）
@@ -309,12 +310,12 @@ def test_parse_retry_after_and_compute_retry_delay_matrix(monkeypatch: pytest.Mo
         bad_exc = _FakeHttpError(response=SimpleNamespace(headers={"Retry-After": invalid}))
         assert parse_retry_after(bad_exc) is None
 
-    monkeypatch.setattr("vnag.compaction.random.random", lambda: 0.5)  # factor = 0.75 + 0.25 = 1.0
+    monkeypatch.setattr("vnag.retry.random.random", lambda: 0.5)  # factor = 0.75 + 0.25 = 1.0
     fallback_exc = _FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "invalid"}))
     assert compute_retry_delay(1, fallback_exc) == 1.0
     assert compute_retry_delay(2, fallback_exc) == 2.0
-    assert compute_retry_delay(10, fallback_exc) == MAX_RETRY_DELAY
-    assert compute_retry_delay(1025, fallback_exc) == MAX_RETRY_DELAY
+    assert compute_retry_delay(10, fallback_exc) == MAX_RETRY_DELAY_SECONDS
+    assert compute_retry_delay(1025, fallback_exc) == MAX_RETRY_DELAY_SECONDS
     assert compute_retry_delay(1, _FakeHttpError(response=SimpleNamespace(headers={"Retry-After": "4.2"}))) == 4.2
 
 

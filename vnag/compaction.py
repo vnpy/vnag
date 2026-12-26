@@ -1,21 +1,16 @@
 """
-窗口安全上下文压缩（出站剪枝与滚动摘要）、模型预算估算、工具配对边界校验与溢出识别。
+窗口安全上下文压缩（出站剪枝与滚动摘要）、模型预算估算与工具配对边界校验。
 
 初读建议先看 `resolve_compaction_budget`、`prune_tool_results` 与 `select_compaction_cutoff`；
-溢出正则模式与多轮切点扫描属于细节边界，可第二遍再细读。
+多轮切点扫描属于细节边界，可第二遍再细读。溢出与瞬态故障识别见 `retry.py`。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 import json
 import math
 from pathlib import Path
-import random
-import re
-import ssl
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from .constant import Role
@@ -81,31 +76,6 @@ DEFAULT_RETAIN_RATIO: Final[float] = 0.16  # 压缩后尾部原文默认保留�
 DEFAULT_MAX_TOKENS: Final[int] = 16_384  # 模型未声明输出上限时的保守默认 max_tokens
 DEFAULT_MAX_TOKENS_CAP: Final[int] = 32_768  # 自动推导 max_tokens 的软封顶，防单轮过度预留
 DEFAULT_THINKING_TEXT_HEADROOM: Final[int] = 8_192  # 固定思考预算之上额外为正文预留的最小 token 空间
-
-# 溢出识别与限流排除正则
-_CONTEXT_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
-    re.compile(r"(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])", re.IGNORECASE),
-    re.compile(r"\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b", re.IGNORECASE),
-    re.compile(r"\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?too\s+(?:large|long)\s+for\s+(?:(?:this|the|requested)\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b", re.IGNORECASE),
-    re.compile(r"\b(?:input|prompt|request|messages?)\b.{0,40}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?context(?:\s+(?:length|window))?\b", re.IGNORECASE),
-    re.compile(r"\bprompt\s+is\s+too\s+long\b", re.IGNORECASE),
-    re.compile(r"\binput\s+token\s+count\b.{0,40}\bexceeds?\s+the\s+maximum\b", re.IGNORECASE),
-    re.compile(r"\btoo\s+many\s+tokens\b.{0,40}\b(?:context|window|model|maximum)\b", re.IGNORECASE),
-)
-
-_RATE_LIMIT_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(?:rate[\s_-]?limit|too[\s_-]+many[\s_-]+requests|(?:tokens?|requests?)[\s_-]+per[\s_-]+(?:minute|second|hour|day)|quota[\s_-]+exceeded|\binsufficient_quota\b)",
-    re.IGNORECASE,
-)
-
-# 瞬态重试参数与错误分类规则
-MAX_RETRY_DELAY: Final[float] = 60.0  # 瞬态重试单次退避延迟上限（秒）
-RETRY_BASE_DELAY: Final[float] = 1.0  # 指数退避基础延迟（秒）
-_RETRY_AFTER_NUM_RE: Final[re.Pattern[str]] = re.compile(r"\d+(?:\.\d+)?")
-_NON_RETRYABLE_ERROR_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:insufficient[\s_-]*(?:quota|balance|funds|credits?)|credit[\s_-]+balance|out[\s_-]+of[\s_-]+credits?|quota[\s_-]*exhausted|exceeded\s+your\s+current\s+quota|billing[\s_-]*(?:hard[\s_-]*limit|not[\s_-]*active|disabled|error|suspended|limit|exhausted|details)|account[\s_-]*(?:deactivated|suspended)|payment[\s_-]+required|context[\s_-]+(?:length|window)[\s_-]+exceeded|\[ssl:\s*[a-z0-9_]+\]|(?:ssl|tls)[\s_-]*handshake|wrong[\s_-]+version[\s_-]+number|certificate[\s_-]+verify[\s_-]+failed|self[\s_-]+signed[\s_-]+certificate)", re.IGNORECASE)
-_NON_RETRYABLE_ERROR_CODES: Final[frozenset[str]] = frozenset({"insufficient_quota", "quota_exhausted", "billing_hard_limit_reached", "billing_not_active", "context_length_exceeded", "context_window_exceeded", "max_tokens_exceeded", "prompt_too_long"})
-_TRANSIENT_ERROR_CODES: Final[frozenset[str]] = frozenset({"overloaded_error", "rate_limit_exceeded", "rate_limit_error", "server_error", "service_unavailable", "unavailable", "resource_exhausted", "throttlingexception", "toomanyrequestsexception", "serviceunavailableexception", "internalserverexception", "modeltimeoutexception", "modelnotreadyexception"})
-_TRANSIENT_EXC_NAMES: Final[frozenset[str]] = frozenset({"Timeout", "TimeoutException", "ConnectionError", "NetworkError", "RemoteProtocolError", "APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError", "OverloadedError", "ServiceUnavailableError", "ReadTimeoutError", "ConnectTimeoutError", "EndpointConnectionError", "ConnectionClosedError", "ConnectTimeout", "ReadTimeout", "ChunkedEncodingError"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -819,95 +789,3 @@ def split_summary_chunks(messages: Sequence[Message], *, max_chunk_tokens: int) 
         start = end + 1
 
     return chunks
-
-
-def _extract_status_code(exc: BaseException) -> int | None:
-    """提取 SDK 异常或其 response 对象上的 HTTP 错误状态码（忽略 2xx/3xx 运输层状态）。"""
-    resp: Any = getattr(exc, "response", None)
-    meta: Any = resp.get("ResponseMetadata") if isinstance(resp, dict) else None
-    return next((c for c in (getattr(exc, "status_code", None), getattr(exc, "code", None), meta.get("HTTPStatusCode") if isinstance(meta, dict) else None, getattr(resp, "status_code", None)) if isinstance(c, int) and not isinstance(c, bool) and 400 <= c <= 599), None)
-
-
-def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
-    """沿 __cause__ 与 __context__ 收集无环异常链（__cause__ 优先，并覆盖 __context__）。"""
-    chain: list[BaseException] = []
-    seen: set[int] = set()
-    stack: list[BaseException] = [exc]
-    while stack:
-        if id(current := stack.pop()) in seen:
-            continue
-        seen.add(id(current))
-        chain.append(current)
-        stack.extend(nxt for nxt in (current.__context__, current.__cause__) if nxt is not None and id(nxt) not in seen)
-    return chain
-
-
-def _iter_exception_records(exc: BaseException) -> list[tuple[BaseException, int | None, str, set[str]]]:
-    """沿异常链一次性收集异常对象、HTTP 错误码、文本载荷（含已缓存响应体）与结构化错误码。"""
-    records: list[tuple[BaseException, int | None, str, set[str]]] = []
-    for current in _iter_exception_chain(exc):
-        codes: set[str] = {v.strip().lower() for a in ("code", "error_code", "type", "status") if isinstance(v := getattr(current, a, None), str) and v.strip()}
-        parts: list[str] = [str(current), *codes, *(v for v in (getattr(current, "message", None),) if isinstance(v, str) and v)]
-        resp: Any = getattr(current, "response", None)
-        for payload in (getattr(current, "body", None), getattr(current, "details", None), resp):
-            if isinstance(payload, dict):
-                parts.append(canonical_json(payload))
-                codes.update(v.strip().lower() for obj in (payload, payload.get("error"), payload.get("Error")) if isinstance(obj, dict) for k in ("code", "Code", "type", "status") if isinstance(v := obj.get(k), str) and v.strip())
-            elif isinstance(payload, str) and payload:
-                parts.append(payload)
-        if isinstance(raw_bytes := getattr(resp, "_content", None), (bytes, bytearray)) and raw_bytes:
-            parts.append(raw_bytes[:4096].decode("utf-8", errors="replace"))
-        records.append((current, _extract_status_code(current), " ".join(p for p in parts if p), codes))
-    return records
-
-
-def is_context_overflow_error(exc: BaseException) -> bool:
-    """判断异常是否为各厂商 API 可识别的上下文窗口溢出错误（优先排除 429 与速率限制）。"""
-    records = _iter_exception_records(exc)
-    if any(code == 429 or (text and _RATE_LIMIT_PATTERN.search(text)) for _, code, text, _ in records):
-        return False
-    return any(text and any(pattern.search(text) for pattern in _CONTEXT_OVERFLOW_PATTERNS) for _, _, text, _ in records)
-
-
-def is_transient_error(exc: BaseException) -> bool:
-    """判断异常是否为可重试的瞬态 LLM/网络故障（排除溢出、非重试 4xx、TLS/证书与永久配额耗尽）。"""
-    if not isinstance(exc, Exception) or is_context_overflow_error(exc):
-        return False
-    retryable: bool = False
-    for current, status_code, text, codes in _iter_exception_records(exc):
-        mro_names: tuple[str, ...] = tuple(cls.__name__ for cls in type(current).__mro__)
-        if isinstance(current, ssl.SSLError) or "SSLError" in mro_names or (codes & _NON_RETRYABLE_ERROR_CODES) or (text and _NON_RETRYABLE_ERROR_PATTERN.search(text)):
-            return False
-        if status_code is not None and status_code not in (408, 429) and not 500 <= status_code <= 599:
-            return False
-        if status_code is not None or (codes & _TRANSIENT_ERROR_CODES) or isinstance(current, (TimeoutError, ConnectionError)) or any(n in _TRANSIENT_EXC_NAMES for n in mro_names):
-            retryable = True
-    return retryable
-
-
-def parse_retry_after(exc: BaseException, *, max_delay: float = MAX_RETRY_DELAY) -> float | None:
-    """从异常链提取并解析 HTTP `Retry-After` 头（支持秒数与 HTTP-date），非法值忽略并按上限封顶。"""
-    cap: float = min(MAX_RETRY_DELAY, max(0.0, max_delay)) if math.isfinite(max_delay) else MAX_RETRY_DELAY
-    for cur in _iter_exception_chain(exc):
-        resp: Any = getattr(cur, "response", None)
-        meta: Any = resp.get("ResponseMetadata") if isinstance(resp, dict) else None
-        for hdrs in (h for h in (getattr(resp, "headers", None), meta.get("HTTPHeaders") if isinstance(meta, dict) else None, getattr(cur, "headers", None)) if isinstance(h, Mapping)):
-            if not (raw := next((s for k, v in hdrs.items() if isinstance(k, str) and k.lower() == "retry-after" and v is not None and not isinstance(v, bool) and (s := str(v).strip())), "")):
-                continue
-            if _RETRY_AFTER_NUM_RE.fullmatch(raw):
-                return min(float(raw), cap)
-            try:
-                dt: datetime = parsedate_to_datetime(raw)
-                return min(max(0.0, ((dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt) - datetime.now(UTC)).total_seconds()), cap)
-            except (TypeError, ValueError, OverflowError):
-                continue
-    return None
-
-
-def compute_retry_delay(attempt: int, exc: BaseException, *, base_delay: float = RETRY_BASE_DELAY, max_delay: float = MAX_RETRY_DELAY) -> float:
-    """计算瞬态重试退避延迟：优先采用合法 `Retry-After`，否则按指数退避加抖动并封顶。"""
-    cap: float = min(MAX_RETRY_DELAY, max(0.0, max_delay)) if math.isfinite(max_delay) else MAX_RETRY_DELAY
-    if (retry_after := parse_retry_after(exc, max_delay=cap)) is not None:
-        return retry_after
-    base: float = max(0.0, base_delay) if math.isfinite(base_delay) else RETRY_BASE_DELAY
-    return min(base * (2 ** min(max(0, attempt - 1), 16)) * (0.75 + 0.5 * random.random()), cap)

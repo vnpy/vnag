@@ -1,7 +1,7 @@
 """
 PySide6 单会话交互主控件（SessionHeaderBar + AgentWidget）与公共符号重导出入口。
 
-历史视图、一体式输入卡片及统一设置弹窗分别拆分至 chat.py、composer.py 与 settings_dialog.py，
+历史视图、一体式输入卡片及统一设置弹窗分别拆分至 chat.py、composer.py 与 dialog/ 子包，
 本模块底部通过 __all__ 保持常用 `from vnag.gui.widget import ...` 公开符号的向后兼容。
 """
 
@@ -38,16 +38,10 @@ from .composer import (
     build_at_completions,
     invoke_slash_completion,
 )
+from .dialog.legacy import ErrorDialog, GatewayDialog, ModelDialog, ProfileDialog, ToolDialog
+from .dialog.settings import SettingsDialog
 from .qt import QtCore, QtGui, QtWidgets
 from .setting import get_setting, load_favorite_models
-from .settings_dialog import (
-    ErrorDialog,
-    GatewayDialog,
-    ModelDialog,
-    ProfileDialog,
-    SettingsDialog,
-    ToolDialog,
-)
 from .sidebar import project_display_name
 from .style import COLOR_TEXT_SECONDARY, create_vector_icon
 from .worker import CompactWorker, StreamWorker

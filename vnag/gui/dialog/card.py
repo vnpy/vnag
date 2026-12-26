@@ -2,8 +2,8 @@
 
 from typing import Final
 
-from .qt import QtCore, QtGui, QtWidgets
-from .style import (
+from ..qt import QtCore, QtGui, QtWidgets
+from ..style import (
     COLOR_BORDER,
     COLOR_BORDER_STRONG,
     COLOR_CARD,
@@ -455,4 +455,3 @@ class ProfileCardListWidget(QtWidgets.QListWidget):
             if vp is not None:
                 vp.update()
         super().leaveEvent(event)
-

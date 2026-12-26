@@ -17,7 +17,7 @@ from vnag.local import (
 from vnag.object import ToolError, ToolSchema
 from vnag.skill import SkillManager
 from vnag.tools import file_tools
-from vnag.gui._tool_tree import (
+from vnag.gui.dialog.tree import (
     group_mcp_tool_schemas,
     sort_local_tool_schemas,
     split_mcp_tool_name,

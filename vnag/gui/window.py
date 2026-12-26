@@ -16,6 +16,7 @@ from ..policy import PathPolicy
 from ..profile import BUILTIN_PROFILES
 from ..utility import WORKING_DIR, write_text_file
 from .ask import AskDialogManager
+from .dialog.settings import SettingsDialog
 from .qt import QtCore, QtGui, QtWidgets
 from .setting import (
     DEFAULT_UI_FONT_PX,
@@ -40,7 +41,6 @@ from .setting import (
     save_ui_font_px,
     save_zoom_factor,
 )
-from .settings_dialog import SettingsDialog
 from .sidebar import (
     ROLE_ROW_KIND,
     ROW_KIND_SESSION,

@@ -142,10 +142,6 @@
         "complexity": 18
       },
       {
-        "name": "parse_retry_after",
-        "complexity": 21
-      },
-      {
         "name": "prune_tool_results",
         "complexity": 23
       },
@@ -560,42 +556,6 @@
     ]
   },
   {
-    "path": "vnag/gui/settings_dialog.py",
-    "file_name": "settings_dialog.py",
-    "functions": [
-      {
-        "name": "AiSettingsPage::refresh_overview",
-        "complexity": 18
-      },
-      {
-        "name": "ToolBrowserPage::populate_tree",
-        "complexity": 19
-      },
-      {
-        "name": "GatewaySettingsPage::init_gateway_pages",
-        "complexity": 29
-      },
-      {
-        "name": "ProfileSettingsPage::save_profile",
-        "complexity": 33
-      },
-      {
-        "name": "GatewaySettingsPage::save_setting",
-        "complexity": 60
-      }
-    ]
-  },
-  {
-    "path": "vnag/gui/settings_widgets.py",
-    "file_name": "settings_widgets.py",
-    "functions": [
-      {
-        "name": "ProfileCardDelegate::paint",
-        "complexity": 21
-      }
-    ]
-  },
-  {
     "path": "vnag/gui/sidebar.py",
     "file_name": "sidebar.py",
     "functions": [
@@ -772,6 +732,70 @@
       {
         "name": "_cmd_reload",
         "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "vnag/gui/dialog/ai.py",
+    "file_name": "ai.py",
+    "functions": [
+      {
+        "name": "AiSettingsPage::refresh_overview",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "vnag/gui/dialog/card.py",
+    "file_name": "card.py",
+    "functions": [
+      {
+        "name": "ProfileCardDelegate::paint",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "vnag/gui/dialog/gateway.py",
+    "file_name": "gateway.py",
+    "functions": [
+      {
+        "name": "GatewaySettingsPage::init_gateway_pages",
+        "complexity": 29
+      },
+      {
+        "name": "GatewaySettingsPage::save_setting",
+        "complexity": 60
+      }
+    ]
+  },
+  {
+    "path": "vnag/gui/dialog/profile.py",
+    "file_name": "profile.py",
+    "functions": [
+      {
+        "name": "ProfileSettingsPage::save_profile",
+        "complexity": 33
+      }
+    ]
+  },
+  {
+    "path": "vnag/gui/dialog/tool.py",
+    "file_name": "tool.py",
+    "functions": [
+      {
+        "name": "ToolBrowserPage::populate_tree",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "vnag/retry.py",
+    "file_name": "retry.py",
+    "functions": [
+      {
+        "name": "parse_retry_after",
+        "complexity": 20
       }
     ]
   }

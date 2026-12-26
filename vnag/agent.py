@@ -24,9 +24,9 @@ from .compaction import (
     TRUNCATED_ASSISTANT_PLACEHOLDER,
     CompactionBudget, advance_prune_watermarks,
     build_plaintext_messages, collect_tool_results,
-    compute_retry_delay, estimate_request_tokens, has_user_input,
-    is_context_overflow_error, is_context_update_message, is_continuation_message,
-    is_positive_int, is_transient_error, merge_reasoning, plan_repeat_limit,
+    estimate_request_tokens, has_user_input,
+    is_context_update_message, is_continuation_message,
+    is_positive_int, merge_reasoning, plan_repeat_limit,
     prune_tool_results, resolve_compaction_budget, resolve_max_tokens,
     resolve_model_info, resolve_summary_budget, resolve_thinking_budget,
     select_compaction_cutoff, select_round_cutoff, split_summary_chunks,
@@ -47,6 +47,7 @@ from .profile import (
     extract_runtime_cwd,
     is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context,
 )
+from .retry import MAX_TRANSIENT_RETRIES, compute_retry_delay, is_context_overflow_error, is_transient_error
 from .skill import parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .tools.subagent_tools import (
@@ -66,7 +67,6 @@ type _ModelInfoCache = dict[tuple[str, str, bool], ModelInfo | None]
 MAX_TOOL_CONCURRENCY: int = 8  # 单批次只读工具并发线程池上限
 MAX_PROTOCOL_ERROR_STREAK: Final[int] = 3  # 连续整批协议错误触发熔断的阈值
 MAX_COMPACTION_FAIL_STREAK: Final[int] = 2  # 单轮连续主动摘要失败触发冷却的阈值
-MAX_TRANSIENT_RETRIES: Final[int] = 2  # 单步首帧前瞬态 LLM 故障最大重试次数
 
 MAX_ALLOWED_TOOLS_HINT: Final[int] = 20  # 拒绝提示中最多列出的可用工具数量
 MAX_DENIED_TOOL_HINT_CHARS: Final[int] = 512  # 工具拒绝提示的总字符上限
