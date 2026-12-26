@@ -39,10 +39,13 @@ from vnag.skill import SkillManager
 class _ClosableStream:
     def __init__(self, items: list[Any]) -> None:
         self._items: list[Any] = list(items)
+        self.chunks_read: int = 0
         self.closed: bool = False
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self._items)
+        for item in self._items:
+            self.chunks_read += 1
+            yield item
 
     def close(self) -> None:
         self.closed = True
@@ -439,6 +442,74 @@ def test_engine_execute_tool_error_contracts_and_parse_error_short_circuit(
     )
     assert unknown.is_error is True
     assert "未找到" in unknown.content
+
+
+def _tool_fragment(index: int, *, call_id: str, name: str, arguments: str | int) -> SimpleNamespace:
+    function = SimpleNamespace(name=name, arguments=arguments)
+    return SimpleNamespace(index=index, id=call_id, function=function)
+
+
+def _completion_chunk(*fragments: SimpleNamespace, finish_reason: str | None = None) -> SimpleNamespace:
+    delta = SimpleNamespace(content=None, tool_calls=list(fragments))
+    choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
+    return SimpleNamespace(id="cmpl-fragments", usage=None, choices=[choice])
+
+
+def _stream_completion(
+    monkeypatch: pytest.MonkeyPatch, stream: _ClosableStream
+) -> Generator[Delta]:
+    gateway = CompletionGateway()
+    completions = SimpleNamespace(create=lambda **_params: stream)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    monkeypatch.setattr(gateway, "client", client)
+    request = Request(model="mock-model", messages=[Message(role=Role.USER, content="hi")])
+    return gateway.stream(request)
+
+
+def test_completion_stream_merges_interleaved_tool_fragments_at_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = _ClosableStream([
+        _completion_chunk(_tool_fragment(2, call_id="old", name="draft", arguments='{"n":')),
+        _completion_chunk(_tool_fragment(0, call_id="", name="keep", arguments='{"m":1}')),
+        _completion_chunk(
+            _tool_fragment(2, call_id="final", name="last", arguments="2}"),
+            SimpleNamespace(index=0, id="first", function=None),
+            _tool_fragment(0, call_id="", name="", arguments=""),
+        ),
+        _completion_chunk(finish_reason="stop"),
+        _completion_chunk(),
+    ])
+    deltas = _stream_completion(monkeypatch, stream)
+
+    assert next(deltas) == Delta(
+        id="cmpl-fragments",
+        finish_reason=FinishReason.TOOL_CALLS,
+        tool_calls=[
+            ToolCall(id="first", name="keep", arguments={"m": 1}),
+            ToolCall(id="final", name="last", arguments={"n": 2}),
+        ],
+    )
+    assert stream.chunks_read == 4
+    with pytest.raises(StopIteration):
+        next(deltas)
+    assert stream.closed is True
+
+
+def test_completion_stream_rejects_invalid_fragment_before_next_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = _ClosableStream([
+        _completion_chunk(_tool_fragment(0, call_id="call", name="calc", arguments='{"n":')),
+        _completion_chunk(_tool_fragment(0, call_id="", name="", arguments=42)),
+        _completion_chunk(finish_reason="tool_calls"),
+    ])
+    deltas = _stream_completion(monkeypatch, stream)
+
+    with pytest.raises(TypeError):
+        next(deltas)
+    assert stream.chunks_read == 2
+    assert stream.closed is True
 
 
 def test_completion_and_deepseek_gateway_bad_json_stream_close_and_thinking_replay(

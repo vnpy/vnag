@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 import mimetypes
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TYPE_CHECKING
 
 import httpx
 from openai import OpenAI, Stream
@@ -32,6 +32,10 @@ from ..object import (
 from ..catalog import merge_model_infos
 
 
+if TYPE_CHECKING:
+    from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
+
+
 # OpenAI Chat Completions 常见 finish_reason 到内部 FinishReason 的映射
 FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
     "stop": FinishReason.STOP,
@@ -47,6 +51,19 @@ class _PendingToolCall:
     id: str = ""
     name: str = ""
     arguments: str = ""
+
+    def merge_chunk(self, chunk: "ChoiceDeltaToolCall") -> None:
+        """调用 ID 和名称取最后一个非空值，参数片段按到达顺序拼接。"""
+        if chunk.id:
+            self.id = chunk.id
+
+        if not chunk.function:
+            return
+
+        if chunk.function.name:
+            self.name = chunk.function.name
+        if chunk.function.arguments:
+            self.arguments += chunk.function.arguments
 
     def to_tool_call(self) -> ToolCall:
         """将已拼接的参数字符串交由 build_tool_call 校验产出标准 ToolCall。"""
@@ -177,8 +194,7 @@ class CompletionGateway(BaseGateway):
 
         response_id: str = ""
 
-        # 按流式分片 index 累积未闭合的 tool_call 缓冲；
-        # Chat Completions 流式返回会把单个 tool_call 的名称与参数 JSON 拆散在多个 chunk 中
+        # 按分片 index 保留未完成的工具调用，等终态到达后再解析参数
         accumulated_tool_calls: dict[int, _PendingToolCall] = {}
 
         try:
@@ -229,14 +245,7 @@ class CompletionGateway(BaseGateway):
                             pending = _PendingToolCall()
                             accumulated_tool_calls[idx] = pending
 
-                        if tc_chunk.id:
-                            pending.id = tc_chunk.id
-
-                        if tc_chunk.function:
-                            if tc_chunk.function.name:
-                                pending.name = tc_chunk.function.name
-                            if tc_chunk.function.arguments:
-                                pending.arguments += tc_chunk.function.arguments
+                        pending.merge_chunk(tc_chunk)
 
                 # 检查结束原因
                 openai_finish_reason = choice.finish_reason
