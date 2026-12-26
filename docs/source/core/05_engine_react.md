@@ -59,15 +59,15 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 `stream()` 是全书最重要的函数，也是 `vnag/agent.py` 里**唯一**的 `yield` 来源，没有拆成子生成器。这样中途取消或抛异常时，回滚点 `checkpoint` 与 `finally` 清理都由同一个函数掌控。它的结构如下：
 
 ```text
-占用会话独占锁 → 写入用户消息并落盘 → 轮前主动压缩
+占用会话独占锁 → 写入用户消息并按保存开关落盘 → 轮前主动压缩
 while iteration < max_iterations:
     步间主动压缩
     Thought      发起一步模型推理（首帧前溢出自愈 / 瞬态重试）
     Action       有工具调用 → 分批审批与执行
-    Observation  回填结果、熔断判断、注入转向 → continue
-    终态收尾     无工具调用 → 按结束原因告警 → break
-except → 标记中止
-finally → _finalize_stream() 回滚或补齐，释放锁
+    Observation  回填工具结果 → 熔断则结束，否则按需注入转向并继续
+    终态收尾     无工具调用 → STOP 且成功注入转向才继续，否则按结束原因收尾
+except → 用户输入写入成功后标记中止，否则恢复原取消状态
+finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终释放锁
 ```
 
 ### Thought：发起一步推理
@@ -81,8 +81,8 @@ finally → _finalize_stream() 回滚或补齐，释放锁
 ```
 
 - `_prepare_step()` 用 `_get_request_messages()` 组装出站窗口（第 7 章），连同工具 Schema、模型、`max_tokens`、推理强度打包成 `Request`。
-- 每一帧 `Delta` 先由 `_apply_delta()` 归并进 `step`，再原样 `yield` 给宿主。
-- **重试只发生在首帧之前**。一旦有帧交给了宿主，再重试就会产生重复输出，所以 `emitted_delta` 为真时直接抛出异常。首帧前的上下文溢出先剪枝再摘要（第 7 章），瞬态网络错误按 `vnag/retry.py` 的规则退避重试最多 2 次，并发出 `llm_retry` 告警（第 17 章）。
+- **收到网关首帧就停止重试。** `stream()` 先将 `received_gateway_delta` 置为真，再用 `_apply_delta()` 合并这帧，调用 `tracer.on_llm_delta()`，最后才 `yield` 给宿主。即使追踪器抛错、宿主尚未看到正文，也不会重发请求。
+- 网关首帧到达前，上下文溢出可先剪枝再摘要（第 7 章）。瞬态错误按 `vnag/retry.py` 退避重试，最多 2 次。此时宿主可能先收到主循环发出的 `llm_retry` 告警（第 17 章）。
 - 收到 `DeltaEvent.ERROR` 或结束原因为 `FinishReason.ERROR` 时，只保留已有的可见正文与思考，提前 `break` 结束本轮。正常完成时先把助手消息写入历史，再进入 Action。
 
 ### Action：调度工具
@@ -95,15 +95,15 @@ finally → _finalize_stream() 回滚或补齐，释放锁
 :dedent:
 ```
 
-控制流以 `step.tool_calls` 是否非空为准，而不是 `finish_reason`，这样能兼容把工具调用误标成 `STOP` 的网关。依次发生：
+主循环看 `step.tool_calls` 决定是否调度工具。有调用时，即使网关误标了 `STOP`，主循环仍会处理。读这段代码时，先分清三个范围。
 
-1. **先登记批次槽位**：`_PendingToolBatch` 为每个调用预留结果位置。之后任何阶段被中止，`finally` 都能按原顺序补齐结果，保证每个 `ToolCall` 都有配对的 `ToolResult`。
-2. **长度截断 fail-closed**：响应因 `FinishReason.LENGTH` 被截断时，工具参数可能不完整，整批调用直接得到错误结果，不审批也不执行。
-3. **重复调用预判**：连续相同的工具调用（工具名加参数）允许执行到第 12 次（`MAX_REPEAT_TOOL_CALLS`），超出部分跳过。
-4. **分批**：`_partition_tool_batches()` 把连续的并发安全调用合成一批，其他调用各自成为一道串行屏障。
-5. **逐个放行**：每个调用先发 `TOOL_START`，再经 `_evaluate_tool_access()`（白名单、子代理边界）和 `_check_approval()`（审批回调）。被拒绝的调用直接得到错误结果。
-6. **执行**：`_execute_tool_batch()` 对单个调用直接执行，多个调用交给 `_run_concurrent_tools()` 在最多 8 个线程的线程池里并发执行（`MAX_TOOL_CONCURRENCY`），结果按原顺序写回。
-7. **发 `TOOL_END`**，载荷带 `success`。
+1. **整步调用**。`_PendingToolBatch` 为本次模型回复里的全部调用预留结果槽位。中止时也能按原始下标补齐结果。
+2. **执行组**。`_partition_tool_batches()` 把连续的并发安全调用放在一组，其他调用各自单独成组。各组依次处理。
+3. **组内待派发项**。主循环逐项发出 `TOOL_START`，检查权限并按需审批。被拒的结果直接写入原槽位。整组检查完毕后，`_execute_tool_batch()` 对单项直接执行，多项交给最多 8 个线程（`MAX_TOOL_CONCURRENCY`）。组内按请求顺序发出 `TOOL_END`，即使后面的工具先完成。
+
+例如，同组有 A、B、C，审批拒绝 B。A 和 C 可以并发，B 保留中间的结果槽位。正常消费时，三项的结束事件仍按 A、B、C 排列。通过权限检查且 `parse_error` 非空的调用会跳过审批回调。它仍会进入 `calls_to_run`，由引擎返回解析错误，不运行工具函数。
+
+**哪些调用不参与分组？** 若模型因 `LENGTH` 截断，参数可能不完整，整步都预填失败结果。若工具 A 已连续收到 11 次相同参数的调用，下一步又收到两次相同的 A 和一次 B，首个 A 是第 12 次（`MAX_REPEAT_TOOL_CALLS`），仍可参与分组。第二个 A 和后面的 B 都会跳过。预填失败的调用无需审批或执行，正常消费时仍逐项发出 `TOOL_START` 和失败的 `TOOL_END`。
 
 审批回调收到的是 `ToolCall` 的深拷贝。回调返回 `False`、返回非 `bool`、抛出异常都视为拒绝（fail-closed）；抛出 `ToolError` 时，其消息会作为拒绝原因交给模型。
 
@@ -117,9 +117,9 @@ finally → _finalize_stream() 回滚或补齐，释放锁
 :dedent:
 ```
 
-`collect_tool_results()` 按原调用顺序收集结果并更新重复计数，结果作为一条 `Role.USER` 消息追加进历史，随后推进 `checkpoint` 并 `save_session()`。下一次循环时，`_get_request_messages()` 自然把这条消息带给模型。
+正常执行后，`collect_tool_results()` 按调用顺序收集结果并更新重复计数。主循环把结果作为一条 `Role.USER` 消息追加进历史，清空 `pending_tools`，推进 `checkpoint`，然后才调用 `save_session()`。`checkpoint` 标出中止时应保留的内存历史长度。即使这次保存失败，调用和结果仍成对保留。
 
-这里有两道熔断：连续 3 批工具调用全部是协议错误（未授权工具、坏 JSON、连续截断）时发出 `protocol_error_limit`；重复调用达到上限时发出 `repeat_call_limit`。两者都会结束本轮。之后若宿主通过 `steer()` 排队了转向消息，会在这里注入，见第 6 章。
+这里有两道熔断：连续 3 批工具调用全部是协议错误（未授权工具、坏 JSON、连续截断）时发出 `protocol_error_limit`；重复调用达到上限时发出 `repeat_call_limit`。两者都会结束本轮。未触发熔断且还有迭代预算时，主循环最多注入一条排队的转向消息。即使队列为空，下一步仍会把工具结果交给模型（第 6 章）。
 
 ### 终态收尾：没有工具调用时
 
@@ -133,7 +133,7 @@ finally → _finalize_stream() 回滚或补齐，释放锁
 
 | 结束原因 | 行为 |
 | :--- | :--- |
-| `STOP` | 正常结束；若有排队的转向消息则注入后继续循环 |
+| `STOP` | 还有迭代预算时尝试注入一条转向消息。注入成功才继续，队列为空则在锁内关闭受理窗口并结束 |
 | `LENGTH` | 发出 `length_truncation` 告警并结束本轮，**不再自动续写** |
 | `TOOL_CALLS` 但没有工具调用 | 发出 `empty_tool_calls` 致命告警 |
 | `ERROR` | 在 Thought 段已提前结束，不触发 `unexpected_finish_reason` |
@@ -151,10 +151,10 @@ finally → _finalize_stream() 回滚或补齐，释放锁
 :dedent:
 ```
 
-宿主在任意线程调用 `agent.abort_stream()` 会置位本轮取消信号。主循环在每个 `yield` 前后、每个工具放行前都检查 `_is_turn_aborted()`，发现中止就退出循环。`_finalize_stream()` 统一收尾：
+宿主调用 `agent.abort_stream()` 会置位本轮取消信号。例如，刚收到 `TOOL_START` 就中止，主循环恢复后会在审批和执行前退出，也不会再发 `TOOL_END`。`_finalize_stream()` 按中止时的状态处理历史。
 
-- 工具调用已入历史但未全部结算：按原顺序补齐错误结果（“已中止，未执行”或“执行结果未知”），保留已完成的结果。
-- 模型回复还没入历史：把历史回滚到 `checkpoint`，只保留已产出的可展示正文与思考。
+- 有 `pending_tools` 时，保留助手的工具调用和已完成的结果，按原顺序为其余调用补齐错误结果（“已中止，未执行”或“执行结果未知”）。
+- 没有待结算工具时，回滚 `checkpoint` 之后的消息。若当前推理尚未入历史，保留已合并的正文与思考。
 
 VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副作用无法撤销，取消只保证历史一致、配对完整。
 
@@ -164,8 +164,8 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 
 1. **模型请求在哪里发起？** `# Thought:` 段：`_prepare_step()` 组装 `Request`，`_stream_request()` 经 `AgentEngine.stream()` 交给网关。
 2. **工具调用在哪里变成执行？** `# Action:` 段：分批、放行后由 `_execute_tool_batch()` 执行，最终落到 `AgentEngine.execute_tool()`。
-3. **执行结果如何回到下一轮？** `# Observation:` 段：追加 `Role.USER` 的 `tool_results` 消息并落盘，下一步 `_get_request_messages()` 带上它。
-4. **正常结束、取消与异常在哪里收尾？** 正常结束在 `match step.finish_reason` 处 `break`；取消由 `_is_turn_aborted()` 检查点退出；异常在 `except BaseException` 标记中止；三者都经 `finally` 里的 `_finalize_stream()`。
+3. **执行结果如何回到下一轮？** `# Observation:` 段把带 `tool_results` 的 `Role.USER` 消息追加到历史，下一步 `_get_request_messages()` 带上它。
+4. **正常结束、取消与异常在哪里收尾？** 本轮用户输入成功写入后，正常结束、取消和异常都经 `finally` 里的 `_finalize_stream()` 收尾。若轮前校验就失败，直接恢复原取消状态并释放锁。
 5. **哪个对象拥有并保存会话？** `TaskAgent` 持有 `session`，`save_session()` 经引擎原子写盘。
 
 ## 源码阅读卡片
@@ -182,7 +182,7 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 ## 断点观察点
 
 - `# Action:` 下一行：观察 `step.tool_calls` 与 `step.finish_reason`。
-- `_partition_tool_batches` 返回处：观察批次如何切分。
+- 在 `for execution_group in execution_groups` 处看 `preset_indices`。整步截断时，执行组为空，预填范围包含全部调用。正常分组时，再看传给 `_execute_tool_batch` 的 `calls_to_run` 保留了哪些原始下标。
 - `# Observation:` 下一行：观察 `pending_tools.results` 是否全部非空。
 - `_finalize_stream` 入口：分别在正常结束与调用 `abort_stream()` 后观察 `self.aborted`、`checkpoint` 和 `pending_tools`。
 

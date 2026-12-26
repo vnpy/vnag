@@ -117,7 +117,7 @@ def _step_to_message(step: StepResult, *, complete: bool = True) -> Message:
 
 @dataclass
 class _PendingToolBatch:
-    """已入历史、等待结算闭合的单轮工具调用批次。"""
+    """保存已入历史的单步全部工具调用及其结算与追踪状态。"""
 
     calls: list[ToolCall]
     results: list[ToolResult | None] = field(init=False)  # 与 calls 下标对齐的结果槽，None 表示尚未结算
@@ -126,7 +126,7 @@ class _PendingToolBatch:
     traced_end_indices: set[int] = field(default_factory=set, init=False)  # 已触发 on_tool_end 的下标，防止追踪重复记录
 
     def __post_init__(self) -> None:
-        """按待执行工具数量初始化结果占位槽。"""
+        """为本步每个工具调用预留结果槽位。"""
         self.results = [None] * len(self.calls)
 
 
@@ -145,7 +145,7 @@ def _build_repeat_skipped_tool_result(tool_call: ToolCall, repeat_count: int) ->
 
 
 def _tool_start_delta(response_id: str, tool_call: ToolCall) -> Delta:
-    """构造工具开始执行的 TOOL_START 事件帧。"""
+    """构造工具调用的 TOOL_START 起始帧，预置失败的调用也会发出此帧。"""
     return Delta(id=response_id, event=DeltaEvent.TOOL_START, payload={"id": tool_call.id, "name": tool_call.name})
 
 
@@ -323,31 +323,28 @@ class TaskAgent:
 
     def stream(self, prompt: str, attachments: list[Attachment] | None = None) -> Generator[Delta]:  # noqa: C901
         """
-        流式执行单轮 ReAct（Reasoning + Acting）对话编排。
+        流式执行一轮 ReAct 对话。
 
-        流程分为 Thought（流式推理与首帧前溢出自愈）、Action（分批并发只读与串行写工具调度）
-        和 Observation（结果回收、重复调用硬熔断与协议错误熔断）三阶段；在正常结束、长度截断、
-        异常结束原因、协议熔断、达到迭代上限或外部中止时退出。
+        每步流式返回模型输出。有工具调用时，下一步用工具结果继续推理。
+        无工具调用且模型正常结束时，只有成功注入转向消息才继续。
 
-        `stream()` 是唯一的 yield 源，不使用子生成器，确保异常与中止状态下的回滚和持久化闭合。
+        所有事件都在这里产出，便于中止时统一处理未完成的回复和工具调用。
         """
-        # 占用会话级独占执行权后立即进入统一外层 try/finally，保证任何初始化异常均释放锁
         if not self._busy_lock.acquire(blocking=False):
             raise RuntimeError("当前会话已有任务正在执行")
 
         user_appended: bool = False
         steer_commit_failed: bool = False
-        checkpoint: int = 0
+        checkpoint: int = 0  # 普通回滚时要保留的内存消息条数
         pending_tools: _PendingToolBatch | None = None
         prev_aborted: bool = self.aborted
         prev_cancel_event: threading.Event = self._cancel_event
         try:
-            # 轮前准备前先发布本轮独立取消信号，防止阻塞期到达的 abort_stream() 被后续覆写
+            # 先发布本轮取消信号，供轮前准备期间到达的 abort_stream() 使用。
             turn_cancel: threading.Event = threading.Event()
             self.aborted = False
             self._cancel_event = turn_cancel
 
-            # 轮前只读校验与消息构造：任何失败在修改历史前退出，恢复原取消态且不触发 _finalize_stream
             user_attachments: list[Attachment] = attachments or []
             user_message: Message = Message(role=Role.USER, content=prompt, attachments=user_attachments)
             if self.session.gateway_name:
@@ -363,7 +360,7 @@ class TaskAgent:
                 self._clamp_watermarks(len(self.session.messages))
                 self._normalize_offset()
 
-            # 安全写入用户消息并立即落盘；若首次持久化失败则原子回滚内存消息与锚点，避免二次写盘掩盖原始异常
+            # 首次保存失败时撤回本轮用户消息并恢复轮次锚点。
             prev_round_prompt, prev_round_start = self.round_prompt, self.round_start
             self.round_prompt = prompt
             self.round_start = len(self.session.messages)
@@ -374,7 +371,7 @@ class TaskAgent:
                 self.session.messages.pop()
                 self.round_prompt, self.round_start = prev_round_prompt, prev_round_start
                 raise
-            checkpoint = len(self.session.messages)  # 回滚点：保护已落盘的本轮用户输入消息
+            checkpoint = len(self.session.messages)
             user_appended = True
             with self._steer_lock:
                 self._steer_queue.clear()
@@ -383,7 +380,6 @@ class TaskAgent:
                     self._remaining_steer_budget > 0 and not self.aborted and not turn_cancel.is_set()
                 )
 
-            # 轮次计数、重复调用追踪、熔断/冷却与元数据缓存
             iteration: int = 0
             response_id: str = ""
             repeat_key: tuple[str, str] | None = None
@@ -392,7 +388,6 @@ class TaskAgent:
             compaction_fail_streak: int = 0
             model_info_cache: _ModelInfoCache = {}
 
-            # 轮前压缩：按需执行两级主动压缩
             compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
                 tool_schemas, in_active_round=False, fail_streak=compaction_fail_streak,
                 model_info_cache=model_info_cache, response_id=response_id,
@@ -413,7 +408,7 @@ class TaskAgent:
                     self._remaining_steer_budget = max(0, self.profile.max_iterations - iteration)
                     if self._remaining_steer_budget == 0:
                         self._streaming = False
-                # 步间主动压缩：多步工具循环中按窗口比例检查并提前降压；连续摘要失败达上限后本轮仅继续剪枝
+                # 步间按窗口比例检查。摘要连续失败达到上限后，本轮仍可剪枝。
                 if iteration > 1:
                     compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
                         tool_schemas, in_active_round=True, fail_streak=compaction_fail_streak,
@@ -426,9 +421,9 @@ class TaskAgent:
                         if self._is_turn_aborted(turn_cancel):
                             return
 
-                checkpoint = len(self.session.messages)  # 回滚点：本步推理前已提交的历史边界
+                checkpoint = len(self.session.messages)
 
-                # Thought: 发起单步模型流式推理；首帧前溢出可先剪枝再摘要，瞬态故障独立重试（至多 2 次）
+                # Thought: 接收单步模型输出。首帧前可尝试溢出恢复或瞬态重试。
                 overflow_can_retry: bool = True
                 transient_retries: int = 0
                 step: StepResult | None = None
@@ -444,7 +439,7 @@ class TaskAgent:
 
                     step = prepared.step
                     self.current_step = step
-                    emitted_delta: bool = False
+                    received_gateway_delta: bool = False
                     step_has_error = False
 
                     try:
@@ -453,7 +448,8 @@ class TaskAgent:
                             for delta in delta_stream:
                                 if self.aborted:
                                     break
-                                emitted_delta = True  # 首帧抵达即关闭重试资格，避免本地追踪器异常触发重复请求
+                                # 收到网关首帧就不再重试，即使追踪器在交付前抛错。
+                                received_gateway_delta = True
                                 self._apply_delta(step, delta)
                                 if delta.event == DeltaEvent.ERROR:
                                     step_has_error = True
@@ -465,8 +461,7 @@ class TaskAgent:
                             delta_stream.close()
                         break
                     except Exception as exc:
-                        # 仅首帧前且未中止时允许自愈/重试：emitted_delta 为 True 后正文已交付上层，重试会造成重复输出
-                        if emitted_delta or self.aborted or turn_cancel.is_set():
+                        if received_gateway_delta or self.aborted or turn_cancel.is_set():
                             raise
 
                         if overflow_can_retry and is_context_overflow_error(exc):
@@ -521,7 +516,7 @@ class TaskAgent:
                         error_msg: Message = _step_to_message(step, complete=False)
                         self.session.messages.append(error_msg)
                         self.tracer.on_llm_end(error_msg)
-                    checkpoint = len(self.session.messages)  # 回滚点：保留已写入的错误态可见正文/思考
+                    checkpoint = len(self.session.messages)
                     break
 
                 assistant_msg: Message = _step_to_message(step)
@@ -529,85 +524,86 @@ class TaskAgent:
                 self.current_step = None
                 self.tracer.on_llm_end(assistant_msg)
 
-                # Action: 优先依据实际存在的 tool_calls 驱动控制流，兼容误标 finish_reason=STOP 的网关
+                # Action: 按实际的工具调用进入调度，兼容误标 STOP 的网关。
                 if step.tool_calls:
                     event_response_id: str = response_id or str(uuid4())
                     truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
                     batch_all_protocol_errors: bool = True
-                    # 先登记待结算批次槽位，确保后续任意阶段中止都能按原序补齐闭合结果
+                    # 即使在首个 TOOL_START 就中止，也要为整批调用补齐结果。
                     pending_tools = _PendingToolBatch(calls=[call.model_copy(deep=True) for call in step.tool_calls])
                     repeat_trip_index: int | None = None
                     repeat_trip_tool: str = ""
                     repeat_trip_count: int = 0
 
                     if truncated_by_length:
-                        # 响应因输出长度被截断时先确定整批 fail-closed 结果，跳过审批与执行，中止时亦保留截断归因
-                        for index, tool_call in enumerate(pending_tools.calls):
-                            pending_tools.results[index] = _build_truncated_tool_result(tool_call)
-                        preset_start: int = 0
+                        # 整批截断时跳过审批和执行，预先记录截断结果供中止时使用。
+                        execution_groups: list[list[tuple[int, ToolCall]]] = []
+                        preset_indices: range = range(len(pending_tools.calls))
+                        for index in preset_indices:
+                            pending_tools.results[index] = _build_truncated_tool_result(pending_tools.calls[index])
                     else:
-                        # 调度前按请求序预判连续重复硬上限，允许第 12 次执行，其后同批调用直接跳过以防超限副作用
+                        # 达到重复上限的调用仍可参与分组，之后的调用全部跳过。
                         repeat_trip_index, repeat_trip_tool, repeat_trip_count = plan_repeat_limit(
                             pending_tools.calls, repeat_key, repeat_count
                         )
-                        exec_calls: list[ToolCall] = (
+                        calls_to_group: list[ToolCall] = (
                             pending_tools.calls[: repeat_trip_index + 1]
                             if repeat_trip_index is not None
                             else pending_tools.calls
                         )
-                        if repeat_trip_index is not None:
-                            for skip_index in range(repeat_trip_index + 1, len(pending_tools.calls)):
-                                pending_tools.results[skip_index] = _build_repeat_skipped_tool_result(
-                                    pending_tools.calls[skip_index], repeat_trip_count
-                                )
+                        preset_indices = range(len(calls_to_group), len(pending_tools.calls))
+                        for index in preset_indices:
+                            pending_tools.results[index] = _build_repeat_skipped_tool_result(
+                                pending_tools.calls[index], repeat_trip_count
+                            )
+                        execution_groups = self._partition_tool_batches(calls_to_group, allowed_tools=allowed_tools)
 
-                        for batch_items in self._partition_tool_batches(exec_calls, allowed_tools=allowed_tools):
+                    for execution_group in execution_groups:
+                        if self._is_turn_aborted(turn_cancel):
+                            break
+
+                        calls_to_run: list[tuple[int, ToolCall]] = []
+                        for index, tool_call in execution_group:
                             if self._is_turn_aborted(turn_cancel):
                                 break
 
-                            to_run: list[tuple[int, ToolCall]] = []
-                            for index, tool_call in batch_items:
-                                if self._is_turn_aborted(turn_cancel):
-                                    break
-
-                                yield _tool_start_delta(event_response_id, tool_call)
-                                if self._is_turn_aborted(turn_cancel):
-                                    break
-
-                                self._record_tool_start(pending_tools, index, tool_call)
-                                policy_denied, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
-                                if not tool_call.parse_error and not is_protocol_error:
-                                    batch_all_protocol_errors = False
-
-                                denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
-                                if self._is_turn_aborted(turn_cancel):
-                                    break
-                                if denied is not None:
-                                    pending_tools.results[index] = denied
-                                else:
-                                    to_run.append((index, tool_call))
-
+                            # 宿主收到 TOOL_START 时，该调用还未审批或执行。
+                            yield _tool_start_delta(event_response_id, tool_call)
                             if self._is_turn_aborted(turn_cancel):
                                 break
 
-                            self._execute_tool_batch(to_run, pending_tools, allowed_tools=allowed_tools)
+                            self._record_tool_start(pending_tools, index, tool_call)
+                            policy_denied, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
+                            if not tool_call.parse_error and not is_protocol_error:
+                                batch_all_protocol_errors = False
+
+                            denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
+                            if self._is_turn_aborted(turn_cancel):
+                                break
+                            if denied is not None:
+                                pending_tools.results[index] = denied
+                            else:
+                                calls_to_run.append((index, tool_call))
+
+                        if self._is_turn_aborted(turn_cancel):
+                            break
+
+                        self._execute_tool_batch(calls_to_run, pending_tools, allowed_tools=allowed_tools)
+                        if self._is_turn_aborted(turn_cancel):
+                            break
+
+                        for index, tool_call in execution_group:
+                            settled_result: ToolResult | None = pending_tools.results[index]
+                            if settled_result is None:
+                                continue
+
+                            self._record_tool_end(pending_tools, index, settled_result)
+                            yield _tool_end_delta(event_response_id, tool_call, success=not settled_result.is_error)
                             if self._is_turn_aborted(turn_cancel):
                                 break
 
-                            for index, tool_call in batch_items:
-                                settled_result: ToolResult | None = pending_tools.results[index]
-                                if settled_result is None:
-                                    continue
-
-                                self._record_tool_end(pending_tools, index, settled_result)
-                                yield _tool_end_delta(event_response_id, tool_call, success=not settled_result.is_error)
-                                if self._is_turn_aborted(turn_cancel):
-                                    break
-
-                        preset_start = len(pending_tools.calls) if repeat_trip_index is None else repeat_trip_index + 1
-
-                    # 预置结果（整批截断或超限跳过）不经审批与执行，按原序补发 TOOL_START / TOOL_END 并闭合追踪
-                    for index in range(preset_start, len(pending_tools.calls)):
+                    # 截断或超限跳过的调用仍按原序发出工具事件。
+                    for index in preset_indices:
                         if self._is_turn_aborted(turn_cancel):
                             break
                         preset_call: ToolCall = pending_tools.calls[index]
@@ -622,7 +618,7 @@ class TaskAgent:
                     if self._is_turn_aborted(turn_cancel):
                         break
 
-                    # Observation: 按原请求序收集结果并追踪连续重复调用（截断未执行批次断链）
+                    # Observation: 按调用顺序回填结果。整批截断时重置重复计数。
                     if truncated_by_length:
                         completed_results: list[ToolResult] = [r for r in pending_tools.results if r is not None]
                         repeat_key, repeat_count = None, 0
@@ -633,10 +629,10 @@ class TaskAgent:
 
                     self.session.messages.append(Message(role=Role.USER, tool_results=completed_results))
                     pending_tools = None
-                    checkpoint = len(self.session.messages)  # 回滚点：本步工具调用与结果已成对闭合
+                    checkpoint = len(self.session.messages)  # 调用与结果已在内存成对，随后再保存
                     self.save_session()
 
-                    # 整批截断未做逐个权限评估，batch_all_protocol_errors 保持 True，连续截断同样计入协议错误熔断
+                    # 整批截断也计入连续协议错误。
                     protocol_error_streak = protocol_error_streak + 1 if batch_all_protocol_errors else 0
                     if protocol_error_streak >= MAX_PROTOCOL_ERROR_STREAK:
                         yield _warning_delta(
@@ -658,7 +654,7 @@ class TaskAgent:
                         )
                         break
 
-                    # 工具结果闭合落盘后，若存在排队转向则取出一条作为独立 Role.USER 消息注入
+                    # 工具结果闭合落盘后，最多注入一条转向。队列为空也继续循环。
                     if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
                         try:
                             steer_event: Delta | None = self._commit_next_steer(response_id)
@@ -673,11 +669,11 @@ class TaskAgent:
                                 break
                     continue
 
-                # 无工具调用的助手消息已完整提交，推进回滚点防止收尾警告阶段被误删
+                # 收尾告警暂停期间若被中止，仍保留已入历史的助手消息。
                 checkpoint = len(self.session.messages)
                 protocol_error_streak = 0
 
-                # 终态收尾：无工具调用时按结束原因收尾；自然结束前先原子检查并消费排队转向消息
+                # 终态收尾：STOP 注入转向后才继续循环。检查队列为空与关闭受理窗口在同一把锁内完成。
                 match step.finish_reason:
                     case FinishReason.STOP:
                         if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
@@ -715,13 +711,12 @@ class TaskAgent:
             else:  # 正常耗尽 max_iterations（非 break 退出）时触发上限告警
                 yield _warning_delta(response_id, "达到最大迭代次数限制", code=WarningCode.MAX_ITERATIONS)
 
-            # 非主动中止退出主循环时，统一关闭转向受理窗口并对未消费的排队转向显式告警
+            # 非主动中止退出主循环时，关闭转向受理窗口。若还有排队消息，发出告警。
             aborted_at_exit: bool = self._is_turn_aborted(turn_cancel)
             if not aborted_at_exit and (dropped_delta := self._drain_unconsumed_steers_warning(response_id)):
                 yield dropped_delta
 
         except BaseException as exc:
-            # 用户消息已入历史后统一标记中止并结算；普通异常下若丢弃了已排队转向则附加可读诊断
             if user_appended:
                 was_already_aborted: bool = self.aborted or turn_cancel.is_set()
                 with self._steer_lock:
@@ -739,6 +734,8 @@ class TaskAgent:
                 self._close_steer_window_locked()
             try:
                 if user_appended:
+                    # 中止时优先补齐待闭合工具结果。没有待闭合批次时才按 checkpoint 回滚。
+                    # 转向保存失败已撤回该条消息，清理时跳过再次保存。
                     if steer_commit_failed:
                         self._finalize_stream(checkpoint, pending_tools, skip_save=True)
                     else:

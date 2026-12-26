@@ -51,7 +51,7 @@
 
 退避延迟优先采用服务端 `Retry-After` 头，否则按 1 秒起的指数退避乘以 0.75 到 1.25 的随机抖动，单次最多等 60 秒。每一步最多重试 2 次（`MAX_TRANSIENT_RETRIES`），每次重试前发出 `llm_retry` 告警，载荷带 `attempt`、`max_retries`、`delay`。等待期间可以被 `abort_stream()` 打断。
 
-**只在首帧之前重试。** 一旦有任何一帧交给了宿主，再失败就直接抛出，因为重试会让用户看到重复的输出（第 5 章）。
+**重试以网关首帧到达为界。** 如果网关在首帧前超时，宿主可能先收到 `llm_retry` 告警。若 `on_llm_delta()` 处理首帧时抛出同样的超时异常，即使宿主还没收到这帧，异常也会直接向外抛出（第 5 章）。
 
 ### 写离线测试
 
@@ -61,7 +61,7 @@ VNAG 仓库 `tests/` 下的 500 余个测试默认全部离线运行，套路可
 2. **隔离目录**：构造引擎时显式传 `home_dir=tmp_path / "home"` 和 `path_policy=PathPolicy(cwd=tmp_path, home_dir=...)`；同时用 `monkeypatch` 把 `HOME`（Windows 上还有 `USERPROFILE`）指向临时目录，确保没有任何代码路径碰到真实的 `~/.vnag/`。上游 `tests/conftest.py` 在 `pytest_configure` 中统一做了这件事。
 3. **关闭控制台日志**：`setup_logging(enable_console=False)`。
 4. **释放资源**：`with closing(AgentEngine(...)) as engine:` 或 `try/finally: engine.close()`。
-5. **断言事件而不是文本**：工具执行情况看 `DeltaEvent.TOOL_END` 的 `success`，告警看 `payload["code"]`，比匹配自然语言稳定得多。
+5. **分开验证事件和执行次数**。用 `TOOL_END` 的 `success` 断言结果状态，用 `payload["code"]` 断言告警类型。截断、超限跳过或审批拒绝也会产生失败事件。要确认工具实际执行了几次，在测试工具里记录调用次数。
 
 需要验证真实厂商行为的用例，用环境变量门控并默认跳过，例如 `tests/test_bedrock_live.py`。
 
@@ -94,7 +94,7 @@ VNAG 仓库 `tests/` 下的 500 余个测试默认全部离线运行，套路可
 
 ## 断点观察点
 
-- `TaskAgent.stream` 的 `except Exception as exc:` 分支（`# Thought:` 段内）：观察 `emitted_delta` 与 `is_transient_error(exc)`。
+- `TaskAgent.stream` 的 `except Exception as exc:` 分支（`# Thought:` 段内）：先看 `received_gateway_delta`。若为真，请求已收到网关响应，直接抛出异常。若为假，再检查取消状态、溢出判断和 `is_transient_error(exc)`。
 - 自定义 `LogTracer.on_llm_start`：观察完整 `Request`。
 
 ## 对应离线测试

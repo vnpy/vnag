@@ -273,8 +273,14 @@ def test_repeat_call_hard_limit_enforced_within_and_across_batches_without_extra
     finally:
         eng2.close()
 
-    # 场景 3：前 11 步 A，第 12 步批量 [A, B] -> 第 12 次 A 执行，B 跳过，触发 repeat_call_limit
+    # 场景 3：前 11 步 A，下一步 [A, A, B]，只有第 12 次 A 进入审批与执行。
     executed.clear()
+    approved: list[str] = []
+
+    def approve(tool_call: ToolCall) -> bool:
+        approved.append(tool_call.id)
+        return True
+
     gw3 = _ScriptedGateway(
         steps=[
             *[_tool_deltas(ToolCall(id=f"s{i}", name="side", arguments={"tag": "A"})) for i in range(11)],
@@ -283,7 +289,8 @@ def test_repeat_call_hard_limit_enforced_within_and_across_batches_without_extra
                     id="cross",
                     tool_calls=[
                         ToolCall(id="a12", name="side", arguments={"tag": "A"}),
-                        ToolCall(id="b_after", name="side", arguments={"tag": "B"}),
+                        ToolCall(id="a13", name="side", arguments={"tag": "A"}),
+                        ToolCall(id="b_after", name="other", arguments={"tag": "B"}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -292,13 +299,35 @@ def test_repeat_call_hard_limit_enforced_within_and_across_batches_without_extra
     )
     eng3 = AgentEngine(gw3, home_dir=tmp_path / "cross")
     eng3.register_tool(side_tool)
-    ag3 = eng3.create_agent(profile, save=False)
+    eng3.register_tool(LocalTool(_side_effect, name="other", concurrency_safe=False))
+    ag3 = eng3.create_agent(profile.model_copy(update={"tools": ["side", "other"]}), save=False, approve=approve)
     ag3.set_model("mock")
     try:
         deltas3 = list(ag3.stream("跨批命中"))
         assert executed == ["A"] * 12
-        assert [d.payload["code"] for d in deltas3 if d.event == DeltaEvent.WARNING] == ["repeat_call_limit"]
+        assert approved == [f"s{i}" for i in range(11)] + ["a12"]
+        assert len(gw3.requests) == 12
+
+        cross_index = next(i for i, d in enumerate(deltas3) if d.id == "cross")
+        tool_events = deltas3[cross_index + 1:-1]
+        assert [(d.event, d.payload["id"], d.payload.get("success")) for d in tool_events] == [
+            (DeltaEvent.TOOL_START, "a12", None),
+            (DeltaEvent.TOOL_END, "a12", True),
+            (DeltaEvent.TOOL_START, "a13", None),
+            (DeltaEvent.TOOL_END, "a13", False),
+            (DeltaEvent.TOOL_START, "b_after", None),
+            (DeltaEvent.TOOL_END, "b_after", False),
+        ]
+        assert [d for d in deltas3 if d.event == DeltaEvent.WARNING] == [deltas3[-1]]
+        warning = deltas3[-1].payload
+        assert (warning["code"], warning["tool"], warning["count"]) == (WarningCode.REPEAT_CALL_LIMIT.value, "side", 12)
+
         validate_fork_prefix(ag3.messages, len(ag3.messages))
+        results = ag3.messages[-1].tool_results
+        assert [(r.id, r.name, r.is_error) for r in results] == [
+            ("a12", "side", False), ("a13", "side", True), ("b_after", "other", True),
+        ]
+        assert all("达到上限" in r.content and "未执行" in r.content for r in results[1:])
     finally:
         eng3.close()
 
