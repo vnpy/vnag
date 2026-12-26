@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from vnag.compaction import has_user_input, validate_fork_prefix
+from vnag.agent import MAX_PROTOCOL_ERROR_STREAK
+from vnag.compaction import MAX_REPEAT_TOOL_CALLS, has_user_input, validate_fork_prefix
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
@@ -211,6 +212,49 @@ def test_steer_mid_tool_and_pre_stop_injection_as_independent_user_messages_and_
             assert len(agent.messages) == 8
         finally:
             forked.close()
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("steer_after", ["tools", "stop"])
+@pytest.mark.parametrize("counter", ["repeat", "protocol_error"])
+def test_steer_resets_tool_counters(tmp_path: Path, steer_after: str, counter: str) -> None:
+    @tool
+    def work() -> str:
+        return "完成"
+
+    # 转向前离熔断只差一次。重复按调用计数，协议错误按整批计数。
+    steps: list[list[Delta] | Exception | Callable[[Request], Generator[Delta]]] = []
+    if counter == "repeat":
+        calls = [ToolCall(id=str(i), name="work", arguments={}) for i in range(MAX_REPEAT_TOOL_CALLS)]
+        steps.append([Delta(id="tools", tool_calls=calls[:-1], finish_reason=FinishReason.TOOL_CALLS)])
+    else:
+        calls = [ToolCall(id=str(i), name="missing", arguments={}) for i in range(MAX_PROTOCOL_ERROR_STREAK)]
+        for call in calls[:-2]:
+            steps.append(_tool_deltas(call))
+        steps.append(_tool_deltas(calls[-2], resp_id="tools"))
+
+    if steer_after == "stop":
+        steps.append(_stop_deltas("准备结束", resp_id="stop"))
+    steps.extend([_tool_deltas(calls[-1]), _stop_deltas("已完成")])
+    gateway = _ScriptedGateway(steps)
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.register_tool(work)
+    agent = engine.create_agent(Profile(name="转向", prompt="系统", tools=["work"]), save=False)
+    agent.set_model("steer-model")
+    try:
+        events: list[DeltaEvent] = []
+        for delta in agent.stream("任务"):
+            if delta.id == steer_after and delta.finish_reason is not None:
+                assert agent.steer("继续")
+            if delta.event in (DeltaEvent.STEER, DeltaEvent.WARNING):
+                events.append(delta.event)
+        assert events == [DeltaEvent.STEER]
+        assert len(gateway.requests) == len(steps)
+        assert agent.messages[-1].content == "已完成"
+        last_result = agent.messages[-2].tool_results[0]
+        assert last_result.id == calls[-1].id
+        assert last_result.is_error == (counter == "protocol_error")
     finally:
         engine.close()
 

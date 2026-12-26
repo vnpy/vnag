@@ -22,7 +22,7 @@ from vnag.retry import (
 from vnag.constant import DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
-from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, Usage
+from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, ToolCall, Usage
 from vnag.tools.subagent_tools import FATAL_WARNING_CODES, SubagentContext, collect_child_stream, use_subagent_context
 
 type StreamSource = Iterable[Delta] | Callable[[Request], Iterable[Delta]]
@@ -473,6 +473,125 @@ def test_post_first_delta_and_tracer_errors_never_retry_and_preserve_output(
         assert agent._busy_lock.locked() is False
     finally:
         agent.close()
+
+
+def test_retry_wait_cancellation_ends_turn_without_draining_steers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits: list[float] = []
+
+    def cancel_during_wait(_signal: threading.Event, delay: float) -> bool:
+        # 等待结果本身就足以终止本轮，即使共享信号尚未置位。
+        waits.append(delay)
+        return delay > 0
+
+    gw = _ScriptedGateway([_transient_error(retry_after="2")])
+    engine = AgentEngine(gw, home_dir=tmp_path)
+    agent = engine.create_agent(Profile(name="退避", prompt="系统", tools=[]), save=False)
+    agent.set_model("mock")
+    monkeypatch.setattr(agent, "_wait_retry_delay", cancel_during_wait)
+    try:
+        stream = agent.stream("任务")
+        warning = next(stream)
+        assert warning.event == DeltaEvent.WARNING and warning.payload["code"] == "llm_retry"
+        assert agent.steer("等待中转向")
+        assert list(stream) == []
+        assert waits == [0.0, 2.0]
+        assert len(gw.requests) == 1
+        assert [m.content for m in agent.messages] == ["系统", "任务"]
+        assert agent.pending_steers == 0 and not agent._busy_lock.locked()
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("interrupt", ["close", "throw"])
+def test_interrupted_step_closes_gateway_before_saving_partial_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str,
+) -> None:
+    events: list[str] = []
+
+    def reply(_request: Request) -> Generator[Delta]:
+        try:
+            yield Delta(id="partial", content="片段", thinking="思考")
+            pytest.fail("中断后不应继续消费网关流")
+        finally:
+            events.append("close")
+
+    gw = _ScriptedGateway([reply])
+    engine = AgentEngine(gw, home_dir=tmp_path)
+    agent = engine.create_agent(Profile(name="中断", prompt="系统", tools=[]), save=True)
+    agent.set_model("mock")
+    save_session = agent.save_session
+
+    def save() -> None:
+        save_session()
+        events.append(agent.messages[-1].content)
+
+    monkeypatch.setattr(agent, "save_session", save)
+    try:
+        stream = agent.stream("任务")
+        assert next(stream).content == "片段"
+        assert events == ["任务"]
+        if interrupt == "close":
+            stream.close()
+        else:
+            error = TimeoutError("consumer")
+            with pytest.raises(TimeoutError) as caught:
+                stream.throw(error)
+            assert caught.value is error
+        assert events == ["任务", "close", "片段"]
+        assert len(gw.requests) == 1
+        assert agent.current_step is None and not agent._busy_lock.locked()
+        assert [m.content for m in agent.messages] == ["系统", "任务", "片段"]
+        assert agent.messages[-1].thinking == "思考"
+    finally:
+        engine.close()
+
+
+def test_exhausted_tracer_reports_pending_steer_on_outer_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gw = _ScriptedGateway([[Delta(id="1", content="前"), Delta(id="1", content="后")]])
+    engine = AgentEngine(gw, home_dir=tmp_path)
+    agent = engine.create_agent(Profile(name="追踪", prompt="系统", tools=[]), save=False)
+    agent.set_model("mock")
+    labels = iter(["第一帧"])
+
+    def trace(_delta: Delta) -> None:
+        next(labels)
+
+    monkeypatch.setattr(agent.tracer, "on_llm_delta", trace)
+    try:
+        stream = agent.stream("任务")
+        assert next(stream).content == "前"
+        assert agent.steer("尚未注入")
+        with pytest.raises(RuntimeError, match="generator raised StopIteration") as caught:
+            next(stream)
+        assert isinstance(caught.value.__cause__, StopIteration)
+        assert caught.value.__notes__ == ["本轮因异常终止，已丢弃 1 条尚未注入的轮中转向消息"]
+        assert [m.content for m in agent.messages] == ["系统", "任务", "前后"]
+        assert agent.pending_steers == 0 and not agent._busy_lock.locked()
+    finally:
+        engine.close()
+
+
+def test_error_frame_takes_priority_over_later_stop_and_tool_calls(tmp_path: Path) -> None:
+    gw = _ScriptedGateway([[
+        Delta(id="error", event=DeltaEvent.ERROR, content="部分正文"),
+        Delta(id="error", tool_calls=[ToolCall(id="1", name="unused", arguments={})], finish_reason=FinishReason.STOP),
+    ]])
+    engine = AgentEngine(gw, home_dir=tmp_path)
+    agent = engine.create_agent(Profile(name="错误帧", prompt="系统", tools=[]), save=False)
+    agent.set_model("mock")
+    try:
+        frames = list(agent.stream("任务"))
+        assert len(frames) == 2 and frames[0].event == DeltaEvent.ERROR
+        assert frames[1].finish_reason == FinishReason.STOP
+        assert len(gw.requests) == 1
+        assert [m.content for m in agent.messages] == ["系统", "任务", "部分正文"]
+        assert not agent.messages[-1].tool_calls
+    finally:
+        engine.close()
 
 
 def test_backoff_wait_cancelled_by_abort_stream_close_and_parent_subagent(

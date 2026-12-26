@@ -88,13 +88,13 @@ VNAG 仓库 `tests/` 下的 500 余个测试默认全部离线运行，套路可
 | :--- | :--- | :--- |
 | `LogTracer`、`setup_logging`、`remove_file_sink` | `vnag/tracer.py` | 追踪钩子与日志落点 |
 | `is_transient_error`、`is_context_overflow_error`、`parse_retry_after`、`compute_retry_delay`、`MAX_TRANSIENT_RETRIES` | `vnag/retry.py` | 故障分类与退避 |
-| `TaskAgent._wait_retry_delay` | `vnag/agent.py` | 可取消的退避等待 |
+| `TaskAgent._stream_step`、`_wait_retry_delay` | `vnag/agent.py` | 判断当前请求能否重试，等待时响应中止 |
 | `sanitize_diagnostic` | `vnag/gateway.py` | 诊断脱敏 |
 | `pytest_configure`、`pytest_unconfigure` | `tests/conftest.py` | 测试目录隔离 |
 
 ## 断点观察点
 
-- `TaskAgent.stream` 的 `except Exception as exc:` 分支（`# Thought:` 段内）：先看 `received_gateway_delta`。若为真，请求已收到网关响应，直接抛出异常。若为假，再检查取消状态、溢出判断和 `is_transient_error(exc)`。
+- 从 `TaskAgent.stream` 的 `# Thought:` 进入 `_stream_step()`，在 `except Exception as exc:` 分支先看 `received_gateway_delta`。若为真，请求已收到网关响应，直接抛出异常。若为假，再检查取消状态、溢出判断和 `is_transient_error(exc)`。
 - 自定义 `LogTracer.on_llm_start`：观察完整 `Request`。
 
 ## 对应离线测试

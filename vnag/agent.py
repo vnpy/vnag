@@ -190,6 +190,20 @@ def _warning_delta(response_id: str, message: str, *, code: WarningCode, **extra
     )
 
 
+def _finish_warning(response_id: str, reason: FinishReason | None) -> Delta | None:
+    """无工具调用且未正常停止时，按结束原因生成告警。"""
+    match reason:
+        case FinishReason.LENGTH:
+            return _warning_delta(response_id, "模型输出因长度限制被截断", code=WarningCode.LENGTH_TRUNCATION)
+        case FinishReason.TOOL_CALLS:
+            return _warning_delta(
+                response_id, "模型返回了工具调用结束状态但未提供任何工具调用", code=WarningCode.EMPTY_TOOL_CALLS
+            )
+        case FinishReason.UNKNOWN | FinishReason.ERROR | None:
+            return _warning_delta(response_id, "模型以非预期结束原因结束", code=WarningCode.UNEXPECTED_FINISH_REASON)
+    return None
+
+
 def _compaction_deltas(response_id: str, usage: Usage, warning: str | None) -> list[Delta]:
     """按非零摘要用量与失败告警构造压缩阶段待发送的 Delta 列表。"""
     deltas: list[Delta] = []
@@ -342,7 +356,7 @@ class TaskAgent:
         每步流式返回模型输出。有工具调用时，下一步用工具结果继续推理。
         无工具调用且模型正常结束时，只有成功注入转向消息才继续。
 
-        所有事件都在这里产出，便于中止时统一处理未完成的回复和工具调用。
+        _stream_step 负责一次推理及其重试，本方法负责提交消息和中止时的历史回滚。
         """
         if not self._busy_lock.acquire(blocking=False):
             raise RuntimeError("当前会话已有任务正在执行")
@@ -442,89 +456,12 @@ class TaskAgent:
 
                 checkpoint = len(self.session.messages)
 
-                # Thought: 接收单步模型输出。首帧前可尝试溢出恢复或瞬态重试。
-                overflow_can_retry: bool = True
-                transient_retries: int = 0
-                step: StepResult | None = None
-                step_has_error: bool = False
-                while True:
-                    if self.aborted or turn_cancel.is_set():
-                        break
+                # Thought: yield from 逐帧转发模型输出和告警，结束时取得本步的返回值。
+                outcome = yield from self._stream_step(tool_schemas, model_info_cache, turn_cancel, response_id)
+                if outcome is None or self.aborted:
+                    return
 
-                    prepared: _PreparedStep = self._prepare_step(tool_schemas, model_info_cache)
-                    self.tracer.on_llm_start(prepared.request)
-                    if self.aborted or turn_cancel.is_set():
-                        break
-
-                    step = prepared.step
-                    self.current_step = step
-                    received_gateway_delta: bool = False
-                    step_has_error = False
-
-                    try:
-                        delta_stream = self._stream_request(prepared.request, prepared.requested_gateway_name)
-                        try:
-                            for delta in delta_stream:
-                                if self.aborted:
-                                    break
-                                # 收到网关首帧就不再重试，即使追踪器在交付前抛错。
-                                received_gateway_delta = True
-                                self._apply_delta(step, delta)
-                                if delta.event == DeltaEvent.ERROR:
-                                    step_has_error = True
-                                self.tracer.on_llm_delta(delta)
-                                yield delta
-                                if self.aborted:
-                                    break
-                        finally:
-                            delta_stream.close()
-                        break
-                    except Exception as exc:
-                        if received_gateway_delta or self.aborted or turn_cancel.is_set():
-                            raise
-
-                        if overflow_can_retry and is_context_overflow_error(exc):
-                            self.current_step = None
-                            overflow_usage: Usage = Usage()
-                            healed, overflow_warning, can_escalate = self._compact_for_overflow(
-                                model_info_cache=model_info_cache, usage=overflow_usage
-                            )
-                            if self._is_turn_aborted(turn_cancel):
-                                return
-                            for event_delta in _compaction_deltas(response_id, overflow_usage, overflow_warning):
-                                yield event_delta
-                                if self._is_turn_aborted(turn_cancel):
-                                    return
-                            if not healed:
-                                raise
-                            overflow_can_retry = can_escalate
-                            continue
-
-                        if transient_retries >= MAX_TRANSIENT_RETRIES or not is_transient_error(exc):
-                            raise
-
-                        self.current_step = None
-                        if self._wait_retry_delay(turn_cancel, 0.0):
-                            return
-                        transient_retries += 1
-                        delay: float = compute_retry_delay(transient_retries, exc)
-                        retry_msg: str = sanitize_diagnostic(
-                            f"模型请求发生瞬态错误（{type(exc).__name__}），"
-                            f"{delay:.1f}s 后进行第 {transient_retries}/{MAX_TRANSIENT_RETRIES} 次重试"
-                        )
-                        yield _warning_delta(
-                            response_id,
-                            retry_msg,
-                            code=WarningCode.LLM_RETRY,
-                            attempt=transient_retries,
-                            max_retries=MAX_TRANSIENT_RETRIES,
-                            delay=round(delay, 3),
-                        )
-                        if self._wait_retry_delay(turn_cancel, delay):
-                            return
-
-                if self.aborted or step is None:
-                    break
+                step, step_has_error = outcome
                 if not response_id and step.id:
                     response_id = step.id
 
@@ -544,7 +481,8 @@ class TaskAgent:
                 self.tracer.on_llm_end(assistant_msg)
 
                 # Action: 按实际的工具调用进入调度，兼容误标 STOP 的网关。
-                if step.tool_calls:
+                has_tools = bool(step.tool_calls)
+                if has_tools:
                     event_response_id: str = response_id or str(uuid4())
                     truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
                     batch_all_protocol_errors: bool = True
@@ -676,60 +614,31 @@ class TaskAgent:
                         )
                         break
 
-                    # 工具结果闭合落盘后，最多注入一条转向。队列为空也继续循环。
-                    if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
-                        try:
-                            steer_event: Delta | None = self._commit_next_steer(response_id)
-                        except BaseException:
-                            steer_commit_failed = True
-                            raise
-                        if steer_event is not None:
-                            checkpoint = len(self.session.messages)
-                            repeat_key, repeat_count, protocol_error_streak = None, 0, 0
-                            yield steer_event
-                            if self._is_turn_aborted(turn_cancel):
-                                break
-                    continue
+                # 终态收尾：无工具调用时先保留助手消息，避免告警交付期间中止导致回滚。
+                else:
+                    checkpoint = len(self.session.messages)
+                    if step.finish_reason != FinishReason.STOP:
+                        if warning := _finish_warning(response_id, step.finish_reason):
+                            yield warning
+                        break
 
-                # 收尾告警暂停期间若被中止，仍保留已入历史的助手消息。
-                checkpoint = len(self.session.messages)
-                protocol_error_streak = 0
+                # 每步最多注入一条转向。队列为空时，工具步继续推理，无工具的 STOP 在锁内关闭受理窗口。
+                steer_event: Delta | None = None
+                if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
+                    try:
+                        steer_event = self._commit_next_steer(response_id, close_if_empty=not has_tools)
+                    except BaseException:
+                        steer_commit_failed = True
+                        raise
 
-                # 终态收尾：STOP 注入转向后才继续循环。检查队列为空与关闭受理窗口在同一把锁内完成。
-                match step.finish_reason:
-                    case FinishReason.STOP:
-                        if iteration < self.profile.max_iterations and not self._is_turn_aborted(turn_cancel):
-                            try:
-                                steer_event = self._commit_next_steer(response_id, close_if_empty=True)
-                            except BaseException:
-                                steer_commit_failed = True
-                                raise
-                            if steer_event is not None:
-                                checkpoint = len(self.session.messages)
-                                repeat_key, repeat_count, protocol_error_streak = None, 0, 0
-                                yield steer_event
-                                if self._is_turn_aborted(turn_cancel):
-                                    break
-                                continue
-                    case FinishReason.LENGTH:
-                        yield _warning_delta(
-                            response_id,
-                            "模型输出因长度限制被截断",
-                            code=WarningCode.LENGTH_TRUNCATION,
-                        )
-                    case FinishReason.TOOL_CALLS:
-                        yield _warning_delta(
-                            response_id,
-                            "模型返回了工具调用结束状态但未提供任何工具调用",
-                            code=WarningCode.EMPTY_TOOL_CALLS,
-                        )
-                    case FinishReason.UNKNOWN | FinishReason.ERROR | None:
-                        yield _warning_delta(
-                            response_id,
-                            "模型以非预期结束原因结束",
-                            code=WarningCode.UNEXPECTED_FINISH_REASON,
-                        )
-                break
+                if steer_event is not None:
+                    checkpoint = len(self.session.messages)
+                    repeat_key, repeat_count, protocol_error_streak = None, 0, 0
+                    yield steer_event
+                    if self._is_turn_aborted(turn_cancel):
+                        break
+                elif not has_tools:
+                    break
             else:  # 正常耗尽 max_iterations（非 break 退出）时触发上限告警
                 yield _warning_delta(response_id, "达到最大迭代次数限制", code=WarningCode.MAX_ITERATIONS)
 
@@ -873,7 +782,7 @@ class TaskAgent:
         return self._steer_delta(response_id, steer_msg, remaining=remaining, prefix_len=prefix_len)
 
     def _drain_unconsumed_steers_warning(self, response_id: str) -> Delta | None:
-        """在异常或熔断终止前关闭受理窗口并清空未消费转向；若有被丢弃项则返回显式告警事件。"""
+        """主循环退出时关闭受理窗口，若有未消费的转向则清空并返回告警。"""
         with self._steer_lock:
             dropped: int = self._close_steer_window_locked()
         if dropped <= 0:
@@ -1196,6 +1105,94 @@ class TaskAgent:
     def _current_gateway_id(self) -> str:
         """返回当前会话生效网关在引擎注册表中的标识名称。"""
         return self.session.gateway_name or self.engine.default_gateway_name
+
+    def _stream_step(
+        self, tool_schemas: list[ToolSchema], model_info_cache: _ModelInfoCache,
+        turn_cancel: threading.Event, response_id: str,
+    ) -> Generator[Delta, None, tuple[StepResult, bool] | None]:
+        """
+        逐帧交付一步推理，返回聚合结果和是否收到过错误帧。
+
+        请求前或重试时中止则返回 None。收帧期间中止时，外层仍可从 current_step 保留部分正文。
+        """
+        overflow_can_retry: bool = True
+        transient_retries: int = 0
+        retry_cancelled: bool = False
+
+        while not (retry_cancelled or self.aborted or turn_cancel.is_set()):
+            prepared: _PreparedStep = self._prepare_step(tool_schemas, model_info_cache)
+            self.tracer.on_llm_start(prepared.request)
+            if self.aborted or turn_cancel.is_set():
+                return None
+
+            step = prepared.step
+            self.current_step = step
+            received_gateway_delta: bool = False
+            step_has_error: bool = False
+
+            try:
+                delta_stream = self._stream_request(prepared.request, prepared.requested_gateway_name)
+                try:
+                    for delta in delta_stream:
+                        if self.aborted:
+                            break
+                        # 收到网关首帧就不再重试，即使追踪器在交付前抛错。
+                        received_gateway_delta = True
+                        self._apply_delta(step, delta)
+                        step_has_error = step_has_error or delta.event == DeltaEvent.ERROR
+                        self.tracer.on_llm_delta(delta)
+                        yield delta
+                        if self.aborted:
+                            break
+                finally:
+                    delta_stream.close()
+                return step, step_has_error
+            except Exception as exc:
+                if received_gateway_delta or self.aborted or turn_cancel.is_set():
+                    raise
+
+                # 溢出恢复不消耗瞬态重试次数，先尝试剪枝或摘要。
+                if overflow_can_retry and is_context_overflow_error(exc):
+                    self.current_step = None
+                    overflow_usage: Usage = Usage()
+                    healed, overflow_warning, can_escalate = self._compact_for_overflow(
+                        model_info_cache=model_info_cache, usage=overflow_usage
+                    )
+                    if self._is_turn_aborted(turn_cancel):
+                        return None
+                    for event_delta in _compaction_deltas(response_id, overflow_usage, overflow_warning):
+                        yield event_delta
+                        if self._is_turn_aborted(turn_cancel):
+                            return None
+                    if not healed:
+                        raise
+                    overflow_can_retry = can_escalate
+                    continue
+
+                if transient_retries >= MAX_TRANSIENT_RETRIES or not is_transient_error(exc):
+                    raise
+
+                self.current_step = None
+                if self._wait_retry_delay(turn_cancel, 0.0):
+                    return None
+
+                transient_retries += 1
+                delay: float = compute_retry_delay(transient_retries, exc)
+                retry_msg: str = sanitize_diagnostic(
+                    f"模型请求发生瞬态错误（{type(exc).__name__}），"
+                    f"{delay:.1f}s 后进行第 {transient_retries}/{MAX_TRANSIENT_RETRIES} 次重试"
+                )
+                yield _warning_delta(
+                    response_id,
+                    retry_msg,
+                    code=WarningCode.LLM_RETRY,
+                    attempt=transient_retries,
+                    max_retries=MAX_TRANSIENT_RETRIES,
+                    delay=round(delay, 3),
+                )
+                retry_cancelled = self._wait_retry_delay(turn_cancel, delay)
+
+        return None
 
     def _prepare_step(self, tool_schemas: list[ToolSchema], model_info_cache: _ModelInfoCache) -> _PreparedStep:
         """组装本步流式推理的路由目标、出站 Request 与初始 StepResult（不发起模型调用，不改写会话历史）。"""

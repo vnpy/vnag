@@ -9,7 +9,7 @@
 
 ## 最小离线 Demo
 
-继续使用第 1 章的 `examples/agent/run_minimal_offline.py`。本章的代码块全部截取自 `vnag/agent.py`，阅读时建议同时打开源码，在注释处打断点单步运行 Demo。
+继续使用第 1 章的 `examples/agent/run_minimal_offline.py`。本章的 Python 片段直接取自 `vnag/agent.py`，阅读时建议同时打开源码，在注释处打断点单步运行 Demo。
 
 ## 三层同名方法
 
@@ -56,16 +56,16 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 
 ## 主循环：`TaskAgent.stream()`
 
-`stream()` 是全书最重要的函数，也是 `vnag/agent.py` 里**唯一**的 `yield` 来源，没有拆成子生成器。这样中途取消或抛异常时，回滚点 `checkpoint` 与 `finally` 清理都由同一个函数掌控。它的结构如下：
+读 `TaskAgent.stream()` 时，先分清**一轮对话**和**一步推理**。用户发来一条消息就开始一轮。模型要调用工具时，主循环执行工具，把结果交给模型，再走一步。`_stream_step()` 负责一步中的模型请求、重试和关流。`stream()` 持有整轮的历史回滚点 `checkpoint` 和待结算工具批次 `pending_tools`。
 
 ```text
 占用会话独占锁 → 写入用户消息并按保存开关落盘 → 轮前主动压缩
 while iteration < max_iterations:
     步间主动压缩
-    Thought      发起一步模型推理（首帧前溢出自愈 / 瞬态重试）
-    Action       有工具调用 → 分批审批与执行
-    Observation  回填工具结果 → 熔断则结束，否则按需注入转向并继续
-    终态收尾     无工具调用 → STOP 且成功注入转向才继续，否则按结束原因收尾
+    Thought      逐帧转发 _stream_step() 的输出，处理本步结果
+    有工具调用    Action 分组审批与执行 → Observation 回填结果，检查熔断
+    无工具调用    STOP 以外的结束原因在这里收尾
+    转向         有预算时最多注入一条。队列为空时，工具步继续，STOP 结束
 except → 用户输入写入成功后标记中止，否则恢复原取消状态
 finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终释放锁
 ```
@@ -80,9 +80,13 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 :dedent:
 ```
 
+这里的 `yield from` 有两个作用。推理进行时，宿主仍能逐帧收到 `Delta`。推理结束后，`outcome` 接到子生成器的返回值，包含聚合结果和是否收到过错误帧。请求前或重试时中止会返回 `None`，主循环直接进入 `finally`。
+
+顺着 `_stream_step()` 看一次请求的过程。
+
 - `_prepare_step()` 用 `_get_request_messages()` 组装出站窗口（第 7 章），连同工具 Schema、模型、`max_tokens`、推理强度打包成 `Request`。
-- **收到网关首帧就停止重试。** `stream()` 先将 `received_gateway_delta` 置为真，再用 `_apply_delta()` 合并这帧，调用 `tracer.on_llm_delta()`，最后才 `yield` 给宿主。即使追踪器抛错、宿主尚未看到正文，也不会重发请求。
-- 网关首帧到达前，上下文溢出可先剪枝再摘要（第 7 章）。瞬态错误按 `vnag/retry.py` 退避重试，最多 2 次。此时宿主可能先收到主循环发出的 `llm_retry` 告警（第 17 章）。
+- **收到网关首帧就停止重试。** `_stream_step()` 先将 `received_gateway_delta` 置为真，再用 `_apply_delta()` 合并这帧，调用 `tracer.on_llm_delta()`，最后才 `yield` 给宿主。即使追踪器抛错、宿主尚未看到正文，也不会重发请求。
+- 网关首帧到达前，上下文溢出可先剪枝再摘要（第 7 章）。瞬态错误按 `vnag/retry.py` 退避重试，最多 2 次。此时宿主可能先收到 `_stream_step()` 发出的 `llm_retry` 告警（第 17 章）。
 - 收到 `DeltaEvent.ERROR` 或结束原因为 `FinishReason.ERROR` 时，只保留已有的可见正文与思考，提前 `break` 结束本轮。正常完成时先把助手消息写入历史，再进入 Action。
 
 ### Action：调度工具
@@ -113,7 +117,7 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 :language: python
 :pyobject: TaskAgent.stream
 :start-at: "# Observation:"
-:end-before: "# 工具结果闭合落盘后"
+:end-before: "# 终态收尾"
 :dedent:
 ```
 
@@ -121,7 +125,9 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 
 这里有两道熔断：连续 3 批工具调用全部是协议错误（未授权工具、坏 JSON、连续截断）时发出 `protocol_error_limit`；重复调用达到上限时发出 `repeat_call_limit`。两者都会结束本轮。未触发熔断且还有迭代预算时，主循环最多注入一条排队的转向消息。即使队列为空，下一步仍会把工具结果交给模型（第 6 章）。
 
-### 终态收尾：没有工具调用时
+### 终态收尾与转向
+
+下面的第一个 `else` 对应 Action 里的 `if has_tools`。工具结果回填且未熔断，或模型以无工具调用的 `STOP` 结束时，主循环都会检查剩余迭代次数和取消信号。还有下一步且未中止时，才调用 `_commit_next_steer()`。成功注入转向后，主循环统一更新回滚点，清零重复调用和协议错误计数。
 
 ```{literalinclude} ../../../vnag/agent.py
 :language: python
@@ -130,6 +136,8 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 :end-before: "# 非主动中止退出主循环时"
 :dedent:
 ```
+
+无工具调用时，按下表判断是否继续。最后一行适用于整个循环。
 
 | 结束原因 | 行为 |
 | :--- | :--- |
@@ -151,6 +159,8 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 :dedent:
 ```
 
+如果在收到部分正文后显式关闭生成器，`yield from` 会把关闭传递给 `_stream_step()`。它先在自己的 `finally` 中关闭底层流，外层 `stream()` 再处理历史并释放会话锁。
+
 宿主调用 `agent.abort_stream()` 会置位本轮取消信号。例如，刚收到 `TOOL_START` 就中止，主循环恢复后会在审批和执行前退出，也不会再发 `TOOL_END`。`_finalize_stream()` 按中止时的状态处理历史。
 
 - 有 `pending_tools` 时，保留助手的工具调用和已完成的结果，按原顺序为其余调用补齐错误结果（“已中止，未执行”或“执行结果未知”）。
@@ -162,10 +172,10 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 
 读完本章，你应该能对着源码回答：
 
-1. **模型请求在哪里发起？** `# Thought:` 段：`_prepare_step()` 组装 `Request`，`_stream_request()` 经 `AgentEngine.stream()` 交给网关。
+1. **模型请求在哪里发起？** 从 `# Thought:` 进入 `_stream_step()`。`_prepare_step()` 组装 `Request`，`_stream_request()` 经 `AgentEngine.stream()` 交给网关。
 2. **工具调用在哪里变成执行？** `# Action:` 段：分批、放行后由 `_execute_tool_batch()` 执行，最终落到 `AgentEngine.execute_tool()`。
 3. **执行结果如何回到下一轮？** `# Observation:` 段把带 `tool_results` 的 `Role.USER` 消息追加到历史，下一步 `_get_request_messages()` 带上它。
-4. **正常结束、取消与异常在哪里收尾？** 本轮用户输入成功写入后，正常结束、取消和异常都经 `finally` 里的 `_finalize_stream()` 收尾。若轮前校验就失败，直接恢复原取消状态并释放锁。
+4. **正常结束、取消与异常在哪里收尾？** 本轮用户输入成功写入后，正常结束、取消和异常都经 `finally` 里的 `_finalize_stream()` 收尾。若首存完成前抛出异常，外层恢复原取消状态并释放锁。
 5. **哪个对象拥有并保存会话？** `TaskAgent` 持有 `session`，`save_session()` 经引擎原子写盘。
 
 ## 源码阅读卡片
@@ -175,12 +185,15 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 | `AgentEngine.__init__`、`init`、`close`、`create_agent` | `vnag/engine.py` | 装配与生命周期 |
 | `AgentEngine.stream`、`invoke` | `vnag/engine.py` | 网关路由与 `PathPolicy` 绑定时机 |
 | `TaskAgent.stream`、`invoke` | `vnag/agent.py` | 主循环 |
-| `TaskAgent._prepare_step`、`_apply_delta`、`_partition_tool_batches`、`_check_approval`、`_execute_tool_batch`、`_run_concurrent_tools`、`_finalize_stream` | `vnag/agent.py` | 主循环调用的辅助方法，均不含 `yield` |
+| `TaskAgent._stream_step`、`_prepare_step`、`_apply_delta` | `vnag/agent.py` | 单步推理、请求构造与帧聚合 |
+| `TaskAgent._partition_tool_batches`、`_check_approval`、`_execute_tool_batch`、`_run_concurrent_tools` | `vnag/agent.py` | 分组、审批与派发 |
+| `TaskAgent._commit_next_steer`、`_finalize_stream` | `vnag/agent.py` | 转向提交与整轮清理 |
 | `collect_tool_results`、`plan_repeat_limit`、`MAX_REPEAT_TOOL_CALLS` | `vnag/compaction.py` | 结果收集与重复调用判定 |
 | `MAX_TOOL_CONCURRENCY`、`MAX_PROTOCOL_ERROR_STREAK` | `vnag/agent.py` | 并发与熔断阈值 |
 
 ## 断点观察点
 
+- 在 `_stream_step()` 的 `yield delta` 处看 `step` 已经收集了什么，再对照 `stream()` 内的 `outcome`。
 - `# Action:` 下一行：观察 `step.tool_calls` 与 `step.finish_reason`。
 - 在 `for execution_group in execution_groups` 处看 `preset_indices`。整步截断时，执行组为空，预填范围包含全部调用。正常分组时，再看传给 `_execute_tool_batch` 的 `calls_to_run` 保留了哪些原始下标。
 - `# Observation:` 下一行：观察 `pending_tools.results` 是否全部非空。
@@ -188,6 +201,8 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 
 ## 对应离线测试
 
+- `tests/test_agent_batch_b_retry.py` 验证首帧重试边界、关闭底层流和部分回复的保存顺序。
+- `tests/test_batch_e_steer_and_frontends.py` 验证两条转向路径的计数复位与保存失败处理。
 - `tests/test_tool_concurrency_and_approval.py`：只读并发、串行屏障与审批回调。
 - `tests/test_agent_batch_a_reliability.py`：截断 fail-closed、协议熔断、重复调用硬上限。
 - `tests/test_tool_errors_and_agent_loop.py`：工具错误回传与主循环异常传播。

@@ -94,8 +94,12 @@
         "complexity": 33
       },
       {
+        "name": "TaskAgent::_stream_step",
+        "complexity": 48
+      },
+      {
         "name": "TaskAgent::stream",
-        "complexity": 309
+        "complexity": 199
       }
     ]
   },
