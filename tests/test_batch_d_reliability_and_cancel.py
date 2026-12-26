@@ -35,7 +35,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.tools.subagent_tools import FATAL_WARNING_CODES, run_subagent
+from vnag.tools.subagent_tools import CONSULT_TOOL_NAME, FATAL_WARNING_CODES, consult
 
 
 class _ScriptedGateway(BaseGateway):
@@ -333,7 +333,7 @@ def test_repeat_call_hard_limit_enforced_within_and_across_batches_without_extra
 
 
 def test_repeat_call_limit_propagates_as_fatal_error_in_subagent_and_agent_tool(tmp_path: Path) -> None:
-    @tool(name="tick", concurrency_safe=True)
+    @tool(name="tick", concurrency_safe=True, read_only=True)
     def tick() -> str:
         return "ok"
 
@@ -356,16 +356,16 @@ def test_repeat_call_limit_propagates_as_fatal_error_in_subagent_and_agent_tool(
     # 2. subagent 工具传播 repeat_call_limit 为 is_error=True
     gw_sub = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name="subagent", arguments={"task": "跑子任务", "read_only": True})),
+            _tool_deltas(ToolCall(id="p1", name=CONSULT_TOOL_NAME, arguments={"task": "跑子任务"})),
             *child_steps,
             _stop_deltas("父级收尾"),
         ]
     )
     eng_sub = AgentEngine(gw_sub, home_dir=tmp_path / "sub")
     eng_sub.register_tool(tick)
-    eng_sub.register_tool(run_subagent)
+    eng_sub.register_tool(consult)
     parent = eng_sub.create_agent(
-        Profile(name="parent", prompt="sys", tools=["tick", "subagent"], max_iterations=30),
+        Profile(name="parent", prompt="sys", tools=["tick", CONSULT_TOOL_NAME], max_iterations=30),
         save=False,
     )
     parent.set_model("mock")
@@ -910,18 +910,22 @@ def test_agent_tool_inherits_parent_abort_signal_mid_stream(tmp_path: Path) -> N
         engine.close()
 
 
-def test_agent_tool_parent_abort_during_child_approve_blocks_write_tool_side_effect(tmp_path: Path) -> None:
-    side_effect_calls: int = 0
+@pytest.mark.parametrize("call", [
+    ToolCall(id="p1", name="agent_worker", arguments={"prompt": "写文件"}),
+    ToolCall(id="p1", name=CONSULT_TOOL_NAME, arguments={"task": "读取数据"}),
+])
+def test_parent_abort_during_child_approve_blocks_tool_execution(tmp_path: Path, call: ToolCall) -> None:
+    probe_calls: int = 0
 
-    def _probe_write() -> str:
-        nonlocal side_effect_calls
-        side_effect_calls += 1
-        return "written"
+    def _probe() -> str:
+        nonlocal probe_calls
+        probe_calls += 1
+        return "completed"
 
-    probe_tool = LocalTool(_probe_write, name="probe", concurrency_safe=False)
+    probe_tool = LocalTool(_probe, name="probe", read_only=call.name == CONSULT_TOOL_NAME)
     gw = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name="agent_worker", arguments={"prompt": "写文件"})),
+            _tool_deltas(call),
             _tool_deltas(ToolCall(id="c1", name="probe", arguments={})),
         ]
     )
@@ -929,15 +933,16 @@ def test_agent_tool_parent_abort_during_child_approve_blocks_write_tool_side_eff
     engine.register_tool(probe_tool)
     at = AgentTool(engine, Profile(name="worker", prompt="sys", tools=["probe"]), model="mock", name="worker")
     engine.register_tool(at)
+    engine.register_tool(consult)
 
     def _approve(tc: ToolCall) -> bool:
         if tc.name == "probe":
-            # 模拟子工具审批期间父会话被用户中止，随后审批仍返回 True -> 子写工具绝不可执行
+            # 即使子工具审批返回 True，期间触发的父会话取消也会拦截执行。
             parent.abort_stream()
         return True
 
     parent = engine.create_agent(
-        Profile(name="parent", prompt="sys", tools=[at.name]),
+        Profile(name="parent", prompt="sys", tools=[call.name, "probe"]),
         save=False,
         approve=_approve,
     )
@@ -945,7 +950,7 @@ def test_agent_tool_parent_abort_during_child_approve_blocks_write_tool_side_eff
     try:
         list(parent.stream("测试父审批期间中止"))
         assert parent.aborted is True
-        assert side_effect_calls == 0
+        assert probe_calls == 0
         validate_fork_prefix(parent.messages, len(parent.messages))
     finally:
         engine.close()

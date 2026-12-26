@@ -536,7 +536,7 @@ def test_acp_duplicate_replies_close_race_stale_subagent_and_conflicting_memory(
     [
         ("web", "ping", "search", "本地工具占用"),
         ("get", "ping", "skill", "保留工具名"),
-        ("agent", "ping", "helper", "智能体工具占用"),
+        ("agent", "ping", "helper", "本地工具占用"),
     ],
 )
 def test_mcp_reconnect_cross_source_conflict_preserves_old_connection_and_state(

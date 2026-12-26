@@ -8,10 +8,10 @@ from pathlib import Path
 import threading
 from typing import Any, Self
 
-from .agent import AgentTool, TaskAgent, ToolApproveCallback
+from .agent import AgentTool, TaskAgent, ToolApproveCallback, _dispatching_call
 from .gateway import BaseGateway, sanitize_diagnostic
-from .interaction import AskHandler
-from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
+from .interaction import AskHandler, ToolContext, active_tool_context, get_cancel_check, use_tool_context
+from .local import RESERVED_TOOL_NAMES, RETIRED_TOOLS, LocalManager, LocalTool
 from .mcp import McpManager, McpServerConfig
 from .object import (
     Attachment, Delta, ModelInfo, Profile, Request, Response, Session, SessionMeta,
@@ -27,14 +27,14 @@ from .storage import (
     session_to_meta,
     validate_profile_name,
 )
-from .tools.subagent_tools import get_active_subagent_context
+from .tools.subagent_tools import RoleTool
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
 
 
 class AgentEngine:
     """
-    智能体运行时引擎：统一协调多网关注册、工具目录（本地/MCP/智能体/技能）、
+    智能体运行时引擎：统一协调多网关注册、工具目录（本地/MCP/技能）、
     Profile 与会话存储，并负责创建、路由与调度 TaskAgent。
     """
 
@@ -79,7 +79,6 @@ class AgentEngine:
         # 工具 Schema、配置与会话缓存
         self._local_schemas: dict[str, ToolSchema] = {}
         self._mcp_schemas: dict[str, ToolSchema] = {}
-        self._agent_tools: dict[str, AgentTool] = {}
 
         self._profiles: dict[str, Profile] = {}
         self._agents: dict[str, TaskAgent] = {}
@@ -88,7 +87,7 @@ class AgentEngine:
         self._session_id_lock: threading.Lock = threading.Lock()  # 保护 _session_seq 递增；锁序严格先于 _session_lock
         self._session_lock: threading.RLock = threading.RLock()  # 保护 _agents 与会话索引；RLock 允许与 _session_store 共用重入
         self._session_store: SessionIndexStore = SessionIndexStore(self.session_dir, lock=self._session_lock)
-        self._mcp_schema_lock: threading.Lock = threading.Lock()  # 保护本地/MCP/智能体工具目录表，隔离重连换表与并发读取
+        self._mcp_schema_lock: threading.Lock = threading.Lock()  # 串行化本地注册与 MCP 目录换表
         self._session_seq: int = 0  # 免注册临时会话进程内自增序号（受 _session_id_lock 保护）
 
     # --- 多网关注册与模型发现 ---
@@ -199,7 +198,12 @@ class AgentEngine:
 
     def with_mcp(self, manager: McpManager) -> Self:
         """派生共享网关、配置与会话索引、但绑定独立 MCP 管理器与工具目录的轻量引擎视图。"""
-        view: Self = copy.copy(self)
+        # 独立目录避免后续注册覆盖另一个视图的同名 MCP 工具。
+        with self._mcp_schema_lock:
+            view: Self = copy.copy(self)
+            view._local_manager = copy.copy(self._local_manager)
+            view._local_manager.tools = self._local_manager.tools.copy()
+            view._local_schemas = self._local_schemas.copy()
         view._mcp_manager = manager
         view._mcp_schema_lock = threading.Lock()
         view._mcp_schemas = {}
@@ -209,43 +213,50 @@ class AgentEngine:
     def register_tool(self, tool: LocalTool | AgentTool) -> None:
         """注册本地工具或智能体工具，阻止与保留名或其他工具来源重名。"""
         with self._mcp_schema_lock:
-            if isinstance(tool, LocalTool):
-                self._check_tool_conflict(tool.name, source="local")
-                self._local_manager.register_tool(tool)
-                self._local_schemas[tool.name] = tool.get_schema()
-            elif isinstance(tool, AgentTool):
-                self._check_tool_conflict(tool.name, source="agent")
-                existing_agent: AgentTool | None = self._agent_tools.get(tool.name)
-                if existing_agent is not None and existing_agent is not tool:
-                    raise ValueError(f"智能体工具名称冲突: [{tool.name}] 已注册，不允许重复注册同名工具")
-                self._agent_tools[tool.name] = tool
+            if isinstance(tool, AgentTool) and tool.engine._gateways is not self._gateways:
+                raise ValueError(f"智能体工具 [{tool.name}] 已绑定其他引擎")
+            local = tool.local_tool if isinstance(tool, AgentTool) else tool
+            self._check_tool_conflict(local.name, source="local")
+            self._local_manager.register_tool(local)
+            self._local_schemas[local.name] = local.get_schema()
 
     def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
-        """获取当前可用工具的 Schema 列表，可按名称列表过滤。"""
+        """按既有请求顺序列出本地工具、MCP 和按名称排序的固定角色。"""
+        schemas: list[ToolSchema] = []
+        roles: list[ToolSchema] = []
         with self._mcp_schema_lock:
-            all_schemas: list[ToolSchema] = [
-                *self._local_schemas.values(),
-                *self._mcp_schemas.values(),
-                *(self._agent_tools[name].get_schema() for name in sorted(self._agent_tools)),
-            ]
-        if tools is not None:
-            allowed: set[str] = set(tools)
-            return [schema for schema in all_schemas if schema.name in allowed]
-        return all_schemas
+            for name, schema in self._local_schemas.items():
+                target = roles if isinstance(self._local_manager.get_tool(name), RoleTool) else schemas
+                target.append(schema)
+            schemas.extend(self._mcp_schemas.values())
+
+        # 保持模型请求的稳定前缀，固定角色按名称排在 MCP 之后。
+        schemas.extend(sorted(roles, key=lambda schema: schema.name))
+        if tools is None:
+            return schemas
+
+        allowed = set(tools)
+        removed = [f"[{name}] {hint}" for name, hint in RETIRED_TOOLS.items() if name in allowed]
+        if removed:
+            raise ValueError("请更新 Profile，工具 " + "。".join(removed))
+
+        return [schema for schema in schemas if schema.name in allowed]
+
+    def get_local_tool(self, name: str) -> LocalTool | None:
+        """返回当前目录中已注册的本地工具，供调度与授权分别查询。"""
+        return self._local_manager.get_tool(name) if name in self._local_schemas else None
 
     def is_tool_concurrency_safe(self, tool_name: str) -> bool:
-        """判断工具是否支持并发只读执行（仅已注册且声明 concurrency_safe=True 的本地工具返回 True）。"""
-        if tool_name not in self._local_schemas:
-            return False
-        local_tool: LocalTool | None = self._local_manager.get_tool(tool_name)
-        return local_tool is not None and local_tool.concurrency_safe
+        """判断已注册的本地工具是否允许并发执行。"""
+        local = self.get_local_tool(tool_name)
+        return local is not None and local.concurrency_safe
 
     def has_tool(self, tool_name: str) -> bool:
         """判断指定工具当前是否在引擎目录（含启用中的技能入口）中可用。"""
         if tool_name == SkillManager.TOOL_NAME:
             return self.get_skill_schema() is not None
         with self._mcp_schema_lock:
-            return tool_name in self._local_schemas or tool_name in self._mcp_schemas or tool_name in self._agent_tools
+            return tool_name in self._local_schemas or tool_name in self._mcp_schemas
 
     # --- Profile 配置管理 ---
 
@@ -448,68 +459,49 @@ class AgentEngine:
     ) -> ToolResult:
         """执行单个工具并返回结果，统一收口异常为 is_error=True 并按需仅对文本溢写。"""
         validated_policy: PathPolicy | None = validate_path_policy(path_policy)
-        error_message: str | None = tool_call.parse_error or None
-        result_content: str = ""
-        result_attachments: list[Attachment] = []
+        requested_spill = spill_dir if spill_dir is not None else get_active_spill_dir()
+        attachments: list[Attachment] = []
 
-        requested_spill: Path | None = spill_dir if spill_dir is not None else get_active_spill_dir()  # 显式入参优先，否则继承当前上下文溢写目录
-        effective_spill: Path | None = requested_spill
+        try:
+            if tool_call.parse_error:
+                raise ToolError(tool_call.parse_error)
 
-        if error_message is None:
-            try:
-                local_policy = self._local_path_policy(path_policy=validated_policy, spill_dir=requested_spill)
-                effective_spill = local_policy.spill_dir
+            policy = self._local_path_policy(path_policy=validated_policy, spill_dir=requested_spill)
+            # MCP 重连整表替换。本次只查看同一版目录，执行期间不持锁。
+            mcp_schemas = self._mcp_schemas
+            if tool_call.name in self._local_schemas:
+                content = self._execute_local_tool(tool_call, policy, explicit_policy=validated_policy)
+                if isinstance(content, ToolOutput):
+                    attachments, content = list(content.attachments), content.content
 
-                # 按固定优先级四路分发：本地工具 → MCP 工具 → 智能体工具 → 技能入口
-                mcp_schemas: dict[str, ToolSchema] = self._mcp_schemas  # 捕获当前引用快照，防止执行期间重连换表产生半视图
-                if tool_call.name in self._local_schemas:
-                    # 通过 ContextVar 向无状态本地工具函数隐式注入运行目录、路径策略与溢写边界
-                    home_context = use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext()
-                    with home_context, use_path_policy(local_policy), use_spill_dir(effective_spill):
-                        raw_output = self._local_manager.execute_tool(tool_call.name, tool_call.arguments)
-                    if isinstance(raw_output, ToolOutput):
-                        result_content, result_attachments = raw_output.content, list(raw_output.attachments)
-                    else:
-                        result_content = raw_output
-
-                elif tool_call.name in mcp_schemas:
-                    subagent_context = get_active_subagent_context()
-                    cancel_check = subagent_context.aborted_check if subagent_context is not None else None
-                    if type(self._mcp_manager).execute_tool is McpManager.execute_tool:
-                        result_content = self._mcp_manager.execute_tool(
-                            tool_call.name, tool_call.arguments, exact_only=True, cancel_check=cancel_check
-                        )
-                    else:
-                        result_content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
-
-                elif (agent_tool := self._agent_tools.get(tool_call.name)) is not None:
-                    prompt: Any = tool_call.arguments.get("prompt")
-                    if not isinstance(prompt, str):
-                        raise ToolError(f"工具 [{tool_call.name}] 缺少有效的字符串参数 prompt")
-                    # 剥离父会话 spill_dir，确保子智能体使用各自独立溢写边界，避免越权访问父溢写文件
-                    kwargs: dict[str, Any] = {"path_policy": validated_policy.with_spill_dir(None)} if validated_policy is not None else {}
-                    result_content = agent_tool.execute(prompt, **kwargs)
-
-                elif tool_call.name == SkillManager.TOOL_NAME:
-                    skill_name: Any = tool_call.arguments.get("skill_name")
-                    if not isinstance(skill_name, str):
-                        raise ToolError("工具 [get_skill] 缺少有效的字符串参数 skill_name")
-                    result_content = self._skill_manager.execute_tool(skill_name)
-
+            elif tool_call.name in mcp_schemas:
+                if type(self._mcp_manager).execute_tool is McpManager.execute_tool:
+                    content = self._mcp_manager.execute_tool(
+                        tool_call.name, tool_call.arguments, exact_only=True, cancel_check=get_cancel_check()
+                    )
                 else:
-                    raise ToolError(f"工具 [{tool_call.name}] 未找到")
-            except ToolError as exc:
-                error_message = str(exc)
-            except Exception as exc:
-                error_message = f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}"
+                    content = self._mcp_manager.execute_tool(tool_call.name, tool_call.arguments)
 
-        if error_message is not None:
-            return ToolResult(id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(error_message), is_error=True)
+            elif tool_call.name == SkillManager.TOOL_NAME:
+                skill_name = tool_call.arguments.get("skill_name")
+                if not isinstance(skill_name, str):
+                    raise ToolError("工具 [get_skill] 缺少有效的字符串参数 skill_name")
 
-        if effective_spill is not None:  # 仅对成功结果的文本内容按阈值溢写，附件保持原样透传
-            result_content = spill_tool_output(result_content, spill_dir=effective_spill, tool_name=tool_call.name)
+                content = self._skill_manager.execute_tool(skill_name)
+            else:
+                detail = RETIRED_TOOLS.get(tool_call.name, "未找到")
+                raise ToolError(f"工具 [{tool_call.name}] {detail}")
+        except ToolError as exc:
+            error_message = str(exc)
+        except Exception as exc:
+            error_message = f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}"
+        else:
+            # 仅溢写成功结果的文本。附件保留原始结构，溢写异常仍由调用方处理。
+            if policy.spill_dir is not None:
+                content = spill_tool_output(content, spill_dir=policy.spill_dir, tool_name=tool_call.name)
+            return ToolResult(id=tool_call.id, name=tool_call.name, content=content, is_error=False, attachments=attachments)
 
-        return ToolResult(id=tool_call.id, name=tool_call.name, content=result_content, is_error=False, attachments=result_attachments)
+        return ToolResult(id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(error_message), is_error=True)
 
     def invoke(self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None) -> Response:
         """按指定网关或默认主网关发起阻塞式对话，并在调用期间绑定生效 PathPolicy。"""
@@ -546,6 +538,25 @@ class AgentEngine:
 
     # --- 内部加载、持久化与锁内辅助 ---
 
+    def _execute_local_tool(
+        self, call: ToolCall, policy: PathPolicy, *, explicit_policy: PathPolicy | None,
+    ) -> str | ToolOutput:
+        """复核本地绑定，并将显式策略与包含本会话溢写目录的执行策略分开传递。"""
+        # 本地工具注册后不能换绑。在选定本地分支后核对，避免新工具接手旧 MCP 调用。
+        turn = active_tool_context.get()
+        if (
+            _dispatching_call.get() is call and turn and turn.engine is self
+            and turn.permits and not turn.permits(call.name)
+        ):
+            raise ToolError(f"工具 [{call.name}] 当前已不可用或未被授权")
+
+        context = ToolContext(self, explicit_policy, get_cancel_check())
+        with (
+            use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext(),
+            use_path_policy(policy), use_spill_dir(policy.spill_dir), use_tool_context(context),
+        ):
+            return self._local_manager.execute_tool(call.name, call.arguments)
+
     def _resolve_gateway_name(self, name: str | None) -> str:
         """将空串或 None 解析为默认主网关名，否则校验指定网关已注册。"""
         if not name:
@@ -562,8 +573,6 @@ class AgentEngine:
             raise ValueError(f"工具名称冲突: [{name}] 已被本地工具占用，不允许由 {source} 重复注册")
         if source != "mcp" and name in self._mcp_schemas:
             raise ValueError(f"工具名称冲突: [{name}] 已被 MCP 工具占用，不允许由 {source} 重复注册")
-        if source != "agent" and name in self._agent_tools:
-            raise ValueError(f"工具名称冲突: [{name}] 已被智能体工具占用，不允许由 {source} 重复注册")
 
     def _load_local_schemas(self) -> None:
         """加载本地工具并校验不与保留名或其他来源重名。"""

@@ -13,6 +13,7 @@ from vnag.agent import (
     COMPACTION_PROMPT,
     MAX_PROTOCOL_ERROR_STREAK,
     TOOL_ARG_LENGTH_HINT,
+    AgentTool,
     TaskAgent,
 )
 from vnag.compaction import TRUNCATED_ASSISTANT_PLACEHOLDER
@@ -37,7 +38,7 @@ from vnag.object import (
 )
 from vnag.policy import PathPolicy, use_path_policy
 from vnag.tools import terminal_tools
-from vnag.tools.subagent_tools import SUBAGENT_TOOL_NAME, _collect_subagent_output
+from vnag.tools.subagent_tools import CONSULT_TOOL_NAME
 
 type StreamStep = Iterable[Delta] | Callable[[Request], Iterable[Delta]] | BaseException
 
@@ -858,7 +859,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
         ping_calls.append(1)
         return "pong"
 
-    ping_tool = LocalTool(_ping, name="ping", concurrency_safe=True)
+    ping_tool = LocalTool(_ping, name="ping", concurrency_safe=True, read_only=True)
 
     def _run_warning_codes(
         sub: str,
@@ -898,44 +899,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
         )
     ] == ["max_iterations"]
 
-    # 2. subagent 仅按结构化致命告警码（max_iterations/protocol_error_limit/empty_tool_calls）判定失败，不再匹配中文文案
-    class _FakeChild:
-        def __init__(self, deltas: list[Delta]) -> None:
-            self._deltas = deltas
-
-        def stream(self, _task: str) -> Generator[Delta]:
-            yield from self._deltas
-
-        def abort_stream(self) -> None:
-            return
-
-    for fatal_code, msg in (
-        ("max_iterations", "iteration budget reached"),
-        ("protocol_error_limit", "too many malformed tool calls"),
-        ("empty_tool_calls", "tool_calls finish reason without calls"),
-    ):
-        fake_fatal = _FakeChild([
-            Delta(id="cf", content="partial"),
-            Delta(id="cf", event=DeltaEvent.WARNING, payload={"code": fatal_code, "message": msg}),
-        ])
-        with pytest.raises(ToolError, match=msg):
-            _collect_subagent_output(fake_fatal, "do work", None)  # type: ignore[arg-type]  # 测试替身仅实现 _collect_subagent_output 所需的 stream/abort_stream 接口
-
-    # 非致命码及无 code 的旧中文文案均不再被硬匹配为致命失败
-    for payload in (
-        {"code": "length_truncation", "message": "接近最大迭代次数但已输出结论"},
-        {"code": "compaction_failed", "message": "摘要压缩失败已跳过"},
-        {"message": "达到最大迭代次数限制"},
-    ):
-        fake_non_fatal = _FakeChild([
-            Delta(id="cn", content="可用结论"),
-            Delta(id="cn", event=DeltaEvent.WARNING, payload=payload),
-        ])
-        non_fatal_out: str = _collect_subagent_output(fake_non_fatal, "do work", None)  # type: ignore[arg-type]  # 测试替身仅实现 _collect_subagent_output 所需的 stream/abort_stream 接口
-        assert "可用结论" in non_fatal_out
-        assert "[子代理告警:" in non_fatal_out
-
-    # 端到端 subagent 依次命中 max_iterations（真实执行只读工具）、protocol_error_limit 与 empty_tool_calls -> 均返回 is_error=True
+    # 2. 固定角色命中自身步数限制，咨询命中协议熔断和空工具终态。
     ping_calls.clear()
     sub_gw = _ScriptedGateway(
         steps=[
@@ -943,7 +907,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
                 Delta(
                     id="p-sub-max",
                     tool_calls=[
-                        ToolCall(id="s-max", name=SUBAGENT_TOOL_NAME, arguments={"task": "跑满步数", "profile": "限步子档"})
+                        ToolCall(id="s-max", name="agent_limit", arguments={"prompt": "跑满步数"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -953,7 +917,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
                 Delta(
                     id="p-sub-proto",
                     tool_calls=[
-                        ToolCall(id="s-proto", name=SUBAGENT_TOOL_NAME, arguments={"task": "触发协议熔断", "profile": "多步子档"})
+                        ToolCall(id="s-proto", name=CONSULT_TOOL_NAME, arguments={"task": "触发协议熔断"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -965,7 +929,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
                 Delta(
                     id="p-sub-empty",
                     tool_calls=[
-                        ToolCall(id="s-empty", name=SUBAGENT_TOOL_NAME, arguments={"task": "空工具终态", "profile": "多步子档"})
+                        ToolCall(id="s-empty", name=CONSULT_TOOL_NAME, arguments={"task": "空工具终态"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -977,14 +941,10 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
     eng_sub = AgentEngine(sub_gw, home_dir=tmp_path / "sub_max")
     eng_sub.init()
     eng_sub.register_tool(ping_tool)
-    assert eng_sub.add_profile(
-        Profile(name="限步子档", prompt="系统", tools=["ping"], max_iterations=1)
-    ) is True
-    assert eng_sub.add_profile(
-        Profile(name="多步子档", prompt="系统", tools=["ping"], max_iterations=5)
-    ) is True
+    limited = Profile(name="限步子档", prompt="系统", tools=["ping"], max_iterations=1)
+    eng_sub.register_tool(AgentTool(eng_sub, limited, "mock", name="limit", read_only=True))
     parent_ag = eng_sub.create_agent(
-        Profile(name="父档", prompt="系统", tools=[SUBAGENT_TOOL_NAME, "ping"], max_iterations=6),
+        Profile(name="父档", prompt="系统", tools=["agent_limit", CONSULT_TOOL_NAME, "ping"], max_iterations=6),
         save=False,
     )
     parent_ag.set_model("mock")
@@ -992,10 +952,10 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
         assert parent_ag.invoke("派发子代理").content == "主流程收尾"
         assert ping_calls == [1]
         assert "ping" in {s.name for s in sub_gw.requests[1].tool_schemas}
-        for req_idx in (2, 6, 8):
+        for req_idx, error in ((2, "执行异常"), (6, "子代理异常未完成"), (8, "子代理异常未完成")):
             sub_res: ToolResult = sub_gw.requests[req_idx].messages[-1].tool_results[0]
             assert sub_res.is_error is True
-            assert "子代理异常未完成" in sub_res.content
+            assert error in sub_res.content
     finally:
         parent_ag.close()
 

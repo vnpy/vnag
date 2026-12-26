@@ -109,7 +109,7 @@ MCP 工具没有 `concurrency_safe` 标记，在第 5 章的调度中总是串�
 | 会话创建 | 系统提示词包含技能目录 | `SYSTEM` 消息末尾有“## 可用技能”列表 |
 | 模型决定使用 `ask-all` | 返回 `get_skill(skill_name="ask-all")` 工具调用 | `ASSISTANT(tool_calls)` |
 | 引擎执行 | `AgentEngine.execute_tool()` 走技能入口分支 | `USER(tool_results)`，内容为 `Skill.to_prompt()` |
-| 模型按手册行动 | 例如并发调用多个 `subagent`（第 10 章） | 后续工具调用 |
+| 模型按手册行动 | 例如并发发出多个 `consult` 调用（第 10 章） | 后续工具调用 |
 
 ## 源码阅读卡片
 

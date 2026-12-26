@@ -1,4 +1,4 @@
-"""演示单引擎多 Gateway 注册表与并发只读 subagent（实网模式可配合源码 skills/ 中的 ask-all / dev-flow）。"""
+"""演示多网关模型发现与并发只读 consult，实网模式支持 ask-all 和 dev-flow 技能。"""
 
 import argparse
 from collections.abc import Generator
@@ -41,7 +41,7 @@ def _isolated_env(root: Path) -> Generator[None]:
 
 
 class _OfflineDemoGateway(BaseGateway):
-    """用于 --offline 模式演示多网关并行只读 subagent 编排的离线桩网关。"""
+    """为离线咨询返回固定的模型列表与回复。"""
 
     default_name: str = "OfflineDemo"
     default_setting: dict[str, Any] = {}
@@ -67,7 +67,7 @@ class _OfflineDemoGateway(BaseGateway):
         )
 
     def stream(self, request: Request) -> Generator[Delta]:
-        """在主控首轮并发扇出两个只读子代理，次轮校验工具结果并汇总。"""
+        """由主控查询候选模型、并发咨询并汇总两路意见。"""
         if self.gateway_name != "primary":
             yield Delta(
                 id=f"{self.gateway_name}-stream",
@@ -78,28 +78,49 @@ class _OfflineDemoGateway(BaseGateway):
             return
 
         last_msg: Message = request.messages[-1]
-        if not last_msg.tool_results:
+        results = last_msg.tool_results
+        if not results:
             yield Delta(
                 id="lead-1",
                 tool_calls=[
+                    ToolCall(id=f"models-{gateway}", name="list_models", arguments={"gateway": gateway})
+                    for gateway in ("risk_model", "exec_model")
+                ],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+            return
+
+        failed = [f"{result.name}: {result.content}" for result in results if result.is_error]
+        if failed:
+            yield Delta(
+                id="lead-error",
+                content="工具调用失败：\n" + "\n".join(failed),
+                usage=Usage(input_tokens=40, output_tokens=20),
+                finish_reason=FinishReason.STOP,
+            )
+            return
+
+        if results[0].name == "list_models":
+            yield Delta(
+                id="lead-2",
+                content="已查询两个候选网关的模型。\n",
+                tool_calls=[
                     ToolCall(
-                        id="sub-1",
-                        name="subagent",
+                        id="consult-1",
+                        name="consult",
                         arguments={
                             "task": "从风险控制角度评估 ATR 跟踪止损的利弊",
                             "gateway": "risk_model",
                             "model": "deepseek-reasoner",
-                            "read_only": True,
                         },
                     ),
                     ToolCall(
-                        id="sub-2",
-                        name="subagent",
+                        id="consult-2",
+                        name="consult",
                         arguments={
                             "task": "从实盘滑点与执行角度评估 ATR 跟踪止损的利弊",
                             "gateway": "exec_model",
                             "model": "claude-sonnet",
-                            "read_only": True,
                         },
                     ),
                 ],
@@ -107,21 +128,9 @@ class _OfflineDemoGateway(BaseGateway):
             )
             return
 
-        failed: list[str] = [
-            f"{tr.name}: {tr.content}" for tr in last_msg.tool_results if tr.is_error
-        ]
-        if failed:
-            yield Delta(
-                id="lead-2",
-                content="子代理调用失败：\n" + "\n".join(failed),
-                usage=Usage(input_tokens=40, output_tokens=20),
-                finish_reason=FinishReason.STOP,
-            )
-            return
-
-        summary: str = "\n".join(f"- {tr.content}" for tr in last_msg.tool_results)
+        summary: str = "\n".join(f"- {result.content}" for result in results)
         yield Delta(
-            id="lead-2",
+            id="lead-3",
             content=f"综合多模型并行圆桌意见：\n{summary}\n\n裁决：采用 2.2x ATR 跟踪止损并加入波动率过滤。",
             usage=Usage(input_tokens=40, output_tokens=30),
             finish_reason=FinishReason.STOP,
@@ -133,7 +142,7 @@ class _OfflineDemoGateway(BaseGateway):
 
 
 def run_offline_demo() -> None:
-    """在隔离临时目录运行纯离线多网关并发只读 subagent 演示（不触碰 ~/.vnag）。"""
+    """在隔离临时目录运行纯离线多网关咨询演示。"""
     setup_logging(enable_console=False)
     with tempfile.TemporaryDirectory(prefix="vnag_multi_model_", ignore_cleanup_errors=True) as tmp_dir:
         base: Path = Path(tmp_dir)
@@ -155,10 +164,10 @@ def run_offline_demo() -> None:
 
                 profile = Profile(
                     name="多模型圆桌主控",
-                    prompt="你是多模型协作主控，善用 subagent 并行收集多视角意见后做独立裁决。",
+                    prompt="你是多模型协作主控，用 list_models 发现路由，再用 consult 并行收集意见并独立裁决。",
                     tools=[
-                        "list_subagent_models",
-                        "subagent",
+                        "list_models",
+                        "consult",
                     ],
                     use_skills=False,
                     max_iterations=10,
@@ -175,7 +184,7 @@ def run_offline_demo() -> None:
 
 
 def run_live_demo(model_name: str) -> None:
-    """使用 .vnag 下的真实网关配置演示多模型 subagent（需在运行目录 skills/ 中提供 ask-all / dev-flow）。"""
+    """用配置好的网关演示多模型咨询，运行目录需提供 ask-all 或 dev-flow 技能。"""
     from vnag.gateways.completion_gateway import CompletionGateway
 
     openai_setting: dict[str, Any] = load_json("connect_openai.json")
@@ -216,8 +225,8 @@ def run_live_demo(model_name: str) -> None:
             name="多模型研发与圆桌助手",
             prompt="你是技术架构助手，可使用 ask-all 或 dev-flow 技能编排多模型只读子代理。",
             tools=[
-                "list_subagent_models",
-                "subagent",
+                "list_models",
+                "consult",
                 "read",
                 "glob",
                 "grep",
@@ -239,7 +248,7 @@ def run_live_demo(model_name: str) -> None:
 
 def main() -> None:
     """命令行入口：支持 --offline 离线演示与实网 --model 演示。"""
-    parser = argparse.ArgumentParser(description="VNAG 多 Gateway 与并发只读 subagent 示例")
+    parser = argparse.ArgumentParser(description="VNAG 多网关模型发现与并发只读咨询示例")
     parser.add_argument("--offline", action="store_true", help="使用内置离线桩网关直接演示")
     parser.add_argument("--model", default="", help="实网模式下指定支持工具调用的主模型名称")
     args = parser.parse_args()

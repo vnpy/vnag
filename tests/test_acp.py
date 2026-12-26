@@ -641,7 +641,7 @@ def test_ask_user_elicitation_form_and_capability_gating(tmp_path: Path) -> None
         engine3.close()
 
 
-# 5. Plan 模式允许 read + write_todos、硬拒绝 write/run_shell，且支持对话后切入切出同步系统提示词
+# Plan 模式允许模型发现，禁止派发咨询，并保留对话前缀。
 def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -660,6 +660,8 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
                         arguments={"todos": [{"content": "调研模块", "status": "in_progress"}]},
                     ),
                     ToolCall(id="c2", name="write", arguments={"path": "hack.txt", "content": "bad"}),
+                    ToolCall(id="c-models", name="list_models", arguments={}),
+                    ToolCall(id="c-consult", name="consult", arguments={"task": "分析改动"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -678,6 +680,7 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         initial_sys = gw.requests[0].messages[0].content
         initial_tools = [s.name for s in gw.requests[0].tool_schemas]
         assert "[Plan 只读规划模式]" not in initial_sys
+        assert {"consult", "list_models"} <= set(initial_tools)
 
         # 对话后切入 plan 模式：messages[0] 与 tool_schemas 保持完全稳定（保护前缀缓存），改为尾部追加模式覆盖消息
         harness.request("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": "plan"})
@@ -688,12 +691,14 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         assert [s.name for s in gw.requests[1].tool_schemas] == initial_tools
         assert "[vnag:context_update]" in gw.requests[1].messages[-2].content
         assert "[Plan 只读规划模式]" in gw.requests[1].messages[-2].content
-        # write_todos 与 read 在 plan 模式成功执行并发出 plan 更新，write 被执行层硬拒
         tool_results = gw.requests[2].messages[-1].tool_results
         by_name = {r.name: r for r in tool_results}
         assert by_name["read"].is_error is False
         assert by_name["write_todos"].is_error is False
         assert by_name["write"].is_error is True
+        models, consult = by_name["list_models"], by_name["consult"]
+        assert not models.is_error and "已注册网关" in models.content
+        assert consult.is_error and "plan 只读规划模式" in consult.content
         assert any(u["update"]["sessionUpdate"] == "plan" for u in harness.updates)
 
         # 切回 default 模式：messages[0] 与 tool_schemas 仍保持不变，尾部追加退出 Plan 模式覆盖消息
@@ -1024,7 +1029,7 @@ def test_session_lifecycle_list_load_resume_delete_and_cold_approval(tmp_path: P
 
 
 # 11. P1-8 & P1-13：子代理内部审批分配独立 ID 且敏感参数键脱敏为 ***
-def test_subagent_approval_isolated_tool_call_id_and_secret_redaction(tmp_path: Path) -> None:
+def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> None:
     updates: list[dict[str, Any]] = []
     tracer = AcpTurnTracer(
         session_id="s-sub",
@@ -1036,20 +1041,22 @@ def test_subagent_approval_isolated_tool_call_id_and_secret_redaction(tmp_path: 
         on_transport_error=lambda: None,
     )
     tracer.begin_turn()
-    parent_call = ToolCall(id="parent-1", name="subagent", arguments={"task": "改文件", "read_only": False})
+    parent_call = ToolCall(id="parent-1", name="consult", arguments={"task": "分析改动"})
     tracer.on_tool_start(parent_call)
+    assert updates[-1]["kind"] == "think"
+    assert updates[-1]["title"] == "只读咨询: 分析改动"
     parent_id = tracer.current_tool_call_id(parent_call)
 
-    # 子代理内部发起的 write 不在父 _active_ids 中，必须分配独立 sub ID 而不复用父 subagent ID
-    child_write = ToolCall(id="child-w1", name="write", arguments={"path": "a.py", "content": "x"})
-    child_id = tracer.current_tool_call_id(child_write)
+    # 子会话里的新调用获得独立 ID。
+    child_read = ToolCall(id="child-r1", name="read", arguments={"path": "a.py"})
+    child_id = tracer.current_tool_call_id(child_read)
     assert child_id != parent_id
     assert "-sub" in child_id
 
-    # 即使父子均为同名空 ID subagent，在 depth >= 1 的子代理上下文中也必须分配独立 sub ID
+    # 同名空 ID 咨询在嵌套上下文中也要获得独立 ID。
     from vnag.tools.subagent_tools import SubagentContext, use_subagent_context
 
-    empty_parent = ToolCall(id="", name="subagent", arguments={"task": "outer"})
+    empty_parent = ToolCall(id="", name="consult", arguments={"task": "outer"})
     tracer.on_tool_start(empty_parent)
     empty_parent_id = tracer.current_tool_call_id(empty_parent)
     engine, _, _ = _build_engine(tmp_path / "sub_iso")
@@ -1063,7 +1070,7 @@ def test_subagent_approval_isolated_tool_call_id_and_secret_redaction(tmp_path: 
             depth=1,
         )
         with use_subagent_context(nested_ctx):
-            empty_child = ToolCall(id="", name="subagent", arguments={"task": "inner"})
+            empty_child = ToolCall(id="", name="consult", arguments={"task": "inner"})
             empty_child_id = tracer.current_tool_call_id(empty_child)
         assert empty_child_id != empty_parent_id
         assert "-sub" in empty_child_id
@@ -1103,7 +1110,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 ],
             },
         )
-        # 往持久化会话注入两个空 ID 工具调用 + 内部 [vnag:continue] 续写消息 + 失效附件
+        # 注入空 ID 工具调用、旧委派记录、内部续写消息和失效附件。
         agent = engine.get_agent(sid)
         assert agent is not None
         agent.session.messages.extend([
@@ -1113,6 +1120,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 tool_calls=[
                     ToolCall(id="", name="read", arguments={"path": "a.txt"}),
                     ToolCall(id="", name="read", arguments={"path": "b.txt"}),
+                    ToolCall(id="legacy", name="subagent", arguments={"task": "旧分析", "read_only": True}),
                 ],
             ),
             Message(
@@ -1121,6 +1129,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 tool_results=[
                     ToolResult(id="", name="read", content="content A"),
                     ToolResult(id="", name="read", content="content B"),
+                    ToolResult(id="legacy", name="subagent", content="旧分析结果"),
                 ],
             ),
             Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
@@ -1146,13 +1155,17 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
     harness2 = _AcpTestHarness(engine, default_profile="全能助手", enable_image=True)
     try:
         harness2.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        requests_before_load = len(gw.requests)
         harness2.request("session/load", {"sessionId": sid, "cwd": str(workspace), "mcpServers": []})
+        assert len(gw.requests) == requests_before_load
 
         tool_starts = [u["update"] for u in harness2.updates if u["update"]["sessionUpdate"] == "tool_call"]
         tool_ends = [u["update"] for u in harness2.updates if u["update"]["sessionUpdate"] == "tool_call_update"]
-        assert len(tool_starts) == 2
-        assert len(tool_ends) == 2
+        assert len(tool_starts) == len(tool_ends) == 3
         assert {e["toolCallId"] for e in tool_ends} == {s["toolCallId"] for s in tool_starts}
+        assert "subagent" in tool_starts[-1]["title"]
+        assert tool_starts[-1]["rawInput"] == {"task": "旧分析", "read_only": True}
+        assert tool_ends[-1]["content"][0]["content"]["text"] == "旧分析结果"
 
         user_chunks = [u["update"]["content"] for u in harness2.updates if u["update"]["sessionUpdate"] == "user_message_chunk"]
         texts = [c["text"] for c in user_chunks if c.get("type") == "text"]

@@ -308,8 +308,7 @@ def read_image(path: str) -> ToolOutput:
     return file_image.read_image(path, resolve_path_policy(), max_bytes=file_image.IMAGE_MAX_BYTES)
 
 
-# 注册工具（只读工具标记 concurrency_safe=True 允许并发执行）
-read_tool: LocalTool = LocalTool(read, concurrency_safe=True)
+read_tool: LocalTool = LocalTool(read, concurrency_safe=True, read_only=True)
 
 write_tool: LocalTool = LocalTool(write)
 
@@ -317,8 +316,8 @@ edit_tool: LocalTool = LocalTool(edit)
 
 apply_patch_tool: LocalTool = LocalTool(apply_patch)
 
-glob_tool: LocalTool = LocalTool(glob, concurrency_safe=True)
+glob_tool: LocalTool = LocalTool(glob, concurrency_safe=True, read_only=True)
 
-grep_tool: LocalTool = LocalTool(grep, concurrency_safe=True)
+grep_tool: LocalTool = LocalTool(grep, concurrency_safe=True, read_only=True)
 
-read_image_tool: LocalTool = LocalTool(read_image, concurrency_safe=True)
+read_image_tool: LocalTool = LocalTool(read_image, concurrency_safe=True, read_only=True)

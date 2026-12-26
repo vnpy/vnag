@@ -23,7 +23,13 @@ from .gateway import sanitize_diagnostic
 from .object import ToolError, ToolOutput, ToolSchema
 from .utility import get_working_dir
 
-RESERVED_TOOL_NAMES: Final[frozenset[str]] = frozenset({"get_skill"})  # 引擎内置保留工具名，禁止用户覆盖
+
+# 保留旧名用于迁移诊断，避免历史调用被新注册的同名工具接管。
+RETIRED_TOOLS: Final[dict[str, str]] = {
+    "subagent": "已移除，只读咨询请用 consult，写入请交给主会话或已授权的固定角色",
+    "list_subagent_models": "已移除，请用 list_models 查询网关的模型列表",
+}
+RESERVED_TOOL_NAMES: Final[frozenset[str]] = frozenset({"get_skill", *RETIRED_TOOLS})
 
 _SENSITIVE_PARAM_PATTERN: Final[re.Pattern[str]] = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE)", re.IGNORECASE)  # 导出 Schema 时剥离其默认值防凭据泄露
 _TOOL_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")  # 兼容各厂商函数调用接口的扁平工具名字符集
@@ -50,7 +56,7 @@ def generate_function_schema(func: Callable[..., Any]) -> dict[str, Any]:
 
 
 class LocalTool:
-    """本地同步工具封装：自动推导 JSON Schema、执行入参校验并承载并发安全标记。"""
+    """本地同步工具封装，支持 Schema 推导和入参校验，分别声明并发安全与只读权限。"""
 
     def __init__(
         self,
@@ -60,6 +66,7 @@ class LocalTool:
         parameters: dict[str, Any] | None = None,
         *,
         concurrency_safe: bool = False,
+        read_only: bool = False,
     ) -> None:
         """校验同步函数并初始化本地工具：解析扁平名称与说明，缺省自动构建 Schema 与校验器。"""
         if not callable(function):
@@ -71,6 +78,8 @@ class LocalTool:
             raise TypeError(f"name 必须为 str，实际为 {type(name).__name__}")
         if not isinstance(concurrency_safe, bool):
             raise TypeError(f"concurrency_safe 必须为 bool，实际为 {type(concurrency_safe).__name__}")
+        if not isinstance(read_only, bool):
+            raise TypeError(f"read_only 必须为 bool，实际为 {type(read_only).__name__}")
 
         resolved_name: str = name if name != "" else func_name
         if not _TOOL_NAME_PATTERN.fullmatch(resolved_name):
@@ -92,7 +101,10 @@ class LocalTool:
         self.description: str = description
         self.parameters: dict[str, Any] = parameters
         self.function: Callable[..., Any] = function
+
+        # 独立声明可并发性与只读权限，例如只读角色仍须串行执行。
         self.concurrency_safe: bool = concurrency_safe
+        self.read_only: bool = read_only
 
         self._validator: TypeAdapter[Any] | None = validator  # 显式传入 parameters 时为 None，跳过自动校验
         self._field_names: tuple[str, ...] = field_names  # 校验后按原参数名提取回传底层函数的键序列
@@ -152,6 +164,7 @@ def tool(
     description: str = "",
     parameters: dict[str, Any] | None = None,
     concurrency_safe: bool = False,
+    read_only: bool = False,
 ) -> LocalTool: ...
 
 
@@ -163,6 +176,7 @@ def tool(
     description: str = "",
     parameters: dict[str, Any] | None = None,
     concurrency_safe: bool = False,
+    read_only: bool = False,
 ) -> Callable[[Callable[..., Any]], LocalTool]: ...
 
 
@@ -173,16 +187,19 @@ def tool(
     description: str = "",
     parameters: dict[str, Any] | None = None,
     concurrency_safe: bool = False,
+    read_only: bool = False,
 ) -> LocalTool | Callable[[Callable[..., Any]], LocalTool]:
     """
     将同步函数声明为 LocalTool 的装饰器。
 
-    支持无参 `@tool` 或带参 `@tool(concurrency_safe=True, name=..., description=...)`，
-    采用简洁扁平注册名（默认取函数名），并自动启用 Pydantic TypeAdapter
-    JSON Schema 推导与执行前入参校验。
+    缺省按函数签名生成 Schema 并在执行前校验参数。显式提供 parameters 时由工具自行校验。
+    concurrency_safe 控制分批调度，read_only 声明只读权限。
     """
     def _decorator(fn: Callable[..., Any]) -> LocalTool:
-        return LocalTool(fn, name=name, description=description, parameters=parameters, concurrency_safe=concurrency_safe)
+        return LocalTool(
+            fn, name=name, description=description, parameters=parameters,
+            concurrency_safe=concurrency_safe, read_only=read_only,
+        )
 
     return _decorator(function) if function is not None else _decorator
 
@@ -203,11 +220,12 @@ class LocalManager:
         name: str = "",
         description: str = "",
         concurrency_safe: bool = False,
+        read_only: bool = False,
         overwrite: bool = False,
     ) -> None:
         """将同步函数封装为 LocalTool 并注册到管理器。"""
         self.register_tool(
-            LocalTool(function, name=name, description=description, concurrency_safe=concurrency_safe),
+            LocalTool(function, name, description, concurrency_safe=concurrency_safe, read_only=read_only),
             overwrite=overwrite,
         )
 

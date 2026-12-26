@@ -1,10 +1,43 @@
-"""交互工具共享模块：支持上下文级会话隔离回调与进程级兼容回调。"""
+"""管理同步工具调用的上下文和交互提问的回调。"""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from .engine import AgentEngine
+    from .policy import PathPolicy
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    """传递引擎视图、显式路径约束、取消检查和可选的授权复核。"""
+
+    engine: "AgentEngine"
+    path_policy: "PathPolicy | None"
+    cancel_check: Callable[[], bool] | None
+    permits: Callable[[str], bool] | None = None
+
+
+active_tool_context: ContextVar[ToolContext | None] = ContextVar("vnag_tool_context", default=None)
+
+
+def get_cancel_check() -> Callable[[], bool] | None:
+    """获取当前轮次及其祖先的取消检查，未绑定时返回 None。"""
+    context = active_tool_context.get()
+    return context.cancel_check if context else None
+
+
+@contextmanager
+def use_tool_context(context: ToolContext | None) -> Iterator[None]:
+    """为同步工具和审批回调绑定调用上下文，退出后恢复外层绑定。"""
+    token = active_tool_context.set(context)
+    try:
+        yield
+    finally:
+        active_tool_context.reset(token)
 
 
 @dataclass

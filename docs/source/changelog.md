@@ -10,7 +10,7 @@
 
 - 纯同步 ReAct 主循环 `TaskAgent.stream()`：只读工具并发执行、写工具串行屏障、审批回调、协作取消与 `finally` 统一回滚
 - 一个引擎注册多个网关，会话级 `reasoning_effort`，一等 `fork()` 分支与轮中转向 `steer()`
-- 内置 `subagent` 工具，支持异构多模型并发只读子代理
+- 内置 `consult` 和 `list_models` 工具，支持并发只读咨询和按需发现模型
 - `PathPolicy` 路径安全边界与 `auto_edits`、`ask`、`read_only`、`full_auto` 四档权限
 - 超长工具输出溢写、单调剪枝水位与滚动摘要，首帧前上下文溢出自愈与瞬态故障重试
 - 统一命令行 `vnag`：无头 CLI、Textual 全屏终端、PySide6 桌面界面与 ACP v1 stdio 服务端

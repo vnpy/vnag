@@ -3,9 +3,9 @@
 ## 学习目标
 
 - 用 `@tool` 把一个普通同步函数注册成模型可调用的工具，知道它的 JSON Schema 从哪里来。
-- 理解 `concurrency_safe` 标记如何影响第 5 章的并发调度。
+- 理解 `concurrency_safe` 和 `read_only` 分别如何影响调度与权限。
 - 知道工具出错时为什么要抛异常，以及异常如何变成 `is_error=True` 回传给模型。
-- 了解 `AgentEngine.execute_tool()` 的四路分发与工具目录发现规则。
+- 了解 `AgentEngine.execute_tool()` 的路由与工具目录发现规则。
 
 本章放在 ReAct 主循环之前，是因为第 5 章的 Action 阶段几乎全部在调度工具。先把“工具是什么”讲清楚，主循环就好读了。
 
@@ -68,20 +68,19 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 
 需要表达业务错误时，直接 `raise ToolError("具体原因")`（`vnag.object.ToolError`）。
 
-### `concurrency_safe`：只读工具才能并发
+### 并发安全与只读声明
 
-`@tool(concurrency_safe=True)` 声明这个工具**没有副作用、可以与其他只读工具同时执行**。第 5 章的调度器会把连续的只读调用放进线程池并发跑，遇到写文件、执行命令等未标记的工具时，在它前后各切一刀串行执行。
+`@tool(concurrency_safe=True)` 声明工具可与同组工具并发执行。第 5 章的调度器会把连续的并发安全调用放入同组，其他调用各自串行执行。内置工具的并发标记见第 18 章。
 
-内置工具中，`read`、`glob`、`grep`、`read_image`、`web_search`、`web_fetch`、`subagent`、`list_subagent_models` 标为并发安全，`write`、`edit`、`apply_patch`、`run_shell`、`write_todos`、`ask_user` 不是。完整列表见第 18 章的内置工具表，该表由离线测试逐项核对。
+工具作者可用 `@tool(read_only=True)` 或 `LocalTool(..., read_only=True)` 显式声明工具仅查询数据或返回计算结果。宿主审批和子代理会用这个声明校验调用（第 8、10 章）。两个标记均默认为 `False`，都属于本地元数据。
 
 ### 引擎如何执行一次工具调用
 
 `AgentEngine.execute_tool()` 按固定优先级查找工具名：
 
-1. **本地工具**（`LocalManager`）：执行前通过 `ContextVar` 绑定运行目录、`PathPolicy` 和溢写目录，工具函数无需任何引擎参数就能拿到当前会话的路径边界。
+1. **本地工具**（`LocalManager`）：包括注册后的 `AgentTool`（第 10 章）。执行前通过 `ContextVar` 绑定运行目录、`PathPolicy` 和溢写目录，工具函数可从当前会话的上下文获取路径边界。
 2. **MCP 工具**：转交 `McpManager`，见第 9 章。
-3. **智能体工具**（`AgentTool`）：把整个 Agent 包装成工具，见第 10 章。
-4. **技能入口** `get_skill`：加载技能正文，见第 9 章。
+3. **技能入口** `get_skill`：加载技能正文，见第 9 章。
 
 找不到工具、参数解析失败（`parse_error`）或执行抛异常，都返回 `is_error=True` 的结果。成功的文本结果超过约 12,500 token 时会被溢写到会话私有文件，只把首尾预览交给模型（第 7 章）。
 
@@ -115,7 +114,7 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 | :--- | :--- | :--- |
 | `tool`、`LocalTool`、`generate_function_schema` | `vnag/local.py` | Schema 推导、严格标量、异步拒绝 |
 | `LocalManager.load_tools`、`register_tool` | `vnag/local.py` | 内置与用户工具发现、同名冲突 |
-| `AgentEngine.register_tool`、`execute_tool`、`is_tool_concurrency_safe` | `vnag/engine.py` | 四路分发与 `ContextVar` 注入 |
+| `AgentEngine.register_tool`、`execute_tool`、`is_tool_concurrency_safe` | `vnag/engine.py` | 工具注册、路由与 `ContextVar` 注入 |
 | `read`、`write`、`edit`、`glob`、`grep` | `vnag/tools/file_tools.py` | 内置文件工具如何调用 `PathPolicy`（第 8 章） |
 | `TaskAgent._evaluate_tool_access` | `vnag/agent.py` | `Profile.tools` 白名单校验 |
 

@@ -53,14 +53,14 @@ _PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
     "grep",
     "web_search",
     "web_fetch",
-    "list_subagent_models",
+    "list_models",
     SkillManager.TOOL_NAME,
     "write_todos",
 })
 
 PLAN_MODE_SUFFIX: Final[str] = (
     "\n\n[Plan 只读规划模式]\n"
-    "当前处于只读规划模式：仅允许检索、阅读与分析，禁止修改工作区文件、执行 Shell 命令、调用外部写工具或派发可写子代理。"
+    "当前处于只读规划模式，仅允许检索、阅读与分析。禁止修改工作区文件、执行 Shell 命令、调用外部写工具或派发子任务。"
     "请先形成清晰、可验证的实施计划并征求用户确认。"
 )
 PLAN_MODE_EXIT_NOTICE: Final[str] = (

@@ -49,7 +49,7 @@ from vnag.object import (
 from vnag.policy import PathPolicy, get_active_path_policy, use_path_policy
 from vnag.tools import terminal_tools
 from vnag.tools.helpers import file_image as _image
-from vnag.tools.subagent_tools import SUBAGENT_TOOL_NAME
+from vnag.tools.subagent_tools import CONSULT_TOOL_NAME, SubagentContext, use_subagent_context
 
 type StreamSource = Iterable[Delta] | Callable[[Request], Iterable[Delta]]
 
@@ -752,7 +752,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
                     ToolCall(id=f"{name}-shell", name="run_shell", arguments={"command": py_pwd_cmd}),
                     ToolCall(
                         id=f"{name}-sub",
-                        name=SUBAGENT_TOOL_NAME,
+                        name=CONSULT_TOOL_NAME,
                         arguments={"task": f"子代理检查 {name}", "gateway": f"sub-{name}", "model": "sub-m"},
                     ),
                 ],
@@ -807,7 +807,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     work_profile = Profile(
         name="多工作区并发",
         prompt="系统",
-        tools=["read", "write", "grep", "read_image", "run_shell", SUBAGENT_TOOL_NAME],
+        tools=["read", "write", "grep", "read_image", "run_shell", CONSULT_TOOL_NAME],
     )
     agent_a = engine.create_agent(work_profile, save=False, gateway_name="A", path_policy=policy_a)
     agent_b = engine.create_agent(work_profile, save=False, gateway_name="B", path_policy=policy_b)
@@ -1021,7 +1021,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
 
     huge_payload: str = "S" * 60_000
 
-    @tool(name="emit_huge", concurrency_safe=True)
+    @tool(name="emit_huge", concurrency_safe=True, read_only=True)
     def emit_huge() -> str:
         return huge_payload
 
@@ -1048,14 +1048,14 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
                 )
             ],
             _stop_deltas("fork-ok"),
-            # 3. parent 派发 subagent -> subagent 触发大输出并偷读 parent_spill
+            # 3. 咨询会话溢写大输出后尝试读取父会话溢写。
             [
                 Delta(
                     id="p-sub",
                     tool_calls=[
                         ToolCall(
                             id="c-sub",
-                            name=SUBAGENT_TOOL_NAME,
+                            name=CONSULT_TOOL_NAME,
                             arguments={"task": "检查溢写隔离"},
                         )
                     ],
@@ -1115,7 +1115,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
     parent_profile = Profile(
         name="溢写父助手",
         prompt="系统",
-        tools=["emit_huge", "read", SUBAGENT_TOOL_NAME, agent_tool.name],
+        tools=["emit_huge", "read", CONSULT_TOOL_NAME, agent_tool.name],
     )
     parent = engine.create_agent(
         parent_profile,
@@ -1457,21 +1457,21 @@ def test_max_tokens_rejects_bool_and_uninitialized_anthropic_fails_loudly_first(
     assert uninit_gw.invoke(valid_req).content == "LLM客户端未初始化"
 
 
-def test_subagent_denial_includes_available_tools_and_omits_subagent_at_max_depth(
+def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
     tmp_path: Path,
 ) -> None:
-    @tool(name="safe_probe", concurrency_safe=True)
+    @tool(name="safe_probe", concurrency_safe=True, read_only=True)
     def safe_probe() -> str:
         return "probe-ok"
 
     gw = _ScriptedGateway(
         streams=[
-            # 1. 根会话派发 depth=1 (max_depth=3)：允许 subagent，调 agent_hidden 时建议 subagent 并附清单
+            # 第一层咨询仍有递归名额，拒绝提示应列出可用的咨询入口。
             [
                 Delta(
                     id="r1",
                     tool_calls=[
-                        ToolCall(id="c1", name=SUBAGENT_TOOL_NAME, arguments={"task": "一层子代理", "max_depth": 3})
+                        ToolCall(id="c1", name=CONSULT_TOOL_NAME, arguments={"task": "一层咨询"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1490,12 +1490,12 @@ def test_subagent_denial_includes_available_tools_and_omits_subagent_at_max_dept
                 "||".join(tr.content for tr in req.messages[-1].tool_results), rid="s1-2"
             ),
             _stop_deltas("一层完成"),
-            # 2. 根会话派发 depth=1 (max_depth=1)：已达上限，不应推荐 subagent，但仍附实际可用工具清单
+            # 宿主限制为一层时，拒绝提示的工具清单应隐藏咨询入口。
             [
                 Delta(
                     id="r2",
                     tool_calls=[
-                        ToolCall(id="c2", name=SUBAGENT_TOOL_NAME, arguments={"task": "上限子代理", "max_depth": 1})
+                        ToolCall(id="c2", name=CONSULT_TOOL_NAME, arguments={"task": "上限咨询"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1520,7 +1520,7 @@ def test_subagent_denial_includes_available_tools_and_omits_subagent_at_max_dept
     engine.register_tool(hidden_tool)
 
     root = engine.create_agent(
-        Profile(name="根", prompt="系统", tools=["safe_probe", SUBAGENT_TOOL_NAME, hidden_tool.name]),
+        Profile(name="根", prompt="系统", tools=["safe_probe", CONSULT_TOOL_NAME, hidden_tool.name]),
         save=False,
     )
     root.set_model("m")
@@ -1528,17 +1528,16 @@ def test_subagent_denial_includes_available_tools_and_omits_subagent_at_max_dept
         assert root.invoke("测试一层").content == "一层完成"
         msg_depth1: str = gw.requests[3].messages[-1].tool_results[0].content
         part_agent, part_unknown = msg_depth1.split("||", 1)
-        assert "禁止调用 AgentTool" in part_agent
-        assert f"请使用 {SUBAGENT_TOOL_NAME}" in part_agent
-        assert "当前可用工具" in part_agent and "safe_probe" in part_agent and SUBAGENT_TOOL_NAME in part_agent
-        assert "子代理未被授权调用工具" in part_unknown and "当前可用工具" in part_unknown
+        assert "未被当前会话授权或不存在" in part_agent
+        assert "当前可用工具" in part_agent and "safe_probe" in part_agent and CONSULT_TOOL_NAME in part_agent
+        assert "未被当前会话授权或不存在" in part_unknown and "当前可用工具" in part_unknown
 
-        assert root.invoke("测试上限").content == "上限完成"
+        with use_subagent_context(SubagentContext(engine, root.profile, "", "m", max_depth=1)):
+            assert root.invoke("测试上限").content == "上限完成"
         msg_max: str = gw.requests[7].messages[-1].tool_results[0].content
-        assert "禁止调用 AgentTool" in msg_max
-        assert f"请使用 {SUBAGENT_TOOL_NAME}" not in msg_max
+        assert "未被当前会话授权或不存在" in msg_max
         assert "当前可用工具" in msg_max and "safe_probe" in msg_max
-        assert SUBAGENT_TOOL_NAME not in msg_max.split("当前可用工具", 1)[-1]
+        assert CONSULT_TOOL_NAME not in msg_max.split("当前可用工具", 1)[-1]
     finally:
         root.close()
 

@@ -47,6 +47,9 @@
 | 开发快照 | `vnag.tools._image`、`_patch`、`_local_search`、`_search` | `vnag.tools.helpers.file_image`、`file_patch`、`file_search`、`web_search` | 内部辅助模块 |
 | 开发快照 | `vnag.cli.bootstrap.discover_gateway_models`、`lookup_model_info`，`vnag.acp.config.find_profile`，`same_directory`，`vnag.gateway.non_neg_int` | `list_gateway_models`、`vnag.compaction.resolve_model_info`、`vnag.acp.config.resolve_profile`、`vnag.policy.is_same_directory`、`vnag.gateway.coerce_non_negative_int` | 按 1.0 命名词典统一动词 |
 
+| 开发快照 | `subagent(task, gateway?, model?, reasoning_effort?, profile?, read_only?, max_depth?)` | `consult(task, gateway?, model?, reasoning_effort?)` | 固定只读，旧参数会触发校验错误 |
+| 开发快照 | `list_subagent_models(gateway?, model?)` | `list_models(gateway?)` | 按网关列出模型及推理档位，从结果中查找所需模型 |
+
 % parity:legacy-names:end
 
 ## 保留的兼容入口
@@ -64,6 +67,22 @@
 ### 自定义 `AgentEngine.create_agent()` 的签名
 
 0.9.1 的 `AgentTool.execute()` 以 `create_agent(profile, save=False)` 调用引擎。1.0 总是额外传入关键字参数 `register=False`，需要时还会传 `gateway_name`、`approve`、`path_policy`。如果你继承 `AgentEngine` 并把 `create_agent` 覆写成只接受 `(profile, save)`，`AgentTool` 调用时会抛出 `TypeError`，并以 `is_error=True` 的工具结果回传给模型。1.0 开发早期曾用 `inspect.signature` 探测签名后静默降级，这一探测已经移除。请让覆写方法接受并转发 `**kwargs`。
+
+### 固定角色注册与只读工具
+
+`AgentTool.execute(prompt, path_policy=...)` 仍可直接同步调用。使用 `engine.register_tool(role)` 注册后，角色归入本地工具目录，与本地及 MCP 工具共用名称冲突检查。若原 Profile 名称含中文，构造时显式传入 ASCII 名称（如 `name="reviewer"`），并将调用方 Profile 白名单中的名称更新为 `agent_reviewer`。Profile 名称和角色说明仍可使用中文。
+
+请在角色所属的引擎或其 `with_mcp()` 视图中注册角色。跨独立引擎注册会抛出 `ValueError`。视图创建时复制本地目录，后续注册只对执行注册的引擎或视图生效。
+
+自定义本地工具需要显式声明 `read_only=True` 才会获得只读工具权限。`concurrency_safe` 继续控制调度。自定义委派流程应同时核对所选 Profile 与派发会话的工具权限，尤其是从固定角色继续派发的流程。嵌套委派受祖先授权上限约束。
+
+### 更新自定义委派流程
+
+在自定义 Profile 的 `tools` 白名单与自定义 Skill 的提示词中，手动将 `subagent` 改为 `consult`，将 `list_subagent_models` 改为 `list_models`。源码自带的 `ask-all` 与 `dev-flow` 已迁移。咨询调用应删除 `profile`、`read_only` 和 `max_depth`，发现调用应删除 `model`。旧工具名和旧参数都会明确报错。
+
+原来通过 `read_only=False` 委派的写操作，应由主会话执行或交给宿主注册并授权的可写固定角色。需要指定独立 Profile 时，可由宿主通过 `AgentTool` 绑定。旧会话 JSON 仍可读取，历史调用和结果保留原始记录。若当前 Profile 仍配置旧工具名，开始新一轮或派发固定角色时会提示更新 Profile，修改后即可继续对话。
+
+直接导入工具的 Python 代码改用 `from vnag.tools.subagent_tools import consult, list_models`。原有的 `run_subagent` 和 `list_subagent_models` 不再提供别名。
 
 ### 工具参数坏 JSON 不再静默变空字典
 

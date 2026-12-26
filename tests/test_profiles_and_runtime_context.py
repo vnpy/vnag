@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from vnag.agent import AgentTool
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
@@ -56,8 +57,8 @@ _EXPECTED_14_TOOLS: tuple[str, ...] = (
     "web_fetch",
     "write_todos",
     "ask_user",
-    "subagent",
-    "list_subagent_models",
+    "consult",
+    "list_models",
 )
 _ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_14_TOOLS, "get_skill")
 
@@ -243,9 +244,9 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
         ("web_fetch",),
         ("web_search", "web_fetch"),
         ("edit", "apply_patch"),
-        ("subagent",),
-        ("list_subagent_models",),
-        ("subagent", "list_subagent_models"),
+        ("consult",),
+        ("list_models",),
+        ("consult", "list_models"),
         CODING_CORE_TOOLS,
         (*CODING_CORE_TOOLS, IMAGE_READ_TOOL),
         _EXPECTED_14_TOOLS,
@@ -253,6 +254,7 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
     for subset in subsets:
         prompt_text = build_system_prompt(subset, include_runtime_context=False)
         assert _mentioned_known_tools(prompt_text) == set(subset)
+        assert not any(_mentions_tool(prompt_text, name) for name in ("subagent", "list_subagent_models"))
 
     assert "cat" in CODING_SYSTEM_PROMPT and "find" in CODING_SYSTEM_PROMPT and "rg" in CODING_SYSTEM_PROMPT
     assert "安全策略" in CODING_SYSTEM_PROMPT
@@ -293,7 +295,7 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
     )
 
 
-def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
+def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
     tmp_path: Path,
 ) -> None:
     ws: Path = (tmp_path / "ws_sub").resolve()
@@ -333,7 +335,7 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
     assert req_c.messages[0].content == "显式覆写提示"
     assert req_m.messages[0].content == "直接赋值覆写提示"
 
-    # 2. 工厂 build_agentic_profile(ws) 派生只读子代理 + 递归达 max_depth=2 移除 subagent
+    # 达到默认深度时，请求目录和动态提示词同时隐藏 consult。
     gw_depth = _MockGateway(
         streams=[
             [
@@ -342,8 +344,8 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-d1",
-                            name="subagent",
-                            arguments={"task": "一层只读分析", "read_only": True, "max_depth": 2},
+                            name="consult",
+                            arguments={"task": "一层只读分析"},
                         )
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -355,13 +357,19 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-d2",
-                            name="subagent",
-                            arguments={"task": "二层只读核验", "read_only": True},
+                            name="consult",
+                            arguments={"task": "二层只读核验"},
                         )
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
+            [Delta(
+                id="d2",
+                tool_calls=[ToolCall(id="tc-d3", name="consult", arguments={"task": "三层只读核验"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )],
+            [Delta(id="d3-end", content="三层完成", finish_reason=FinishReason.STOP)],
             [Delta(id="d2-end", content="二层完成", finish_reason=FinishReason.STOP)],
             [Delta(id="d1-end", content="一层完成", finish_reason=FinishReason.STOP)],
             [Delta(id="d0-end", content="顶层汇总", finish_reason=FinishReason.STOP)],
@@ -376,16 +384,14 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
     finally:
         parent_factory.close()
 
-    req_d0, req_d1, req_d2 = gw_depth.requests[0], gw_depth.requests[1], gw_depth.requests[2]
-    for req in (req_d0, req_d1, req_d2):
+    assert len(gw_depth.requests) == 7
+    for depth, req in enumerate(gw_depth.requests[:4]):
         schema_names: set[str] = {s.name for s in req.tool_schemas if s.name != "get_skill"}
         assert _mentioned_known_tools(req.messages[0].content) == schema_names
         assert f"- cwd: {ws}" in req.messages[0].content
-    assert "subagent" in {s.name for s in req_d1.tool_schemas}
-    assert "subagent" not in {s.name for s in req_d2.tool_schemas}
-    assert "subagent" not in _mentioned_known_tools(req_d2.messages[0].content)
+        assert ("consult" in schema_names) is (depth < 3)
 
-    # 3. 可写子代理（read_only=False）继续派发只读孙代理（read_only=True）：孙代理零写工具泄露
+    # 可写固定角色使用 consult 时，孙会话仅获得只读工具。
     gw_wr = _MockGateway(
         streams=[
             [
@@ -394,8 +400,8 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-w1",
-                            name="subagent",
-                            arguments={"task": "可写子任务", "read_only": False},
+                            name="agent_worker",
+                            arguments={"prompt": "可写子任务"},
                         )
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -407,8 +413,8 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-r2",
-                            name="subagent",
-                            arguments={"task": "只读孙任务", "read_only": True},
+                            name="consult",
+                            arguments={"task": "只读孙任务"},
                         )
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -421,7 +427,9 @@ def test_dynamic_marker_model_copy_and_multilevel_subagent_tool_sync(
     )
     eng_wr = AgentEngine(gw_wr, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
     eng_wr.init()
-    parent_wr = eng_wr.create_agent(agentic_profile, save=False)
+    worker = AgentTool(eng_wr, agentic_profile, "mock-model", name="worker")
+    eng_wr.register_tool(worker)
+    parent_wr = eng_wr.create_agent(Profile(name="主助手", prompt="系统", tools=[worker.name]), save=False)
     parent_wr.set_model("mock-model")
     try:
         assert parent_wr.invoke("先写后只读").content == "父完成"
@@ -458,7 +466,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
             [
                 Delta(
                     id="ctx-1",
-                    tool_calls=[ToolCall(id="ctx-sub", name="subagent", arguments={"task": "查上下文", "read_only": True})],
+                    tool_calls=[ToolCall(id="ctx-sub", name="consult", arguments={"task": "查上下文"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],

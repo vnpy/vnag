@@ -16,6 +16,7 @@ from vnag.cli import runner as cli_runner
 from vnag.constant import DeltaEvent, FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
+from vnag.local import LocalTool
 from vnag.object import (
     Delta,
     ModelInfo,
@@ -699,9 +700,14 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     eng_probe = AgentEngine(gw_probe, home_dir=home_dir)
     eng_probe.init()
     try:
+        eng_probe.register_tool(LocalTool(lambda: "", name="parallel", concurrency_safe=True))
+        eng_probe.register_tool(LocalTool(lambda: "", name="serial", read_only=True))
+        assert not cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="a", name="parallel", arguments={}))
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="b", name="serial", arguments={}))
         assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="1", name="get_skill", arguments={"skill_name": "cli-demo-skill"})) is True
         assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="2", name="write_todos", arguments={})) is True
-        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="3", name="subagent", arguments={"task": "x", "read_only": False})) is False
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="3", name="consult", arguments={"task": "x"}))
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="models", name="list_models", arguments={}))
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="4", name="write", arguments={})) is True
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="5", name="edit", arguments={})) is True
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="6", name="apply_patch", arguments={})) is True

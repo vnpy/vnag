@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from vnag.agent import AgentTool
 from vnag.constant import AttachmentKind, FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
@@ -43,6 +44,7 @@ from vnag.tui.worker import (
     TuiTurnTracer,
     format_tool_card_input,
     sanitize_tool_arguments,
+    summarize_tool_call,
 )
 
 
@@ -166,6 +168,9 @@ def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp
     assert safe["headers"][0]["password"] == "***"
     assert safe["headers"][0]["ok"] == "v"
 
+    assert summarize_tool_call("consult", {"task": "检查边界", "model": "mock"}, cwd=tmp_path) == "mock: 检查边界"
+    assert summarize_tool_call("list_models", {}, cwd=tmp_path) == "已注册网关"
+
     # edit 拟议 Diff 且明确提示 replace_all=True
     edit_call = ToolCall(
         id="e1",
@@ -208,11 +213,17 @@ def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_pat
                 role=Role.ASSISTANT,
                 thinking="先读文件",
                 content="正在查看",
-                tool_calls=[ToolCall(id="r1", name="read", arguments={"path": "foo.py"})],
+                tool_calls=[
+                    ToolCall(id="r1", name="read", arguments={"path": "foo.py"}),
+                    ToolCall(id="legacy", name="list_subagent_models", arguments={"gateway": "peer"}),
+                ],
             ),
             Message(
                 role=Role.USER,
-                tool_results=[ToolResult(id="r1", name="read", content="1: x = 1", is_error=False)],
+                tool_results=[
+                    ToolResult(id="r1", name="read", content="1: x = 1", is_error=False),
+                    ToolResult(id="legacy", name="list_subagent_models", content="旧模型清单"),
+                ],
             ),
             Message(role=Role.ASSISTANT, content="文件内容为 `x = 1`。"),
         ],
@@ -222,9 +233,12 @@ def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_pat
     assert [e.kind for e in entries] == ["summary", "user", "assistant", "assistant"]
     assert "已压缩前 2 条" in entries[0].content
     assert entries[2].thinking == "先读文件"
-    assert len(entries[2].tools) == 1
+    assert len(entries[2].tools) == 2
     assert entries[2].tools[0].status == "completed"
     assert "1: x = 1" in entries[2].tools[0].output_preview
+    legacy = entries[2].tools[1]
+    assert legacy.name == "list_subagent_models" and legacy.status == "completed"
+    assert "旧模型清单" in legacy.output_preview
 
 
 async def _wait_for(predicate: Any, pilot: Any, *, timeout: float = 4.0) -> None:
@@ -1425,6 +1439,8 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
     try:
         profile = engine.get_profile("全能助手")
         assert profile is not None
+        worker = AgentTool(engine, profile, "mock-model", name="worker")
+        engine.register_tool(worker)
         agent = engine.create_agent(profile, save=False, path_policy=policy)
 
         events: list[object] = []
@@ -1440,20 +1456,20 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         gate.begin_turn(1)
         approve = gate.create_approve_callback(agent)
 
-        # auto_edits 自动放行本地工作区编辑、get_skill 与只读 subagent，不触发弹窗
+        # auto_edits 自动放行本地工作区编辑、get_skill 与咨询。
         assert approve(ToolCall(id="w1", name="write", arguments={"path": "a.txt", "content": "x"})) is True
         assert approve(ToolCall(id="e1", name="edit", arguments={"path": "a.txt", "old_string": "x", "new_string": "y"})) is True
         assert approve(ToolCall(id="p1", name="apply_patch", arguments={"patch": ""})) is True
         assert approve(ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "demo"})) is True
-        assert approve(ToolCall(id="sub_ro", name="subagent", arguments={"task": "inspect", "read_only": True})) is True
+        assert approve(ToolCall(id="consult", name="consult", arguments={"task": "inspect"})) is True
         assert events == []
 
-        # run_shell 与可写 subagent 在 auto_edits 下仍必须弹窗审批
+        # 命令与可写固定角色要经过审批。
         assert approve(ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"})) is False
-        assert approve(ToolCall(id="sub_rw", name="subagent", arguments={"task": "edit", "read_only": False})) is False
+        assert approve(ToolCall(id="role", name=worker.name, arguments={"prompt": "edit"})) is False
         assert len(events) == 2
         assert isinstance(events[0], ApproveRequested) and events[0].tool_name == "run_shell"
-        assert isinstance(events[1], ApproveRequested) and events[1].tool_name == "subagent"
+        assert isinstance(events[1], ApproveRequested) and events[1].tool_name == worker.name
 
         # 切到 ask 对 write 选 deny_always 后，再切回 auto_edits 或 full_auto 仍须尊重显式永久拒绝
         gate.permission_mode = "ask"

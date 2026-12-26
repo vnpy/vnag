@@ -33,7 +33,7 @@
 
 ## 内置工具
 
-`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool`，另两个子代理工具 `subagent` 和 `list_subagent_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约，1.0 冻结不改（例如 `run_shell` 在 Windows 上实际调用 PowerShell，但名字保持不变）。
+`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool`，模型咨询工具 `consult` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约。`run_shell` 在 Windows 上调用 PowerShell，工具 ID 同样为 `run_shell`。
 
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -49,8 +49,8 @@
 | `web_fetch` | `vnag/tools/web_tools.py` | 是 | 无 | 经 Jina Reader 抓取网页并转为 Markdown |
 | `write_todos` | `vnag/tools/todo_tools.py` | 否 | 无 | 声明式覆盖当前任务的待办列表 |
 | `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问，需要宿主提供 `ask_handler` |
-| `subagent` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 派发临时子代理；仅 `read_only=True` 的调用并发执行 |
-| `list_subagent_models` | `vnag/tools/subagent_tools.py` | 是 | 无 | 列出已注册网关、模型与推理档位 |
+| `consult` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 用临时子会话并发收集只读咨询意见 |
+| `list_models` | `vnag/tools/subagent_tools.py` | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
 
 使用 `read` 续读时，请用页脚给出的 `offset`。行号从 1 开始，路径、行号、换行和页脚也占用 50 KiB 的输出预算，所以一页可能少于 `limit` 行。单行超过 2000 个字符时只显示前 2000 个字符和截断提示，下一行仍按原文件行号计数。
 
@@ -73,7 +73,7 @@
 
 ## 告警码
 
-`vnag.constant.WarningCode` 的全部 9 个成员，即 `DeltaEvent.WARNING` 载荷中的 `payload["code"]`。“致命”列为“是”的成员组成 `FATAL_WARNING_CODES`：出现即判定本轮未正常完成，`TaskAgent.invoke()` 记为错误，无头 CLI 返回退出码 1，`subagent` 与 `AgentTool` 以 `is_error=True` 回传。ACP 对 `max_iterations` 单独处理，返回 `stopReason="max_turn_requests"`。
+`vnag.constant.WarningCode` 的全部 9 个成员，即 `DeltaEvent.WARNING` 载荷中的 `payload["code"]`。“致命”列为“是”的成员组成 `FATAL_WARNING_CODES`：出现即判定本轮未正常完成，`TaskAgent.invoke()` 记为错误，无头 CLI 返回退出码 1，`consult` 与 `AgentTool` 以 `is_error=True` 回传。ACP 对 `max_iterations` 单独处理，返回 `stopReason="max_turn_requests"`。
 
 | 告警码 | 成员 | 致命 | 触发场景 |
 | :--- | :--- | :--- | :--- |

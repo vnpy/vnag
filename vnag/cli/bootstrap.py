@@ -23,7 +23,6 @@ from ..policy import (
 )
 from ..profile import agentic_profile
 from ..skill import SkillManager
-from ..tools.subagent_tools import SUBAGENT_TOOL_NAME
 from ..utility import get_default_home_dir, load_json, save_json
 
 CLI_SETTING_FILENAME: Final[str] = "cli_setting.json"
@@ -375,9 +374,8 @@ def is_read_only_tool_call(engine: AgentEngine, tool_call: ToolCall) -> bool:
     """判断工具调用是否属于无工作区副作用的本地只读、技能读取或待办操作（与 ACP 只读规则对齐）。"""
     if tool_call.name in ("write_todos", SkillManager.TOOL_NAME):
         return True
-    if tool_call.name == SUBAGENT_TOOL_NAME and tool_call.arguments.get("read_only", True) is not True:
-        return False
-    return engine.is_tool_concurrency_safe(tool_call.name)
+    local = engine.get_local_tool(tool_call.name)
+    return local is not None and local.read_only
 
 
 def is_workspace_edit_tool_call(engine: AgentEngine, tool_call: ToolCall) -> bool:

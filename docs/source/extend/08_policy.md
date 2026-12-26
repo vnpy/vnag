@@ -89,11 +89,11 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 工具被分成三类（`vnag.cli.bootstrap.is_read_only_tool_call` 与 `is_workspace_edit_tool_call`）：
 
-- **只读工具**：标了 `concurrency_safe=True` 的本地工具，加上 `write_todos` 和技能入口 `get_skill`；`read_only=False` 的 `subagent` 调用除外。
+- **只读工具**：CLI、TUI 和 ACP 按本地工具的 `read_only=True` 声明放行，例如 `consult` 和 `list_models`。这些宿主也把 `write_todos` 和 `get_skill` 归为只读审批。
 - **工作区编辑**：`write`、`edit`、`apply_patch` 这 3 个本地文件工具，且会话的 `PathPolicy` 工作区与宿主当前目录一致。
-- **其他写入与执行**：其余全部，例如 `run_shell`、MCP 工具、智能体工具。
+- **其他写入与执行**：其余全部，例如 `run_shell`、MCP 工具和默认可写的固定角色。
 
-`ask_user` 无论哪一档都直接放行。
+`ask_user` 无论哪一档都直接放行。ACP 的 Plan 模式另有工具白名单。模型发现 `list_models` 可用，`consult` 和固定角色的派发会被拒绝。
 
 | 权限模式 | 只读工具 | 工作区编辑 | 其他写入与执行 | 默认用于 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -140,6 +140,7 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 | `evaluate_tool_permission`、`VALID_PERMISSION_MODES`、`WORKSPACE_EDIT_TOOLS`、`matches_workspace_policy` | `vnag/policy.py` | 四档权限纯决策 |
 | `is_read_only_tool_call`、`is_workspace_edit_tool_call` | `vnag/cli/bootstrap.py` | 工具分类 |
 | `TaskAgent._check_approval` | `vnag/agent.py` | 审批回调的 fail-closed 处理 |
+| `get_cancel_check` | `vnag/interaction.py` | MCP、终端和审批等待共用的当前轮及祖先取消检查 |
 | `AskPayload`、`AskHandler`、`use_ask_handler`、`get_ask_handler` | `vnag/interaction.py` | 交互回调契约 |
 | `ask_user` | `vnag/tools/interaction_tools.py` | 工具侧如何调用处理器 |
 | `create_headless_approve` | `vnag/cli/runner.py` | 无头宿主的审批实现 |

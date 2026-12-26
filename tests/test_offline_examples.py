@@ -48,7 +48,10 @@ EXAMPLES: Final[Path] = ROOT / "examples"
         ),
         (
             "agent/run_multi_model_subagent.py", ("--offline",),
-            ("综合多模型并行圆桌意见", "risk_model/deepseek-reasoner", "exec_model/claude-sonnet", "裁决"),
+            (
+                "已查询两个候选网关的模型", "综合多模型并行圆桌意见",
+                "risk_model/deepseek-reasoner", "exec_model/claude-sonnet", "裁决",
+            ),
         ),
         (
             "cli/run_headless_cli_offline.py", (),

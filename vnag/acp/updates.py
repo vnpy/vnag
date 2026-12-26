@@ -22,7 +22,7 @@ type _ToolCallKey = tuple[str, str]  # (模型侧 call_id, tool_name)
 _TOOL_KINDS: Final[dict[str, str]] = {
     "read": "read",
     "read_image": "read",
-    "list_subagent_models": "read",
+    "list_models": "read",
     "get_skill": "read",
     "glob": "search",
     "grep": "search",
@@ -33,7 +33,7 @@ _TOOL_KINDS: Final[dict[str, str]] = {
     "web_search": "fetch",
     "web_fetch": "fetch",
     "write_todos": "think",
-    "subagent": "think",
+    "consult": "think",
 }
 
 _PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -121,10 +121,11 @@ def describe_tool_call(
             return f"联网搜索: {_preview_text(arguments.get('query', ''))} [副作用: 外部只读请求]"
         case "web_fetch":
             return f"抓取网页: {_preview_text(arguments.get('url', ''))} [副作用: 外部只读请求]"
-        case "subagent":
-            read_only: bool = arguments.get("read_only", True) is True
-            mode_label: str = "只读" if read_only else "可写"
-            return f"派发{mode_label}子代理: {_preview_text(arguments.get('task', ''))}"
+        case "consult":
+            return f"只读咨询: {_preview_text(arguments.get('task', ''))}"
+        case "list_models":
+            target = _preview_text(arguments.get("gateway") or "已注册网关")
+            return f"查询模型目录: {target}"
         case "write_todos":
             return "更新任务待办清单"
         case _:

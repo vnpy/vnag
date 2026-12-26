@@ -13,11 +13,11 @@ import threading
 import time
 from typing import IO, Any, Final
 
+from ..interaction import get_cancel_check
 from ..local import LocalTool
 from ..object import ToolError
 from ..policy import PathPolicy, resolve_path_policy
 from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
-from .subagent_tools import get_active_subagent_context
 
 # 输出截断与后台环形缓冲上限
 _MAX_OUTPUT_DEFAULT: Final[int] = 50_000  # 单位：字节
@@ -331,8 +331,7 @@ def run_shell(  # noqa: C901
     deadline: float = time.monotonic() + timeout
     timed_out: bool = False
     cancelled: bool = False
-    sub_ctx = get_active_subagent_context()
-    aborted_check = sub_ctx.aborted_check if sub_ctx is not None else None
+    aborted_check = get_cancel_check()
     try:
         while True:
             if aborted_check is not None and aborted_check():

@@ -33,7 +33,7 @@ CLI、TUI、ACP 共用 `vnag/cli/bootstrap.py` 的 `bootstrap_engine()`：
 
 - 运行目录取 `--home-dir` 参数，默认**固定为** `~/.vnag`，不受当前目录下 `.vnag/` 影响（`resolve_home_dir_arg()`）。
 - 主网关按“显式 `--gateway` → `cli_setting.json` → `ui_setting.json` → 第一个存在 `connect_*.json` 的网关 → `OpenAI`”的顺序确定（`resolve_primary_gateway_name()`）。
-- 其余所有配置了 `connect_*.json` 的网关一并注册，供 `/gateway` 切换和 `subagent` 跨模型使用。
+- 其余所有配置了 `connect_*.json` 的网关一并注册，供 `/gateway` 切换和 `consult` 跨模型使用。
 
 GUI 走 `vnag/gui/factory.py` 的 `create_gateway()` 与 `register_configured_gateways()`，构造 `AgentEngine(gateway)` 时不传 `home_dir`，因此沿用库层默认规则（当前目录 `.vnag/` 优先，第 18 章）。
 

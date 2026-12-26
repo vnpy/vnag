@@ -929,6 +929,49 @@ def test_concurrent_readonly_task_captures_turn_cancel_event_across_turns(
         agent.close()
 
 
+def test_retired_delegation_tools_preserve_history_and_reject_replay(tmp_path: Path) -> None:
+    old_calls = [
+        ToolCall(id="old-write", name="subagent", arguments={"task": "修改", "read_only": False}),
+        ToolCall(id="old-list", name="list_subagent_models", arguments={"gateway": "main"}),
+    ]
+    removed = ToolCall(id="removed", name="consult", arguments={"task": "修改", "read_only": False})
+    calls = [*old_calls, removed]
+    gateway = _ScriptedGateway([[Delta(id="new", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)], _stop("结束")])
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.init()
+    profile = Profile(name="旧配置", prompt="系统", tools=[call.name for call in old_calls])
+    assert engine.add_profile(profile)
+    agent = engine.create_agent(profile, save=True)
+    agent.set_model("mock")
+    history = [
+        Message(role=Role.USER, content="旧任务"),
+        Message(role=Role.ASSISTANT, tool_calls=old_calls),
+        Message(role=Role.USER, tool_results=[ToolResult(id=c.id, name=c.name, content="旧结果") for c in old_calls]),
+        Message(role=Role.ASSISTANT, content="完成"),
+    ]
+    agent.messages.extend(history)
+    agent.save_session()
+    engine.release_agent(agent.id)
+    try:
+        restored = engine.get_agent(agent.id)
+        assert restored is not None and restored.messages[-4:] == history
+        with pytest.raises(ValueError, match="consult"):
+            restored.invoke("尚未迁移")
+        assert restored.messages[-4:] == history and not gateway.requests
+
+        restored.profile.tools = ["consult", "list_models"]
+        assert restored.invoke("拒绝旧调用").content == "结束"
+        results = gateway.requests[-1].messages[-1].tool_results
+        assert [(result.id, result.is_error) for result in results] == [(call.id, True) for call in calls]
+        assert "consult" in results[0].content and "list_models" in results[1].content
+        assert "read_only" in results[2].content and len(gateway.requests) == 2
+        for call in old_calls:
+            with pytest.raises(ValueError, match=call.name):
+                engine.register_tool(tool(name=call.name)(lambda: "不应执行"))
+    finally:
+        engine.close()
+
+
 def test_agent_tool_shared_stream_collection_and_ephemeral_cleanup(
     tmp_path: Path,
 ) -> None:

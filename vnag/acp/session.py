@@ -23,7 +23,7 @@ from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolv
 from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
-from ..interaction import AskPayload
+from ..interaction import AskPayload, get_cancel_check
 from ..mcp import McpManager
 from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolError, Usage
 from ..policy import (
@@ -34,7 +34,6 @@ from ..policy import (
     matches_workspace_policy,
 )
 from ..tools.helpers.file_image import IMAGE_MAX_BYTES, inspect_image_bytes
-from ..tools.subagent_tools import get_active_subagent_context
 from .config import (
     _PLAN_READ_ONLY_TOOLS,
     DEFAULT_REASONING_VALUE,
@@ -999,17 +998,16 @@ class AcpSession:
         acp_id: str = self._tracer.current_tool_call_id(tool_call)
         is_read_only_local: bool = is_read_only_tool_call(self._session_engine, tool_call)
 
-        # Plan 模式下在执行层硬拒绝所有非只读规划白名单工具（写文件、命令执行、外部 MCP 与可写子代理）
+        # 只读声明不授予 Plan 权限，咨询和固定角色仍须在退出 Plan 后派发。
         if self._mode == "plan" and (not is_read_only_local or tool_call.name not in _PLAN_READ_ONLY_TOOLS):
-            raise ToolError("当前处于 plan 只读规划模式，禁止执行写文件、命令执行或外部写操作")
+            raise ToolError("当前处于 plan 只读规划模式，只能执行规划白名单内的工具")
 
         # 本地只读安全工具、技能读取与待办清单直接放行
         if is_read_only_local:
             self._tracer.mark_in_progress(acp_id)
             return True
 
-        subagent_context = get_active_subagent_context()
-        parent_aborted = subagent_context.aborted_check if subagent_context is not None else None
+        parent_aborted = get_cancel_check()
 
         approval_token: object = object()
         auto_allowed: bool = False

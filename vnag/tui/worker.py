@@ -253,10 +253,12 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
             return _preview_one_line(arguments.get("query", ""))
         case "web_fetch":
             return _preview_one_line(arguments.get("url", ""))
-        case "subagent":
-            role: str = str(arguments.get("model") or arguments.get("gateway") or "subagent")
-            prompt: str = str(arguments.get("prompt") or arguments.get("task") or "")
-            return _preview_one_line(f"{role}: {prompt}")
+        case "consult":
+            return _preview_one_line(
+                f"{arguments.get('model') or arguments.get('gateway') or 'consult'}: {arguments.get('task', '')}"
+            )
+        case "list_models":
+            return _preview_one_line(arguments.get("gateway") or "已注册网关")
         case _:
             if not arguments:
                 return ""

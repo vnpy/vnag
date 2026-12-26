@@ -6,6 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 import contextvars
 from dataclasses import dataclass, field
+from functools import cached_property
 import inspect
 from pathlib import Path
 import threading
@@ -34,8 +35,8 @@ from .compaction import (
 )
 from .constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role, WarningCode
 from .gateway import sanitize_diagnostic
-from .interaction import AskHandler, use_ask_handler
-from .local import is_async_callable
+from .interaction import AskHandler, active_tool_context, get_cancel_check, use_ask_handler
+from .local import RETIRED_TOOLS, is_async_callable
 from .object import (
     Attachment, Delta, Message, ModelInfo, Profile, Request, Response,
     Session, ToolCall, ToolError, ToolResult, ToolSchema, Usage,
@@ -48,23 +49,24 @@ from .profile import (
     is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context,
 )
 from .retry import MAX_TRANSIENT_RETRIES, compute_retry_delay, is_context_overflow_error, is_transient_error
-from .skill import parse_skill_catalog
+from .skill import SkillManager, parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
-from .tools.subagent_tools import (
-    DEFAULT_MAX_SUBAGENT_DEPTH, SUBAGENT_TOOL_NAME,
-    SubagentContext, collect_child_stream, get_active_subagent_context,
-    use_subagent_context, validate_subagent_tool_call,
-)
+from .tools.subagent_tools import RoleTool, _run_role, _tool_scope, collect_child_stream as collect_child_stream
 from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
 
+# 宿主可在审批期间自行调用工具，只有待分发的原始调用受本轮绑定约束。
+_dispatching_call: contextvars.ContextVar[ToolCall | None] = contextvars.ContextVar(
+    "vnag_dispatching_call", default=None,
+)
+
 type ToolApproveCallback = Callable[[ToolCall], bool]
 # 模型能力元数据缓存，键序：(生效网关标识, 模型 ID, 是否允许触发 list_models 在线发现)
 type _ModelInfoCache = dict[tuple[str, str, bool], ModelInfo | None]
 
-MAX_TOOL_CONCURRENCY: Final[int] = 8  # 单批次只读工具并发线程池上限
+MAX_TOOL_CONCURRENCY: Final[int] = 8  # 单批次并发安全工具的线程数上限
 MAX_PROTOCOL_ERROR_STREAK: Final[int] = 3  # 连续整批协议错误触发熔断的阈值
 MAX_COMPACTION_FAIL_STREAK: Final[int] = 2  # 单轮连续主动摘要失败触发冷却的阈值
 
@@ -361,8 +363,13 @@ class TaskAgent:
             user_message: Message = Message(role=Role.USER, content=prompt, attachments=user_attachments)
             if self.session.gateway_name:
                 self.engine.get_gateway(self.session.gateway_name)
-            tool_schemas: list[ToolSchema] = self._get_tool_schemas()
-            allowed_tools: tuple[str, ...] = tuple(dict.fromkeys(schema.name for schema in tool_schemas))  # 按声明顺序去重
+
+            local_names = frozenset(self.engine.get_local_schemas())
+            tool_schemas = self._get_tool_schemas()
+            allowed_tools = tuple(dict.fromkeys(schema.name for schema in tool_schemas))
+            tool_scope = _tool_scope(
+                self, self._path_policy, turn_cancel, allowed_tools, schemas=tool_schemas, local_names=local_names,
+            )
 
             if self._is_turn_aborted(turn_cancel):
                 return
@@ -585,11 +592,13 @@ class TaskAgent:
                                 break
 
                             self._record_tool_start(pending_tools, index, tool_call)
-                            policy_denied, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
+                            # 审批和执行共享本轮快照，向宿主 yield 前恢复外层上下文。
+                            with tool_scope():
+                                policy_denied, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
+                                denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
+
                             if not tool_call.parse_error and not is_protocol_error:
                                 batch_all_protocol_errors = False
-
-                            denied: ToolResult | None = policy_denied or self._check_approval(tool_call)
                             if self._is_turn_aborted(turn_cancel):
                                 break
                             if denied is not None:
@@ -600,7 +609,8 @@ class TaskAgent:
                         if self._is_turn_aborted(turn_cancel):
                             break
 
-                        self._execute_tool_batch(calls_to_run, pending_tools, allowed_tools=allowed_tools)
+                        with tool_scope():
+                            self._execute_tool_batch(calls_to_run, pending_tools, allowed_tools=allowed_tools)
                         if self._is_turn_aborted(turn_cancel):
                             break
 
@@ -893,8 +903,7 @@ class TaskAgent:
         """判断当前轮次或任意祖先父会话是否已触发中止信号；祖先中止时同步置位本轮取消态。"""
         if self.aborted or self._cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
             return True
-        active: SubagentContext | None = get_active_subagent_context()
-        if active is not None and active.aborted_check is not None and active.aborted_check():
+        if (parent_aborted := get_cancel_check()) is not None and parent_aborted():
             self.abort_stream()
             return True
         return False
@@ -908,8 +917,7 @@ class TaskAgent:
 
     def _wait_retry_delay(self, turn_cancel: threading.Event, delay: float) -> bool:
         """可取消等待退避延迟；子代理执行期同步感知父会话中止信号，返回 True 表示已中止。"""
-        active: SubagentContext | None = get_active_subagent_context()
-        parent_aborted = active.aborted_check if active is not None else None
+        parent_aborted = get_cancel_check()
         if parent_aborted is None:
             return self.aborted or turn_cancel.is_set() or (delay > 0.0 and turn_cancel.wait(delay)) or self.aborted
         deadline: float = time.monotonic() + delay
@@ -1632,94 +1640,69 @@ class TaskAgent:
         if delta.finish_reason:
             step.finish_reason = delta.finish_reason
 
-    def _build_subagent_context(self, *, cancel_event: threading.Event | None = None) -> SubagentContext:
-        """构造当前工具执行期的父代理快照，透传每轮独立取消信号、深度与只读白名单。"""
-        active: SubagentContext | None = get_active_subagent_context()
-        parent_aborted = active.aborted_check if active is not None else None
-        turn_cancel: threading.Event = self._cancel_event if cancel_event is None else cancel_event
-
-        def _is_aborted() -> bool:
-            return turn_cancel.is_set() or (parent_aborted() if parent_aborted is not None else False)
-
-        return SubagentContext(
-            engine=self.engine,
-            parent_profile=self.profile,
-            parent_gateway_name=self.session.gateway_name,
-            parent_model=self.session.model,
-            parent_reasoning_effort=self._resolve_reasoning_effort(),
-            parent_approve=self.approve,
-            parent_spill_dir=self.get_spill_dir(),
-            parent_path_policy=self._path_policy,
-            depth=active.depth if active is not None else 0,
-            max_depth=active.max_depth if active is not None else DEFAULT_MAX_SUBAGENT_DEPTH,
-            force_read_only=active.force_read_only if active is not None else False,
-            allowed_tools=active.allowed_tools if active is not None else None,
-            aborted_check=_is_aborted,
-        )
-
     def _evaluate_tool_access(
         self, tool_call: ToolCall, allowed_tools: tuple[str, ...] | None = None
     ) -> tuple[ToolResult | None, bool]:
-        """校验子代理边界、工具白名单与目录可用性，返回 `(拒绝结果或 None, 是否属于协议错误)`。"""
-        allowed: tuple[str, ...] = (
-            tuple(dict.fromkeys(schema.name for schema in self._get_tool_schemas()))
-            if allowed_tools is None
-            else allowed_tools
+        """审批前和执行前复核本轮工具权限与目录状态，区分协议错误和工具下线。"""
+        allowed = (
+            allowed_tools if allowed_tools is not None
+            else tuple(dict.fromkeys(schema.name for schema in self._get_tool_schemas()))
         )
-        safe_name: str = sanitize_diagnostic(tool_call.name, max_len=MAX_TOOL_NAME_HINT_CHARS)
+        context = active_tool_context.get()
 
-        # 子代理越界与未授权工具属于协议错误；轮中目录临时下线不计入协议熔断
-        is_protocol_error: bool = False
-        reason: str | None = validate_subagent_tool_call(self.engine, tool_call)
-        if reason is not None:
-            is_protocol_error = True
-        elif tool_call.name not in allowed:
-            reason = f"工具 [{safe_name}] 未被当前会话授权或不存在"
-            is_protocol_error = True
-        elif not self.engine.has_tool(tool_call.name):
-            reason = f"工具 [{safe_name}] 当前已不可用或已从目录移除"
+        def permitted(name: str) -> bool:
+            # 本轮目录只限制上限，宿主仍可在审批期间撤销授权。
+            if context and context.permits and not context.permits(name):
+                return False
 
-        if reason is None:
+            return self.profile.use_skills if name == SkillManager.TOOL_NAME else name in self.profile.tools
+
+        name = tool_call.name
+        protocol_error = name not in allowed or not permitted(name)
+        if not protocol_error and self.engine.has_tool(name):
             return None, False
-        live_allowed: tuple[str, ...] = tuple(name for name in allowed if self.engine.has_tool(name))
-        denied: ToolResult = ToolResult(
-            id=tool_call.id,
-            name=tool_call.name,
-            content=_format_tool_denied_message(reason, live_allowed),
-            is_error=True,
-        )
-        return denied, is_protocol_error
+
+        detail = "未被当前会话授权或不存在" if protocol_error else "当前已不可用或已从目录移除"
+        reason = f"工具 [{sanitize_diagnostic(name, max_len=MAX_TOOL_NAME_HINT_CHARS)}] {RETIRED_TOOLS.get(name, detail)}"
+        live = tuple(item for item in allowed if permitted(item) and self.engine.has_tool(item))
+        return ToolResult(
+            id=tool_call.id, name=name, content=_format_tool_denied_message(reason, live), is_error=True,
+        ), protocol_error
 
     def _execute_tool(
         self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> ToolResult:
-        """执行单个工具调用，强制校验子代理边界与 Profile 工具白名单，再绑定会话上下文执行。"""
+        """复核授权后在当前会话的溢写、交互和取消边界内执行工具。"""
         denied: ToolResult | None = self._evaluate_tool_access(tool_call, allowed_tools)[0]
         if denied is not None:
             return denied
 
+        token = _dispatching_call.set(tool_call)
         try:
-            # 通过 ContextVar 透传溢写目录、子代理快照与交互处理器
-            subagent_context: SubagentContext = self._build_subagent_context(cancel_event=cancel_event)
+            context = active_tool_context.get()
+            scope = nullcontext if context else _tool_scope(
+                self, self._path_policy, cancel_event or self._cancel_event, allowed_tools,
+            )
             with (
-                use_spill_dir(self.get_spill_dir()),
-                use_subagent_context(subagent_context),
+                scope(), use_spill_dir(self.get_spill_dir()),
                 use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
             ):
-                # 最终执行前仅以只读方式复核本轮与祖先取消信号，绝不在工具线程调用 abort_stream() 污染后续新轮
-                if subagent_context.aborted_check is not None and subagent_context.aborted_check():
+                # 旧工作线程只能检查捕获的信号，不能调用 abort_stream() 中止新轮次。
+                if (cancelled := get_cancel_check()) is not None and cancelled():
                     return ToolResult(
-                        id=tool_call.id,
-                        name=tool_call.name,
-                        content=f"工具 [{tool_call.name}] 已中止，未执行",
-                        is_error=True,
+                        id=tool_call.id, name=tool_call.name, content=f"工具 [{tool_call.name}] 已中止，未执行", is_error=True,
                     )
-                kwargs: dict[str, Any] = {"path_policy": self._path_policy} if self._path_policy is not None else {}
-                return self.engine.execute_tool(tool_call, **kwargs)
+
+                policy = context.path_policy if context else self._path_policy
+                if policy is not None:
+                    return self.engine.execute_tool(tool_call, path_policy=policy)
+                return self.engine.execute_tool(tool_call)
         except Exception as exc:
             msg: str = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}")
             return ToolResult(id=tool_call.id, name=tool_call.name, content=msg, is_error=True)
+        finally:
+            _dispatching_call.reset(token)
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """查询当前 profile 声明的工具 Schema 列表（启用技能时追加去重后的 get_skill）。"""
@@ -1730,27 +1713,22 @@ class TaskAgent:
                 if self.session.messages and self.session.messages[0].role == Role.SYSTEM
                 else {}
             )
-            skill_schema: ToolSchema | None = self.engine.get_skill_schema(known_descriptions=known)
-            if skill_schema is not None:
+            if (skill_schema := self.engine.get_skill_schema(known_descriptions=known)) is not None:
                 schemas.append(skill_schema)
         return schemas
-
-    def _is_concurrent_tool(self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None) -> bool:
-        """判断单次工具调用是否允许进入只读并发批次（未授权、坏 JSON、可写 subagent 与写/未知工具均串行）。"""
-        if tool_call.parse_error or (allowed_tools is not None and tool_call.name not in allowed_tools):
-            return False
-        if tool_call.name == SUBAGENT_TOOL_NAME and tool_call.arguments.get("read_only", True) is not True:
-            return False
-        return self.engine.is_tool_concurrency_safe(tool_call.name)
 
     def _partition_tool_batches(
         self, calls: list[ToolCall], *, allowed_tools: tuple[str, ...] | None = None
     ) -> list[list[tuple[int, ToolCall]]]:
-        """将单轮工具调用切分为连续只读可并发批次与独占串行屏障批次。"""
+        """按轮初目录、JSON 解析状态和并发声明分批，实际权限与参数另行复核。"""
         batches: list[list[tuple[int, ToolCall]]] = []
         last_concurrent: bool = False
         for index, call in enumerate(calls):
-            is_concurrent: bool = self._is_concurrent_tool(call, allowed_tools=allowed_tools)
+            is_concurrent = (
+                not call.parse_error
+                and (allowed_tools is None or call.name in allowed_tools)
+                and self.engine.is_tool_concurrency_safe(call.name)
+            )
             if is_concurrent and last_concurrent:
                 batches[-1].append((index, call))
             else:
@@ -1760,7 +1738,7 @@ class TaskAgent:
 
     def _check_approval(self, tool_call: ToolCall) -> ToolResult | None:
         """在工具执行前运行可选同步审批回调；放行返回 None，拒绝或异常按 fail-closed 返回错误结果。"""
-        if self.approve is None or tool_call.parse_error:
+        if self.approve is None or tool_call.parse_error or self._is_turn_aborted():
             return None
 
         default_deny: str = f"工具 [{tool_call.name}] 未通过审批，已拒绝执行"
@@ -1817,17 +1795,14 @@ class TaskAgent:
         self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
         *, allowed_tools: tuple[str, ...] | None = None,
     ) -> None:
-        """在有界线程池内并发执行同批次只读工具，捕获本轮不可重置取消信号并透传 ContextVar。"""
+        """并发执行同批工具，逐项复制调用上下文并按原下标回填结果。"""
         turn_cancel: threading.Event = self._cancel_event
         executor = ThreadPoolExecutor(max_workers=min(len(items), MAX_TOOL_CONCURRENCY), thread_name_prefix="vnag-tool")
         future_to_index: dict[Future[ToolResult | None], int] = {}
         aborted_or_failed: bool = False
 
-        active_parent = get_active_subagent_context()
-        parent_aborted_check = active_parent.aborted_check if active_parent is not None else None
-
         def _run_if_active(call: ToolCall) -> ToolResult | None:
-            if turn_cancel.is_set() or (parent_aborted_check is not None and parent_aborted_check()):
+            if (cancelled := get_cancel_check()) is not None and cancelled():
                 return None
             return self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=turn_cancel)
 
@@ -1924,15 +1899,20 @@ class AgentTool:
 
     def __init__(
         self, engine: "AgentEngine", profile: Profile, model: str,
-        name: str = "", description: str = "", *, gateway_name: str | None = None,
+        name: str = "", description: str = "", *, gateway_name: str | None = None, read_only: bool = False,
     ) -> None:
-        """初始化智能体工具，可选通过 gateway_name 指定子智能体路由网关。"""
+        """绑定角色、模型和网关，可显式限制为只读角色。"""
+        if not isinstance(read_only, bool):
+            raise TypeError(f"read_only 必须为 bool，实际为 {type(read_only).__name__}")
+
+        # 注册名受本地工具的 ASCII 限制，显示名可以保留中文。
         resolved_name: str = (name or profile.name).replace("_", "-")
         self.name: str = f"agent_{resolved_name}"
         self.description: str = description or f"调用智能体 [{profile.name}] 处理任务"
 
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
+        self._read_only: bool = read_only
         self.model: str = model
         self.gateway_name: str = gateway_name or ""
 
@@ -1942,44 +1922,21 @@ class AgentTool:
             "required": ["prompt"],
         }
 
+    @property
+    def read_only(self) -> bool:
+        """角色构造时绑定的只读限制。"""
+        return self._read_only
+
+    @cached_property
+    def local_tool(self) -> RoleTool:
+        """首次访问时校验注册名。脱离工具上下文直接执行角色时无需注册。"""
+        return RoleTool(self)
+
     def get_schema(self) -> ToolSchema:
         """获取工具的 Schema。"""
         return ToolSchema(name=self.name, description=self.description, parameters=self.parameters)
 
     def execute(self, prompt: str, *, path_policy: PathPolicy | None = None) -> str:
-        """执行子智能体任务，继承活跃父会话审批与中止信号并在退出时自动释放临时会话与日志句柄。"""
+        """同步执行固定角色，继承父审批和取消信号，原样返回正文并关闭临时会话。"""
         validate_path_policy(path_policy)
-        active_context: SubagentContext | None = get_active_subagent_context()
-        parent_approve = active_context.parent_approve if active_context is not None else None
-        parent_aborted: Callable[[], bool] | None = active_context.aborted_check if active_context is not None else None
-        if parent_aborted is not None and parent_aborted():
-            raise ToolError(f"智能体工具 [{self.name}] 任务已随父会话中止")
-
-        kwargs: dict[str, Any] = {"register": False}
-        if self.gateway_name:
-            kwargs["gateway_name"] = self.gateway_name
-        if parent_approve is not None:
-            kwargs["approve"] = parent_approve
-        if path_policy is not None:
-            kwargs["path_policy"] = path_policy.with_spill_dir(None)  # 剥离父 spill_dir，子会话按独立边界溢写
-
-        agent: TaskAgent = self.engine.create_agent(self.profile, save=False, **kwargs)
-        try:
-            agent.set_model(self.model)
-            with use_spill_dir(None):  # 清空外层溢写上下文，防止父会话溢写目录透传给子智能体
-                collected = collect_child_stream(
-                    agent, prompt, aborted_check=parent_aborted,
-                    error_fallback="子智能体流式响应报错", warning_prefix="子智能体触发告警",
-                )
-            if collected.aborted or (parent_aborted is not None and parent_aborted()):
-                raise ToolError(f"智能体工具 [{self.name}] 任务已随父会话中止")
-            if collected.fatal_errors or collected.finish_reason in (FinishReason.ERROR, FinishReason.UNKNOWN):
-                reason: str = (
-                    "; ".join(collected.fatal_errors)
-                    if collected.fatal_errors
-                    else f"模型以 {collected.finish_reason} 状态结束"
-                )
-                raise ToolError(sanitize_diagnostic(f"智能体工具 [{self.name}] 执行异常: {reason}"))
-            return collected.content
-        finally:
-            agent.close()
+        return _run_role(self, prompt, path_policy)

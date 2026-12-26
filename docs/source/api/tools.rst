@@ -1,7 +1,7 @@
 内置工具
 ========
 
-``LocalManager`` 自动发现 ``vnag/tools/`` 下的 14 个内置工具。其中 12 个显式构造 ``LocalTool``，两个子代理工具 ``subagent`` 和 ``list_subagent_models`` 使用 ``@tool`` 装饰器。
+``LocalManager`` 自动发现 ``vnag/tools/`` 下的 14 个内置工具。其中 12 个显式构造 ``LocalTool``，模型咨询工具 ``consult`` 和模型发现工具 ``list_models`` 使用 ``@tool`` 装饰器。
 工具函数的 docstring 与参数注解就是发给模型的 JSON Schema，因此这里只列出模块说明与辅助符号，
 每个工具的用途、并发标记与路径约束见第 18 章的内置工具表。
 

@@ -82,6 +82,6 @@ def web_fetch(url: str) -> str:
 
 
 # 注册工具
-web_search_tool: LocalTool = LocalTool(web_search, concurrency_safe=True)
+web_search_tool: LocalTool = LocalTool(web_search, concurrency_safe=True, read_only=True)
 
-web_fetch_tool: LocalTool = LocalTool(web_fetch, concurrency_safe=True)
+web_fetch_tool: LocalTool = LocalTool(web_fetch, concurrency_safe=True, read_only=True)

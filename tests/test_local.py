@@ -167,7 +167,7 @@ def test_tool_decorator_flat_naming_and_conflict_guard(tmp_path: Path) -> None:
         """回显文本。"""
         return text
 
-    @tool(name="read_items", description="读取条目", concurrency_safe=True)
+    @tool(name="read_items", description="读取条目", concurrency_safe=True, read_only=True)
     def _impl(items: list[int], *, model_name: str = "demo") -> str:
         return f"{model_name}:{sum(items)}"
 
@@ -181,12 +181,14 @@ def test_tool_decorator_flat_naming_and_conflict_guard(tmp_path: Path) -> None:
     assert plain_echo.name == "plain_echo"
     assert plain_echo.description == "回显文本。"
     assert plain_echo.concurrency_safe is False
+    assert plain_echo.read_only is False
     assert plain_echo.execute({"text": "hi"}) == "hi"
 
     assert isinstance(_impl, LocalTool)
     assert _impl.name == "read_items"
     assert _impl.description == "读取条目"
     assert _impl.concurrency_safe is True
+    assert _impl.read_only is True
     assert _impl.parameters["properties"]["items"] == {
         "type": "array",
         "items": {"type": "integer"},
@@ -198,6 +200,7 @@ def test_tool_decorator_flat_naming_and_conflict_guard(tmp_path: Path) -> None:
     assert legacy_tool.concurrency_safe is False
     assert legacy_safe_tool.name == "add_safe"
     assert legacy_safe_tool.concurrency_safe is True
+    assert legacy_safe_tool.read_only is False
 
     # get_schema 返回深拷贝，篡改副本不得污染工具定义
     schema_copy = _impl.get_schema()
@@ -310,6 +313,8 @@ def test_tool_decorator_flat_naming_and_conflict_guard(tmp_path: Path) -> None:
     bad_flag: Any = "true"
     with pytest.raises(TypeError, match="concurrency_safe 必须为 bool"):
         LocalTool(legacy_fn, concurrency_safe=bad_flag)
+    with pytest.raises(TypeError, match="read_only 必须为 bool"):
+        LocalTool(legacy_fn, read_only=bad_flag)
 
     def _varargs(*args: int) -> str:
         return str(args)
@@ -499,9 +504,9 @@ def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_pa
         # 联网检索与抓取
         "web_search",
         "web_fetch",
-        # 多模型子代理（可写模式在 TaskAgent 降级为串行屏障）
-        "list_subagent_models",
-        "subagent",
+        # 只读咨询与模型发现
+        "list_models",
+        "consult",
     }
 
     expected_unsafe: set[str] = {
@@ -527,6 +532,14 @@ def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_pa
     assert actual_safe == expected_safe
     assert actual_unsafe == expected_unsafe
     assert set(mgr.tools.keys()) == expected_safe | expected_unsafe
+    assert all(mgr.tools[name].read_only for name in expected_safe)
+    assert all(not mgr.tools[name].read_only for name in expected_unsafe)
+
+    mgr.register_function(lambda: "snapshot", name="snapshot", read_only=True)
+    registered = mgr.tools["snapshot"]
+    assert registered.read_only is True
+    assert registered.concurrency_safe is False
+    assert registered.execute({}) == "snapshot"
 
 
 def test_local_manager_reserved_names_and_isolated_package_reexport(tmp_path: Path) -> None:
@@ -623,7 +636,7 @@ def test_ui_tool_tree_helpers_support_flat_local_and_grouped_mcp_tools(tmp_path:
     assert "read" in names
     assert "run_shell" in names
     assert "apply_patch" in names
-    assert "list_subagent_models" in names
+    assert {"consult", "list_models"} <= set(names)
 
     mcp_map: dict[str, ToolSchema] = {
         "github_search_code": ToolSchema(name="github_search_code", description="search"),
@@ -652,6 +665,7 @@ def test_ui_tool_tree_helpers_support_flat_local_and_grouped_mcp_tools(tmp_path:
 
 def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     pytest.importorskip("PySide6")
+    from vnag.agent import AgentTool
     from vnag.engine import AgentEngine
     from vnag.gateway import BaseGateway
     from vnag.object import Delta, ModelInfo, Profile, Request, Response, Usage
@@ -689,7 +703,29 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     assert "run_shell" in local_labels
     assert len(local_labels) == 14
 
-    engine.add_profile(Profile(name="开发", prompt="提示", tools=["read", "run_shell", "srv_ping"]))
+    tool_dialog = ToolDialog(engine)
+    browser_local_root = tool_dialog.tree_widget.topLevelItem(0)
+    assert browser_local_root is not None
+    browser_names = [browser_local_root.child(i).text(0) for i in range(browser_local_root.childCount())]
+    assert browser_names == local_labels
+
+    role = AgentTool(engine, Profile(name="代码审查员", prompt="审查代码", tools=[]), model="mock", name="reviewer")
+    engine.register_tool(role)
+    profile_dialog.populate_tree()
+    tool_dialog.populate_tree()
+
+    role_items = tool_dialog.tree_widget.findItems(
+        "agent_reviewer", QtCore.Qt.MatchFlag.MatchExactly | QtCore.Qt.MatchFlag.MatchRecursive
+    )
+    assert len(role_items) == 1
+    role_item = role_items[0]
+    assert role_item.parent() == tool_dialog.tree_widget.topLevelItem(0)
+    assert role_item.toolTip(0) == "调用智能体 [代码审查员] 处理任务"
+    tool_dialog.tree_widget.setCurrentItem(role_item)
+    assert "调用智能体 [代码审查员] 处理任务" in tool_dialog.detail_widget.toPlainText()
+
+    enabled_tools = ["read", "run_shell", "srv_ping", "agent_reviewer"]
+    engine.add_profile(Profile(name="开发", prompt="提示", tools=enabled_tools))
     profile_dialog.load_profiles()
     for i in range(profile_dialog.profile_list.count()):
         item = profile_dialog.profile_list.item(i)
@@ -706,17 +742,7 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
             if name_data:
                 checked_tools.append(name_data)
         iterator += 1
-    assert set(checked_tools) == {"read", "run_shell", "srv_ping"}
-
-    tool_dialog = ToolDialog(engine)
-    browser_local_root = tool_dialog.tree_widget.topLevelItem(0)
-    assert browser_local_root is not None
-    browser_names = [
-        browser_local_root.child(i).text(0) for i in range(browser_local_root.childCount())
-    ]
-    assert "read" in browser_names
-    assert "run_shell" in browser_names
-    assert len(browser_names) == 14
+    assert set(checked_tools) == set(enabled_tools)
 
     profile_dialog.close()
     tool_dialog.close()

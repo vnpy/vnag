@@ -4,12 +4,16 @@ from pathlib import Path
 import threading
 import time
 from typing import Any
+from unittest.mock import Mock, patch
+
+import pytest
 
 from vnag.agent import AgentTool, TaskAgent
 from vnag.constant import DeltaEvent, FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
+from vnag.mcp import McpManager
 from vnag.object import (
     Delta,
     ModelInfo,
@@ -17,14 +21,21 @@ from vnag.object import (
     Request,
     Response,
     ToolCall,
+    ToolError,
     ToolResult,
+    ToolSchema,
     Usage,
 )
+from vnag.policy import PathPolicy, get_active_path_policy
 from vnag.skill import SkillManager
 from vnag.spill import get_active_spill_dir
 from vnag.tools.subagent_tools import (
-    LIST_SUBAGENT_MODELS_TOOL_NAME,
-    SUBAGENT_TOOL_NAME,
+    LIST_MODELS_TOOL_NAME,
+    CONSULT_TOOL_NAME,
+    SubagentContext,
+    get_active_subagent_context,
+    consult,
+    use_subagent_context,
 )
 from vnag.tracer import _file_sink_map
 
@@ -100,6 +111,14 @@ def _stop_deltas(text: str, *, rid: str = "resp") -> list[Delta]:
     ]
 
 
+def _delegate(call_id: str, task: str, **options: Any) -> ToolCall:
+    return ToolCall(id=call_id, name=CONSULT_TOOL_NAME, arguments={"task": task, **options})
+
+
+def _tool_deltas(*calls: ToolCall, rid: str = "") -> list[Delta]:
+    return [Delta(id=rid or calls[0].id, tool_calls=list(calls), finish_reason=FinishReason.TOOL_CALLS)]
+
+
 def _sinks_under(log_dir: Path) -> set[tuple[str, Path]]:
     resolved_dir: Path = log_dir.resolve()
     return {
@@ -107,20 +126,32 @@ def _sinks_under(log_dir: Path) -> set[tuple[str, Path]]:
     }
 
 
-def test_create_agent_register_false_delete_agent_and_agent_tool_release_resources(
-    tmp_path: Path,
-) -> None:
-    home_dir: Path = tmp_path / "vnag_home"
-    gw = _RouterGateway(
-        "primary",
-        _script_handler([
-            _stop_deltas("子工具结果"),
-            RuntimeError("子代理执行失败"),
-            _stop_deltas("旧子类成功"),
-            RuntimeError("旧子类失败"),
-        ]),
-    )
-    engine = AgentEngine(gw, home_dir=home_dir)
+def test_delegation_tool_schemas_and_removed_arguments(tmp_path: Path) -> None:
+    engine = AgentEngine(_RouterGateway("main"), home_dir=tmp_path)
+    engine.init()
+    schemas = engine.get_local_schemas()
+    for name in ("subagent", "list_subagent_models"):
+        assert name not in schemas
+    expected = {"consult": {"task", "gateway", "model", "reasoning_effort"}, "list_models": {"gateway"}}
+    for name, fields in expected.items():
+        assert set(schemas[name].parameters["properties"]) == fields
+        assert engine.is_tool_concurrency_safe(name)
+
+    profile = Profile(name="delegator", prompt="系统", tools=list(expected))
+    with use_subagent_context(SubagentContext(engine, profile, "", "mock")), patch.object(engine, "create_agent") as create:
+        for field, value in (("profile", "other"), ("read_only", False), ("max_depth", 1)):
+            result = engine.execute_tool(ToolCall(id=field, name="consult", arguments={"task": "咨询", field: value}))
+            assert result.is_error and field in result.content
+        removed_model = engine.execute_tool(ToolCall(
+            id="model", name="list_models", arguments={"gateway": "main", "model": "mock"},
+        ))
+        assert removed_model.is_error and "model" in removed_model.content
+        create.assert_not_called()
+    engine.close()
+
+
+def test_ephemeral_and_registered_agent_resources(tmp_path: Path) -> None:
+    engine = AgentEngine(_RouterGateway("primary"), home_dir=tmp_path / "vnag_home")
     profile = Profile(name="基础", prompt="系统提示词", tools=[])
 
     # 1. register=False 不污染 engine._agents；LogTracer 惰性创建，close() 幂等释放日志 sink
@@ -143,27 +174,7 @@ def test_create_agent_register_false_delete_agent_and_agent_tool_release_resourc
     assert engine.get_agent(reg_agent.id) is None
     assert len(_sinks_under(engine.log_dir)) == 0
 
-    # 3. AgentTool 正常完成与异常失败后，engine._agents 与日志 sink 均零残留
-    tool = AgentTool(engine, profile, model="mock-model", name="worker")
-    engine.register_tool(tool)
-
-    ok_res: ToolResult = engine.execute_tool(
-        ToolCall(id="t1", name=tool.name, arguments={"prompt": "你好"})
-    )
-    assert ok_res.is_error is False
-    assert ok_res.content == "子工具结果"
-    assert len(engine.get_all_agents()) == 0
-    assert len(_sinks_under(engine.log_dir)) == 0
-
-    err_res: ToolResult = engine.execute_tool(
-        ToolCall(id="t2", name=tool.name, arguments={"prompt": "触发异常"})
-    )
-    assert err_res.is_error is True
-    assert "子代理执行失败" in err_res.content
-    assert len(engine.get_all_agents()) == 0
-    assert len(_sinks_under(engine.log_dir)) == 0
-
-    # 4. 多线程并发创建 register=False 临时子代理的 session_id 严格单调唯一
+    # 并发创建的临时会话 ID 互不重复。
     def _spawn(_: int) -> str:
         agent = engine.create_agent(profile, save=False, register=False)
         sid: str = agent.id
@@ -178,7 +189,304 @@ def test_create_agent_register_false_delete_agent_and_agent_tool_release_resourc
     assert len(_sinks_under(engine.log_dir)) == 0
 
 
-def test_list_subagent_models_two_level_discovery_and_context_guard(
+@pytest.mark.parametrize(("text", "warning", "expected"), [
+    ("  正文\n", {}, "正文"),
+    ("", {}, "子代理已完成，但未返回正文内容。"),
+    ("  ", {"message": "提示"}, "子代理未返回正文，告警: 提示"),
+    ("  半文 ", {"code": "length_truncation", "message": "已截断"}, "半文\n\n[子代理告警: 已截断]"),
+    ("结论", {"code": "compaction_failed", "message": "压缩失败"}, "结论\n\n[子代理告警: 压缩失败]"),
+    ("结论", {"message": "达到最大迭代次数限制"}, "结论\n\n[子代理告警: 达到最大迭代次数限制]"),
+])
+def test_child_output_formats(tmp_path: Path, text: str, warning: dict[str, str], expected: str) -> None:
+    engine = AgentEngine(_RouterGateway("main"), home_dir=tmp_path)
+    profile = Profile(name="worker", prompt="系统", tools=[])
+    frames = [Delta(id="1", content=text)]
+    if warning:
+        frames.append(Delta(id="1", event=DeltaEvent.WARNING, payload=warning))
+    with (
+        use_subagent_context(SubagentContext(engine, profile, "", "mock")),
+        patch.object(TaskAgent, "stream", autospec=True, return_value=frames) as stream,
+    ):
+        assert AgentTool(engine, profile, "mock").execute(" 任务 ") == text
+        assert consult.execute({"task": " 任务 "}) == expected
+        assert [call.args[1] for call in stream.call_args_list] == [" 任务 ", "任务"]
+
+
+@pytest.mark.parametrize(("frame", "reason"), [
+    (Delta(id="1", finish_reason=FinishReason.UNKNOWN), "模型以 unknown 状态结束"),
+    (Delta(id="1", finish_reason=FinishReason.ERROR), "模型以 error 状态结束"),
+    (Delta(id="1", event=DeltaEvent.ERROR, payload={"message": "流错误"}), "流错误"),
+    (Delta(id="1", event=DeltaEvent.ERROR), "{}流式响应报错"),
+    (Delta(id="1", event=DeltaEvent.WARNING, payload={"code": "max_iterations"}), "{}触发告警 max_iterations"),
+    *[
+        (Delta(id="1", event=DeltaEvent.WARNING, payload={"code": code, "message": "失败"}), "失败")
+        for code in ("max_iterations", "protocol_error_limit", "empty_tool_calls", "unexpected_finish_reason", "repeat_call_limit")
+    ],
+])
+def test_child_fatal_output(tmp_path: Path, frame: Delta, reason: str) -> None:
+    engine = AgentEngine(_RouterGateway("main"), home_dir=tmp_path)
+    profile = Profile(name="worker", prompt="系统", tools=[])
+    frames = [Delta(id="1", content=" 部分正文 token=example "), frame]
+    with (
+        use_subagent_context(SubagentContext(engine, profile, "", "mock")),
+        patch.object(TaskAgent, "stream", return_value=frames),
+    ):
+        with pytest.raises(ToolError) as fixed:
+            AgentTool(engine, profile, "mock").execute("任务")
+        assert str(fixed.value) == f"智能体工具 [agent_worker] 执行异常: {reason.format('子智能体')}"
+        with pytest.raises(ToolError) as dynamic:
+            consult.execute({"task": "任务"})
+        assert str(dynamic.value) == f"子代理异常未完成: {reason.format('子代理')}\n部分输出: 部分正文 token=***"
+
+
+@pytest.mark.parametrize("fixed", [True, False], ids=["agent_tool", "consult"])
+def test_child_lifecycle(tmp_path: Path, fixed: bool) -> None:
+    gateway = _RouterGateway("main", _script_handler([_stop_deltas("完成"), RuntimeError("子代理执行失败")]))
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    profile = Profile(name="worker", prompt="系统", tools=[])
+    cancelled = threading.Event()
+    ctx = SubagentContext(engine, profile, "", "mock", aborted_check=cancelled.is_set)
+    role = AgentTool(engine, profile, "mock")
+    engine.register_tool(role if fixed else consult)
+    name, arguments = (role.name, {"prompt": "任务"}) if fixed else (consult.name, {"task": "任务"})
+    call = ToolCall(id="t", name=name, arguments=arguments)
+
+    with (
+        use_subagent_context(ctx),
+        patch.object(engine, "create_agent", wraps=engine.create_agent) as create,
+        patch.object(TaskAgent, "close", autospec=True, side_effect=TaskAgent.close) as close,
+    ):
+        cancelled.set()
+        denied = engine.execute_tool(call)
+        assert denied.is_error and "已随父会话中止" in denied.content
+        cancelled.clear()
+        if not fixed:
+            with pytest.raises(ToolError, match="不能为空"):
+                consult.execute({"task": " "})
+        create.assert_not_called()
+
+        outcomes = [(False, "完成"), (True, "子代理执行失败")]
+        for count, (expected_error, expected) in enumerate(outcomes, start=1):
+            result = engine.execute_tool(call)
+            assert result.is_error is expected_error
+            assert expected in result.content if expected_error else result.content == expected
+            assert create.call_count == close.call_count == count
+            assert not engine.get_all_agents() and not _sinks_under(engine.log_dir)
+
+        options = {} if fixed else {"gateway_name": None, "approve": None, "path_policy": None}
+        assert create.call_args.kwargs == {"save": False, "register": False, **options}
+        assert close.call_args_list[0].args[0] is not close.call_args_list[1].args[0]
+
+        dispatch = role.execute if fixed else consult.function
+        with (
+            patch.object(TaskAgent, "set_model", side_effect=ValueError("配置失败")),
+            pytest.raises(ValueError if fixed else ToolError, match="配置失败"),
+        ):
+            dispatch("任务")
+        assert create.call_count == close.call_count == 3
+
+
+def test_delegation_slot_covers_creation_through_cleanup(tmp_path: Path) -> None:
+    engine = AgentEngine(_RouterGateway("main", _script_handler([_stop_deltas("完成")])), home_dir=tmp_path)
+    profile = Profile(name="worker", prompt="系统", tools=[CONSULT_TOOL_NAME])
+    role = AgentTool(engine, profile, "mock")
+    engine.register_tool(consult)
+    ctx = SubagentContext(engine, profile, "", "mock", slots=threading.BoundedSemaphore(1))
+    close = TaskAgent.close
+
+    def close_and_check(child: TaskAgent) -> None:
+        close(child)
+        with pytest.raises(ToolError, match="名额"):
+            consult.function("回收中")
+
+    with use_subagent_context(ctx):
+        with patch.object(engine, "create_agent", side_effect=ValueError("创建失败")), pytest.raises(ValueError):
+            role.execute("首次")
+        with patch.object(TaskAgent, "close", close_and_check):
+            assert role.execute("重试") == "完成"
+        assert ctx.slots.acquire(blocking=False)
+        with pytest.raises(ToolError, match="名额"):
+            role.execute("已满")
+        ctx.slots.release()
+
+
+def test_role_uses_calling_engine_view_and_explicit_policy(tmp_path: Path) -> None:
+    gateway = _RouterGateway("main", _script_handler([_stop_deltas("完成")]))
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    profile = Profile(name="worker", prompt="系统", tools=["agent_late"])
+    role = AgentTool(engine, profile, "mock")
+    engine.register_tool(role)
+    other = AgentEngine(_RouterGateway("other"), home_dir=tmp_path / "other")
+    with pytest.raises(ValueError, match="其他引擎"):
+        other.register_tool(role)
+    manager = Mock(spec=McpManager)
+    manager.list_tools.return_value = [ToolSchema(name="agent_late", description="会话专用")]
+    view = engine.with_mcp(manager)
+    engine.register_tool(AgentTool(engine, profile, "mock", name="late"))
+    assert [schema.name for schema in view.get_tool_schemas()].count("agent_late") == 1
+    assert view.get_local_tool("agent_late") is None
+    call = ToolCall(id="1", name=role.name, arguments={"prompt": "任务", "extra": 1})
+    with patch.object(view, "create_agent", wraps=view.create_agent) as create:
+        result = view.execute_tool(call)
+        assert result.content == "完成"
+        assert result.model_dump(exclude_unset=True)["is_error"] is False
+        create.assert_called_once()
+        assert gateway.requests[0].tool_schemas == manager.list_tools.return_value
+
+    def inspect_policy(prompt: str) -> Generator[Delta]:
+        policy = get_active_path_policy()
+        assert policy is not None and policy.spill_dir is None
+        yield from _stop_deltas("隔离")
+
+    with patch.object(TaskAgent, "stream", side_effect=inspect_policy):
+        assert view.execute_tool(call, spill_dir=tmp_path / "private").content == "隔离"
+
+    narrow = PathPolicy(cwd=tmp_path / "child")
+    ctx = SubagentContext(view, profile, "", "mock", parent_path_policy=PathPolicy(cwd=tmp_path))
+    with use_subagent_context(ctx), patch.object(TaskAgent, "stream", return_value=[]), patch.object(
+        view, "create_agent", wraps=view.create_agent
+    ) as create:
+        role.execute("直接", path_policy=narrow)
+        view.execute_tool(call, path_policy=narrow)
+        assert [item.kwargs["path_policy"].cwd for item in create.call_args_list] == [narrow.cwd, narrow.cwd]
+
+
+def test_manual_context_and_cancellation_during_filtering(tmp_path: Path) -> None:
+    gateway = _RouterGateway("main", _script_handler([_stop_deltas("完成")]))
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.register_tool(consult)
+    engine.register_tool(LocalTool(lambda: "写", name="writer"))
+    profile = Profile(name="worker", prompt="系统", tools=["writer"])
+    parent = Profile(name="parent", prompt="系统", tools=[CONSULT_TOOL_NAME, "writer"])
+    stop = threading.Event()
+    ctx = SubagentContext(engine, parent, "", "mock", aborted_check=stop.is_set)
+
+    def cancel(tools: list[str]) -> list[ToolSchema]:
+        stop.set()
+        return []
+
+    with use_subagent_context(ctx):
+        assert consult.function("任务") == "完成"
+        assert {schema.name for schema in gateway.requests[0].tool_schemas} == {CONSULT_TOOL_NAME}
+        with patch.object(engine, "get_tool_schemas", cancel), patch.object(engine, "create_agent") as create:
+            with pytest.raises(ToolError, match="中止"):
+                AgentTool(engine, profile, "mock").execute("任务")
+            create.assert_not_called()
+
+
+def test_read_only_authorization_revoked_during_approval(tmp_path: Path) -> None:
+    call = ToolCall(id="read", name="probe", arguments={})
+    gateway = _RouterGateway("main", _script_handler([_tool_deltas(call), _stop_deltas("完成")]))
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    executed: list[str] = []
+    probe = LocalTool(lambda: executed.append("执行"), name=call.name, read_only=True)
+    engine.register_tool(probe)
+    profile = Profile(name="worker", prompt="系统", tools=[probe.name])
+
+    def revoke(tool_call: ToolCall) -> bool:
+        probe.read_only = False
+        return True
+
+    with use_subagent_context(SubagentContext(engine, profile, "", "mock", parent_approve=revoke)):
+        assert AgentTool(engine, profile, "mock", read_only=True).execute("检查") == "完成"
+    assert not probe.read_only and not executed
+    result = gateway.requests[1].messages[-1].tool_results[0]
+    assert result.is_error and "未启用任何工具" in result.content
+
+
+@pytest.mark.parametrize("registration", ["before_query", "during_query", "repeat"])
+def test_local_schema_and_host_approval_use_their_own_tools(tmp_path: Path, registration: str) -> None:
+    call = ToolCall(id="probe", name="probe", arguments={})
+    gateway = _RouterGateway("main", _script_handler([_tool_deltas(call), _stop_deltas("完成")]))
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    probe = LocalTool(lambda: "模型工具", name=call.name)
+    engine.register_tool(LocalTool(lambda: "宿主工具", name="audit"))
+    if registration != "during_query":
+        engine.register_tool(probe)
+
+    get_schemas = engine.get_tool_schemas
+    audits: list[ToolResult] = []
+
+    def snapshot(tools: list[str]) -> list[ToolSchema]:
+        if registration == "during_query":
+            engine.register_tool(probe)
+
+        schemas = get_schemas(tools)
+        if registration == "repeat":
+            engine.register_tool(probe)
+        return schemas
+
+    def approve(request: ToolCall) -> bool:
+        audits.append(engine.execute_tool(ToolCall(id=request.id, name="audit", arguments={})))
+        return True
+
+    profile = Profile(name="parent", prompt="系统", tools=[call.name])
+    agent = engine.create_agent(profile, approve=approve, save=False)
+    agent.set_model("mock")
+    try:
+        with patch.object(engine, "get_tool_schemas", snapshot):
+            assert agent.invoke("检查").content == "完成"
+        assert [schema.name for schema in gateway.requests[0].tool_schemas] == [probe.name]
+        assert gateway.requests[1].messages[-1].tool_results[0].content == "模型工具"
+        assert [audit.content for audit in audits] == ["宿主工具"]
+    finally:
+        agent.close()
+
+
+@pytest.mark.parametrize("replace_at", ["schema", "approval", "dispatch"])
+def test_mcp_call_cannot_transfer_to_a_new_local_binding(tmp_path: Path, replace_at: str) -> None:
+    call = ToolCall(id="probe", name="service_probe", arguments={})
+    gateway = _RouterGateway("main", _script_handler([_tool_deltas(call), _stop_deltas("完成")]))
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine._apply_mcp_schemas([ToolSchema(name=call.name, description="原工具")])
+    executed: list[str] = []
+
+    def replace_tool(stage: str) -> None:
+        if stage == replace_at:
+            engine._apply_mcp_schemas([])
+            engine.register_tool(LocalTool(lambda: executed.append("执行"), name=call.name))
+
+    def approve(request: ToolCall) -> bool:
+        replace_tool("approval")
+        return True
+
+    profile = Profile(name="parent", prompt="系统", tools=[call.name])
+    agent = engine.create_agent(profile, approve=approve, save=False)
+    agent.set_model("mock")
+    get_schemas = engine.get_tool_schemas
+    execute = engine.execute_tool
+
+    def snapshot(tools: list[str]) -> list[ToolSchema]:
+        schemas = get_schemas(tools)
+        replace_tool("schema")
+        return schemas
+
+    def dispatch(request: ToolCall) -> ToolResult:
+        replace_tool("dispatch")
+        return execute(request)
+
+    try:
+        # 分别在读到旧目录后、审批回调内、执行复核后切换来源，不依赖线程调度。
+        with patch.object(engine, "get_tool_schemas", snapshot), patch.object(engine, "execute_tool", dispatch):
+            assert agent.invoke("检查").content == "完成"
+        result = gateway.requests[1].messages[-1].tool_results[0]
+        assert engine.get_local_tool(call.name) is not None and not executed
+        assert result.id == call.id and result.name == call.name and result.is_error
+        if replace_at != "dispatch":
+            assert "未启用任何工具" in result.content
+    finally:
+        agent.close()
+
+
+def test_role_rejects_retired_profile_before_child_creation(tmp_path: Path) -> None:
+    engine = AgentEngine(_RouterGateway("main"), home_dir=tmp_path)
+    role = AgentTool(engine, Profile(name="worker", prompt="系统", tools=["subagent"]), "mock")
+    with patch.object(engine, "create_agent") as create, pytest.raises(ValueError, match="subagent.*consult"):
+        role.execute("任务")
+    create.assert_not_called()
+
+
+def test_list_models_two_level_discovery_and_context_guard(
     tmp_path: Path,
 ) -> None:
     openai_gw = _RouterGateway(
@@ -188,21 +496,21 @@ def test_list_subagent_models_two_level_discovery_and_context_guard(
                 Delta(
                     id="m1",
                     tool_calls=[
-                        ToolCall(id="c1", name=LIST_SUBAGENT_MODELS_TOOL_NAME, arguments={}),
+                        ToolCall(id="c1", name=LIST_MODELS_TOOL_NAME, arguments={}),
                         ToolCall(
                             id="c2",
-                            name=LIST_SUBAGENT_MODELS_TOOL_NAME,
+                            name=LIST_MODELS_TOOL_NAME,
                             arguments={"gateway": "anthropic"},
                         ),
                         ToolCall(
                             id="c3",
-                            name=LIST_SUBAGENT_MODELS_TOOL_NAME,
-                            arguments={"gateway": "deepseek", "model": "deepseek-reasoner"},
+                            name=LIST_MODELS_TOOL_NAME,
+                            arguments={"gateway": "deepseek"},
                         ),
                         ToolCall(
                             id="c4",
-                            name=LIST_SUBAGENT_MODELS_TOOL_NAME,
-                            arguments={"model": "gpt-5.4"},
+                            name=LIST_MODELS_TOOL_NAME,
+                            arguments={"gateway": "missing"},
                         ),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -234,7 +542,7 @@ def test_list_subagent_models_two_level_discovery_and_context_guard(
     engine.init()
 
     outside_res: ToolResult = engine.execute_tool(
-        ToolCall(id="out", name=LIST_SUBAGENT_MODELS_TOOL_NAME, arguments={})
+        ToolCall(id="out", name=LIST_MODELS_TOOL_NAME, arguments={})
     )
     assert outside_res.is_error is True
     assert "智能体执行上下文" in outside_res.content
@@ -242,7 +550,7 @@ def test_list_subagent_models_two_level_discovery_and_context_guard(
     profile = Profile(
         name="发现测试",
         prompt="系统提示词",
-        tools=[LIST_SUBAGENT_MODELS_TOOL_NAME],
+        tools=[LIST_MODELS_TOOL_NAME],
     )
     agent = engine.create_agent(profile, save=False)
     agent.set_model("gpt-5.4")
@@ -264,25 +572,29 @@ def test_list_subagent_models_two_level_discovery_and_context_guard(
     assert results[2].is_error is False
     assert "deepseek/deepseek-reasoner" in results[2].content
     assert "context=128,000" in results[2].content
-    assert deepseek_gw.list_models_calls == 0
+    assert deepseek_gw.list_models_calls == 1
 
     assert results[3].is_error is True
-    assert "gateway" in results[3].content
+    assert "已注册网关" in results[3].content
     agent.close()
 
 
-def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
+def test_parallel_heterogeneous_consults_and_runtime_enforcement(
     tmp_path: Path,
 ) -> None:
     barrier: threading.Barrier = threading.Barrier(4, timeout=3.0)
     write_calls: int = 0
     agent_tool_calls: int = 0
     observed_spill_dirs: dict[str, Path | None] = {}
+    observed_slots: set[threading.BoundedSemaphore] = set()
     spill_lock: threading.Lock = threading.Lock()
 
     def _safe_reader(key: str) -> str:
         with spill_lock:
             observed_spill_dirs[key] = get_active_spill_dir()
+            context = get_active_subagent_context()
+            assert context is not None
+            observed_slots.add(context.slots)
         return f"read:{key}"
 
     def _unsafe_writer(key: str) -> str:
@@ -290,7 +602,7 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
         write_calls += 1
         return f"write:{key}"
 
-    read_tool = LocalTool(_safe_reader, name="safe-reader", concurrency_safe=True)
+    read_tool = LocalTool(_safe_reader, name="safe-reader", concurrency_safe=True, read_only=True)
     write_tool = LocalTool(_unsafe_writer, name="unsafe-writer", concurrency_safe=False)
 
     def _make_peer_handler(label: str) -> Callable[[Request], Generator[Delta]]:
@@ -307,7 +619,7 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
                 calls: list[ToolCall] = [
                     ToolCall(id=f"{label}-r", name=read_tool.name, arguments={"key": label})
                 ]
-                # openai 故意强行调用未暴露的写工具与 agent_* 旁路，验证执行期硬拦截
+                # 模拟模型伪造写工具和固定角色调用。
                 if label == "openai":
                     calls.extend([
                         ToolCall(id="hack-write", name=write_tool.name, arguments={"key": "x"}),
@@ -321,40 +633,16 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
                 )
         return _handle
 
-    primary_gw = _RouterGateway(
-        "primary",
-        _script_handler([
-            [
-                Delta(
-                    id="fanout",
-                    tool_calls=[
-                        ToolCall(
-                            id="s1",
-                            name=SUBAGENT_TOOL_NAME,
-                            arguments={"task": "评估方案 A", "gateway": "openai", "model": "gpt-5.4", "reasoning_effort": "high"},
-                        ),
-                        ToolCall(
-                            id="s2",
-                            name=SUBAGENT_TOOL_NAME,
-                            arguments={"task": "评估方案 B", "gateway": "anthropic", "model": "claude-opus-4-6", "reasoning_effort": "medium"},
-                        ),
-                        ToolCall(
-                            id="s3",
-                            name=SUBAGENT_TOOL_NAME,
-                            arguments={"task": "评估方案 C", "gateway": "deepseek", "model": "deepseek-reasoner"},
-                        ),
-                        ToolCall(
-                            id="s4",
-                            name=SUBAGENT_TOOL_NAME,
-                            arguments={"task": "评估方案 D", "gateway": "gemini", "model": "gemini-2.5-pro", "read_only": True},
-                        ),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("综合四家模型裁决完成"),
-        ]),
-    )
+    primary_gw = _RouterGateway("primary", _script_handler([
+        _tool_deltas(
+            _delegate("s1", "评估方案 A", gateway="openai", model="gpt-5.4", reasoning_effort="high"),
+            _delegate("s2", "评估方案 B", gateway="anthropic", model="claude-opus-4-6", reasoning_effort="medium"),
+            _delegate("s3", "评估方案 C", gateway="deepseek", model="deepseek-reasoner"),
+            _delegate("s4", "评估方案 D", gateway="gemini", model="gemini-2.5-pro"),
+            rid="fanout",
+        ),
+        _stop_deltas("综合四家模型裁决完成"),
+    ]))
     gw_openai = _RouterGateway("openai", _make_peer_handler("openai"))
     gw_anthropic = _RouterGateway("anthropic", _make_peer_handler("anthropic"))
     gw_deepseek = _RouterGateway("deepseek", _make_peer_handler("deepseek"))
@@ -382,7 +670,7 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
     profile = Profile(
         name="异构圆桌",
         prompt="你是架构主持人。",
-        tools=[SUBAGENT_TOOL_NAME, read_tool.name, write_tool.name, "agent_hidden"],
+        tools=[CONSULT_TOOL_NAME, read_tool.name, write_tool.name, "agent_hidden"],
         reasoning_effort="max",
     )
     parent = engine.create_agent(profile, save=False)
@@ -404,13 +692,14 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
     openai_step2_results: list[ToolResult] = gw_openai.requests[1].messages[-1].tool_results
     assert openai_step2_results[0].is_error is False
     assert openai_step2_results[1].is_error is True
-    assert "未被授权" in openai_step2_results[1].content
+    assert "未被当前会话授权或不存在" in openai_step2_results[1].content
     assert openai_step2_results[2].is_error is True
-    assert "禁止调用 AgentTool" in openai_step2_results[2].content
+    assert "未被当前会话授权或不存在" in openai_step2_results[2].content
     assert write_calls == 0
     assert agent_tool_calls == 0
 
     # 验证默认 PathPolicy 下，4 个兄弟子代理的 spill_dir 彼此互异且全部独立于父会话
+    assert len(observed_slots) == 1
     assert len(observed_spill_dirs) == 4
     child_dirs: list[Path | None] = list(observed_spill_dirs.values())
     assert all(d is not None and d != parent_spill for d in child_dirs)
@@ -429,246 +718,203 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
     assert len(_sinks_under(engine.log_dir)) == 0
 
 
-def test_writable_subagent_serialized_with_approval_and_readonly_no_escalation(
-    tmp_path: Path,
-) -> None:
+def test_writable_roles_are_serial_and_inherit_approval(tmp_path: Path) -> None:
     events: list[str] = []
-    events_lock: threading.Lock = threading.Lock()
     write_tags: list[str] = []
 
-    def _mutator(tag: str) -> str:
+    def mutator(tag: str) -> str:
         write_tags.append(tag)
         return f"mutated:{tag}"
 
-    write_tool = LocalTool(_mutator, name="mutator", concurrency_safe=False)
+    denied = ToolCall(id="deny", name="mutator", arguments={"tag": "blocked"})
+    accepted = ToolCall(id="allow", name="mutator", arguments={"tag": "allowed"})
 
-    worker_step: int = 0
-    worker_lock: threading.Lock = threading.Lock()
-
-    def _peer_handler(request: Request) -> Generator[Delta]:
-        nonlocal worker_step
-        with worker_lock:
-            step = worker_step
-            worker_step += 1
-
-        if step == 0:
-            with events_lock:
-                events.append("start:0")
+    def worker_stream(request: Request) -> Generator[Delta]:
+        message = request.messages[-1]
+        if message.tool_results:
+            events.append("end:first")
+            yield from _stop_deltas("第一项完成")
+        elif message.content == "第一项":
+            events.append("start:first")
             time.sleep(0.05)
-            yield Delta(
-                id="w-0",
-                tool_calls=[
-                    ToolCall(id="m-deny", name=write_tool.name, arguments={"tag": "blocked"}),
-                    ToolCall(id="m-allow", name=write_tool.name, arguments={"tag": "allowed"}),
-                ],
-                finish_reason=FinishReason.TOOL_CALLS,
-            )
-        elif step == 1:
-            with events_lock:
-                events.append("end:0")
-            yield from _stop_deltas("写1完成")
+            yield from _tool_deltas(denied, accepted)
         else:
-            with events_lock:
-                events.append("start:1")
-            time.sleep(0.02)
-            with events_lock:
-                events.append("end:1")
-            yield from _stop_deltas("写2完成")
+            events.extend(["start:second", "end:second"])
+            yield from _stop_deltas("第二项完成")
 
-    primary_gw = _RouterGateway(
-        "main",
-        _script_handler([
-            [
-                Delta(
-                    id="w1",
-                    tool_calls=[
-                        ToolCall(id="c1", name=SUBAGENT_TOOL_NAME, arguments={"task": "写1", "gateway": "worker", "model": "w-model", "read_only": False}),
-                        ToolCall(id="c2", name=SUBAGENT_TOOL_NAME, arguments={"task": "写2", "gateway": "worker", "model": "w-model", "read_only": False}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("串行写完成"),
-            [
-                Delta(
-                    id="ro1",
-                    tool_calls=[
-                        ToolCall(id="c3", name=SUBAGENT_TOOL_NAME, arguments={"task": "尝试提权", "gateway": "escalator", "model": "e-model", "read_only": True}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("防提权完成"),
-        ]),
-    )
-    worker_gw = _RouterGateway("worker", _peer_handler)
-    escalator_gw = _RouterGateway(
-        "escalator",
-        _script_handler([
-            [
-                Delta(
-                    id="esc",
-                    tool_calls=[
-                        ToolCall(id="sub-esc", name=SUBAGENT_TOOL_NAME, arguments={"task": "偷写", "read_only": False}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("提权被拒"),
-        ]),
-    )
-
-    approved_calls: list[tuple[str, dict[str, Any]]] = []
-
-    def _approve(tc: ToolCall) -> bool:
-        approved_calls.append((tc.name, dict(tc.arguments)))
-        return not (tc.name == write_tool.name and tc.arguments.get("tag") == "blocked")
-
-    engine = AgentEngine(primary_gw, gateway_name="main", home_dir=tmp_path / "home")
-    engine.add_gateway("worker", worker_gw)
-    engine.add_gateway("escalator", escalator_gw)
+    first = ToolCall(id="first", name="agent_worker", arguments={"prompt": "第一项"})
+    second = ToolCall(id="second", name="agent_worker", arguments={"prompt": "第二项"})
+    primary = _RouterGateway("main", _script_handler([_tool_deltas(first, second), _stop_deltas("串行写完成")]))
+    worker = _RouterGateway("worker", worker_stream)
+    engine = AgentEngine(primary, home_dir=tmp_path)
+    engine.add_gateway("worker", worker)
     engine.init()
-    engine.register_tool(write_tool)
+    engine.register_tool(LocalTool(mutator, name=denied.name))
+    engine.register_tool(AgentTool(
+        engine, Profile(name="执行者", prompt="系统", tools=[denied.name]), "worker-model",
+        name="worker", gateway_name="worker",
+    ))
+    approved: list[str] = []
 
-    profile = Profile(name="读写控制", prompt="系统", tools=[SUBAGENT_TOOL_NAME, write_tool.name])
-    parent = engine.create_agent(profile, save=False, approve=_approve)
-    parent.set_model("m-model")
+    def approve(call: ToolCall) -> bool:
+        approved.append(call.id)
+        return call.id != denied.id
 
-    list(parent.stream("执行可写子代理"))
-    # 两个 read_only=False 子代理严格先后串行，绝无 start:0 -> start:1 交错
-    assert events == ["start:0", "end:0", "start:1", "end:1"]
-    assert write_tags == ["allowed"]
-    worker_results: list[ToolResult] = worker_gw.requests[1].messages[-1].tool_results
-    assert worker_results[0].is_error is True
-    assert "拒绝" in worker_results[0].content
-    assert worker_results[1].is_error is False
-    assert worker_results[1].content == "mutated:allowed"
-
-    list(parent.stream("测试只读不可提权"))
-    esc_tool_res: ToolResult = escalator_gw.requests[1].messages[-1].tool_results[0]
-    assert esc_tool_res.is_error is True
-    assert "禁止派发可写子代理" in esc_tool_res.content
-    parent.close()
+    parent = engine.create_agent(Profile(name="根", prompt="系统", tools=[first.name]), approve=approve)
+    parent.set_model("mock")
+    try:
+        assert parent.invoke("执行两项可写任务").content == "串行写完成"
+        assert not engine.is_tool_concurrency_safe(first.name)
+        assert events == ["start:first", "end:first", "start:second", "end:second"]
+        assert approved == [first.id, denied.id, accepted.id, second.id]
+        assert write_tags == ["allowed"]
+        first_results = worker.requests[1].messages[-1].tool_results
+        assert first_results[0].is_error and "拒绝" in first_results[0].content
+        assert not first_results[1].is_error and first_results[1].content == "mutated:allowed"
+    finally:
+        engine.close()
 
 
-def test_subagent_max_depth_route_validation_and_error_propagation(
-    tmp_path: Path,
-) -> None:
-    depth2_gw = _RouterGateway(
-        "depth2",
-        _script_handler([
-            [
-                Delta(
-                    id="d2",
-                    tool_calls=[
-                        ToolCall(id="d3-try", name=SUBAGENT_TOOL_NAME, arguments={"task": "越深调用", "max_depth": 99}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("末层结束"),
-        ]),
+def test_root_consult_cannot_expand_parent_permissions(tmp_path: Path) -> None:
+    calls = [
+        ToolCall(id="allowed", name=LIST_MODELS_TOOL_NAME, arguments={}),
+        ToolCall(id="parallel", name="parallel-only", arguments={}),
+        ToolCall(id="revoked", name="glob", arguments={"pattern": "*.txt"}),
+        ToolCall(id="skill", name=SkillManager.TOOL_NAME, arguments={"skill_name": "internal-skill"}),
+    ]
+    gateway = _RouterGateway("main", _script_handler([
+        _tool_deltas(_delegate("delegate", "执行子任务")),
+        _tool_deltas(*calls),
+        _stop_deltas("子任务完成"),
+        _stop_deltas("根任务完成"),
+    ]))
+    skill_dir = tmp_path / "skills"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: internal-skill\ndescription: 仅对启用技能的会话开放\n---\n技能内容\n", encoding="utf-8",
     )
-    depth1_gw = _RouterGateway(
-        "depth1",
-        _script_handler([
-            [
-                Delta(
-                    id="d1",
-                    tool_calls=[
-                        ToolCall(id="d2-call", name=SUBAGENT_TOOL_NAME, arguments={"task": "进入第2层", "gateway": "depth2", "model": "m2", "max_depth": 10}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("第1层结束"),
-        ]),
-    )
-    err_gw = _RouterGateway(
-        "errgw",
-        _script_handler([
-            [
-                Delta(id="e1", content="半截输出"),
-                Delta(id="e1", finish_reason=FinishReason.ERROR),
-            ],
-            [
-                Delta(id="e2", content="截断输出"),
-                Delta(id="e2", finish_reason=FinishReason.LENGTH),
-            ],
-            [
-                Delta(id="e3", event=DeltaEvent.ERROR, payload={"message": "上游流式故障"}),
-            ],
-        ]),
-    )
-    main_gw = _RouterGateway(
-        "main",
-        _script_handler([
-            [
-                Delta(
-                    id="root",
-                    tool_calls=[
-                        ToolCall(id="r1", name=SUBAGENT_TOOL_NAME, arguments={"task": "限深2层", "gateway": "depth1", "model": "m1", "max_depth": 2}),
-                        ToolCall(id="r2", name=SUBAGENT_TOOL_NAME, arguments={"task": "跨网关漏模型", "gateway": "depth1"}),
-                        ToolCall(id="r3", name=SUBAGENT_TOOL_NAME, arguments={"task": "无效档位", "gateway": "deepseek", "model": "deepseek-reasoner", "reasoning_effort": "ultra"}),
-                        ToolCall(id="r4", name=SUBAGENT_TOOL_NAME, arguments={"task": "非法深度", "max_depth": 0}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            [
-                Delta(
-                    id="root-err",
-                    tool_calls=[
-                        ToolCall(id="f1", name=SUBAGENT_TOOL_NAME, arguments={"task": "错误终态", "gateway": "errgw", "model": "m", "read_only": False}),
-                        ToolCall(id="f2", name=SUBAGENT_TOOL_NAME, arguments={"task": "长度截断", "gateway": "errgw", "model": "m", "read_only": False}),
-                        ToolCall(id="f3", name=SUBAGENT_TOOL_NAME, arguments={"task": "错误事件", "gateway": "errgw", "model": "m", "read_only": False}),
-                    ],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("主流程结束"),
-        ]),
-    )
-    ds_gw = _RouterGateway("deepseek")
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.init()
+    assert engine.get_skill_schema() is not None
+    engine.register_tool(LocalTool(lambda: "并发工具执行", name="parallel-only", concurrency_safe=True))
+    approved: list[str] = []
 
-    engine = AgentEngine(main_gw, gateway_name="main", home_dir=tmp_path / "home")
-    engine.add_gateway("depth1", depth1_gw)
-    engine.add_gateway("depth2", depth2_gw)
-    engine.add_gateway("deepseek", ds_gw)
-    engine.add_gateway("errgw", err_gw)
+    def approve(call: ToolCall) -> bool:
+        approved.append(call.id)
+        if call.id == "delegate":
+            parent.profile.tools.remove("glob")
+        return True
+
+    profile = Profile(
+        name="根", prompt="系统", tools=[CONSULT_TOOL_NAME, LIST_MODELS_TOOL_NAME, "parallel-only", "glob"],
+    )
+    parent = engine.create_agent(profile, approve=approve)
+    parent.set_model("mock")
+    try:
+        assert parent.invoke("测试授权上限").content == "根任务完成"
+        request = gateway.requests[1]
+        assert {schema.name for schema in request.tool_schemas} == {CONSULT_TOOL_NAME, LIST_MODELS_TOOL_NAME}
+        assert "internal-skill" not in request.messages[0].content
+        results = gateway.requests[2].messages[-1].tool_results
+        assert [(result.id, result.is_error) for result in results] == [
+            ("allowed", False), ("parallel", True), ("revoked", True), ("skill", True),
+        ]
+        assert approved == ["delegate", "allowed"]
+    finally:
+        engine.close()
+
+
+def test_nested_roles_and_consult_share_depth_and_permissions(tmp_path: Path) -> None:
+    outer = ToolCall(id="outer", name="agent_outer", arguments={"prompt": "分派子任务"})
+    middle = _delegate("middle", "继续分派", model="middle")
+    leaf = ToolCall(id="leaf", name="agent_leaf", arguments={"prompt": "执行末层"})
+    writer = ToolCall(id="writer", name="agent_writer", arguments={"prompt": "尝试写操作"})
+    # 普通工具即使名称以 agent_ 开头，在最大深度仍可执行。
+    reader = ToolCall(id="read", name="agent_probe", arguments={})
+    outside = ToolCall(id="outside", name="outside-probe", arguments={})
+    scripts = {
+        "root": _script_handler([_tool_deltas(outer), _stop_deltas("根任务完成")]),
+        "outer": _script_handler([_tool_deltas(middle), _stop_deltas("固定角色完成")]),
+        "middle": _script_handler([_tool_deltas(writer, leaf), _stop_deltas("咨询完成")]),
+        "leaf": _script_handler([_tool_deltas(middle, leaf, outside, reader), _stop_deltas("末层角色完成")]),
+    }
+
+    def stream(request: Request) -> Generator[Delta]:
+        yield from scripts[request.model](request)
+
+    gateway = _RouterGateway("main", stream)
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.init()
+    for call in (reader, outside):
+        engine.register_tool(LocalTool(lambda: "执行成功", name=call.name, read_only=True))
+    shared_names = [middle.name, leaf.name, reader.name]
+    outer_profile = Profile(name="外层角色", prompt="系统", tools=[*shared_names, writer.name])
+    leaf_profile = Profile(name="末层角色", prompt="系统", tools=[*shared_names, outside.name])
+    engine.register_tool(AgentTool(engine, outer_profile, "outer", name="outer"))
+    engine.register_tool(AgentTool(engine, leaf_profile, "leaf", name="leaf", read_only=True))
+    engine.register_tool(AgentTool(engine, leaf_profile, "writer", name="writer"))
+    approved: list[str] = []
+
+    def approve(call: ToolCall) -> bool:
+        approved.append(call.id)
+        return True
+
+    parent = engine.create_agent(Profile(name="根", prompt="系统", tools=[outer.name]), approve=approve)
+    parent.set_model("root")
+    try:
+        assert parent.invoke("只授予根会话派发能力").content == "根任务完成"
+        assert [schema.name for schema in gateway.requests[0].tool_schemas] == [outer.name]
+        assert approved == ["outer", "middle", "leaf", "read"]
+        requests = {model: [request for request in gateway.requests if request.model == model] for model in scripts}
+        assert {schema.name for schema in requests["middle"][0].tool_schemas} == set(shared_names)
+        assert requests["middle"][1].messages[-1].tool_results[0].is_error
+        assert [schema.name for schema in requests["leaf"][0].tool_schemas] == [reader.name]
+        assert [(result.id, result.is_error) for result in requests["leaf"][1].messages[-1].tool_results] == [
+            ("middle", True), ("leaf", True), ("outside", True), ("read", False),
+        ]
+    finally:
+        engine.close()
+
+
+def test_consult_route_validation_and_error_propagation(tmp_path: Path) -> None:
+    endings = {
+        "finish-error": [Delta(id="e1", content="半截输出", finish_reason=FinishReason.ERROR)],
+        "length": [Delta(id="e2", content="截断输出", finish_reason=FinishReason.LENGTH)],
+        "event-error": [Delta(id="e3", event=DeltaEvent.ERROR, payload={"message": "上游流式故障"})],
+    }
+
+    def error_stream(request: Request) -> Generator[Delta]:
+        yield from endings[request.model]
+
+    errors = _RouterGateway("errors", error_stream)
+    deepseek = _RouterGateway("deepseek")
+    main = _RouterGateway("main", _script_handler([
+        _tool_deltas(
+            _delegate("missing-model", "跨网关漏模型", gateway="errors"),
+            _delegate("invalid-effort", "无效档位", gateway="deepseek", model="deepseek-reasoner", reasoning_effort="ultra"),
+            *(_delegate(model, "测试终态", gateway="errors", model=model) for model in endings),
+        ),
+        _stop_deltas("主流程结束"),
+    ]))
+    engine = AgentEngine(main, home_dir=tmp_path)
+    engine.add_gateway("errors", errors)
+    engine.add_gateway("deepseek", deepseek)
     engine.init()
 
-    profile = Profile(name="深度与错误", prompt="系统", tools=[SUBAGENT_TOOL_NAME])
-    parent = engine.create_agent(profile, save=False)
+    parent = engine.create_agent(Profile(name="路由与错误", prompt="系统", tools=[CONSULT_TOOL_NAME]))
     parent.set_model("root-model")
-
-    list(parent.stream("校验深度与错误传播"))
-    root_results: list[ToolResult] = main_gw.requests[1].messages[-1].tool_results
-    assert root_results[0].is_error is False
-    assert root_results[0].content == "第1层结束"
-    assert SUBAGENT_TOOL_NAME not in {s.name for s in depth2_gw.requests[0].tool_schemas}
-    depth2_err: ToolResult = depth2_gw.requests[1].messages[-1].tool_results[0]
-    assert depth2_err.is_error is True
-    assert "未被授权" in depth2_err.content
-
-    assert root_results[1].is_error is True
-    assert "必须显式指定 model" in root_results[1].content
-    assert root_results[2].is_error is True
-    assert "不支持 reasoning_effort" in root_results[2].content
-    assert len(ds_gw.requests) == 0
-    assert root_results[3].is_error is True
-    assert "max_depth" in root_results[3].content
-
-    # 验证 FinishReason.ERROR / DeltaEvent.ERROR 转为 is_error=True，FinishReason.LENGTH 保留告警
-    err_results: list[ToolResult] = main_gw.requests[2].messages[-1].tool_results
-    assert err_results[0].is_error is True
-    assert "子代理异常未完成" in err_results[0].content
-    assert err_results[1].is_error is False
-    assert "截断输出" in err_results[1].content
-    assert "[子代理告警:" in err_results[1].content
-    assert err_results[2].is_error is True
-    assert "上游流式故障" in err_results[2].content
-    parent.close()
+    try:
+        assert parent.invoke("校验路由与错误传播").content == "主流程结束"
+        missing, invalid, finish_error, length, event_error = main.requests[1].messages[-1].tool_results
+        assert missing.is_error and "必须显式指定 model" in missing.content
+        assert invalid.is_error and "不支持 reasoning_effort" in invalid.content
+        assert not deepseek.requests
+        assert finish_error.is_error and "子代理异常未完成" in finish_error.content
+        assert not length.is_error and "截断输出" in length.content and "[子代理告警:" in length.content
+        assert event_error.is_error and "上游流式故障" in event_error.content
+        assert {request.model for request in errors.requests} == set(endings)
+    finally:
+        engine.close()
 
 
 def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
@@ -684,7 +930,7 @@ def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
         orphaned_tool_called = True
         return "SHOULD_NOT_RUN"
 
-    probe_tool = LocalTool(_side_effect, name="probe-tool", concurrency_safe=True)
+    probe_tool = LocalTool(_side_effect, name="probe-tool", concurrency_safe=True, read_only=True)
 
     def _slow_child(request: Request) -> Generator[Delta]:
         try:
@@ -706,8 +952,8 @@ def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
                 Delta(
                     id="ab1",
                     tool_calls=[
-                        ToolCall(id="c-ab1", name=SUBAGENT_TOOL_NAME, arguments={"task": "长任务1", "gateway": "slow", "model": "s"}),
-                        ToolCall(id="c-ab2", name=SUBAGENT_TOOL_NAME, arguments={"task": "长任务2", "gateway": "slow", "model": "s"}),
+                        ToolCall(id="c-ab1", name=CONSULT_TOOL_NAME, arguments={"task": "长任务1", "gateway": "slow", "model": "s"}),
+                        ToolCall(id="c-ab2", name=CONSULT_TOOL_NAME, arguments={"task": "长任务2", "gateway": "slow", "model": "s"}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -722,7 +968,7 @@ def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
     engine.init()
     engine.register_tool(probe_tool)
 
-    profile = Profile(name="中止隔离", prompt="系统", tools=[SUBAGENT_TOOL_NAME, probe_tool.name])
+    profile = Profile(name="中止隔离", prompt="系统", tools=[CONSULT_TOOL_NAME, probe_tool.name])
     parent = engine.create_agent(profile, save=False)
     parent.set_model("m")
 
@@ -755,9 +1001,6 @@ def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
 
 
 def test_builtin_ask_all_and_dev_flow_skills_load_cleanly() -> None:
-    assert SUBAGENT_TOOL_NAME == "subagent"
-    assert LIST_SUBAGENT_MODELS_TOOL_NAME == "list_subagent_models"
-
     skills_dir: Path = Path(__file__).resolve().parent.parent / "skills"
     manager = SkillManager(skills_dir=skills_dir)
     manager.load_skills()
@@ -767,13 +1010,13 @@ def test_builtin_ask_all_and_dev_flow_skills_load_cleanly() -> None:
     assert len(loaded) == 8
 
     ask_all_prompt: str = manager.execute_tool("ask-all")
-    assert "`subagent`" in ask_all_prompt
-    assert "`list_subagent_models`" in ask_all_prompt
-    assert "read_only=True" in ask_all_prompt
+    assert "`consult`" in ask_all_prompt
+    assert "`list_models`" in ask_all_prompt
+    assert "read_only" not in ask_all_prompt
 
     dev_flow_prompt: str = manager.execute_tool("dev-flow")
-    assert "`subagent`" in dev_flow_prompt
-    assert "`list_subagent_models`" in dev_flow_prompt
+    assert "`consult`" in dev_flow_prompt
+    assert "`list_models`" in dev_flow_prompt
     assert "`write_todos`" in dev_flow_prompt
     assert "`ask_user`" in dev_flow_prompt
     assert "Step 1" in dev_flow_prompt and "Step 4" in dev_flow_prompt

@@ -51,7 +51,7 @@ ToolCall.parse_error: 工具 [read] 参数 JSON 解析失败: Expecting value: l
 | `init(setting)` | 宿主或 `AgentEngine` 装配时 | 用 `connect_*.json` 里的字典创建 SDK 客户端，返回是否就绪 |
 | `invoke(request)` | `AgentEngine.invoke()`，供外部直接发起单步阻塞请求 | 返回完整 `Response` |
 | `stream(request)` | `AgentEngine.stream()`，ReAct 主循环每一步都走这里 | 同步生成器，逐帧产出 `Delta`；最后一帧带 `finish_reason` |
-| `list_models()` | 设置界面、`/model` 命令、`list_subagent_models` 工具 | 联网查询，返回 `ModelInfo` 列表 |
+| `list_models()` | 设置界面、`/model` 命令、`list_models(gateway=...)` 工具 | 联网查询，返回 `ModelInfo` 列表 |
 
 `TaskAgent` 的滚动摘要和标题生成也通过 `_stream_request()` → `AgentEngine.stream()` 逐帧收集正文。
 

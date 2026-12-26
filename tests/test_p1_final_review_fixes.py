@@ -30,7 +30,6 @@ from vnag.object import (
     Usage,
 )
 from vnag.profile import coding_profile
-from vnag.tools.subagent_tools import _collect_subagent_output
 
 type StreamStep = Iterable[Delta] | Callable[[Request], Iterable[Delta]] | BaseException
 
@@ -817,7 +816,7 @@ def test_summary_rejects_non_stop_finish_reasons_and_keeps_usage(tmp_path: Path)
             agent.close()
 
 
-def test_invoke_agent_tool_and_subagent_fatal_finish_propagation(tmp_path: Path) -> None:
+def test_invoke_and_agent_tool_fatal_finish_propagation(tmp_path: Path) -> None:
     @tool(name="noop", concurrency_safe=True)
     def noop() -> str:
         return "ok"
@@ -886,7 +885,8 @@ def test_invoke_agent_tool_and_subagent_fatal_finish_propagation(tmp_path: Path)
         ag_inv.close()
 
     # 2. AgentTool.execute() 对致命终态抛 ToolError，对 length_truncation 保持非致命兼容
-    fatal_cases: list[tuple[str, list[StreamStep], int]] = [
+    cases: list[tuple[str, list[StreamStep], int]] = [
+        ("length", [[Delta(id="l1", content="可用半文", finish_reason=FinishReason.LENGTH)]], 1),
         ("delta_error", [[Delta(id="e", event=DeltaEvent.ERROR, payload={"message": "boom"}, finish_reason=FinishReason.ERROR)]], 4),
         ("finish_unknown", [[Delta(id="u", content="过滤", finish_reason=FinishReason.UNKNOWN)]], 4),
         ("empty_tc", [[Delta(id="et", content="", finish_reason=FinishReason.TOOL_CALLS)]], 4),
@@ -901,7 +901,7 @@ def test_invoke_agent_tool_and_subagent_fatal_finish_propagation(tmp_path: Path)
             5,
         ),
     ]
-    for case_name, steps, max_iter in fatal_cases:
+    for case_name, steps, max_iter in cases:
         gw_at = _ScriptedGateway(steps=steps)
         eng_at = AgentEngine(gw_at, home_dir=tmp_path / f"at_{case_name}")
         eng_at.init()
@@ -910,56 +910,11 @@ def test_invoke_agent_tool_and_subagent_fatal_finish_propagation(tmp_path: Path)
         at = AgentTool(eng_at, child_profile, model="mock", name=case_name)
         eng_at.register_tool(at)
         res: ToolResult = eng_at.execute_tool(ToolCall(id="tc-at", name=at.name, arguments={"prompt": "run"}))
-        assert res.is_error is True, f"{case_name} should fail as is_error=True"
-        assert "执行异常" in res.content
+        if case_name == "length":
+            assert not res.is_error and res.content == "可用半文"
+        else:
+            assert res.is_error and "执行异常" in res.content, case_name
         eng_at.close()
-
-    # 非致命 length_truncation 在 AgentTool 下仍正常返回文本
-    gw_at_len = _ScriptedGateway(steps=[[Delta(id="l1", content="可用半文", finish_reason=FinishReason.LENGTH)]])
-    eng_at_len = AgentEngine(gw_at_len, home_dir=tmp_path / "at_len")
-    eng_at_len.init()
-    at_len = AgentTool(eng_at_len, Profile(name="len_child", prompt="系统", tools=[], max_iterations=1), model="mock", name="len_child")
-    eng_at_len.register_tool(at_len)
-    res_len = eng_at_len.execute_tool(ToolCall(id="tc-len", name=at_len.name, arguments={"prompt": "run"}))
-    assert res_len.is_error is False
-    assert res_len.content == "可用半文"
-    eng_at_len.close()
-
-    # 3. subagent 将 unexpected_finish_reason 与 FinishReason.UNKNOWN 归入致命失败，保留 length_truncation 非致命
-    class _FakeChild:
-        def __init__(self, deltas: list[Delta]) -> None:
-            self._deltas = deltas
-
-        def stream(self, _task: str) -> Generator[Delta]:
-            yield from self._deltas
-
-        def abort_stream(self) -> None:
-            return
-
-    with pytest.raises(Exception, match="子代理异常未完成"):
-        _collect_subagent_output(
-            _FakeChild([
-                Delta(id="u1", content="partial"),
-                Delta(id="u1", event=DeltaEvent.WARNING, payload={"code": "unexpected_finish_reason", "message": "非预期终态"}),
-            ]),  # type: ignore[arg-type]
-            "task",
-            None,
-        )
-    with pytest.raises(Exception, match="unknown"):
-        _collect_subagent_output(
-            _FakeChild([Delta(id="u2", content="partial", finish_reason=FinishReason.UNKNOWN)]),  # type: ignore[arg-type]
-            "task",
-            None,
-        )
-    len_out: str = _collect_subagent_output(
-        _FakeChild([
-            Delta(id="l", content="截断结论", finish_reason=FinishReason.LENGTH),
-            Delta(id="l", event=DeltaEvent.WARNING, payload={"code": "length_truncation", "message": "已截断"}),
-        ]),  # type: ignore[arg-type]
-        "task",
-        None,
-    )
-    assert "截断结论" in len_out and "[子代理告警:" in len_out
 
 
 def test_native_gateways_and_ui_worker_sanitize_diagnostic_errors(

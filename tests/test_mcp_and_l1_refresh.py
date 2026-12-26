@@ -930,7 +930,7 @@ def test_engine_rejects_cross_source_tool_name_collisions(
 
         child_profile = Profile(name="子代理", prompt="提示", tools=[])
         engine_ok.register_tool(LocalTool(lambda: "local-agent", name="agent_helper"))
-        with pytest.raises(ValueError, match="本地工具占用"):
+        with pytest.raises(ValueError, match="本地工具名称冲突"):
             engine_ok.register_tool(
                 AgentTool(engine_ok, child_profile, "scripted-1", name="helper", description="dup")
             )
