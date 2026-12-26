@@ -20,18 +20,21 @@ from typing import Any, Final, Self
 from ..agent import TaskAgent
 from ..cli.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
 from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
-from ..constant import AttachmentKind, DeltaEvent, FinishReason, Role
+from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..interaction import AskPayload
 from ..mcp import McpManager
 from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolError, Usage
-from ..policy import PathPolicy
-from ..tools.helpers.file_image import IMAGE_MAX_BYTES, inspect_image_bytes
-from ..tools.subagent_tools import (
-    FATAL_WARNING_CODES,
-    get_active_subagent_context,
+from ..policy import (
+    PathPolicy,
+    PermissionDecision,
+    evaluate_tool_permission,
+    is_same_directory,
+    matches_workspace_policy,
 )
+from ..tools.helpers.file_image import IMAGE_MAX_BYTES, inspect_image_bytes
+from ..tools.subagent_tools import get_active_subagent_context
 from .config import (
     _PLAN_READ_ONLY_TOOLS,
     DEFAULT_REASONING_VALUE,
@@ -128,16 +131,6 @@ def session_attachment_dir(home_dir: Path, session_id: str) -> Path | None:
         return None
 
     return target_raw
-
-
-def same_directory(left: str, right: str) -> bool:
-    """按物理 `realpath` 比较两个目录是否指向同一工作区。"""
-    if not left or not right:
-        return False
-
-    left_path: Path = Path(os.path.realpath(left))
-    right_path: Path = Path(os.path.realpath(right))
-    return os.path.normcase(str(left_path)) == os.path.normcase(str(right_path))
 
 
 def validate_session_cwd(raw_cwd: str) -> Path:
@@ -330,7 +323,7 @@ class AcpSession:
         meta = base_engine.get_session_meta(session_id)
         if meta is None:
             raise AcpRpcError(RESOURCE_NOT_FOUND, f"会话不存在: {session_id}")
-        if meta.cwd and not same_directory(meta.cwd, str(cwd)):
+        if meta.cwd and not is_same_directory(meta.cwd, str(cwd)):
             raise AcpRpcError(INVALID_PARAMS, f"会话工作目录不匹配: 期望 {meta.cwd}，实际 {cwd}")
 
         policy: PathPolicy = PathPolicy(cwd=cwd, home_dir=base_engine.home_dir)
@@ -342,7 +335,7 @@ class AcpSession:
             agent: TaskAgent | None = session_engine.get_agent(session_id, path_policy=policy)
             if agent is None:
                 raise AcpRpcError(RESOURCE_NOT_FOUND, f"无法加载会话: {session_id}")
-            if agent.session.cwd and not same_directory(agent.session.cwd, str(cwd)):
+            if agent.session.cwd and not is_same_directory(agent.session.cwd, str(cwd)):
                 base_engine.release_agent(session_id)
                 raise AcpRpcError(INVALID_PARAMS, f"会话工作目录不匹配: {cwd}")
 
@@ -521,7 +514,7 @@ class AcpSession:
                     not self.agent.session.name or self.agent.session.name == "默认会话"
                 ) and (snippet := _extract_default_title(prompt_text)):
                     self.agent.session.name = snippet
-                self.agent._save_session()
+                self.agent.save_session()
 
             # 阶段 3：消费 TaskAgent 流式输出，推送文本/思考块并归类停机原因与致命错误
             self._tracer.begin_turn()
@@ -554,9 +547,9 @@ class AcpSession:
                     if delta.event == DeltaEvent.WARNING:
                         code: str = str(delta.payload.get("code") or "")
                         warn_msg: str = sanitize_diagnostic(str(delta.payload.get("message") or ""))
-                        if code == "max_iterations":
+                        if code == WarningCode.MAX_ITERATIONS:
                             stop_reason = "max_turn_requests"
-                        elif code == "length_truncation":
+                        elif code == WarningCode.LENGTH_TRUNCATION:
                             stop_reason = "max_tokens"
                         elif code in FATAL_WARNING_CODES and fatal_error is None:
                             fatal_error = warn_msg or f"模型执行异常终止 ({code})"
@@ -783,7 +776,7 @@ class AcpSession:
         self.agent.session.messages.append(
             Message(role=Role.USER, content=f"{CONTEXT_UPDATE_PREFIX}\n{notice_body}")
         )
-        self.agent._save_session()
+        self.agent.save_session()
 
     # --- 历史回放内部实现 ---
 
@@ -1033,18 +1026,20 @@ class AcpSession:
                 return False
 
             mode: PermissionMode = self._permission_mode
-            if mode == "read_only":
-                raise ToolError("当前处于只读权限模式，禁止执行写文件、命令执行或外部写操作")
-            if tool_call.name in self._denied_tools:
+            decision: PermissionDecision = evaluate_tool_permission(
+                mode,
+                is_read_only=False,
+                is_workspace_edit=is_workspace_edit_tool_call(self._session_engine, tool_call),
+                workspace_matched=matches_workspace_policy(self.agent.path_policy, self.cwd),
+                tool_name=tool_call.name,
+                approved_tools=self._approved_tools,
+                denied_tools=self._denied_tools,
+            )
+            if decision == "deny":
+                if mode == "read_only":
+                    raise ToolError("当前处于只读权限模式，禁止执行写文件、命令执行或外部写操作")
                 return False
-            if (
-                mode == "full_auto"
-                or tool_call.name in self._approved_tools
-                or (
-                    mode == "auto_edits"
-                    and is_workspace_edit_tool_call(self._session_engine, tool_call)
-                )
-            ):
+            if decision == "allow":
                 auto_allowed = True
             else:
                 cancel_event: threading.Event = self._turn_cancel

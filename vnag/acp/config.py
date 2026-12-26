@@ -9,14 +9,14 @@ import hashlib
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from ..cli.bootstrap import (
+from ..cli.bootstrap import list_gateway_models
+from ..compaction import resolve_model_info
+from ..engine import AgentEngine
+from ..object import ModelInfo, Profile
+from ..policy import (
     VALID_PERMISSION_MODES as VALID_PERMISSION_MODES,
     PermissionMode as PermissionMode,
 )
-from ..compaction import resolve_model_info
-from ..engine import AgentEngine
-from ..catalog import list_static_models
-from ..object import ModelInfo, Profile
 from ..profile import (
     agentic_profile,
     build_system_prompt,
@@ -81,28 +81,6 @@ def encode_model_value(gateway_name: str, model_id: str) -> str:
     return f"m:{digest}"
 
 
-def discover_gateway_models(
-    engine: AgentEngine,
-    gateway_name: str,
-    *,
-    cache: dict[str, list[ModelInfo]] | None = None,
-) -> list[ModelInfo]:
-    """发现单个网关的可用模型列表（优先命中连接级缓存，在线列表为空时回退静态目录）。"""
-    if cache is not None and gateway_name in cache:
-        return list(cache[gateway_name])
-
-    models: list[ModelInfo] = engine.list_models(gateway_name)
-    if not models:
-        gateway = engine.get_gateway(gateway_name)
-        provider: str = str(getattr(gateway, "gateway_name", "") or gateway.default_name or gateway_name)
-        models = list_static_models(provider=provider)
-
-    if cache is not None:
-        cache[gateway_name] = list(models)
-
-    return list(models)
-
-
 def resolve_default_model(
     engine: AgentEngine,
     gateway_name: str,
@@ -114,7 +92,7 @@ def resolve_default_model(
     if preferred_model.strip():
         return preferred_model.strip()
 
-    models: list[ModelInfo] = discover_gateway_models(engine, gateway_name, cache=cache)
+    models: list[ModelInfo] = list_gateway_models(engine, gateway_name, cache=cache)
     return models[0].id if models else ""
 
 
@@ -219,7 +197,7 @@ def build_config_options(
     return options, choice_map, valid_efforts
 
 
-def find_profile(engine: AgentEngine, preferred_name: str = "") -> Profile:
+def resolve_profile(engine: AgentEngine, preferred_name: str = "") -> Profile:
     """优先使用显式指定的 Profile，其次选择全能助手，最后回退到首个可用 Profile。"""
     if preferred_name:
         found: Profile | None = engine.get_profile(preferred_name)
@@ -256,7 +234,7 @@ def _build_model_option(
         if total_models >= MAX_CATALOG_MODELS:
             break
 
-        models: list[ModelInfo] = discover_gateway_models(engine, gateway_name, cache=model_cache)
+        models: list[ModelInfo] = list_gateway_models(engine, gateway_name, cache=model_cache)
         entries: list[dict[str, Any]] = []
         for item in models:
             if total_models >= MAX_CATALOG_MODELS:

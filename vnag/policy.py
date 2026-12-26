@@ -1,11 +1,11 @@
 """
-文件系统路径安全边界校验与上下文路径策略解析。
+文件系统路径安全边界校验、工作区归属判定与四档工具权限纯决策策略。
 
-初读建议先看 PathPolicy.resolve 的 6 步判定，再看上下文解析与词法校验。
+初读建议先看 PathPolicy.resolve 的 6 步判定，再看上下文解析与四档权限评估。
 """
 
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 import copy
 from itertools import pairwise
@@ -17,6 +17,16 @@ from typing import Final, Literal, Self
 from .utility import DEFAULT_HOME_DIR_NAME, get_default_home_dir, resolve_home_dir
 
 PathMode = Literal["read", "write"]
+PermissionMode = Literal["ask", "auto_edits", "read_only", "full_auto"]
+PermissionDecision = Literal["allow", "deny", "ask"]
+
+VALID_PERMISSION_MODES: Final[tuple[PermissionMode, ...]] = (
+    "auto_edits",
+    "ask",
+    "read_only",
+    "full_auto",
+)
+WORKSPACE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({"write", "edit", "apply_patch"})
 
 _WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({  # Windows 系统保留设备名，跨平台统一拦截
     "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
@@ -198,6 +208,61 @@ def resolve_path_policy(policy: PathPolicy | None = None) -> PathPolicy:
         return active
 
     return PathPolicy(cwd=Path.cwd(), home_dir=resolve_home_dir())
+
+
+def is_same_directory(left: str | Path, right: str | Path) -> bool:
+    """规范化符号链接与路径大小写后比较两个目录是否指向同一物理路径。"""
+    left_str: str = os.fspath(left)
+    right_str: str = os.fspath(right)
+    if not left_str or not right_str:
+        return False
+
+    with suppress(OSError, ValueError):
+        return (
+            os.path.normcase(os.path.realpath(left_str))
+            == os.path.normcase(os.path.realpath(right_str))
+        )
+    return left_str == right_str
+
+
+def matches_workspace_policy(policy: PathPolicy | None, expected_cwd: str | Path) -> bool:
+    """判断给定 PathPolicy 是否已绑定且其物理工作区目录与预期目录一致。"""
+    if policy is None:
+        return False
+    return is_same_directory(policy.cwd, expected_cwd)
+
+
+def evaluate_tool_permission(
+    mode: PermissionMode,
+    *,
+    is_read_only: bool,
+    is_workspace_edit: bool,
+    workspace_matched: bool = True,
+    tool_name: str = "",
+    approved_tools: Collection[str] = (),
+    denied_tools: Collection[str] = (),
+) -> PermissionDecision:
+    """
+    按四档权限模式评估单次工具调用的纯决策结果。
+
+    判定优先级：
+    1. `ask_user` 或只读工具直接放行（`"allow"`）；
+    2. `read_only` 模式拒绝其余写/执行工具（`"deny"`）；
+    3. 会话级永久拒绝优先于一切自动放行（`"deny"`）；
+    4. `full_auto`、会话级永久允许，或 `auto_edits` 且命中已绑定同工作区 `PathPolicy` 的编辑工具放行；
+    5. 其余工具回落人工审批（`"ask"`）。
+    """
+    if tool_name == "ask_user" or is_read_only:
+        return "allow"
+    if mode == "read_only":
+        return "deny"
+    if tool_name and tool_name in denied_tools:
+        return "deny"
+    if mode == "full_auto" or (tool_name and tool_name in approved_tools):
+        return "allow"
+    if mode == "auto_edits" and is_workspace_edit and workspace_matched:
+        return "allow"
+    return "ask"
 
 
 def _strip_win32_prefix(path_str: str) -> str:

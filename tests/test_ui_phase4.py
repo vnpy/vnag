@@ -520,7 +520,7 @@ def test_main_window_project_binding_cold_reload_rename_fork_and_missing_dir_blo
                 Message(role=Role.USER, content="alpha 提问"),
                 Message(role=Role.ASSISTANT, content="alpha 回复"),
             ])
-            w_a.agent._save_session()
+            w_a.agent.save_session()
 
             # 2. 切换项目到 proj_b 新建第二个会话
             window1.sidebar.set_projects([str(proj_a), str(proj_b), str(proj_c)], str(proj_b))
@@ -537,7 +537,7 @@ def test_main_window_project_binding_cold_reload_rename_fork_and_missing_dir_blo
                 Message(role=Role.USER, content="你好"),
                 Message(role=Role.ASSISTANT, content="收到"),
             ])
-            w_b.agent._save_session()
+            w_b.agent.save_session()
             window1.fork_agent_widget(sid_b)
             sid_fork: str = window1.current_id
             assert sid_fork not in {sid_a, sid_b}

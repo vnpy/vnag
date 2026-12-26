@@ -929,13 +929,9 @@ def test_concurrent_readonly_task_captures_turn_cancel_event_across_turns(
         agent.close()
 
 
-def test_agent_tool_shared_stream_collection_and_legacy_two_arg_create_agent(
+def test_agent_tool_shared_stream_collection_and_ephemeral_cleanup(
     tmp_path: Path,
 ) -> None:
-    class _LegacyEngine(AgentEngine):
-        def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:  # type: ignore[override]  # 模拟旧版两参数引擎子类签名
-            return super().create_agent(profile, save=save)
-
     gw = _ScriptedGateway(
         streams=[
             _stop("  保留首尾空白  ", rid="at-ok"),
@@ -957,7 +953,7 @@ def test_agent_tool_shared_stream_collection_and_legacy_two_arg_create_agent(
             ],
         ]
     )
-    engine = _LegacyEngine(gw, home_dir=tmp_path / "home")
+    engine = AgentEngine(gw, home_dir=tmp_path / "home")
     engine.init()
 
     sub_profile = Profile(name="子助手", prompt="系统", tools=[])

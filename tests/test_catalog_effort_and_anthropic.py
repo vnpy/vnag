@@ -7,7 +7,7 @@ import pytest
 from vnag.agent import TaskAgent
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine
-from vnag.gateway import BaseGateway, non_neg_int
+from vnag.gateway import BaseGateway, coerce_non_negative_int
 from vnag.gateways.bailian_gateway import BailianGateway
 from vnag.catalog import (
     get_model_info,
@@ -81,13 +81,13 @@ class _TrackedStream:
         self.closed = True
 
 
-def test_non_neg_int_and_static_catalog_lookup_aliases_immutability_and_merge() -> None:
-    assert non_neg_int(42) == 42
-    assert non_neg_int(0) == 0
-    assert non_neg_int(-5) == 0
-    assert non_neg_int(True) == 0
-    assert non_neg_int(None) == 0
-    assert non_neg_int("10") == 0
+def test_coerce_non_negative_int_and_static_catalog_lookup_aliases_immutability_and_merge() -> None:
+    assert coerce_non_negative_int(42) == 42
+    assert coerce_non_negative_int(0) == 0
+    assert coerce_non_negative_int(-5) == 0
+    assert coerce_non_negative_int(True) == 0
+    assert coerce_non_negative_int(None) == 0
+    assert coerce_non_negative_int("10") == 0
 
     ds_info: ModelInfo | None = get_model_info("deepseek-v4-pro")
     assert ds_info is not None

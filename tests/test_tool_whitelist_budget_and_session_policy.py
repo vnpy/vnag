@@ -1226,35 +1226,36 @@ def test_get_agent_persisted_cold_reload_path_policy_and_conflict_rejection(
         eng2.close()
 
 
-def test_agent_tool_explicit_path_policy_fails_loudly_on_legacy_engine(
+def test_agent_tool_explicit_path_policy_fails_loudly_on_narrow_create_agent(
     tmp_path: Path,
 ) -> None:
     ws: Path = (tmp_path / "ws").resolve()
     ws.mkdir()
 
-    class _LegacyEngine(AgentEngine):
-        def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:  # type: ignore[override]  # 模拟旧版两参数引擎子类签名
+    class _NarrowEngine(AgentEngine):
+        def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:  # type: ignore[override]  # 模拟不接受关键字参数的引擎子类签名
             return super().create_agent(profile, save=save)
 
-    gw = _ScriptedGateway(streams=[_stop_deltas("兼容成功")])
-    legacy_engine = _LegacyEngine(gw, home_dir=tmp_path / "legacy_home")
-    legacy_engine.init()
-    sub_profile = Profile(name="旧子助手", prompt="系统", tools=[])
-    legacy_tool = AgentTool(legacy_engine, sub_profile, model="mock", name="legacy")
-    legacy_engine.register_tool(legacy_tool)
+    gw = _ScriptedGateway(streams=[])
+    narrow_engine = _NarrowEngine(gw, home_dir=tmp_path / "narrow_home")
+    narrow_engine.init()
+    sub_profile = Profile(name="窄子助手", prompt="系统", tools=[])
+    narrow_tool = AgentTool(narrow_engine, sub_profile, model="mock", name="narrow")
+    narrow_engine.register_tool(narrow_tool)
 
-    # 未传 path_policy 时保持两参数兼容；显式传入非 None path_policy 时立即抛出 TypeError
-    assert legacy_tool.execute("无策略调用") == "兼容成功"
-    with pytest.raises(TypeError, match="path_policy"):
-        legacy_tool.execute("带策略调用", path_policy=PathPolicy(cwd=ws))
+    # 不再进行旧版两参数探测：直接传递 register=False 与可选 path_policy，不兼容子类显式抛 TypeError
+    with pytest.raises(TypeError, match="register"):
+        narrow_tool.execute("无策略调用")
+    with pytest.raises(TypeError):
+        narrow_tool.execute("带策略调用", path_policy=PathPolicy(cwd=ws))
 
-    res = legacy_engine.execute_tool(
-        ToolCall(id="t1", name=legacy_tool.name, arguments={"prompt": "经引擎带策略"}),
+    res = narrow_engine.execute_tool(
+        ToolCall(id="t1", name=narrow_tool.name, arguments={"prompt": "经引擎带策略"}),
         path_policy=PathPolicy(cwd=ws),
     )
     assert res.is_error is True
-    assert "TypeError" in res.content and "path_policy" in res.content
-    legacy_engine.close()
+    assert "TypeError" in res.content
+    narrow_engine.close()
 
 
 def test_anthropic_legacy_thinking_budget_and_date_suffix_catalog_defaults(

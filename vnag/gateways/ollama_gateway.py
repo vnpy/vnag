@@ -8,7 +8,7 @@ from uuid import uuid4
 from ollama import Client
 
 from ..constant import AttachmentKind, FinishReason, Role
-from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
+from ..gateway import BaseGateway, build_tool_call, coerce_non_negative_int, sanitize_diagnostic
 from ..object import Delta, Message, ModelInfo, Request, Response, ToolCall, Usage
 from ..catalog import merge_model_infos
 
@@ -25,8 +25,8 @@ OLLAMA_FINISH_REASON_MAP: Final[dict[str, FinishReason]] = {
 def _extract_ollama_usage(response_or_chunk: Any) -> Usage:
     """从 Ollama 完整响应或流式 done=True 尾块提取输入/输出 token 计数。"""
     return Usage(
-        input_tokens=non_neg_int(getattr(response_or_chunk, "prompt_eval_count", None)),
-        output_tokens=non_neg_int(getattr(response_or_chunk, "eval_count", None)),
+        input_tokens=coerce_non_negative_int(getattr(response_or_chunk, "prompt_eval_count", None)),
+        output_tokens=coerce_non_negative_int(getattr(response_or_chunk, "eval_count", None)),
     )
 
 

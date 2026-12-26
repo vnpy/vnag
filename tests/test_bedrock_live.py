@@ -9,8 +9,9 @@ import pytest
 
 from vnag.agent import TaskAgent
 from vnag.constant import Role
+from vnag.engine import AgentEngine
 from vnag.local import LocalTool
-from vnag.object import Message, Profile, Request, Session, ToolCall, ToolResult, ToolSchema
+from vnag.object import Message, Profile, Session
 from vnag.utility import load_json
 
 pytest.importorskip("boto3")
@@ -67,36 +68,10 @@ class TargetSink:
         return f"Trading targets updated: {targets}"
 
 
-class GatewayEngine:
-    def __init__(self, gateway: BedrockGateway, tool: LocalTool) -> None:
-        self.gateway: BedrockGateway = gateway
-        self.tool: LocalTool = tool
-
-    def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
-        schema: ToolSchema = self.tool.get_schema()
-        if tools is not None and schema.name not in tools:
-            return []
-        return [schema]
-
-    def get_skill_schema(self) -> None:
-        return None
-
-    def execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        try:
-            content: str = str(self.tool.function(**tool_call.arguments))
-            is_error = False
-        except Exception as exc:
-            content = f"{type(exc).__name__}: {exc}"
-            is_error = True
-        return ToolResult(
-            id=tool_call.id,
-            name=tool_call.name,
-            content=content,
-            is_error=is_error,
-        )
-
-    def stream(self, request: Request) -> Any:
-        return self.gateway.stream(request)
+def _create_live_engine(gateway: BedrockGateway, tool: LocalTool) -> AgentEngine:
+    engine = AgentEngine(gateway)
+    engine.register_tool(tool)
+    return engine
 
 
 def _load_live_bedrock_setting() -> dict[str, Any]:
@@ -246,7 +221,7 @@ def _run_once(
         name="live-decision",
     )
     agent = TaskAgent(
-        GatewayEngine(gateway, tool),  # type: ignore[arg-type]
+        _create_live_engine(gateway, tool),
         profile,
         session,
         save=False,

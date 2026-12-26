@@ -6,8 +6,9 @@ import pytest
 
 from vnag.agent import TaskAgent
 from vnag.constant import FinishReason, Role
+from vnag.engine import AgentEngine
 from vnag.local import LocalTool
-from vnag.object import Message, Profile, Request, Session, ToolCall, ToolResult, ToolSchema
+from vnag.object import Message, Profile, Request, Session
 
 types = pytest.importorskip("google.genai.types")
 GeminiGateway = pytest.importorskip("vnag.gateways.gemini_gateway").GeminiGateway
@@ -27,28 +28,11 @@ class _ScriptedGeminiModels:
         return self._streams.pop(0)[0]
 
 
-class _GatewayEngine:
-    def __init__(self, gateway: GeminiGateway, tools: list[LocalTool]) -> None:
-        self.gateway: GeminiGateway = gateway
-        self.tools: dict[str, LocalTool] = {tool.name: tool for tool in tools}
-
-    def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
-        schemas: list[ToolSchema] = []
-        for name, tool in self.tools.items():
-            if tools is None or name in tools:
-                schemas.append(tool.get_schema())
-        return schemas
-
-    def get_skill_schema(self) -> None:
-        return None
-
-    def execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        tool: LocalTool = self.tools[tool_call.name]
-        content: str = str(tool.function(**tool_call.arguments))
-        return ToolResult(id=tool_call.id, name=tool_call.name, content=content)
-
-    def stream(self, request: Request) -> Any:
-        return self.gateway.stream(request)
+def _create_gemini_engine(gateway: GeminiGateway, tools: list[LocalTool]) -> AgentEngine:
+    engine = AgentEngine(gateway)
+    for item in tools:
+        engine.register_tool(item)
+    return engine
 
 
 def _chunk(
@@ -139,7 +123,7 @@ def test_stream_preserves_distinct_indices_arguments_and_signatures_across_chunk
     )
     session = Session(id="gemini-multi-chunk", profile=profile.name, name="test")
     agent = TaskAgent(
-        _GatewayEngine(gateway, [price_tool, volume_tool]),  # type: ignore[arg-type]
+        _create_gemini_engine(gateway, [price_tool, volume_tool]),
         profile,
         session,
         save=False,

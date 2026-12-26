@@ -6,8 +6,9 @@ from typing import Any
 from pydantic import ValidationError
 import pytest
 
-from vnag.agent import MAX_LENGTH_CONTINUATIONS, SUMMARY_PREFIX, TaskAgent
-from vnag.constant import DeltaEvent, FinishReason, Role
+from vnag.agent import SUMMARY_PREFIX, TaskAgent
+from vnag.cli.bootstrap import is_valid_reasoning_effort
+from vnag.constant import DeltaEvent, FinishReason, Role, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.gateways.completion_gateway import CompletionGateway
@@ -27,8 +28,7 @@ from vnag.object import (
     Usage,
 )
 from vnag.compaction import (
-    ITERATION_REMINDER_MIN_LIMIT,
-    ITERATION_REMINDER_REMAINING,
+    COMPACTION_PROMPT,
     KEEP_RECENT_TOOLS,
     LENGTH_CONTINUATION_PREFIX,
     LENGTH_CONTINUATION_PROMPT,
@@ -36,6 +36,7 @@ from vnag.compaction import (
     PRUNE_THRESHOLD_CHARS,
     TRUNCATED_ASSISTANT_PLACEHOLDER,
     is_continuation_message,
+    resolve_model_info,
     select_round_cutoff,
     select_text_cutoff,
 )
@@ -172,13 +173,13 @@ def test_profile_and_coding_preset_defaults_legacy_json_and_ui_spin_range(
     assert spin_ranges[0][1] >= 1000
 
 
-def test_iteration_wrap_up_reminder_one_shot_boundaries(tmp_path: Path) -> None:
+def test_iteration_loop_has_no_soft_reminder_and_trips_hard_max_iterations(tmp_path: Path) -> None:
     def _ping(step: int) -> str:
         return f"step-{step}"
 
     ping_tool = LocalTool(_ping, name="ping-step", concurrency_safe=True)
 
-    # max_iterations=10，连续调工具经过第 5 步（剩余 5 步）-> 仅第 5 步末尾结果收到一次提醒
+    # max_iterations=10，连续调工具 7 步后自然完成 -> 绝不注入 <system-reminder>
     steps_10: list[list[Delta] | BaseException] = [
         [
             Delta(
@@ -200,10 +201,10 @@ def test_iteration_wrap_up_reminder_one_shot_boundaries(tmp_path: Path) -> None:
     engine1.register_tool(ping_tool)
     agent1 = engine1.create_agent(
         Profile(
-            name="十步提醒",
+            name="十步无软提醒",
             prompt="系统",
             tools=[ping_tool.name],
-            max_iterations=ITERATION_REMINDER_MIN_LIMIT,
+            max_iterations=10,
         ),
         save=False,
     )
@@ -214,49 +215,14 @@ def test_iteration_wrap_up_reminder_one_shot_boundaries(tmp_path: Path) -> None:
         agent1.close()
 
     assert resp.content == "第 8 步收尾完成"
-    tool_msgs: list[Message] = [m for m in agent1.session.messages if m.tool_results]
-    assert len(tool_msgs) == 7
-    reminder_steps: list[int] = []
-    for idx, msg in enumerate(tool_msgs, start=1):
-        assert "<system-reminder>" not in msg.tool_results[0].content
-        if "<system-reminder>" in msg.tool_results[-1].content:
-            reminder_steps.append(idx)
-            assert f"Only {ITERATION_REMINDER_REMAINING} iterations remain" in msg.tool_results[-1].content
-    assert reminder_steps == [5]
-
-    # max_iterations=10 但在第 2 步（1 次工具 + 1 次 STOP）正常结束 -> 绝不触发
-    gw2 = _ScriptedGateway(
-        steps=[
-            [
-                Delta(
-                    id="e-1",
-                    tool_calls=[ToolCall(id="ec1", name=ping_tool.name, arguments={"step": 1})],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("提前完成"),
-        ]
-    )
-    engine2 = AgentEngine(gw2, home_dir=tmp_path / "h2")
-    engine2.init()
-    engine2.register_tool(ping_tool)
-    agent2 = engine2.create_agent(
-        Profile(name="提前完成", prompt="系统", tools=[ping_tool.name], max_iterations=10),
-        save=False,
-    )
-    agent2.set_model("mock")
-    try:
-        assert agent2.invoke("短任务").content == "提前完成"
-    finally:
-        agent2.close()
     assert all(
         "<system-reminder>" not in tr.content
-        for m in agent2.session.messages
+        for m in agent1.session.messages
         for tr in m.tool_results
     )
 
-    # max_iterations=9 (< 10) -> 即使第 4 步剩 5 步也绝不触发
-    steps_9: list[list[Delta] | BaseException] = [
+    # 耗尽 max_iterations 硬上限时发出 WarningCode.MAX_ITERATIONS
+    steps_hit: list[list[Delta] | BaseException] = [
         [
             Delta(
                 id=f"n-{i}",
@@ -264,36 +230,30 @@ def test_iteration_wrap_up_reminder_one_shot_boundaries(tmp_path: Path) -> None:
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ]
-        for i in range(1, 6)
+        for i in range(1, 4)
     ]
-    steps_9.append(_stop_deltas("9步上限结束"))
-    gw3 = _ScriptedGateway(steps=steps_9)
-    engine3 = AgentEngine(gw3, home_dir=tmp_path / "h3")
-    engine3.init()
-    engine3.register_tool(ping_tool)
-    agent3 = engine3.create_agent(
-        Profile(name="九步上限", prompt="系统", tools=[ping_tool.name], max_iterations=9),
+    gw2 = _ScriptedGateway(steps=steps_hit)
+    engine2 = AgentEngine(gw2, home_dir=tmp_path / "h2")
+    engine2.init()
+    engine2.register_tool(ping_tool)
+    agent2 = engine2.create_agent(
+        Profile(name="三步硬上限", prompt="系统", tools=[ping_tool.name], max_iterations=3),
         save=False,
     )
-    agent3.set_model("mock")
+    agent2.set_model("mock")
     try:
-        assert agent3.invoke("小上限任务").content == "9步上限结束"
+        deltas2 = list(agent2.stream("触碰上限"))
     finally:
-        agent3.close()
-    assert all(
-        "<system-reminder>" not in tr.content
-        for m in agent3.session.messages
-        for tr in m.tool_results
-    )
+        agent2.close()
+    warnings2 = [d.payload for d in deltas2 if d.event == DeltaEvent.WARNING]
+    assert len(warnings2) == 1
+    assert warnings2[0]["code"] == WarningCode.MAX_ITERATIONS
 
 
-def test_length_continuation_pure_thinking_recovery_reload_fork_and_user_prefix_collision(
+def test_length_truncation_emits_warning_and_keeps_legacy_continuation_readonly_compat(
     tmp_path: Path,
 ) -> None:
-    def _check(target: str) -> str:
-        return f"checked:{target}"
-
-    check_tool = LocalTool(_check, name="check-target", concurrency_safe=True)
+    # 1. 纯思考 LENGTH 截断：不自动续写，直接发 length_truncation 告警，并在下一轮出站投影补占位保角色交替
     gw = _ScriptedGateway(
         steps=[
             [
@@ -305,51 +265,33 @@ def test_length_continuation_pure_thinking_recovery_reload_fork_and_user_prefix_
                     finish_reason=FinishReason.LENGTH,
                 )
             ],
-            [
-                Delta(
-                    id="len-2",
-                    tool_calls=[ToolCall(id="tc-1", name=check_tool.name, arguments={"target": "app"})],
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            ],
-            _stop_deltas("续写并调工具后成功完成"),
             _stop_deltas("已解释该前缀标记"),
         ]
     )
     engine = AgentEngine(gw, home_dir=tmp_path / "h1")
     engine.init()
-    engine.register_tool(check_tool)
-    profile = Profile(name="长度续写", prompt="系统", tools=[check_tool.name], max_iterations=10)
+    profile = Profile(name="长度截断", prompt="系统", tools=[], max_iterations=10)
     assert engine.add_profile(profile) is True
     agent = engine.create_agent(profile, save=True)
     agent.set_model("mock-model")
 
     deltas: list[Delta] = list(agent.stream("请检查 app"))
-    assert "".join(d.content or "" for d in deltas) == "续写并调工具后成功完成"
-    assert not any(d.event == DeltaEvent.WARNING for d in deltas)
-    assert len(gw.requests) == 3
+    warnings = [d.payload for d in deltas if d.event == DeltaEvent.WARNING]
+    assert len(gw.requests) == 1
+    assert len(warnings) == 1
+    assert warnings[0]["code"] == WarningCode.LENGTH_TRUNCATION
+    assert agent.session.messages[2].content == ""
+
+    # 真实用户输入以 [vnag:continue] 开头绝不误判为内部续写；次轮请求中前一条纯思考助手被投影为占位符
+    user_with_prefix: str = f"{LENGTH_CONTINUATION_PREFIX} 请解释这个标记"
+    assert agent.invoke(user_with_prefix).content == "已解释该前缀标记"
+    assert not is_continuation_message(agent.session.messages[-2])
 
     req2_msgs: list[Message] = gw.requests[1].messages
     assert [m.role for m in req2_msgs] == [Role.SYSTEM, Role.USER, Role.ASSISTANT, Role.USER]
     assert req2_msgs[2].content == TRUNCATED_ASSISTANT_PLACEHOLDER
     assert req2_msgs[2].thinking == ""
     assert req2_msgs[2].reasoning == []
-    assert is_continuation_message(req2_msgs[3])
-    assert agent.session.messages[2].content == ""
-
-    # fork() 拒绝以内部续写消息结尾的前缀，合法前缀分叉后 round_start 锚定原始用户输入
-    with pytest.raises(ValueError, match="内部自动续写提示消息"):
-        agent.fork(message_count=4, save=False)
-
-    forked: TaskAgent = agent.fork(save=False)
-    assert forked.round_start == 1
-    assert forked.round_prompt == "请检查 app"
-    forked.close()
-
-    # P1-1 回归：真实用户输入以 [vnag:continue] 开头绝不误判为内部续写，重载后锚定第二轮，分叉回退至第一轮锚定首轮
-    user_with_prefix: str = f"{LENGTH_CONTINUATION_PREFIX} 请解释这个标记"
-    assert agent.invoke(user_with_prefix).content == "已解释该前缀标记"
-    assert not is_continuation_message(agent.session.messages[-2])
 
     session_file: Path = tmp_path / "h1" / "session" / f"{agent.id}.json"
     reloaded = TaskAgent(
@@ -364,7 +306,33 @@ def test_length_continuation_pure_thinking_recovery_reload_fork_and_user_prefix_
     assert before_second_fork.round_start == 1
     before_second_fork.close()
 
-    # build_plaintext_messages 跳过内部续写并合并相邻纯文本助手消息
+    # 2. 兼容旧会话只读过滤：fork 拒绝停在旧 [vnag:continue] 消息上，build_plaintext_messages 跳过并合并相邻助手消息
+    legacy_agent = TaskAgent(
+        engine,
+        profile,
+        Session(
+            id="legacy-cont-session",
+            profile=profile.name,
+            name="旧会话",
+            model="mock-model",
+            messages=[
+                Message(role=Role.SYSTEM, content="系统"),
+                Message(role=Role.USER, content="请检查 app"),
+                Message(role=Role.ASSISTANT, content="前半"),
+                Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
+                Message(role=Role.ASSISTANT, content="后半"),
+            ],
+        ),
+        save=False,
+    )
+    with pytest.raises(ValueError, match="内部自动续写提示消息"):
+        legacy_agent.fork(message_count=4, save=False)
+    forked: TaskAgent = legacy_agent.fork(save=False)
+    assert forked.round_start == 1
+    assert forked.round_prompt == "请检查 app"
+    forked.close()
+    legacy_agent.close()
+
     plain = reloaded._build_plaintext_messages([
         Message(role=Role.SYSTEM, content="sys"),
         Message(role=Role.USER, content="q"),
@@ -381,10 +349,10 @@ def test_length_continuation_pure_thinking_recovery_reload_fork_and_user_prefix_
     agent.close()
 
 
-def test_length_continuation_cap_cross_turn_alternation_and_abort_paths(
+def test_length_truncation_partial_text_cross_turn_alternation_and_legacy_stale_cleanup(
     tmp_path: Path,
 ) -> None:
-    # 1. 非空正文截断保留有效签名；连续 LENGTH 达上限后发告警退出
+    # 1. 非空正文 LENGTH 截断保留有效正文与签名并直接发 length_truncation 告警，不自动续写
     valid_sig: list[dict[str, Any]] = [
         {"index": 0, "type": "thinking", "thinking": "有效思考", "signature": "sig-ok"}
     ]
@@ -399,41 +367,40 @@ def test_length_continuation_cap_cross_turn_alternation_and_abort_paths(
                     finish_reason=FinishReason.LENGTH,
                 )
             ],
-            [Delta(id="c1", content="第二段", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="c2", content="第三段", finish_reason=FinishReason.LENGTH)],
+            _stop_deltas("续问回复"),
         ]
     )
     eng_text = AgentEngine(gw_text, home_dir=tmp_path / "t1")
     eng_text.init()
     ag_text = eng_text.create_agent(
-        Profile(name="正文续写上限", prompt="系统", tools=[], max_iterations=10),
+        Profile(name="正文截断告警", prompt="系统", tools=[], max_iterations=10),
         save=False,
     )
     ag_text.set_model("mock-model")
     deltas_text: list[Delta] = list(ag_text.stream("写长报告"))
-    warnings_text: list[str] = [
-        str(d.payload.get("message", "")) for d in deltas_text if d.event == DeltaEvent.WARNING
+    warnings_text: list[dict[str, Any]] = [
+        d.payload for d in deltas_text if d.event == DeltaEvent.WARNING
     ]
-    assert len(gw_text.requests) == MAX_LENGTH_CONTINUATIONS + 1
-    assert gw_text.requests[1].messages[2].reasoning == valid_sig
-    assert "".join(d.content or "" for d in deltas_text) == "第一段第二段第三段"
-    assert warnings_text == ["模型输出因长度限制被截断"]
+    assert len(gw_text.requests) == 1
+    assert "".join(d.content or "" for d in deltas_text) == "第一段"
+    assert [w["code"] for w in warnings_text] == [WarningCode.LENGTH_TRUNCATION]
+    assert ag_text.session.messages[-1].reasoning == valid_sig
     assert not is_continuation_message(ag_text.session.messages[-1])
+    assert ag_text.invoke("继续").content == "续问回复"
+    assert gw_text.requests[1].messages[2].reasoning == valid_sig
     ag_text.close()
 
-    # 2. P1-2 回归：连续三次纯思考 LENGTH（或续写抛错 / 空白正文）后开启下一轮，出站角色依然严格交替
+    # 2. 纯思考 LENGTH 截断后开启下一轮，各网关出站角色依然严格交替
     gw_think = _ScriptedGateway(
         steps=[
             [Delta(id="k0", content="", thinking="思考0", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="k1", content="   ", thinking="思考1", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="k2", content="", thinking="思考2", finish_reason=FinishReason.LENGTH)],
             _stop_deltas("下一轮正常回答"),
         ]
     )
     eng_think = AgentEngine(gw_think, home_dir=tmp_path / "t2")
     eng_think.init()
     ag_think = eng_think.create_agent(
-        Profile(name="纯思考耗尽跨轮", prompt="系统", tools=[], max_iterations=10),
+        Profile(name="纯思考截断跨轮", prompt="系统", tools=[], max_iterations=10),
         save=False,
     )
     ag_think.set_model("mock-model")
@@ -441,62 +408,12 @@ def test_length_continuation_cap_cross_turn_alternation_and_abort_paths(
     assert ag_think.invoke("第二轮追问").content == "下一轮正常回答"
     turn2_req: Request = gw_think.requests[-1]
     cmpl_roles: list[str] = [m["role"] for m in CompletionGateway()._convert_messages(turn2_req.messages)]
-    assert cmpl_roles == ["system", "user", "assistant", "user", "assistant", "user", "assistant", "user"]
+    assert cmpl_roles == ["system", "user", "assistant", "user"]
     oai_items, _ = OpenaiGateway()._convert_input(turn2_req.messages)
-    assert [item["role"] for item in oai_items] == [
-        "user", "assistant", "user", "assistant", "user", "assistant", "user",
-    ]
+    assert [item["role"] for item in oai_items] == ["user", "assistant", "user"]
     ag_think.close()
 
-    # 3. 续写首帧前抛异常 -> 清理悬挂内部续写提示，下一轮依然严格交替
-    gw_err = _ScriptedGateway(
-        steps=[
-            [Delta(id="a1", content="", thinking="仅思考", finish_reason=FinishReason.LENGTH)],
-            RuntimeError("network down during continuation"),
-            _stop_deltas("异常后下一轮恢复"),
-        ]
-    )
-    eng_err = AgentEngine(gw_err, home_dir=tmp_path / "t3")
-    eng_err.init()
-    ag_err = eng_err.create_agent(
-        Profile(name="续写异常", prompt="系统", tools=[], max_iterations=5),
-        save=False,
-    )
-    ag_err.set_model("mock-model")
-    with pytest.raises(RuntimeError, match="network down"):
-        list(ag_err.stream("长任务"))
-    assert len(ag_err.session.messages) == 3
-    assert ag_err.session.messages[-1].role == Role.ASSISTANT
-    assert not is_continuation_message(ag_err.session.messages[-1])
-    assert ag_err.invoke("重试提问").content == "异常后下一轮恢复"
-    assert [m["role"] for m in CompletionGateway()._convert_messages(gw_err.requests[-1].messages)] == [
-        "system", "user", "assistant", "user",
-    ]
-    ag_err.close()
-
-    # 4. 真实 abort_stream() 与 gen.close() 在 LENGTH 续写期间中止，不残留悬挂续写提示
-    gw_abort = _ScriptedGateway(
-        steps=[
-            [Delta(id="ab1", content="半截", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="ab2", content="不应被消费", finish_reason=FinishReason.STOP)],
-        ]
-    )
-    eng_abort = AgentEngine(gw_abort, home_dir=tmp_path / "t4")
-    eng_abort.init()
-    ag_abort = eng_abort.create_agent(
-        Profile(name="续写中止", prompt="系统", tools=[], max_iterations=5),
-        save=False,
-    )
-    ag_abort.set_model("mock-model")
-    for delta in ag_abort.stream("流式中止"):
-        if delta.finish_reason == FinishReason.LENGTH:
-            ag_abort.abort_stream()
-    assert len(gw_abort.requests) == 1
-    assert len(ag_abort.session.messages) == 3
-    assert ag_abort.session.messages[-1].content == "半截"
-    ag_abort.close()
-
-    # 5. 崩溃重载后末尾残留悬挂内部续写提示 -> 新轮 stream() 自动清理不产生连续 USER
+    # 3. 旧版会话重载后末尾残留悬挂内部续写提示 -> 新轮 stream() 自动清理不产生连续 USER
     gw_stale = _ScriptedGateway(steps=[_stop_deltas("清理后正常回答")])
     eng_stale = AgentEngine(gw_stale, home_dir=tmp_path / "t5")
     eng_stale.init()
@@ -851,6 +768,78 @@ def test_rolling_summary_failure_truncation_and_abort_guards(tmp_path: Path) -> 
     assert ag_abort.session.offset == 1
     assert ag_abort.session.history_epoch == 0
     ag_abort.close()
+
+
+def test_resolve_model_info_requires_opt_in_for_discovery(tmp_path: Path) -> None:
+    partial = ModelInfo(id="partial", context_window=32_768)
+    gateway = _ScriptedGateway(
+        steps=[],
+        static_models={partial.id: partial},
+        models=[ModelInfo(id=partial.id, max_output_tokens=4096)],
+    )
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    try:
+        assert resolve_model_info(engine, "", "unknown-model") is None
+        assert resolve_model_info(engine, "", partial.id) == partial
+        assert is_valid_reasoning_effort(engine, "", partial.id, "high")
+        assert gateway.list_models_calls == 0
+
+        merged = resolve_model_info(engine, "", partial.id, allow_list_models=True)
+        assert merged == partial.model_copy(update={"max_output_tokens": 4096})
+        assert resolve_model_info(engine, "", partial.id) == merged
+        assert gateway.list_models_calls == 1
+    finally:
+        engine.close()
+
+
+def test_overflow_summarizes_early_steps_even_after_pruning(tmp_path: Path) -> None:
+    emit_tool, huge_payload, medium_payload = _make_emit_tool()
+
+    def reject_oversized_request(_index: int, request: Request) -> None:
+        # 剪枝后两步工具输出合计仍超窗，只有摘要早期步才能重试成功。
+        size = sum(len(result.content) for message in request.messages for result in message.tool_results)
+        if size > PRUNE_THRESHOLD_CHARS:
+            raise RuntimeError("prompt is too long: exceeds context window")
+
+    gateway = _ScriptedGateway(
+        steps=[
+            [Delta(
+                id="first",
+                tool_calls=[ToolCall(id="c1", name=emit_tool.name, arguments={"mode": "medium", "step": 1})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )],
+            [Delta(
+                id="last",
+                tool_calls=[ToolCall(id="c2", name=emit_tool.name, arguments={"mode": "huge", "step": 2})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )],
+            _stop_deltas("第一步摘要"),
+            _stop_deltas("自愈成功"),
+        ],
+        on_step=reject_oversized_request,
+    )
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.init()
+    engine.register_tool(emit_tool)
+    agent = engine.create_agent(Profile(name="剪枝与摘要", prompt="系统", tools=[emit_tool.name]), save=False)
+    agent.set_model("unknown-model")
+    try:
+        assert agent.invoke("检查两步输出").content == "自愈成功"
+        assert len(gateway.requests) == 6
+        original, pruned, summary, final = gateway.requests[2:]
+        assert original.messages[-1].tool_results[0].content == f"2:{huge_payload}"
+        assert pruned.messages[-3].tool_results[0].content == f"step-1:{medium_payload}"
+        assert PRUNE_MARKER in pruned.messages[-1].tool_results[0].content
+        assert summary.messages[-1].content == COMPACTION_PROMPT
+        assert any(medium_payload in message.content for message in summary.messages)
+        assert agent.session.summary == "第一步摘要"
+        retry = final.messages
+        assert "第一步摘要" in retry[1].content
+        assert retry[2].tool_calls[0].id == "c2"
+        assert PRUNE_MARKER in retry[3].tool_results[0].content
+        assert agent.session.messages[-2].tool_results[0].content == f"2:{huge_payload}"
+    finally:
+        engine.close()
 
 
 def test_overflow_recovery_single_round_escalation_and_mixed_tiny_history_huge_tool(

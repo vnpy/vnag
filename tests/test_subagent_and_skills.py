@@ -163,31 +163,7 @@ def test_create_agent_register_false_delete_agent_and_agent_tool_release_resourc
     assert len(engine.get_all_agents()) == 0
     assert len(_sinks_under(engine.log_dir)) == 0
 
-    # 4. 覆写旧两参数 create_agent(profile, save=False) 的引擎子类在成功/异常后同样零残留
-    class _LegacyCreateEngine(AgentEngine):
-        def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:  # type: ignore[override]  # 模拟旧版两参数子类覆写签名
-            return super().create_agent(profile, save=save)
-
-    legacy_engine = _LegacyCreateEngine(gw, home_dir=tmp_path / "legacy_home")
-    legacy_tool = AgentTool(legacy_engine, profile, model="mock-model", name="legacy")
-    legacy_engine.register_tool(legacy_tool)
-
-    legacy_ok: ToolResult = legacy_engine.execute_tool(
-        ToolCall(id="l1", name=legacy_tool.name, arguments={"prompt": "旧子类"})
-    )
-    assert legacy_ok.is_error is False
-    assert legacy_ok.content == "旧子类成功"
-    assert len(legacy_engine.get_all_agents()) == 0
-    assert len(_sinks_under(legacy_engine.log_dir)) == 0
-
-    legacy_err: ToolResult = legacy_engine.execute_tool(
-        ToolCall(id="l2", name=legacy_tool.name, arguments={"prompt": "旧子类报错"})
-    )
-    assert legacy_err.is_error is True
-    assert len(legacy_engine.get_all_agents()) == 0
-    assert len(_sinks_under(legacy_engine.log_dir)) == 0
-
-    # 5. 多线程并发创建 register=False 临时子代理的 session_id 严格单调唯一
+    # 4. 多线程并发创建 register=False 临时子代理的 session_id 严格单调唯一
     def _spawn(_: int) -> str:
         agent = engine.create_agent(profile, save=False, register=False)
         sid: str = agent.id
@@ -411,7 +387,7 @@ def test_parallel_heterogeneous_readonly_subagents_and_runtime_enforcement(
     )
     parent = engine.create_agent(profile, save=False)
     parent.set_model("primary-model")
-    parent_spill: Path | None = parent._get_spill_dir()
+    parent_spill: Path | None = parent.get_spill_dir()
 
     deltas: list[Delta] = list(parent.stream("并行调研 4 家模型意见"))
     assert "".join(d.content or "" for d in deltas) == "综合四家模型裁决完成"
@@ -618,14 +594,6 @@ def test_subagent_max_depth_route_validation_and_error_propagation(
             [
                 Delta(id="e2", content="截断输出"),
                 Delta(id="e2", finish_reason=FinishReason.LENGTH),
-            ],
-            [
-                Delta(id="e2-c1", content="续写一段"),
-                Delta(id="e2-c1", finish_reason=FinishReason.LENGTH),
-            ],
-            [
-                Delta(id="e2-c2", content="仍被截断"),
-                Delta(id="e2-c2", finish_reason=FinishReason.LENGTH),
             ],
             [
                 Delta(id="e3", event=DeltaEvent.ERROR, payload={"message": "上游流式故障"}),

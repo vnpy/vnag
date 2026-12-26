@@ -6,11 +6,11 @@ import pytest
 
 from vnag.agent import (
     COMPACTION_MAX_TOKENS,
-    REPEAT_CALL_THRESHOLDS,
+    MAX_REPEAT_TOOL_CALLS,
     SUMMARY_PREFIX,
     TaskAgent,
 )
-from vnag.constant import DeltaEvent, FinishReason, Role
+from vnag.constant import DeltaEvent, FinishReason, Role, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
@@ -36,7 +36,10 @@ from vnag.compaction import (
 )
 
 
-class FakeEngine:
+class _CompactionGateway(BaseGateway):
+    default_name: str = "CompactionMock"
+    default_setting: dict[str, Any] = {}
+
     def __init__(
         self,
         fail_summary: bool = False,
@@ -48,17 +51,12 @@ class FakeEngine:
         self.usage_values: list[int | None] = list(usage_values or [])
         self.summary_text: str = summary_text
 
-    def get_skill_catalog(self) -> str:
-        return ""
+    def init(self, setting: dict[str, Any]) -> bool:
+        return True
 
-    def get_tool_schemas(self, tools: list[str] | None = None) -> list[Any]:
-        return []
-
-    def get_skill_schema(self) -> None:
-        return None
-
-    def execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        raise AssertionError("test should not execute tools")
+    def invoke(self, request: Request) -> Response:
+        self.requests.append(request)
+        return Response(id="resp", content="最终回答", usage=Usage())
 
     def stream(self, request: Request) -> Generator[Delta]:
         self.requests.append(request)
@@ -84,6 +82,22 @@ class FakeEngine:
                 usage=Usage(input_tokens=usage_tokens, output_tokens=1),
             )
         yield Delta(id="resp", finish_reason=FinishReason.STOP)
+
+    def list_models(self) -> list[ModelInfo]:
+        return []
+
+
+def _create_compaction_engine(
+    fail_summary: bool = False,
+    usage_values: list[int | None] | None = None,
+    summary_text: str = "历史摘要",
+) -> tuple[AgentEngine, _CompactionGateway]:
+    gw = _CompactionGateway(
+        fail_summary=fail_summary,
+        usage_values=usage_values,
+        summary_text=summary_text,
+    )
+    return AgentEngine(gw), gw
 
 
 def test_profile_and_session_defaults_are_backward_compatible() -> None:
@@ -133,7 +147,7 @@ def test_profile_rejects_invalid_compaction_ratio(bad_ratio: float) -> None:
 
 
 def test_agent_inserts_system_message_when_session_is_malformed() -> None:
-    engine: Any = FakeEngine()
+    engine, _ = _create_compaction_engine()
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     session = Session(
         id="session-0",
@@ -150,7 +164,7 @@ def test_agent_inserts_system_message_when_session_is_malformed() -> None:
 
 
 def test_stream_keeps_original_behavior_when_compaction_disabled() -> None:
-    engine: Any = FakeEngine()
+    engine, gw = _create_compaction_engine()
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -168,15 +182,15 @@ def test_stream_keeps_original_behavior_when_compaction_disabled() -> None:
 
     assert agent.session.summary == ""
     assert agent.session.offset == 1
-    assert len(engine.requests) == 1
-    assert [message.content for message in engine.requests[0].messages] == [
+    assert len(gw.requests) == 1
+    assert [message.content for message in gw.requests[0].messages] == [
         "系统提示词",
         "你好",
     ]
 
 
 def test_compaction_summarizes_old_messages_and_injects_summary() -> None:
-    engine: Any = FakeEngine()
+    engine, gw = _create_compaction_engine()
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -207,9 +221,9 @@ def test_compaction_summarizes_old_messages_and_injects_summary() -> None:
 
     assert agent.session.summary == "历史摘要"
     assert agent.session.offset == 5
-    assert len(engine.requests) == 2
+    assert len(gw.requests) == 2
 
-    actual_request = engine.requests[-1]
+    actual_request = gw.requests[-1]
     assert actual_request.messages[1].role == Role.USER
     assert actual_request.messages[1].content.startswith(SUMMARY_PREFIX)
     assert [message.content for message in agent.session.messages] == [
@@ -226,12 +240,12 @@ def test_compaction_summarizes_old_messages_and_injects_summary() -> None:
         f"{SUMMARY_PREFIX}\n历史摘要",
         "最新问题",
     ]
-    assert str(COMPACTION_MAX_TOKENS) in engine.requests[0].messages[-1].content
-    assert engine.requests[0].max_tokens == profile.max_tokens
+    assert str(COMPACTION_MAX_TOKENS) in gw.requests[0].messages[-1].content
+    assert gw.requests[0].max_tokens == profile.max_tokens
 
 
 def test_tool_result_message_is_compacted_with_previous_turn() -> None:
-    engine: Any = FakeEngine()
+    engine, _ = _create_compaction_engine()
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -268,7 +282,7 @@ def test_tool_result_message_is_compacted_with_previous_turn() -> None:
 
 
 def test_request_messages_only_include_tail_after_offset() -> None:
-    engine: Any = FakeEngine()
+    engine, _ = _create_compaction_engine()
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     session = Session(
         id="session-5",
@@ -297,7 +311,7 @@ def test_request_messages_only_include_tail_after_offset() -> None:
 
 
 def test_compaction_can_trigger_again_with_new_usage() -> None:
-    engine: Any = FakeEngine()
+    engine, gw = _create_compaction_engine()
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -331,8 +345,8 @@ def test_compaction_can_trigger_again_with_new_usage() -> None:
 
     assert agent.session.summary == "历史摘要"
     assert agent.session.offset == 7
-    assert len(engine.requests) == 2
-    assert [message.content for message in engine.requests[-1].messages] == [
+    assert len(gw.requests) == 2
+    assert [message.content for message in gw.requests[-1].messages] == [
         "系统提示词",
         f"{SUMMARY_PREFIX}\n历史摘要",
         "最新问题",
@@ -340,7 +354,7 @@ def test_compaction_can_trigger_again_with_new_usage() -> None:
 
 
 def test_compaction_does_not_trigger_without_usage() -> None:
-    engine: Any = FakeEngine()
+    engine, gw = _create_compaction_engine()
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -364,11 +378,11 @@ def test_compaction_does_not_trigger_without_usage() -> None:
 
     assert agent.session.summary == ""
     assert agent.session.offset == 1
-    assert len(engine.requests) == 1
+    assert len(gw.requests) == 1
 
 
 def test_compaction_requires_input_tokens_strictly_above_threshold() -> None:
-    engine: Any = FakeEngine()
+    engine, gw = _create_compaction_engine()
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -396,11 +410,11 @@ def test_compaction_requires_input_tokens_strictly_above_threshold() -> None:
 
     assert agent.session.summary == ""
     assert agent.session.offset == 1
-    assert len(engine.requests) == 1
+    assert len(gw.requests) == 1
 
 
 def test_summary_failure_does_not_modify_session() -> None:
-    engine: Any = FakeEngine(fail_summary=True)
+    engine, gw = _create_compaction_engine(fail_summary=True)
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -433,7 +447,7 @@ def test_summary_failure_does_not_modify_session() -> None:
 
     assert agent.session.summary == ""
     assert agent.session.offset == 1
-    assert len(engine.requests) == 2
+    assert len(gw.requests) == 2
     assert len(warnings) == 1
     assert "summary failed" in warnings[0]
     assert [message.content for message in agent.session.messages] == [
@@ -443,11 +457,11 @@ def test_summary_failure_does_not_modify_session() -> None:
         "新问题",
         "最终回答",
     ]
-    assert engine.requests[-1].messages[1].content == "旧问题"
+    assert gw.requests[-1].messages[1].content == "旧问题"
 
 
 def test_summary_text_is_written_back_even_if_prompt_mentions_soft_cap() -> None:
-    engine: Any = FakeEngine(summary_text="较长历史摘要")
+    engine, gw = _create_compaction_engine(summary_text="较长历史摘要")
     profile = Profile(
         name="助手",
         prompt="系统提示词",
@@ -477,8 +491,8 @@ def test_summary_text_is_written_back_even_if_prompt_mentions_soft_cap() -> None
 
     assert agent.session.summary == "较长历史摘要"
     assert agent.session.offset == 3
-    assert len(engine.requests) == 2
-    assert [message.content for message in engine.requests[-1].messages] == [
+    assert len(gw.requests) == 2
+    assert [message.content for message in gw.requests[-1].messages] == [
         "系统提示词",
         f"{SUMMARY_PREFIX}\n较长历史摘要",
         "新问题",
@@ -486,7 +500,7 @@ def test_summary_text_is_written_back_even_if_prompt_mentions_soft_cap() -> None
 
 
 def test_generate_title_strips_tool_blocks_from_history() -> None:
-    engine: Any = FakeEngine()
+    engine, gw = _create_compaction_engine()
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     session = Session(
         id="session-11",
@@ -524,12 +538,12 @@ def test_generate_title_strips_tool_blocks_from_history() -> None:
     title: str = agent.generate_title(max_length=10)
 
     assert title == "最终回答"
-    assert len(engine.requests) == 1
+    assert len(gw.requests) == 1
     assert all(
         not message.tool_calls and not message.tool_results
-        for message in engine.requests[0].messages
+        for message in gw.requests[0].messages
     )
-    assert [message.content for message in engine.requests[0].messages[:-1]] == [
+    assert [message.content for message in gw.requests[0].messages[:-1]] == [
         "系统提示词",
         "请帮我分析报错",
         "我先查看配置",
@@ -538,7 +552,7 @@ def test_generate_title_strips_tool_blocks_from_history() -> None:
 
 
 def test_summarize_context_strips_tool_blocks_from_compacted_history() -> None:
-    engine: Any = FakeEngine(summary_text="新的历史摘要")
+    engine, gw = _create_compaction_engine(summary_text="新的历史摘要")
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     history_messages: list[Message] = [
         Message(role=Role.USER, content="用户先提了一个问题"),
@@ -583,12 +597,12 @@ def test_summarize_context_strips_tool_blocks_from_compacted_history() -> None:
     assert warning is None
     assert agent.session.summary == "新的历史摘要"
     assert agent.session.offset == 4
-    assert len(engine.requests) == 1
+    assert len(gw.requests) == 1
     assert all(
         not message.tool_calls and not message.tool_results
-        for message in engine.requests[0].messages
+        for message in gw.requests[0].messages
     )
-    assert [message.content for message in engine.requests[0].messages[:-1]] == [
+    assert [message.content for message in gw.requests[0].messages[:-1]] == [
         "系统提示词",
         "用户先提了一个问题",
         "我调用工具查看",
@@ -739,7 +753,7 @@ def test_select_compaction_cutoff_never_splits_tool_call_pair() -> None:
 
 
 def test_empty_summary_emits_warning_without_mutating_session() -> None:
-    engine: Any = FakeEngine(summary_text="   ")
+    engine, _ = _create_compaction_engine(summary_text="   ")
     profile = Profile(
         name="空摘要告警",
         prompt="系统提示词",
@@ -1122,13 +1136,13 @@ def test_overflow_after_stream_yielded_content_does_not_retry() -> None:
     assert agent.session.summary == ""
 
 
-def test_repeat_tool_call_reminder_thresholds_canonical_args_redaction_and_reset() -> None:
+def test_repeat_tool_call_tracking_no_soft_reminder_and_hard_limit() -> None:
     def _echo_pair(a: int, api_key: str) -> str:
         return f"ok:{a}"
 
     secret_val: str = "sk-secret1234567890"
     echo_tool = LocalTool(_echo_pair, name="echo-pair", concurrency_safe=True)
-    # 连续 8 次相同调用（不同键序）覆盖 3/5/8 三档 -> 换参数重置 -> 跨轮自动重置
+    # 连续 8 次相同调用（不同键序）不注入软 <system-reminder>，换参数与跨轮重置，达硬上限 12 熔断
     steps: list[list[Delta] | BaseException] = [
         [
             Delta(
@@ -1165,24 +1179,27 @@ def test_repeat_tool_call_reminder_thresholds_canonical_args_redaction_and_reset
             )
         ],
         _stop_deltas("第一轮完成"),
-        # 第二次新用户轮次：连续 2 次相同调用应从 1 重新计数，不得沿用上一轮计数
+        # 第二次新用户轮次：连续 12 次相同调用触发硬熔断
         [
             Delta(
                 id="r4",
                 tool_calls=[
-                    ToolCall(id="c11", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
-                    ToolCall(id="c12", name=echo_tool.name, arguments={"a": 1, "api_key": secret_val}),
+                    ToolCall(
+                        id=f"h-{idx}",
+                        name=echo_tool.name,
+                        arguments={"a": 1, "api_key": secret_val} if idx % 2 == 0 else {"api_key": secret_val, "a": 1},
+                    )
+                    for idx in range(MAX_REPEAT_TOOL_CALLS)
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
-        _stop_deltas("第二轮完成"),
     ]
     gw = _ScriptedGateway(steps=steps)
     engine = AgentEngine(gw)
     engine.register_tool(echo_tool)
     profile = Profile(
-        name="重复调用提醒",
+        name="重复调用硬熔断",
         prompt="系统提示词",
         tools=[echo_tool.name],
         max_iterations=10,
@@ -1190,40 +1207,24 @@ def test_repeat_tool_call_reminder_thresholds_canonical_args_redaction_and_reset
     agent = engine.create_agent(profile, save=False)
     agent.set_model("mock-model")
 
-    list(agent.stream("执行工具"))
-    list(agent.stream("新一轮执行"))
+    deltas1 = list(agent.stream("执行工具"))
+    assert not any(d.event == DeltaEvent.WARNING for d in deltas1)
+    assert all(
+        "<system-reminder>" not in tr.content
+        for msg in agent.session.messages
+        for tr in msg.tool_results
+    )
 
-    assert REPEAT_CALL_THRESHOLDS == (3, 5, 8)
-    # 第一批：c1/c2 无提醒，c3 命中第 1 档（温和提醒）
-    batch1: list[ToolResult] = gw.requests[1].messages[-1].tool_results
-    assert "<system-reminder>" not in batch1[0].content
-    assert "<system-reminder>" not in batch1[1].content
-    assert "<system-reminder>" in batch1[2].content
-    assert "repeating the exact same tool call" in batch1[2].content
-
-    # 第二批：c5（第 5 次）与 c8（第 8 次）命中详细提醒，且凭据已被脱敏不得明文落入工具结果与明文摘要输入
-    batch2: list[ToolResult] = gw.requests[2].messages[-1].tool_results
-    assert "<system-reminder>" not in batch2[0].content
-    assert "consecutive_calls: 5" in batch2[1].content
-    assert "<system-reminder>" not in batch2[2].content
-    assert "<system-reminder>" not in batch2[3].content
-    assert "consecutive_calls: 8" in batch2[4].content
-    assert secret_val not in batch2[1].content
-    assert secret_val not in batch2[4].content
-    assert "***" in batch2[1].content
-
-    plaintext_for_summary: list[Message] = agent._build_plaintext_messages(agent.session.messages)
-    assert all(secret_val not in msg.content for msg in plaintext_for_summary)
-
-    # 第三批：c9 换参数重置，c10 计为 1，均无提醒
-    batch3: list[ToolResult] = gw.requests[3].messages[-1].tool_results
-    assert "<system-reminder>" not in batch3[0].content
-    assert "<system-reminder>" not in batch3[1].content
-
-    # 新用户轮次自动重置：c11/c12 分别为第 1、2 次，均无提醒
-    batch4: list[ToolResult] = gw.requests[5].messages[-1].tool_results
-    assert "<system-reminder>" not in batch4[0].content
-    assert "<system-reminder>" not in batch4[1].content
+    deltas2 = list(agent.stream("新一轮硬熔断"))
+    warnings2 = [d.payload for d in deltas2 if d.event == DeltaEvent.WARNING]
+    assert len(warnings2) == 1
+    assert warnings2[0]["code"] == WarningCode.REPEAT_CALL_LIMIT
+    assert warnings2[0]["count"] == MAX_REPEAT_TOOL_CALLS
+    assert all(
+        "<system-reminder>" not in tr.content
+        for msg in agent.session.messages
+        for tr in msg.tool_results
+    )
 
 
 def test_repeat_reminder_skipped_on_abort_and_parse_error_resets_chain() -> None:

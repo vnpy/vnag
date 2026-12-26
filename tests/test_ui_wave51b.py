@@ -566,7 +566,7 @@ def test_main_window_lazy_v1_controls_prefix_fork_guards_and_cleanup(
                 Message(role=Role.USER, content=f"第二轮问{idx + 1}"),
                 Message(role=Role.ASSISTANT, content=f"第二轮答{idx + 1}"),
             ])
-            ag._save_session()
+            ag.save_session()
             ids.append(ag.id)
         seed_engine.close()
 

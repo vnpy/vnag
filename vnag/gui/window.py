@@ -629,7 +629,7 @@ class MainWindow(QtWidgets.QMainWindow):
         policy: PathPolicy = PathPolicy(project_dir, home_dir=self.engine.home_dir)
         agent: TaskAgent = self.engine.create_agent(profile, save=True, path_policy=policy)
         agent.session.cwd = str(project_dir)
-        agent._save_session()
+        agent.save_session()
 
         self.add_agent_widget(agent)
         self.switch_agent_widget(agent.id)
@@ -761,7 +761,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if parent_cwd and not child.session.cwd:
             child.session.cwd = parent_cwd
-            child._save_session()
+            child.save_session()
 
         self.add_agent_widget(child)
         self.switch_agent_widget(child.id)

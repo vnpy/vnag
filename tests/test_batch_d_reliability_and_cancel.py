@@ -11,13 +11,12 @@ from typing import Any
 import pytest
 
 from vnag.agent import (
-    DEGRADED_COMPACTION_MARKER,
     MAX_REPEAT_TOOL_CALLS,
     AgentTool,
     TaskAgent,
 )
 from vnag.compaction import validate_fork_prefix
-from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
+from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool, tool
@@ -399,7 +398,7 @@ def test_initial_save_failure_releases_busy_lock_without_masking_error_or_leakin
     try:
         save_calls: int = 0
         errors_to_raise: list[OSError] = [OSError("first-disk-error"), OSError("second-disk-error")]
-        orig_save = agent._save_session
+        orig_save = agent.save_session
 
         def _flaky_save() -> None:
             nonlocal save_calls
@@ -408,11 +407,11 @@ def test_initial_save_failure_releases_busy_lock_without_masking_error_or_leakin
                 raise errors_to_raise.pop(0)
             orig_save()
 
-        monkeypatch.setattr(agent, "_save_session", _flaky_save)
+        monkeypatch.setattr(agent, "save_session", _flaky_save)
         with pytest.raises(OSError, match="first-disk-error"):
             list(agent.stream("第一次写盘失败"))
 
-        # 首次写盘失败必须仅调用一次 _save_session、不掩盖原始异常、回滚未落盘消息并释放 _busy_lock
+        # 首次写盘失败必须仅调用一次 save_session、不掩盖原始异常、回滚未落盘消息并释放 _busy_lock
         assert save_calls == 1
         assert len(agent.messages) == 1
         assert agent.round_prompt == ""
@@ -427,32 +426,26 @@ def test_initial_save_failure_releases_busy_lock_without_masking_error_or_leakin
 
 
 # ---------------------------------------------------------------------------
-# 3. 被动溢出时的确定性降级压缩（compaction_degraded）
+# 3. 被动溢出摘要失败显式报错（不执行确定性跳段降级）
 # ---------------------------------------------------------------------------
 
 
-def test_passive_overflow_degraded_compaction_preserves_prior_summary(
+def test_passive_overflow_summary_failure_without_pruning_emits_warning_and_reraises(
     tmp_path: Path,
 ) -> None:
     # 场景：已有旧摘要 -> 新轮请求触发上下文溢出 -> 摘要请求失败且无可剪枝超长工具 ->
-    # 触发确定性降级压缩：保留旧摘要 + 追加降级标记 + 推进 offset + 递增 epoch + 更新 _usage_valid_from +
-    # 发 WARNING(code="compaction_degraded") -> 重试正常完成且原始历史保留于会话与磁盘
+    # 发 WARNING(code="compaction_failed") 并重抛原溢出异常，保持既有 summary/offset/epoch 原状
     gw = _ScriptedGateway(
         steps=[
-            # 1. 主请求首次触发上下文溢出
             RuntimeError("This model's maximum context length is 128000 tokens"),
-            # 2. 被动溢出摘要请求失败（空内容 / 报错）
             [Delta(id="sum-err", event=DeltaEvent.ERROR, payload={"message": "摘要服务不可用"}, finish_reason=FinishReason.ERROR)],
-            # 3. 降级自愈后重试成功并正常收尾
-            _stop_deltas("已降级恢复并继续回答", resp_id="retry-1"),
         ]
     )
     engine = AgentEngine(gw, home_dir=tmp_path)
-    profile = Profile(name="overflow-degrade", prompt="sys", tools=[])
+    profile = Profile(name="overflow-fail-loud", prompt="sys", tools=[])
     agent = engine.create_agent(profile, save=True)
     agent.set_model("mock")
 
-    # 预置既有旧摘要与较早历史轮（含足够内容确保降级产生真实 token 净缩减，且无 >8192 字符工具输出）
     agent.session.summary = "既有旧摘要：已完成模块 A 设计。"
     agent.session.messages.extend([
         Message(role=Role.USER, content="历史任务1：请记住关键参数 ALPHA_MAGIC_42。" + "背景说明与约束细节。" * 40),
@@ -465,23 +458,17 @@ def test_passive_overflow_degraded_compaction_preserves_prior_summary(
     agent.session.offset = 1
     old_epoch = agent.session.history_epoch
     try:
-        deltas = list(agent.stream("请确认早先提到的参数"))
-        warnings = [d.payload for d in deltas if d.event == DeltaEvent.WARNING]
+        collected: list[Delta] = []
+        with pytest.raises(RuntimeError, match="maximum context length"):
+            for delta in agent.stream("请确认早先提到的参数"):
+                collected.append(delta)
+
+        warnings = [d.payload for d in collected if d.event == DeltaEvent.WARNING]
         assert len(warnings) == 1
-        assert warnings[0]["code"] == "compaction_degraded"
-
-        # 保留旧摘要 + 追加确定性降级标记
-        assert agent.session.summary.startswith("既有旧摘要：已完成模块 A 设计。")
-        assert DEGRADED_COMPACTION_MARKER in agent.session.summary
-        assert agent.session.offset == 3
-        assert agent.session.history_epoch == old_epoch + 1
-        assert agent._usage_valid_from >= 4  # 屏蔽压缩前旧助手 90_000 usage
-
-        # 验证降级非致命，最终回复正常交付，且原始历史仍完整保存在磁盘
-        assert "".join(d.content or "" for d in deltas) == "已降级恢复并继续回答"
-        reloaded = Session.model_validate_json((engine.session_dir / f"{agent.id}.json").read_text(encoding="utf-8"))
-        assert DEGRADED_COMPACTION_MARKER in reloaded.summary
-        assert any("ALPHA_MAGIC_42" in m.content for m in reloaded.messages)
+        assert warnings[0]["code"] == WarningCode.COMPACTION_FAILED
+        assert agent.session.summary == "既有旧摘要：已完成模块 A 设计。"
+        assert agent.session.offset == 1
+        assert agent.session.history_epoch == old_epoch
     finally:
         engine.close()
 
@@ -536,41 +523,6 @@ def test_active_compaction_failure_never_degrades(tmp_path: Path) -> None:
         assert ag2.session.offset == 1
     finally:
         eng2.close()
-
-
-def test_degraded_compaction_refuses_token_inflation_and_merges_adjacent_ranges(tmp_path: Path) -> None:
-    from vnag.compaction import build_degraded_summary
-
-    # 1. 极短历史降级会导致 token 反而膨胀时拒绝降级并向上抛出原溢出异常
-    gw = _ScriptedGateway(
-        steps=[
-            RuntimeError("prompt is too long: exceeds context limit"),
-            [Delta(id="s-err", event=DeltaEvent.ERROR, payload={"message": "摘要报错"}, finish_reason=FinishReason.ERROR)],
-        ]
-    )
-    engine = AgentEngine(gw, home_dir=tmp_path)
-    agent = engine.create_agent(Profile(name="tiny", prompt="sys", tools=[]), save=False)
-    agent.set_model("mock")
-    agent.session.messages.extend([
-        Message(role=Role.USER, content="hi"),
-        Message(role=Role.ASSISTANT, content="ok"),
-    ])
-    try:
-        with pytest.raises(RuntimeError, match="prompt is too long"):
-            list(agent.stream("go"))
-        assert agent.session.summary == ""
-        assert agent.session.offset == 1
-    finally:
-        engine.close()
-
-    # 2. 相邻区间的连续降级自动合并，且不包含已移出的 search_history 提示
-    first = build_degraded_summary("既有旧摘要", dropped_start=1, dropped_end=4)
-    assert "search_history" not in first
-    assert "msg #1..#3" in first
-    merged = build_degraded_summary(first, dropped_start=4, dropped_end=7)
-    assert merged.count(DEGRADED_COMPACTION_MARKER) == 1
-    assert "msg #1..#6" in merged
-    assert merged.startswith("既有旧摘要")
 
 
 def test_passive_overflow_does_not_degrade_when_pruning_sufficiently_relieves(tmp_path: Path) -> None:
@@ -881,7 +833,7 @@ def test_agent_tool_inherits_parent_approve_and_fail_closed_on_legacy_engine(tmp
         leg_parent.invoke("旧引擎审批")
         tr = leg_parent.messages[3].tool_results[0]
         assert tr.is_error is True
-        assert "approve" in tr.content
+        assert "TypeError" in tr.content
     finally:
         leg_eng.close()
 

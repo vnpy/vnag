@@ -13,7 +13,7 @@ from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
 from ..constant import AttachmentKind, DeltaEvent, Role
-from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
+from ..gateway import BaseGateway, build_tool_call, coerce_non_negative_int, sanitize_diagnostic
 from ..object import (
     Attachment,
     Delta,
@@ -39,14 +39,14 @@ def _extract_responses_usage(raw_usage: Any) -> Usage:
     if raw_usage is None:
         return Usage()
 
-    raw_input: int = non_neg_int(getattr(raw_usage, "input_tokens", None))
-    output_tokens: int = non_neg_int(getattr(raw_usage, "output_tokens", None))
+    raw_input: int = coerce_non_negative_int(getattr(raw_usage, "input_tokens", None))
+    output_tokens: int = coerce_non_negative_int(getattr(raw_usage, "output_tokens", None))
 
     details: Any = getattr(raw_usage, "input_tokens_details", None)
     cache_read: int = (
-        non_neg_int(details.get("cached_tokens"))
+        coerce_non_negative_int(details.get("cached_tokens"))
         if isinstance(details, dict)
-        else non_neg_int(getattr(details, "cached_tokens", None))
+        else coerce_non_negative_int(getattr(details, "cached_tokens", None))
     )
 
     # Responses API 的 input_tokens 已包含 cached_tokens，须扣除以换算为非重叠输入分桶

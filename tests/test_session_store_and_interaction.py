@@ -404,7 +404,7 @@ def test_tui_turn_runner_uses_session_ask_handler_without_mutating_global_handle
             post_event=_post,
         )
         agent.tracer = tracer
-        agent.approve = gate.make_approve_callback(agent)
+        agent.approve = gate.create_approve_callback(agent)
         agent.ask_handler = gate.ask_user
 
         runner = TurnRunner(_post)
@@ -500,7 +500,7 @@ def test_delete_agent_safety_failure_recovery_and_save_race(
             allow_write_finish.wait(timeout=2.0)
         write_text_atomic(path, content)
 
-    monkeypatch.setattr("vnag.agent.write_text_atomic", _slow_write)
+    monkeypatch.setattr("vnag.engine.write_text_atomic", _slow_write)
     save_thread = threading.Thread(target=agent2.rename, args=("并发改名",))
     save_thread.start()
     assert entered_write.wait(timeout=2.0)

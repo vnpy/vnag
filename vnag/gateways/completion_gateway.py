@@ -16,7 +16,7 @@ from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 
 from ..constant import AttachmentKind, Role
-from ..gateway import BaseGateway, build_tool_call, non_neg_int
+from ..gateway import BaseGateway, build_tool_call, coerce_non_negative_int
 from ..object import (
     Attachment,
     Delta,
@@ -550,23 +550,23 @@ def parse_openai_model(model: OpenAIModel) -> ModelInfo:
 
 def _extract_completion_usage(raw_usage: Any) -> Usage:
     """从 Chat Completions usage 提取非重叠四桶用量（支持缓存读写明细）。"""
-    prompt_tokens: int = non_neg_int(getattr(raw_usage, "prompt_tokens", None))
-    output_tokens: int = non_neg_int(getattr(raw_usage, "completion_tokens", None))
+    prompt_tokens: int = coerce_non_negative_int(getattr(raw_usage, "prompt_tokens", None))
+    output_tokens: int = coerce_non_negative_int(getattr(raw_usage, "completion_tokens", None))
     cache_read: int = 0
     cache_write: int = 0
 
     # 优先读取标准 prompt_tokens_details 中的缓存读写计数（兼容字典与模型对象）
     details: Any = getattr(raw_usage, "prompt_tokens_details", None)
     if isinstance(details, dict):
-        cache_read = non_neg_int(details.get("cached_tokens"))
-        cache_write = non_neg_int(details.get("cache_write_tokens"))
+        cache_read = coerce_non_negative_int(details.get("cached_tokens"))
+        cache_write = coerce_non_negative_int(details.get("cache_write_tokens"))
     elif details is not None:
-        cache_read = non_neg_int(getattr(details, "cached_tokens", None))
-        cache_write = non_neg_int(getattr(details, "cache_write_tokens", None))
+        cache_read = coerce_non_negative_int(getattr(details, "cached_tokens", None))
+        cache_write = coerce_non_negative_int(getattr(details, "cache_write_tokens", None))
 
     # 兼容 DeepSeek 等在 usage 顶层返回 prompt_cache_hit_tokens 的实现
     if not cache_read:
-        cache_read = non_neg_int(getattr(raw_usage, "prompt_cache_hit_tokens", None))
+        cache_read = coerce_non_negative_int(getattr(raw_usage, "prompt_cache_hit_tokens", None))
 
     # Chat Completions 的 prompt_tokens 包含缓存部分，须扣除 cache_read 与 cache_write 得到非重叠输入桶
     return Usage(

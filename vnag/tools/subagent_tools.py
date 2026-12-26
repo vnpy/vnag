@@ -7,7 +7,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final
 
-from ..constant import DeltaEvent, FinishReason
+from ..compaction import resolve_model_info
+from ..constant import (
+    FATAL_WARNING_CODES as FATAL_WARNING_CODES,
+    DeltaEvent,
+    FinishReason,
+)
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..catalog import list_static_models
 from ..local import tool
@@ -27,15 +32,6 @@ LIST_SUBAGENT_MODELS_TOOL_NAME: Final[str] = "list_subagent_models"
 
 # 递归派发默认最大深度
 DEFAULT_MAX_SUBAGENT_DEPTH: Final[int] = 3  # 单位：嵌套层数
-
-# 触发即判定子代理异常未完成的致命告警码
-FATAL_WARNING_CODES: Final[frozenset[str]] = frozenset({
-    "max_iterations",
-    "protocol_error_limit",
-    "repeat_call_limit",
-    "empty_tool_calls",
-    "unexpected_finish_reason",
-})
 
 # 只读隔离模式自动附加到子代理系统提示词末尾的硬约束
 _READ_ONLY_CONSTRAINT: Final[str] = (
@@ -177,22 +173,6 @@ def _list_gateway_models(
     return list_static_models(provider) if provider else []
 
 
-def _lookup_model_info(
-    engine: "AgentEngine",
-    gateway_name: str,
-    gateway: BaseGateway,
-    model_id: str,
-) -> ModelInfo | None:
-    """优先零网络查询静态元数据，缺失时回退该网关已缓存或在线模型列表。"""
-    direct: ModelInfo | None = gateway.get_model_info(model_id)
-    if direct is not None:
-        return direct
-    for item in engine.list_models(gateway_name):
-        if item.id == model_id:
-            return item
-    return None
-
-
 @tool(name="list_subagent_models", concurrency_safe=True)
 def list_subagent_models(
     *,
@@ -234,7 +214,7 @@ def list_subagent_models(
 
     # 第 2 级：按网关 + 模型 ID 查询单个模型详情
     if model_id:
-        info: ModelInfo | None = _lookup_model_info(engine, gateway_name, gateway_instance, model_id)
+        info: ModelInfo | None = resolve_model_info(engine, gateway_name, model_id, allow_list_models=True)
         if info is None:
             return (
                 f"网关 [{gateway_name}] 的静态目录与模型列表中未找到 [{model_id}]；"
@@ -589,7 +569,7 @@ def run_subagent(
             parent_gateway_name=target_gateway,
             parent_model=target_model,
             parent_reasoning_effort=target_effort,
-            parent_spill_dir=child._get_spill_dir(),
+            parent_spill_dir=child.get_spill_dir(),
             parent_path_policy=child_path_policy,
             depth=next_depth,
             max_depth=effective_max_depth,

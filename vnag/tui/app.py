@@ -23,13 +23,13 @@ from ..agent import TaskAgent
 from ..cli.bootstrap import (
     apply_agent_overrides,
     bootstrap_engine,
-    lookup_model_info,
     resolve_home_dir_arg,
     resolve_initial_model,
     resolve_initial_profile,
     resolve_resumed_agent,
 )
 from ..cli.runner import EXIT_USAGE
+from ..compaction import resolve_model_info
 from ..engine import AgentEngine
 from ..object import Attachment, ModelInfo, Profile
 from ..policy import PathPolicy
@@ -355,10 +355,11 @@ class VnagApp(App[None]):
             gateway_name: str = self.agent.gateway_name or self.engine.default_gateway_name
             model_name: str = self.agent.model
             info: ModelInfo | None = await asyncio.to_thread(
-                lookup_model_info,
+                resolve_model_info,
                 self.engine,
                 gateway_name,
                 model_name,
+                allow_list_models=True,
             )
             if self._shutting_down or self._runner.is_running:
                 return
@@ -373,6 +374,8 @@ class VnagApp(App[None]):
             next_index: int = (cycle.index(current) + 1) % len(cycle) if current in cycle else 1
             next_effort: str | None = cycle[next_index]
 
+            # 后台发现可能补齐了启动时未知的窗口和档位，同步更新状态栏与命令补全。
+            self._context_window, self._model_efforts = self._lookup_model_caps()
             self.agent.set_reasoning_effort(next_effort)
             self._refresh_hud()
             self.notify(f"推理强度: {next_effort or '默认'}", timeout=2.0)
@@ -1239,11 +1242,11 @@ class VnagApp(App[None]):
             session_id=agent.id,
             profile_name=agent.profile.name,
             cwd=self.cwd,
-            log_dir=getattr(agent.engine, "log_dir", None),
+            log_dir=agent.engine.log_dir,
             post_event=self._post_worker_event,
         )
         agent.tracer = tracer
-        agent.approve = self._gate.make_approve_callback(agent)
+        agent.approve = self._gate.create_approve_callback(agent)
         agent.ask_handler = self._gate.ask_user
         return tracer
 
@@ -1405,13 +1408,10 @@ class VnagApp(App[None]):
     def _lookup_model_caps(self) -> tuple[int, list[str]]:
         """查询当前模型的上下文窗口上限与受支持推理强度列表（本地静态优先，供补全零阻塞读取）。"""
         gateway_name: str = self.agent.gateway_name or self.engine.default_gateway_name
-        info: ModelInfo | None = lookup_model_info(self.engine, gateway_name, self.agent.model)
+        info: ModelInfo | None = resolve_model_info(self.engine, gateway_name, self.agent.model)
         if info is None:
             return 0, []
-
-        window: int = info.context_window if info.context_window > 0 else 0
-        efforts: list[str] = list(info.reasoning_efforts) if info.reasoning_efforts else []
-        return window, efforts
+        return max(0, info.context_window), list(info.reasoning_efforts)
 
     @staticmethod
     def _sum_session_tokens(agent: TaskAgent) -> tuple[int, int]:

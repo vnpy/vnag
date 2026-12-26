@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING, Final, cast
 
 from ..agent import TaskAgent
 from ..cli.bootstrap import (
-    discover_gateway_models,
     is_valid_reasoning_effort,
-    lookup_model_info,
+    list_gateway_models,
     set_cli_value,
 )
+from ..compaction import resolve_model_info
 from ..gateway import sanitize_diagnostic
 from ..object import ModelInfo, Profile, SessionMeta
 from ..policy import PathPolicy
@@ -186,7 +186,7 @@ async def _cmd_model(app: "VnagApp", arg: str) -> None:
         return
 
     models: list[ModelInfo] = await asyncio.to_thread(
-        discover_gateway_models,
+        list_gateway_models,
         app.engine,
         gateway_name,
     )
@@ -273,7 +273,7 @@ async def _apply_gateway(app: "VnagApp", gateway_name: str) -> None:
         return
 
     models: list[ModelInfo] = await asyncio.to_thread(
-        discover_gateway_models,
+        list_gateway_models,
         app.engine,
         gateway_name,
     )
@@ -305,7 +305,7 @@ async def _cmd_reasoning(app: "VnagApp", arg: str) -> None:
         return
 
     efforts: list[str] = ["default"]
-    info: ModelInfo | None = lookup_model_info(app.engine, gateway_name, app.agent.model)
+    info: ModelInfo | None = resolve_model_info(app.engine, gateway_name, app.agent.model)
     if info is not None and info.reasoning_efforts:
         efforts.extend(info.reasoning_efforts)
     if len(efforts) == 1:

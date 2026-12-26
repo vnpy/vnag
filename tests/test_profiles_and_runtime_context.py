@@ -491,7 +491,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
     # 模拟历史日期，验证同工作区恢复/分叉绝不刷新日期
     parent.messages[0].content = re.sub(r"- date: \d{4}-\d{2}-\d{2}", "- date: 2020-01-01", parent.messages[0].content)
     assert "demo-skill" in parent.messages[0].content
-    parent._save_session()
+    parent.save_session()
     orig_sys: str = parent.messages[0].content
     sid: str = parent.id
 

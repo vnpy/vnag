@@ -154,9 +154,9 @@ class Profile(BaseModel):
     max_tokens: int | None = None
     max_iterations: int = 200  # 单轮 ReAct 最大推理-工具循环步数
 
-    compaction_threshold: int = 0  # 固定触发压缩的输入 token 阈值；>0 时优先于 compaction_ratio
+    compaction_threshold: int = 0  # 固定触发压缩的输入 token 阈值；与 compaction_ratio 同时生效时取较小值
     compaction_turns: int = 3  # 固定阈值压缩时保留的最近完整轮数
-    compaction_ratio: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)  # 按模型窗口比例触发压缩（未设固定阈值时生效）
+    compaction_ratio: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)  # 按模型窗口比例触发压缩；与固定阈值同时存在时取较小值，未知窗口时回退固定阈值
     reasoning_effort: str | None = None  # 默认推理强度档位（会话级覆盖优先）
 
     _dynamic_prompt: tuple[str, str] | None = PrivateAttr(default=None)  # 内置动态预设标记：(基准 prompt, 追加后缀)，被覆写后清空

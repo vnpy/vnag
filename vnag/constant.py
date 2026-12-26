@@ -1,6 +1,7 @@
-"""框架核心枚举常量（消息角色、结束原因、流式事件与附件类型）。"""
+"""框架核心枚举常量（消息角色、结束原因、流式事件、告警码与附件类型）。"""
 
 from enum import StrEnum
+from typing import Final
 
 
 class Role(StrEnum):
@@ -15,7 +16,7 @@ class FinishReason(StrEnum):
     """流式响应结束原因。"""
 
     STOP = "stop"  # 正常自然结束
-    LENGTH = "length"  # 达到 max_tokens 截断（无工具调用时按配额自动续写）
+    LENGTH = "length"  # 达到 max_tokens 输出长度上限被截断
     TOOL_CALLS = "tool_calls"  # 请求调用工具（实际控制流以 tool_calls 是否非空为准）
     UNKNOWN = "unknown"  # 未识别或厂商自定义终止状态
     ERROR = "error"  # 网关或上游请求出错终止
@@ -30,6 +31,30 @@ class DeltaEvent(StrEnum):
     WARNING = "warning"  # TaskAgent 产出（截断/压缩失败/迭代上限/熔断），供上层提示或致命判定
     ERROR = "error"  # 网关产出（推理异常），供 TaskAgent 终止本轮并供上层展示错误
     STEER = "steer"  # TaskAgent 产出（轮中转向消息已注入历史），供宿主刷新排队状态与对话流
+
+
+class WarningCode(StrEnum):
+    """流式运行告警码（`DeltaEvent.WARNING` 的 `payload["code"]`）。"""
+
+    MAX_ITERATIONS = "max_iterations"  # 耗尽单轮最大推理-工具迭代次数上限
+    PROTOCOL_ERROR_LIMIT = "protocol_error_limit"  # 连续整批工具调用触发协议错误熔断
+    REPEAT_CALL_LIMIT = "repeat_call_limit"  # 连续相同工具调用达到硬上限熔断
+    EMPTY_TOOL_CALLS = "empty_tool_calls"  # 返回 TOOL_CALLS 终态但未提供工具调用
+    UNEXPECTED_FINISH_REASON = "unexpected_finish_reason"  # 模型以非预期结束原因结束
+    LENGTH_TRUNCATION = "length_truncation"  # 达到 max_tokens 输出长度上限被截断
+    COMPACTION_FAILED = "compaction_failed"  # 上下文滚动摘要压缩失败
+    LLM_RETRY = "llm_retry"  # 首帧前瞬态故障触发退避重试
+    STEER_DROPPED = "steer_dropped"  # 本轮提前终止导致已排队转向消息未注入
+
+
+# 触发即判定执行未正常完成的致命告警码集合
+FATAL_WARNING_CODES: Final[frozenset[str]] = frozenset({
+    WarningCode.MAX_ITERATIONS,
+    WarningCode.PROTOCOL_ERROR_LIMIT,
+    WarningCode.REPEAT_CALL_LIMIT,
+    WarningCode.EMPTY_TOOL_CALLS,
+    WarningCode.UNEXPECTED_FINISH_REASON,
+})
 
 
 class AttachmentKind(StrEnum):

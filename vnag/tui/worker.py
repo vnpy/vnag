@@ -14,16 +14,19 @@ from typing import Any, Final, Literal
 
 from ..agent import TaskAgent
 from ..cli.bootstrap import (
-    PermissionMode,
     is_read_only_tool_call,
     is_workspace_edit_tool_call,
-    same_directory,
 )
-from ..constant import DeltaEvent, FinishReason
+from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..interaction import AskPayload
 from ..object import Attachment, Delta, Message, Request, ToolCall, ToolError, ToolResult, Usage
-from ..tools.subagent_tools import FATAL_WARNING_CODES
+from ..policy import (
+    PermissionDecision,
+    PermissionMode,
+    evaluate_tool_permission,
+    matches_workspace_policy,
+)
 from ..tracer import LogTracer
 
 ApproveDecision = Literal["allow_once", "allow_always", "deny", "deny_always"]
@@ -559,14 +562,6 @@ class TuiTurnTracer(LogTracer):
 # --- 审批与 ask_user 同步 Future 交互闸门 ---
 
 
-def _matches_workspace_policy(agent: TaskAgent, expected_cwd: Path) -> bool:
-    """确认当前会话已绑定 PathPolicy 且物理工作区与 TUI 展示目录一致，避免跨目录静默编辑。"""
-    policy = agent.path_policy or agent.engine.path_policy
-    if policy is None:
-        return False
-    return same_directory(str(policy.cwd), str(expected_cwd))
-
-
 class InteractionGate:
     """
     管理后台同步工具线程与 TUI 模态弹窗之间的 `approve` / `ask_user` 一次性 Future 握手。
@@ -621,10 +616,11 @@ class InteractionGate:
             self._approved_tools.clear()
             self._denied_tools.clear()
 
-    def make_approve_callback(self, agent: TaskAgent) -> Callable[[ToolCall], bool]:
+    def create_approve_callback(self, agent: TaskAgent) -> Callable[[ToolCall], bool]:
         """构造绑定到指定会话引擎的同步 `TaskAgent.approve` 回调。"""
         def _approve(tool_call: ToolCall) -> bool:
-            if tool_call.name == "ask_user" or is_read_only_tool_call(agent.engine, tool_call):
+            is_read_only: bool = is_read_only_tool_call(agent.engine, tool_call)
+            if tool_call.name == "ask_user" or is_read_only:
                 return True
 
             # 单次读取快照，避免同一校验周期内权限模式被 UI 线程切换导致判断分裂
@@ -634,18 +630,23 @@ class InteractionGate:
                     f"工具 [{tool_call.name}] 需要写入或执行权限；当前会话处于只读权限模式"
                 )
 
+            is_edit: bool = is_workspace_edit_tool_call(agent.engine, tool_call)
+            workspace_matched: bool = matches_workspace_policy(agent.path_policy, self._cwd)
             with self._lock:
                 if self._cancelled or agent.aborted:
                     return False
-                if tool_call.name in self._denied_tools:
+                decision: PermissionDecision = evaluate_tool_permission(
+                    mode,
+                    is_read_only=False,
+                    is_workspace_edit=is_edit,
+                    workspace_matched=workspace_matched,
+                    tool_name=tool_call.name,
+                    approved_tools=self._approved_tools,
+                    denied_tools=self._denied_tools,
+                )
+                if decision == "deny":
                     return False
-                if mode == "full_auto" or tool_call.name in self._approved_tools:
-                    return True
-                if (
-                    mode == "auto_edits"
-                    and is_workspace_edit_tool_call(agent.engine, tool_call)
-                    and _matches_workspace_policy(agent, self._cwd)
-                ):
+                if decision == "allow":
                     return True
 
                 self._seq += 1

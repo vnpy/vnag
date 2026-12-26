@@ -12,7 +12,7 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 from ..constant import AttachmentKind, FinishReason, Role
-from ..gateway import BaseGateway, build_tool_call, non_neg_int, sanitize_diagnostic
+from ..gateway import BaseGateway, build_tool_call, coerce_non_negative_int, sanitize_diagnostic
 from ..object import (
     Attachment,
     Delta,
@@ -91,10 +91,10 @@ def _extract_bedrock_usage(raw_usage: dict[str, Any] | None) -> Usage:
         return Usage()
     # Bedrock 返回的 inputTokens 与 cacheReadInputTokens/cacheWriteInputTokens 互不重叠，直接透传
     return Usage(
-        input_tokens=non_neg_int(raw_usage.get("inputTokens")),
-        output_tokens=non_neg_int(raw_usage.get("outputTokens")),
-        cache_read_tokens=non_neg_int(raw_usage.get("cacheReadInputTokens")),
-        cache_write_tokens=non_neg_int(raw_usage.get("cacheWriteInputTokens")),
+        input_tokens=coerce_non_negative_int(raw_usage.get("inputTokens")),
+        output_tokens=coerce_non_negative_int(raw_usage.get("outputTokens")),
+        cache_read_tokens=coerce_non_negative_int(raw_usage.get("cacheReadInputTokens")),
+        cache_write_tokens=coerce_non_negative_int(raw_usage.get("cacheWriteInputTokens")),
     )
 
 

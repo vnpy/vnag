@@ -1137,7 +1137,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 ],
             ),
         ])
-        agent._save_session()
+        agent.save_session()
         harness.request("session/close", {"sessionId": sid})
     finally:
         harness.close()

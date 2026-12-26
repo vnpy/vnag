@@ -710,7 +710,7 @@ def test_fork_deep_copies_prefix_increments_epoch_and_persists_parent_id(
             Message(role=Role.ASSISTANT, content="第二轮结论"),
         ]
     )
-    parent._save_session()
+    parent.save_session()
 
     # 从完整末尾分叉
     full_child: TaskAgent = parent.fork()
@@ -981,7 +981,7 @@ def test_engine_fork_agent_collisions_rollback_and_delete_round_compatibility(
         ]
     )
     parent._init_round()
-    parent._save_session()
+    parent.save_session()
 
     # 固定时钟下连续分叉两次，均不应碰撞或覆盖父会话
     child1: TaskAgent = engine.fork_agent(parent.id)

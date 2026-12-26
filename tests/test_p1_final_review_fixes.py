@@ -860,8 +860,6 @@ def test_invoke_agent_tool_and_subagent_fatal_finish_propagation(tmp_path: Path)
             [Delta(id="real-unk-id", content="被过滤", finish_reason=FinishReason.UNKNOWN)],
             [Delta(id="real-empty-id", content="", finish_reason=FinishReason.TOOL_CALLS)],
             [Delta(id="real-len-1", content="a", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="real-len-2", content="b", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="real-len-3", content="c", finish_reason=FinishReason.LENGTH)],
         ]
     )
     eng_inv = AgentEngine(gw_inv, home_dir=tmp_path / "inv_check")
@@ -881,9 +879,9 @@ def test_invoke_agent_tool_and_subagent_fatal_finish_propagation(tmp_path: Path)
         assert r4.finish_reason == FinishReason.ERROR
 
         r5 = ag_inv.invoke("问截断")
-        assert r5.id == "real-len-3"
+        assert r5.id == "real-len-1"
         assert r5.finish_reason == FinishReason.LENGTH
-        assert r5.content == "abc"
+        assert r5.content == "a"
     finally:
         ag_inv.close()
 
@@ -1266,7 +1264,7 @@ def test_cli_non_interactive_task_cancel_sanitization_and_profile_route_preserva
         post_event=_on_abort_event,
     )
     ag_abort.tracer = tracer_abort
-    ag_abort.approve = gate_abort.make_approve_callback(ag_abort)
+    ag_abort.approve = gate_abort.create_approve_callback(ag_abort)
     ag_abort.ask_handler = gate_abort.ask_user
     runner_abort = TurnRunner(_on_abort_event)
     runner_holder.append(runner_abort)

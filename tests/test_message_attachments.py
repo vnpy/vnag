@@ -5,29 +5,45 @@ from typing import Any
 import pytest
 
 from vnag.agent import TaskAgent
-from vnag.constant import AttachmentKind, Role
+from vnag.constant import AttachmentKind, FinishReason, Role
+from vnag.engine import AgentEngine
+from vnag.gateway import BaseGateway
 from vnag.gateways.completion_gateway import CompletionGateway
 from vnag.gateways.openai_gateway import OpenaiGateway
 from vnag.gateways.openrouter_gateway import OpenrouterGateway
-from vnag.object import Attachment, Delta, Message, Profile, Request, Session
+from vnag.object import (
+    Attachment,
+    Delta,
+    Message,
+    ModelInfo,
+    Profile,
+    Request,
+    Response,
+    Session,
+    Usage,
+)
 
 
-class FakeEngine:
+class _AttachmentGateway(BaseGateway):
+    default_name: str = "AttachmentMock"
+    default_setting: dict[str, Any] = {}
+
     def __init__(self) -> None:
         self.last_request: Request | None = None
 
-    def get_skill_catalog(self) -> str:
-        return ""
+    def init(self, setting: dict[str, Any]) -> bool:
+        return True
 
-    def get_tool_schemas(self, tools: list[str] | None = None) -> list[Any]:
-        return []
-
-    def get_skill_schema(self) -> None:
-        return None
+    def invoke(self, request: Request) -> Response:
+        self.last_request = request
+        return Response(id="resp-1", content="已处理", usage=Usage())
 
     def stream(self, request: Request) -> Generator[Delta]:
         self.last_request = request
-        yield Delta(id="resp-1", content="已处理")
+        yield Delta(id="resp-1", content="已处理", finish_reason=FinishReason.STOP)
+
+    def list_models(self) -> list[ModelInfo]:
+        return []
 
 
 def test_message_defaults_keep_backward_compatible_shape() -> None:
@@ -40,7 +56,7 @@ def test_message_defaults_keep_backward_compatible_shape() -> None:
 
 
 def test_agent_recognizes_attachment_only_round() -> None:
-    engine: Any = FakeEngine()
+    engine = AgentEngine(_AttachmentGateway())
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     session = Session(
         id="session-attachment-round",
@@ -70,7 +86,8 @@ def test_agent_recognizes_attachment_only_round() -> None:
 
 
 def test_agent_stream_keeps_attachments_in_history() -> None:
-    engine: Any = FakeEngine()
+    gateway = _AttachmentGateway()
+    engine = AgentEngine(gateway)
     profile = Profile(name="助手", prompt="系统提示词", tools=[])
     session = Session(
         id="session-stream-attachments",
@@ -91,8 +108,8 @@ def test_agent_stream_keeps_attachments_in_history() -> None:
 
     list(agent.stream("请总结这个文件", attachments=attachments))
 
-    assert engine.last_request is not None
-    assert engine.last_request.messages[-1].attachments == attachments
+    assert gateway.last_request is not None
+    assert gateway.last_request.messages[-1].attachments == attachments
     assert agent.round_prompt == "请总结这个文件"
     assert agent.messages[-2].attachments == attachments
 

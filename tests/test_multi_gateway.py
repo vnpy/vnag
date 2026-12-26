@@ -5,9 +5,9 @@ from typing import Any
 
 import pytest
 
-import vnag.agent as agent_mod
 from vnag.agent import AgentTool, TaskAgent
 from vnag.constant import FinishReason, Role
+import vnag.engine as engine_mod
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import (
@@ -392,7 +392,7 @@ def test_task_agent_gateway_switch_epoch_projection_and_same_protocol_instances(
     def _fail_write_text_atomic(path: Path, content: str) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(agent_mod, "write_text_atomic", _fail_write_text_atomic)
+    monkeypatch.setattr(engine_mod, "write_text_atomic", _fail_write_text_atomic)
     with pytest.raises(OSError, match="disk full"):
         agent.set_gateway("anthropic-a")
     monkeypatch.undo()
@@ -653,18 +653,3 @@ def test_agent_tool_optional_gateway_and_error_isolation(tmp_path: Path) -> None
     assert "Ghost" in res_bad.content
     assert "未注册" in res_bad.content
     assert len(engine.get_all_agents()) == agent_count_before_bad
-
-    # 4. 覆盖旧两参数 create_agent(profile, save=False) 的引擎子类与缺省 AgentTool 保持兼容
-    class _LegacyCreateEngine(AgentEngine):
-        def create_agent(self, profile: Profile, save: bool = False) -> TaskAgent:  # type: ignore[override]  # 故意模拟旧版两参数子类覆写签名
-            return super().create_agent(profile, save=save)
-
-    legacy_gw = _MultiScriptedGateway(
-        gateway_name="Anthropic",
-        streams=[
-            [Delta(id="leg", content="旧子类兼容答复", finish_reason=FinishReason.STOP)],
-        ],
-    )
-    legacy_engine = _LegacyCreateEngine(legacy_gw, home_dir=tmp_path / "legacy-sub")
-    legacy_tool = AgentTool(legacy_engine, sub_profile, "claude-sonnet-4-6", name="legacy-sub")
-    assert legacy_tool.execute("测试旧子类") == "旧子类兼容答复"

@@ -33,7 +33,7 @@
     "functions": [
       {
         "name": "AcpSession::_approve_tool",
-        "complexity": 21
+        "complexity": 20
       },
       {
         "name": "AcpSession::_admit_prompt_blocks",
@@ -74,12 +74,8 @@
     "file_name": "agent.py",
     "functions": [
       {
-        "name": "AgentTool::execute",
-        "complexity": 20
-      },
-      {
         "name": "TaskAgent::fork",
-        "complexity": 21
+        "complexity": 19
       },
       {
         "name": "TaskAgent::invoke",
@@ -94,16 +90,12 @@
         "complexity": 27
       },
       {
-        "name": "TaskAgent::_compact_for_overflow",
-        "complexity": 33
-      },
-      {
         "name": "TaskAgent::_run_concurrent_tools",
         "complexity": 33
       },
       {
         "name": "TaskAgent::stream",
-        "complexity": 355
+        "complexity": 345
       }
     ]
   },
@@ -123,7 +115,7 @@
     "functions": [
       {
         "name": "apply_agent_overrides",
-        "complexity": 25
+        "complexity": 23
       }
     ]
   },
@@ -148,10 +140,6 @@
       {
         "name": "build_plaintext_messages",
         "complexity": 18
-      },
-      {
-        "name": "resolve_model_info",
-        "complexity": 19
       },
       {
         "name": "parse_retry_after",

@@ -8,8 +8,9 @@ import pytest
 
 from vnag.agent import TaskAgent
 from vnag.constant import Role
+from vnag.engine import AgentEngine
 from vnag.local import LocalTool
-from vnag.object import Message, Profile, Request, Session, ToolCall, ToolResult, ToolSchema
+from vnag.object import Message, Profile, Request, Session, ToolCall
 
 pytest.importorskip("boto3")
 BotocoreSession = pytest.importorskip("botocore.session").Session
@@ -53,43 +54,15 @@ class ScriptedBedrockClient:
         }
 
 
-class GatewayEngine:
-    def __init__(
-        self,
-        gateway: BedrockGateway,
-        tool: LocalTool,
-        *,
-        session_dir: Path | None = None,
-    ) -> None:
-        self.gateway: BedrockGateway = gateway
-        self.tool: LocalTool = tool
-        self.session_dir: Path | None = session_dir
-
-    def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
-        schema: ToolSchema = self.tool.get_schema()
-        if tools is not None and schema.name not in tools:
-            return []
-        return [schema]
-
-    def get_skill_schema(self) -> None:
-        return None
-
-    def execute_tool(self, tool_call: ToolCall) -> ToolResult:
-        try:
-            content: str = str(self.tool.function(**tool_call.arguments))
-            is_error = False
-        except Exception as exc:
-            content = f"{type(exc).__name__}: {exc}"
-            is_error = True
-        return ToolResult(
-            id=tool_call.id,
-            name=tool_call.name,
-            content=content,
-            is_error=is_error,
-        )
-
-    def stream(self, request: Request) -> Any:
-        return self.gateway.stream(request)
+def _create_bedrock_engine(
+    gateway: BedrockGateway,
+    tool: LocalTool,
+    *,
+    home_dir: Path | None = None,
+) -> AgentEngine:
+    engine = AgentEngine(gateway, home_dir=home_dir)
+    engine.register_tool(tool)
+    return engine
 
 
 def _reasoning_deltas(
@@ -215,7 +188,7 @@ def _invoke(
         name="decision",
     )
     agent = TaskAgent(
-        GatewayEngine(gateway, tool),  # type: ignore[arg-type]
+        _create_bedrock_engine(gateway, tool),
         profile,
         session,
         save=False,
@@ -503,15 +476,16 @@ def test_saved_session_roundtrips_redacted_content(tmp_path: Path) -> None:
         name="decision",
     )
 
+    engine = _create_bedrock_engine(gateway, tool, home_dir=tmp_path)
     agent = TaskAgent(
-        GatewayEngine(gateway, tool, session_dir=tmp_path),  # type: ignore[arg-type]  # 测试替身仅实现 TaskAgent 所需引擎接口
+        engine,
         profile,
         session,
         save=True,
     )
     agent.set_model("global.openai.gpt-5.6-sol")
     agent.invoke("set targets")
-    saved_path: Path = tmp_path.joinpath("redacted-save.json")
+    saved_path: Path = engine.session_dir.joinpath("redacted-save.json")
     saved: dict[str, Any] = json.loads(saved_path.read_text(encoding="utf-8"))
 
     redacted_values: list[str] = []
@@ -559,7 +533,7 @@ def test_unclosed_reasoning_block_is_not_replayed() -> None:
     )
     session = Session(id=uuid4().hex, profile=profile.name, name="partial")
     agent = TaskAgent(
-        GatewayEngine(gateway, tool),  # type: ignore[arg-type]
+        _create_bedrock_engine(gateway, tool),
         profile,
         session,
         save=False,

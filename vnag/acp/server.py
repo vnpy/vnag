@@ -22,11 +22,12 @@ from .. import __version__
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..object import ModelInfo, Profile, SessionMeta
+from ..policy import is_same_directory
 from .config import (
     DEFAULT_PROFILE_NAME,
     PermissionMode,
-    find_profile,
     resolve_default_model,
+    resolve_profile,
 )
 from .bridge import is_mcp_sdk_available
 from .protocol import (
@@ -47,7 +48,7 @@ from .protocol import (
     build_initialize_result,
     supports_elicitation_form,
 )
-from .session import AcpSession, same_directory, session_attachment_dir, validate_session_cwd
+from .session import AcpSession, session_attachment_dir, validate_session_cwd
 from .transport import StdioJsonRpcTransport
 
 _DEFAULT_LIST_PAGE_SIZE: Final[int] = 100  # `session/list` 默认单页最大返回条数
@@ -330,7 +331,7 @@ class AcpServer:
         """创建新 ACP 会话并返回 `sessionId` 与完整 `configOptions`。"""
         self._assert_open()
         cwd: Path = validate_session_cwd(params.cwd)
-        profile: Profile = find_profile(self._engine, self._default_profile)
+        profile: Profile = resolve_profile(self._engine, self._default_profile)
         model_name: str = resolve_default_model(
             self._engine,
             self._default_gateway,
@@ -385,7 +386,7 @@ class AcpServer:
         for meta, mtime_ns in entries:
             if not meta.cwd or not os.path.isabs(meta.cwd):
                 continue
-            if filter_cwd is not None and not same_directory(meta.cwd, filter_cwd):
+            if filter_cwd is not None and not is_same_directory(meta.cwd, filter_cwd):
                 continue
             if cursor is not None:
                 cursor_mtime_ns, cursor_session_id = cursor

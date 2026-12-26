@@ -12,16 +12,20 @@ import threading
 from typing import Any, Literal, TextIO
 
 from ..agent import TaskAgent
-from ..constant import DeltaEvent, FinishReason
+from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..interaction import AskPayload
 from ..object import Profile, ToolCall, ToolError, Usage
-from ..policy import PathPolicy
-from ..tools.subagent_tools import FATAL_WARNING_CODES
+from ..policy import (
+    PathPolicy,
+    PermissionDecision,
+    PermissionMode as PermissionMode,
+    evaluate_tool_permission,
+    matches_workspace_policy,
+)
 from ..tracer import setup_logging
 from .bootstrap import (
-    PermissionMode as PermissionMode,
     apply_agent_overrides,
     bootstrap_engine,
     is_read_only_tool_call,
@@ -85,20 +89,28 @@ def _reject_headless_ask(_payload: AskPayload) -> str:
     raise ToolError("ask_user 在无头/非交互模式下不可用，无法等待用户输入")
 
 
-def build_headless_approve(
+def create_headless_approve(
     engine: AgentEngine,
     *,
     permission_mode: Literal["read_only", "auto_edits", "full_auto"],
     stderr: TextIO,
+    cwd: Path | None = None,
 ) -> Callable[[ToolCall], bool]:
     """构造无头模式的同步工具审批回调：full_auto 全放行，auto_edits 放行工作区编辑，read_only 仅只读。"""
     def _approve(tool_call: ToolCall) -> bool:
-        if tool_call.name == "ask_user":
-            return True
-        if permission_mode == "full_auto" or is_read_only_tool_call(engine, tool_call):
-            return True
         is_edit: bool = is_workspace_edit_tool_call(engine, tool_call)
-        if permission_mode == "auto_edits" and is_edit:
+        # CLI 总会传入解析后的工作目录。直接调用时省略 cwd，沿用引擎的路径策略，跳过目录一致性检查。
+        workspace_matched: bool = (
+            matches_workspace_policy(engine.path_policy, cwd) if cwd is not None else True
+        )
+        decision: PermissionDecision = evaluate_tool_permission(
+            permission_mode,
+            is_read_only=is_read_only_tool_call(engine, tool_call),
+            is_workspace_edit=is_edit,
+            workspace_matched=workspace_matched,
+            tool_name=tool_call.name,
+        )
+        if decision == "allow":
             return True
 
         mode_label: str = "无头工作区编辑模式" if permission_mode == "auto_edits" else "无头只读模式"
@@ -371,10 +383,11 @@ def run_headless_cli(
                 path_policy=policy,
                 on_warning=lambda msg: _write_stderr(err_stream, msg),
             )
-            approve_fn = build_headless_approve(
+            approve_fn = create_headless_approve(
                 engine,
                 permission_mode=permission_mode,
                 stderr=err_stream,
+                cwd=resolved_cwd,
             )
             resumed_agent: TaskAgent | None = resolve_resumed_agent(
                 engine,

@@ -143,6 +143,12 @@ class AgentEngine:
             self._models_by_gateway[resolved_name] = models
         return list(models)
 
+    def get_cached_models(self, gateway_name: str | None = None) -> list[ModelInfo] | None:
+        """返回指定网关已缓存的模型列表副本（零网络）；未缓存或未注册时返回 None。"""
+        resolved_name: str = gateway_name or self._default_gateway_name
+        cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
+        return list(cached) if cached else None
+
     # --- 引擎初始化、工具目录与显式刷新 ---
 
     def init(self) -> None:
@@ -612,9 +618,9 @@ class AgentEngine:
         """原子保存智能体配置到 JSON 文件。"""
         write_text_atomic(self._profile_path(profile.name), profile.model_dump_json(indent=4))
 
-    def _save_agent_session(self, agent: TaskAgent, write_fn: Any) -> None:
-        """在引擎会话锁内保存单个智能体会话并增量同步索引。"""
-        self._session_store.save_agent_session(agent, write_fn=write_fn)
+    def _save_agent_session(self, agent: TaskAgent) -> None:
+        """在引擎会话锁内原子保存单个智能体会话并增量同步索引。"""
+        self._session_store.save_agent_session(agent, write_fn=write_text_atomic)
 
     def _register_agent(self, agent: TaskAgent) -> None:
         """持锁将智能体实例登记到引擎活跃会话表。"""
@@ -622,16 +628,9 @@ class AgentEngine:
             self._session_store.clear_ephemeral(agent.session.id)
             self._agents[agent.session.id] = agent
 
-    def _load_agents(self) -> None:
-        """校准会话元数据索引而不预解析全部历史正文，跳过孤儿或损坏会话。"""
-        self._session_store.sync(LEGACY_PROFILES | self._profiles, warn=self.gateway.write_log)
-
-    def _session_id_exists(self, candidate: str) -> bool:
-        """检查候选会话编号是否已被活跃实例、索引或磁盘文件占用。"""
-        with self._session_lock:
-            if candidate in self._agents or self._session_store.contains(candidate):
-                return True
-        return (self.session_dir / f"{candidate}.json").exists()
+    def _clear_ephemeral_session(self, session_id: str) -> None:
+        """清除指定免注册临时会话的隔离标记。"""
+        self._session_store.clear_ephemeral(session_id)
 
     def _generate_session_id(self, *, unique_suffix: bool = False) -> str:
         """线程安全生成进程内单调唯一且不与磁盘会话冲突的会话编号。"""
@@ -648,6 +647,17 @@ class AgentEngine:
             while self._session_id_exists(candidate):
                 candidate, suffix = f"{base}_{suffix}", suffix + 1
             return candidate
+
+    def _load_agents(self) -> None:
+        """校准会话元数据索引而不预解析全部历史正文，跳过孤儿或损坏会话。"""
+        self._session_store.sync(LEGACY_PROFILES | self._profiles, warn=self.gateway.write_log)
+
+    def _session_id_exists(self, candidate: str) -> bool:
+        """检查候选会话编号是否已被活跃实例、索引或磁盘文件占用。"""
+        with self._session_lock:
+            if candidate in self._agents or self._session_store.contains(candidate):
+                return True
+        return (self.session_dir / f"{candidate}.json").exists()
 
     def _local_path_policy(self, *, path_policy: PathPolicy | None = None, spill_dir: Path | None = None) -> PathPolicy:
         """确定执行期生效的 PathPolicy（会话级 > 引擎默认 > 上下文绑定 > cwd），保护引擎 home_dir 并按需挂载 spill_dir。"""

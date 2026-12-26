@@ -7,14 +7,17 @@ from typing import Any
 
 import pytest
 
-from vnag.constant import FinishReason
+from vnag.constant import FATAL_WARNING_CODES, FinishReason, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import Delta, ModelInfo, Request, Response, ToolCall, Usage
 from vnag.policy import (
     PathAccessError,
     PathPolicy,
+    evaluate_tool_permission,
     get_active_path_policy,
+    is_same_directory,
+    matches_workspace_policy,
     resolve_path_policy,
     use_path_policy,
 )
@@ -515,3 +518,59 @@ def test_engine_path_policy_always_protects_engine_home_dir(
     assert res_ctx_ok.is_error is False
     assert res_ctx_deny.is_error is True
     assert "运行目录" in res_ctx_deny.content
+
+
+def test_unified_permission_evaluation_directory_matching_and_warning_codes(
+    tmp_path: Path,
+) -> None:
+    ws: Path = (tmp_path / "ws").resolve()
+    other: Path = (tmp_path / "other").resolve()
+    ws.mkdir()
+    other.mkdir()
+
+    assert is_same_directory(ws, str(ws)) is True
+    assert is_same_directory(ws, other) is False
+    assert is_same_directory("", ws) is False
+
+    policy: PathPolicy = PathPolicy(cwd=ws, home_dir=tmp_path / "home")
+    assert matches_workspace_policy(policy, ws) is True
+    assert matches_workspace_policy(policy, other) is False
+    assert matches_workspace_policy(None, ws) is False
+
+    # ask_user 与只读工具始终放行
+    assert evaluate_tool_permission("read_only", is_read_only=False, is_workspace_edit=False, tool_name="ask_user") == "allow"
+    assert evaluate_tool_permission("read_only", is_read_only=True, is_workspace_edit=False, tool_name="read") == "allow"
+    # read_only 拒绝一切写/执行工具
+    assert evaluate_tool_permission("read_only", is_read_only=False, is_workspace_edit=True, tool_name="edit") == "deny"
+    # 永久拒绝优先于 full_auto 与 auto_edits
+    assert evaluate_tool_permission(
+        "full_auto", is_read_only=False, is_workspace_edit=True, tool_name="edit", denied_tools={"edit"}
+    ) == "deny"
+    # full_auto 与会话级永久允许放行
+    assert evaluate_tool_permission("full_auto", is_read_only=False, is_workspace_edit=False, tool_name="run_shell") == "allow"
+    assert evaluate_tool_permission(
+        "ask", is_read_only=False, is_workspace_edit=False, tool_name="run_shell", approved_tools={"run_shell"}
+    ) == "allow"
+    # auto_edits 仅放行命中同工作区 PathPolicy 的本地编辑工具
+    assert evaluate_tool_permission(
+        "auto_edits", is_read_only=False, is_workspace_edit=True, workspace_matched=True, tool_name="write"
+    ) == "allow"
+    assert evaluate_tool_permission(
+        "auto_edits", is_read_only=False, is_workspace_edit=True, workspace_matched=False, tool_name="write"
+    ) == "ask"
+    assert evaluate_tool_permission(
+        "auto_edits", is_read_only=False, is_workspace_edit=False, workspace_matched=True, tool_name="run_shell"
+    ) == "ask"
+    assert evaluate_tool_permission(
+        "ask", is_read_only=False, is_workspace_edit=True, workspace_matched=True, tool_name="write"
+    ) == "ask"
+
+    # WarningCode 为 StrEnum，值稳定且致命集合与非致命项边界清晰
+    assert WarningCode.LENGTH_TRUNCATION == "length_truncation"
+    assert WarningCode.COMPACTION_FAILED == "compaction_failed"
+    assert WarningCode.MAX_ITERATIONS in FATAL_WARNING_CODES
+    assert WarningCode.REPEAT_CALL_LIMIT in FATAL_WARNING_CODES
+    assert WarningCode.LENGTH_TRUNCATION not in FATAL_WARNING_CODES
+    assert WarningCode.COMPACTION_FAILED not in FATAL_WARNING_CODES
+    assert WarningCode.LLM_RETRY not in FATAL_WARNING_CODES
+    assert WarningCode.STEER_DROPPED not in FATAL_WARNING_CODES

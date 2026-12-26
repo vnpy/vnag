@@ -6,6 +6,7 @@
 """
 
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -18,7 +19,6 @@ import ssl
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from .constant import Role
-from .gateway import sanitize_diagnostic
 from .object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
 from .spill import estimate_tokens
 
@@ -51,11 +51,11 @@ COMPACTION_PROMPT: Final[str] = f"""
 要求：使用简洁、准确的中文表述，忽略寒暄与重复表达；必须在不超过{COMPACTION_MAX_TOKENS}个 token 的输出预算内完整写完摘要，不要输出半句或未完成列表。
 """
 
-# 摘要前缀、降级标记、续写、运行期上下文覆盖与循环防呆参数
+# 摘要前缀、运行期上下文覆盖、旧会话只读兼容与硬熔断参数
 SUMMARY_PREFIX: Final[str] = "[vnag:session_summary]"
-DEGRADED_COMPACTION_MARKER: Final[str] = "[vnag:compaction_degraded]"
 CONTEXT_UPDATE_PREFIX: Final[str] = "[vnag:context_update]"
 
+# 历史会话只读过滤兼容常量（新轮次不再生成自动续写提示消息）
 LENGTH_CONTINUATION_PREFIX: Final[str] = "[vnag:continue]"
 LENGTH_CONTINUATION_PROMPT: Final[str] = (
     f"{LENGTH_CONTINUATION_PREFIX}\n"
@@ -63,14 +63,7 @@ LENGTH_CONTINUATION_PROMPT: Final[str] = (
     "不要重复已输出内容，也不要展开冗长推理。"
 )
 TRUNCATED_ASSISTANT_PLACEHOLDER: Final[str] = "[... output truncated before text response ...]"
-MAX_LENGTH_CONTINUATIONS: Final[int] = 2  # 因长度截断最多连续自动续写次数
-
-ITERATION_REMINDER_MIN_LIMIT: Final[int] = 10  # 最大迭代上限不低于此值时才启用收尾提醒
-ITERATION_REMINDER_REMAINING: Final[int] = 5  # 剩余步数等于此值时注入一次性收尾提醒
-
-REPEAT_CALL_THRESHOLDS: Final[tuple[int, ...]] = (3, 5, 8)  # 连续相同工具调用达到这些次数时升级提醒
 MAX_REPEAT_TOOL_CALLS: Final[int] = 12  # 连续相同工具调用触发硬熔断的次数上限
-_REPEAT_PREVIEW_CHARS: Final[int] = 500  # 重复调用提醒中参数预览的最大字符数
 
 # 出站工具剪枝与历史附件剥离阈值
 PRUNE_THRESHOLD_CHARS: Final[int] = 8_192  # 超过此字符数的历史工具文本触发头尾剪枝
@@ -149,31 +142,13 @@ def canonical_json(value: Any, *, sort_keys: bool = False) -> str:
     return json.dumps(value, sort_keys=sort_keys, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def build_repeat_reminder(tool_name: str, count: int, canonical_args: str) -> str:
-    """在连续重复工具调用命中阈值时生成引导模型切换思路的系统提醒（参数预览先脱敏再截断）。"""
-    if count == REPEAT_CALL_THRESHOLDS[0]:
-        return (
-            "You are repeating the exact same tool call with identical arguments. "
-            "Carefully analyze the previous result before calling again: if the task is "
-            "not complete, try a different approach or different arguments instead of repeating the call."
-        )
-
-    preview: str = sanitize_diagnostic(canonical_args, max_len=_REPEAT_PREVIEW_CHARS)
-    return (
-        f"Repeated tool call detected:\n- tool: {tool_name}\n"
-        f"- consecutive_calls: {count}\n- arguments: {preview}\n"
-        "The repeated calls are not making progress. Do not call this tool with these exact arguments again. "
-        "Inspect the latest result and choose a different action, different arguments, or finish the task."
-    )
-
-
 def collect_tool_results(
     calls: Sequence[ToolCall],
     results: Sequence[ToolResult | None],
     repeat_key: tuple[str, str] | None,
     repeat_count: int,
 ) -> tuple[list[ToolResult], tuple[str, str] | None, int]:
-    """按原请求序收集本轮工具结果，追踪连续重复调用并在命中阈值时附加系统提醒。"""
+    """按原请求序收集本轮工具结果并追踪连续重复调用计数（参数解析失败重置连续链）。"""
     completed: list[ToolResult] = []
     for tool_call, result in zip(calls, results, strict=True):
         if result is None:
@@ -187,13 +162,6 @@ def collect_tool_results(
         call_key: tuple[str, str] = (tool_call.name, canonical_args)
         repeat_count = repeat_count + 1 if call_key == repeat_key else 1
         repeat_key = call_key
-
-        if repeat_count in REPEAT_CALL_THRESHOLDS:
-            reminder: str = build_repeat_reminder(tool_call.name, repeat_count, canonical_args)
-            result = result.model_copy(
-                update={"content": f"{result.content}\n\n<system-reminder>\n{reminder}\n</system-reminder>"},
-                deep=True,
-            )
         completed.append(result)
     return completed, repeat_key, repeat_count
 
@@ -225,46 +193,8 @@ def plan_repeat_limit(
     return None, "", 0
 
 
-def build_iteration_reminder(remaining: int) -> str:
-    """生成临近迭代上限的一次性温和收尾系统提醒。"""
-    return (
-        f"Only {remaining} iterations remain before the iteration limit. "
-        "Prioritize completing core changes, running targeted verification, "
-        "and delivering a concise final summary."
-    )
-
-
-_DEGRADED_RANGE_RE: Final[re.Pattern[str]] = re.compile(
-    r"\[vnag:compaction_degraded\]\n上下文溢出自愈时模型摘要失败，已跳过 msg #(\d+)\.\.#(\d+)（共 \d+ 条历史消息，本段未经摘要覆盖）。[^\n]*$"
-)
-
-
-def build_degraded_summary(
-    previous_summary: str,
-    *,
-    dropped_start: int,
-    dropped_end: int,
-) -> str:
-    """在被动溢出自愈遭遇摘要失败时保留旧摘要并追加或合并相邻确定性降级标记。"""
-    prior: str = previous_summary.strip()
-    effective_start: int = dropped_start
-    if prior and (match := _DEGRADED_RANGE_RE.search(prior)) is not None:
-        prev_start, prev_end = int(match.group(1)), int(match.group(2))
-        if dropped_start == prev_end + 1:
-            effective_start = prev_start
-            prior = prior[: match.start()].rstrip()
-
-    dropped_count: int = max(0, dropped_end - effective_start)
-    note: str = (
-        f"{DEGRADED_COMPACTION_MARKER}\n"
-        f"上下文溢出自愈时模型摘要失败，已跳过 msg #{effective_start}..#{dropped_end - 1}"
-        f"（共 {dropped_count} 条历史消息，本段未经摘要覆盖）。原始历史仍完整保存在当前会话记录中，但本段未经摘要覆盖。"
-    )
-    return f"{prior}\n\n{note}" if prior else note
-
-
 def is_continuation_message(message: Message) -> bool:
-    """判断消息是否为单轮长度截断自动续写注入的内部 USER 消息（精确匹配防撞车）。"""
+    """精确识别长度截断后注入的内部自动续写消息，仅服务旧会话只读兼容。"""
     return (
         message.role == Role.USER
         and not message.attachments
@@ -417,41 +347,42 @@ def _merge_model_info(primary: ModelInfo | None, fallback: ModelInfo | None) -> 
     )
 
 
-def resolve_model_info(engine: "AgentEngine", gateway_name: str, model: str, *, allow_list_models: bool = True) -> ModelInfo | None:
-    """查询目标模型能力元数据：优先零网络静态目录与引擎缓存，按需回退并合并动态列表互补字段。"""
+def resolve_model_info(
+    engine: "AgentEngine",
+    gateway_name: str,
+    model: str,
+    *,
+    allow_list_models: bool = False,
+) -> ModelInfo | None:
+    """默认只合并静态目录与引擎缓存，显式允许后才通过 list_models 补齐窗口或输出上限。"""
     if not model:
         return None
 
     # 1. 优先查询网关内置静态模型目录（零网络）
     static_info: ModelInfo | None = None
-    get_gateway = getattr(engine, "get_gateway", None)
-    if callable(get_gateway):
-        try:
-            get_info = getattr(get_gateway(gateway_name or None), "get_model_info", None)
-            if callable(get_info):
-                static_info = get_info(model)
-        except Exception:
-            pass
+    with suppress(Exception):
+        static_info = engine.get_gateway(gateway_name or None).get_model_info(model)
 
     # 2. 合并引擎已缓存的模型列表互补字段
-    cache: Any = getattr(engine, "_models_by_gateway", None)
-    resolved_gateway: str = gateway_name or str(getattr(engine, "default_gateway_name", "") or "")
-    cached_models: Any = cache.get(resolved_gateway) if isinstance(cache, dict) else None
-    cached_info: ModelInfo | None = next((info for info in cached_models if info.id == model), None) if isinstance(cached_models, list) else None
+    cached_models: list[ModelInfo] | None = engine.get_cached_models(gateway_name or None)
+    cached_info: ModelInfo | None = (
+        next((info for info in cached_models if info.id == model), None)
+        if cached_models is not None
+        else None
+    )
     merged: ModelInfo | None = _merge_model_info(cached_info, static_info)
 
-    if not allow_list_models or (merged is not None and merged.context_window > 0 and merged.max_output_tokens > 0):
+    if not allow_list_models or (
+        merged is not None and merged.context_window > 0 and merged.max_output_tokens > 0
+    ):
         return merged
 
     # 3. 仍缺少关键窗口/输出元数据时，按需回退动态拉取模型列表
-    list_models = getattr(engine, "list_models", None)
-    if callable(list_models):
-        try:
-            models: list[ModelInfo] = list_models(gateway_name) if gateway_name else list_models()
-        except Exception:
-            return merged
-        return _merge_model_info(next((info for info in models if info.id == model), None), merged)
-    return merged
+    try:
+        models: list[ModelInfo] = engine.list_models(gateway_name or None)
+    except Exception:
+        return merged
+    return _merge_model_info(next((info for info in models if info.id == model), None), merged)
 
 
 def _resolve_window(
@@ -464,7 +395,9 @@ def _resolve_window(
     reasoning_effort: str | None = None,
 ) -> tuple[int, int] | None:
     """解析目标模型的 `(context_window, reserved_output)`；窗口未知时返回 None。"""
-    resolved_info: ModelInfo | None = model_info if model_info is not None else resolve_model_info(engine, gateway_name, model)
+    resolved_info: ModelInfo | None = model_info if model_info is not None else resolve_model_info(
+        engine, gateway_name, model, allow_list_models=True,
+    )
     if resolved_info is None or resolved_info.context_window <= 0:
         return None
     effort: str | None = reasoning_effort if reasoning_effort is not None else profile.reasoning_effort

@@ -4,32 +4,30 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 import os
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 from ..agent import TaskAgent
+from ..catalog import list_static_models
+from ..compaction import resolve_model_info
 from ..engine import AgentEngine
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways import get_gateway_class, get_gateway_names
-from ..catalog import list_static_models
 from ..mcp import McpServerConfig
 from ..object import ModelInfo, Profile, SessionMeta, ToolCall
-from ..policy import PathPolicy
+from ..policy import (
+    VALID_PERMISSION_MODES as VALID_PERMISSION_MODES,
+    WORKSPACE_EDIT_TOOLS as WORKSPACE_EDIT_TOOLS,
+    PathPolicy,
+    PermissionMode as PermissionMode,
+    is_same_directory,
+)
 from ..profile import agentic_profile
 from ..skill import SkillManager
 from ..tools.subagent_tools import SUBAGENT_TOOL_NAME
 from ..utility import get_default_home_dir, load_json, save_json
 
-PermissionMode = Literal["ask", "auto_edits", "read_only", "full_auto"]
-VALID_PERMISSION_MODES: Final[tuple[PermissionMode, ...]] = (
-    "auto_edits",
-    "ask",
-    "read_only",
-    "full_auto",
-)
-
 CLI_SETTING_FILENAME: Final[str] = "cli_setting.json"
 DEFAULT_CLI_PROFILE_NAME: Final[str] = agentic_profile.name
-WORKSPACE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({"write", "edit", "apply_patch"})
 _PROXY_ENV_KEYS: Final[tuple[str, ...]] = (
     "ALL_PROXY",
     "all_proxy",
@@ -143,15 +141,25 @@ def load_saved_cli_model(
     return ""
 
 
-def discover_gateway_models(engine: AgentEngine, gateway_name: str) -> list[ModelInfo]:
-    """查询单个网关的可用模型列表，在线发现为空时回退内置静态模型目录。"""
-    models: list[ModelInfo] = engine.list_models(gateway_name)
-    if models:
-        return models
+def list_gateway_models(
+    engine: AgentEngine,
+    gateway_name: str,
+    *,
+    cache: dict[str, list[ModelInfo]] | None = None,
+) -> list[ModelInfo]:
+    """查询单个网关的可用模型列表（可选复用缓存），在线发现为空时回退内置静态模型目录。"""
+    if cache is not None and gateway_name in cache:
+        return list(cache[gateway_name])
 
-    gateway: BaseGateway = engine.get_gateway(gateway_name)
-    provider: str = str(getattr(gateway, "gateway_name", "") or gateway.default_name or gateway_name)
-    return list_static_models(provider=provider)
+    models: list[ModelInfo] = engine.list_models(gateway_name)
+    if not models:
+        gateway: BaseGateway = engine.get_gateway(gateway_name)
+        provider: str = str(getattr(gateway, "gateway_name", "") or gateway.default_name or gateway_name)
+        models = list_static_models(provider=provider)
+
+    if cache is not None:
+        cache[gateway_name] = list(models)
+    return list(models)
 
 
 def resolve_initial_model(
@@ -175,7 +183,7 @@ def resolve_initial_model(
     if saved:
         return saved
 
-    models: list[ModelInfo] = discover_gateway_models(engine, effective_gateway)
+    models: list[ModelInfo] = list_gateway_models(engine, effective_gateway)
     return models[0].id if models else ""
 
 
@@ -206,13 +214,6 @@ def resolve_initial_profile(
         raise ValueError(f"未找到 Profile [{explicit_profile.strip()}]（可用: {available}）")
 
     return engine.get_all_profiles()[0]
-
-
-def same_directory(left: str, right: str) -> bool:
-    """规范化符号链接与路径大小写后比较两个目录是否指向同一物理路径。"""
-    with suppress(OSError, ValueError):
-        return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
-    return left == right
 
 
 def resolve_resumed_agent(
@@ -247,7 +248,7 @@ def resolve_resumed_agent(
     ordered: list[SessionMeta] = metas
     if cwd is not None:
         target_cwd: str = str(cwd)
-        same_cwd: list[SessionMeta] = [m for m in metas if m.cwd and same_directory(m.cwd, target_cwd)]
+        same_cwd: list[SessionMeta] = [m for m in metas if m.cwd and is_same_directory(m.cwd, target_cwd)]
         if same_cwd:
             same_ids: set[str] = {m.id for m in same_cwd}
             ordered = [*same_cwd, *(m for m in metas if m.id not in same_ids)]
@@ -302,12 +303,16 @@ def apply_agent_overrides(
         if cleaned_effort.lower() == "default":
             agent.set_reasoning_effort(None)
         else:
-            if not is_valid_reasoning_effort(engine, current_gw, agent.model, cleaned_effort):
+            # 启动时显式指定了档位，允许查询仅在动态目录中声明能力的模型。
+            if not is_valid_reasoning_effort(engine, current_gw, agent.model, cleaned_effort, allow_list_models=True):
                 raise ValueError(f"模型 [{agent.model or current_gw}] 不支持推理档位: {cleaned_effort}")
             agent.set_reasoning_effort(cleaned_effort)
-    elif gateway_changed and agent.session.reasoning_effort:
-        if not is_valid_reasoning_effort(engine, current_gw, agent.model, agent.session.reasoning_effort):
-            agent.set_reasoning_effort(None)
+    elif (
+        gateway_changed
+        and agent.session.reasoning_effort
+        and not is_valid_reasoning_effort(engine, current_gw, agent.model, agent.session.reasoning_effort)
+    ):
+        agent.set_reasoning_effort(None)
 
 
 def bootstrap_engine(
@@ -383,34 +388,16 @@ def is_workspace_edit_tool_call(engine: AgentEngine, tool_call: ToolCall) -> boo
     )
 
 
-def lookup_model_info(
-    engine: AgentEngine,
-    gateway_name: str,
-    model: str,
-) -> ModelInfo | None:
-    """查询目标网关与模型的元数据（优先静态/网关 `get_model_info`，缺失时回退已发现模型目录）。"""
-    if not model:
-        return None
-    resolved_gw: str = gateway_name or engine.default_gateway_name
-    with suppress(Exception):
-        info: ModelInfo | None = engine.get_gateway(resolved_gw).get_model_info(model)
-        if info is not None:
-            return info
-    with suppress(Exception):
-        for item in discover_gateway_models(engine, resolved_gw):
-            if item.id == model:
-                return item
-    return None
-
-
 def is_valid_reasoning_effort(
     engine: AgentEngine,
     gateway_name: str,
     model: str,
     effort: str,
+    *,
+    allow_list_models: bool = False,
 ) -> bool:
     """
-    校验推理强度档位在目标网关与模型下是否有效。
+    校验目标模型的推理强度档位，默认只读静态目录和缓存，避免阻塞 TUI 事件循环。
 
     仅当目标模型显式声明了受支持的 reasoning_efforts 时做集合校验；
     未指定模型、模型不在目录中或网关查询异常时宽松放行，避免误拦截自定义代理模型。
@@ -421,7 +408,7 @@ def is_valid_reasoning_effort(
     if not model:
         return True
 
-    info: ModelInfo | None = lookup_model_info(engine, gateway_name, model)
+    info: ModelInfo | None = resolve_model_info(engine, gateway_name, model, allow_list_models=allow_list_models)
     if info is not None and info.reasoning_efforts:
         return cleaned in info.reasoning_efforts
     return True

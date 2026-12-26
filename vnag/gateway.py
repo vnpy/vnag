@@ -59,7 +59,7 @@ class BaseGateway(ABC):
         print(text)
 
 
-def non_neg_int(value: Any) -> int:
+def coerce_non_negative_int(value: Any) -> int:
     """将厂商 usage 字段规范化为非负整数；缺失、布尔值、非整数或负数一律归零。"""
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value

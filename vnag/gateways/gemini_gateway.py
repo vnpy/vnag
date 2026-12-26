@@ -12,7 +12,7 @@ import google.genai as genai
 from google.genai import types
 
 from ..constant import AttachmentKind, FinishReason, Role
-from ..gateway import BaseGateway, non_neg_int, sanitize_diagnostic
+from ..gateway import BaseGateway, coerce_non_negative_int, sanitize_diagnostic
 from ..object import (
     Attachment,
     Delta,
@@ -45,10 +45,10 @@ _GEMINI_EFFORT_BUDGETS: Final[dict[str, int]] = {
 
 def _extract_gemini_usage(usage_metadata: Any) -> Usage:
     """从 Gemini usage_metadata 提取非重叠四桶用量（output 含 thoughts_token_count）。"""
-    prompt_tokens: int = non_neg_int(getattr(usage_metadata, "prompt_token_count", None))
-    candidates_tokens: int = non_neg_int(getattr(usage_metadata, "candidates_token_count", None))
-    thoughts_tokens: int = non_neg_int(getattr(usage_metadata, "thoughts_token_count", None))
-    cache_read: int = non_neg_int(getattr(usage_metadata, "cached_content_token_count", None))
+    prompt_tokens: int = coerce_non_negative_int(getattr(usage_metadata, "prompt_token_count", None))
+    candidates_tokens: int = coerce_non_negative_int(getattr(usage_metadata, "candidates_token_count", None))
+    thoughts_tokens: int = coerce_non_negative_int(getattr(usage_metadata, "thoughts_token_count", None))
+    cache_read: int = coerce_non_negative_int(getattr(usage_metadata, "cached_content_token_count", None))
     # 双口径换算：prompt_token_count 包含缓存命中量需扣除；
     # candidates_token_count 不含思考消耗，需加上 thoughts_token_count 汇总为 output_tokens
     return Usage(

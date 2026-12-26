@@ -516,12 +516,10 @@ def test_consecutive_protocol_error_breaker_triggers_and_resets_precisely(
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
-            # 再连续 2 次协议错误 + 1 次无工具 LENGTH 续写 -> 清零
+            # 再连续 2 次协议错误后收到无工具 LENGTH 截断 -> 直接发出 length_truncation 告警结束（不触发协议熔断）
             [Delta(id="r10", tool_calls=[ToolCall(id="rc10", name="ghost", arguments={})], finish_reason=FinishReason.TOOL_CALLS)],
             [Delta(id="r11", tool_calls=[build_tool_call("rc11", "calc", "{bad")], finish_reason=FinishReason.TOOL_CALLS)],
             [Delta(id="r12", content="半截", finish_reason=FinishReason.LENGTH)],
-            [Delta(id="r13", tool_calls=[ToolCall(id="rc13", name="ghost", arguments={})], finish_reason=FinishReason.TOOL_CALLS)],
-            _stop_deltas("全部复位并正常完成"),
         ]
     )
     eng_reset = AgentEngine(gw_reset, home_dir=tmp_path / "reset")
@@ -535,9 +533,11 @@ def test_consecutive_protocol_error_breaker_triggers_and_resets_precisely(
     ag_reset.set_model("mock")
     try:
         deltas_reset: list[Delta] = list(ag_reset.stream("连续测试"))
-        assert len(gw_reset.requests) == 14
-        assert not any(d.event == DeltaEvent.WARNING for d in deltas_reset)
-        assert "".join(d.content or "" for d in deltas_reset) == "半截全部复位并正常完成"
+        assert len(gw_reset.requests) == 12
+        assert [d.payload["code"] for d in deltas_reset if d.event == DeltaEvent.WARNING] == [
+            "length_truncation"
+        ]
+        assert "".join(d.content or "" for d in deltas_reset) == "半截"
         assert approve_calls == [
             ("calc", {"n": -1}),
             ("calc", {"n": 99}),

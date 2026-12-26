@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from vnag.compaction import DEGRADED_COMPACTION_MARKER, has_user_input, validate_fork_prefix
-from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
+from vnag.compaction import has_user_input, validate_fork_prefix
+from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.gateways.completion_gateway import CompletionGateway
@@ -370,9 +370,10 @@ def test_steer_queue_cleared_on_abort_and_max_iterations(tmp_path: Path) -> None
         engine6.close()
 
 
-def test_degraded_compaction_preserves_active_round_steer_and_guards_attachments(tmp_path: Path) -> None:
-    # 1. 活跃轮内发生“初始目标 -> 工具1 -> 轮中转向 -> 工具2 -> 溢出且摘要失败”：
-    #    工具结果控制在剪枝阈值（8192 字符）以内，迫使走确定性降级路径；
+def test_overflow_summary_compaction_preserves_active_round_steer_and_fails_loudly_on_summary_error(
+    tmp_path: Path,
+) -> None:
+    # 1. 活跃轮内发生“初始目标 -> 工具1 -> 轮中转向 -> 工具2 -> 溢出且摘要成功”：
     #    验证最新轮中转向要求绝不丢失（保留在尾部或摘要的最高优先级转向节中）。
     steered_once = False
     medium_payload = "DATA-" + ("x" * 2_400)
@@ -385,12 +386,12 @@ def test_degraded_compaction_preserves_active_round_steer_and_guards_attachments
             assert agent.steer("改变要求，仅允许阅读，禁止修改代码") is True
         return f"seq={seq}:" + medium_payload
 
-    tiny_models = [
+    summary_models = [
         ModelInfo(
             id="tiny-steer",
             provider="mock",
             name="Tiny Steer",
-            context_window=2_000,
+            context_window=20_000,
             max_output_tokens=512,
         )
     ]
@@ -399,37 +400,30 @@ def test_degraded_compaction_preserves_active_round_steer_and_guards_attachments
         steps=[
             _tool_deltas(ToolCall(id="c1", name="big_step", arguments={"seq": 1}), resp_id="s1"),
             _tool_deltas(ToolCall(id="c2", name="big_step", arguments={"seq": 2}), resp_id="s2"),
-            RuntimeError("This model's maximum context length is 2000 tokens"),
-            RuntimeError("summary llm unavailable"),
+            RuntimeError("This model's maximum context length is 20000 tokens"),
+            _stop_deltas("早期步骤已完成初步扫描", resp_id="sum-1"),
             _stop_deltas("已按最新转向仅做只读分析", resp_id="s3"),
         ],
-        models=tiny_models,
+        models=summary_models,
     )
-    engine = AgentEngine(gw, home_dir=tmp_path / "steer_degrade")
+    engine = AgentEngine(gw, home_dir=tmp_path / "steer_summary")
     engine.register_tool(big_step)
     agent = engine.create_agent(Profile(name="sd", prompt="sys", tools=["big_step"]), save=True)
     agent.set_model("tiny-steer")
     try:
         deltas = list(agent.stream("原始任务：重写代码"))
-        degraded_warns = [
-            d for d in deltas
-            if d.event == DeltaEvent.WARNING and d.payload.get("code") == "compaction_degraded"
-        ]
-        assert len(degraded_warns) == 1
-        assert DEGRADED_COMPACTION_MARKER in agent.session.summary
+        assert "".join(d.content or "" for d in deltas) == "已按最新转向仅做只读分析"
+        assert agent.session.summary == "早期步骤已完成初步扫描"
 
-        # 溢出后重试的最后一次请求必须仍然把最新转向清晰送达模型
         retry_req = gw.requests[-1]
         retry_texts = [m.content for m in retry_req.messages]
         assert any("改变要求，仅允许阅读，禁止修改代码" in t for t in retry_texts)
-        # 若 offset 跨过了文本转向消息（index 4），摘要消息中必须带有最新轮中转向节
         if agent.session.offset > 4:
             assert any("最新轮中转向要求（优先级高于原始目标）" in t for t in retry_texts)
     finally:
         engine.close()
 
-    # 2. 带附件的活跃轮转向消息不能在降级时被悄悄跳过：
-    #    降级切点必须停在附件转向消息之前，将其（含附件对象）完整保留在重试上下文中。
+    # 2. 活跃轮带附件转向遇溢出且摘要失败、无可剪枝工具输出时：绝不静默跳段丢附件，发 compaction_failed 并重抛原溢出异常
     att_file = tmp_path / "spec.txt"
     att_file.write_text("strict spec", encoding="utf-8")
     att = Attachment(kind=AttachmentKind.FILE, name="spec.txt", path=str(att_file))
@@ -449,70 +443,30 @@ def test_degraded_compaction_preserves_active_round_steer_and_guards_attachments
             _tool_deltas(ToolCall(id="a2", name="big_step_att", arguments={"seq": 2}), resp_id="a2"),
             RuntimeError("This model's maximum context length is 2000 tokens"),
             RuntimeError("summary llm unavailable"),
-            _stop_deltas("保留附件后继续执行", resp_id="a3"),
         ],
-        models=tiny_models,
+        models=summary_models,
     )
-    engine2 = AgentEngine(gw2, home_dir=tmp_path / "steer_degrade_att")
+    engine2 = AgentEngine(gw2, home_dir=tmp_path / "steer_fail_att")
     engine2.register_tool(big_step_att)
     agent2 = engine2.create_agent(Profile(name="sda", prompt="sys", tools=["big_step_att"]), save=True)
     agent2.set_model("tiny-steer")
     try:
-        deltas2 = list(agent2.stream("原始任务：分析"))
-        assert any(d.event == DeltaEvent.WARNING and d.payload.get("code") == "compaction_degraded" for d in deltas2)
-        retry_msgs = gw2.requests[-1].messages
+        deltas2: list[Delta] = []
+        with pytest.raises(RuntimeError, match="maximum context length"):
+            for delta in agent2.stream("原始任务：分析"):
+                deltas2.append(delta)
         assert any(
-            m.role == Role.USER
-            and "按附件规范执行" in m.content
-            and any(a.name == "spec.txt" for a in m.attachments)
-            for m in retry_msgs
+            d.event == DeltaEvent.WARNING and d.payload.get("code") == WarningCode.COMPACTION_FAILED
+            for d in deltas2
+        )
+        assert agent2.session.summary == ""
+        assert agent2.session.offset == 1
+        assert any(
+            m.role == Role.USER and any(a.name == "spec.txt" for a in m.attachments)
+            for m in agent2.session.messages
         )
     finally:
         engine2.close()
-
-    # 3. 附件转向 A 之后再追加纯文本转向 B（以及多条附件转向）：降级切点必须守住最早附件转向，绝不越过丢附件
-    att_file_2 = tmp_path / "spec2.txt"
-    att_file_2.write_text("strict spec 2", encoding="utf-8")
-    att2 = Attachment(kind=AttachmentKind.FILE, name="spec2.txt", path=str(att_file_2))
-    step_count = 0
-
-    @tool(name="big_step_multi", concurrency_safe=True)
-    def big_step_multi(seq: int) -> str:
-        nonlocal step_count
-        step_count += 1
-        if seq == 1:
-            assert agent3.steer("带附件转向A", attachments=[att]) is True
-        elif seq == 2:
-            assert agent3.steer("带附件转向A2", attachments=[att2]) is True
-        elif seq == 3:
-            assert agent3.steer("后续纯文本转向B") is True
-        return f"seq={seq}:" + medium_payload
-
-    gw3 = _ScriptedGateway(
-        steps=[
-            _tool_deltas(ToolCall(id="m1", name="big_step_multi", arguments={"seq": 1}), resp_id="m1"),
-            _tool_deltas(ToolCall(id="m2", name="big_step_multi", arguments={"seq": 2}), resp_id="m2"),
-            _tool_deltas(ToolCall(id="m3", name="big_step_multi", arguments={"seq": 3}), resp_id="m3"),
-            _tool_deltas(ToolCall(id="m4", name="big_step_multi", arguments={"seq": 4}), resp_id="m4"),
-            RuntimeError("This model's maximum context length is 2000 tokens"),
-            RuntimeError("summary llm unavailable"),
-            _stop_deltas("全部附件与文本转向均保留", resp_id="m5"),
-        ],
-        models=tiny_models,
-    )
-    engine3 = AgentEngine(gw3, home_dir=tmp_path / "steer_degrade_multi_att")
-    engine3.register_tool(big_step_multi)
-    agent3 = engine3.create_agent(Profile(name="sdm", prompt="sys", tools=["big_step_multi"]), save=True)
-    agent3.set_model("tiny-steer")
-    try:
-        deltas3 = list(agent3.stream("原始任务：多转向"))
-        assert any(d.event == DeltaEvent.WARNING and d.payload.get("code") == "compaction_degraded" for d in deltas3)
-        retry_msgs3 = gw3.requests[-1].messages
-        preserved_att_names = {a.name for m in retry_msgs3 for a in m.attachments}
-        assert {"spec.txt", "spec2.txt"}.issubset(preserved_att_names)
-        assert any("后续纯文本转向B" in m.content for m in retry_msgs3)
-    finally:
-        engine3.close()
 
 
 # ---------------------------------------------------------------------------

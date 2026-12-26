@@ -1438,7 +1438,7 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
 
         gate = InteractionGate(cwd=ws, permission_mode="auto_edits", post_event=_post)
         gate.begin_turn(1)
-        approve = gate.make_approve_callback(agent)
+        approve = gate.create_approve_callback(agent)
 
         # auto_edits 自动放行本地工作区编辑、get_skill 与只读 subagent，不触发弹窗
         assert approve(ToolCall(id="w1", name="write", arguments={"path": "a.txt", "content": "x"})) is True
@@ -1471,7 +1471,7 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         gate.reset_session_memory()
         gate.permission_mode = "auto_edits"
         agent_no_policy = engine_no_policy.create_agent(profile, save=False)
-        approve_no_policy = gate.make_approve_callback(agent_no_policy)
+        approve_no_policy = gate.create_approve_callback(agent_no_policy)
         assert approve_no_policy(ToolCall(id="np1", name="write", arguments={"path": "x.txt", "content": "x"})) is False
         assert len(events) == 4
 
@@ -1480,7 +1480,7 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
             save=False,
             path_policy=PathPolicy(cwd=other_ws, home_dir=home_dir),
         )
-        approve_other_ws = gate.make_approve_callback(agent_other_ws)
+        approve_other_ws = gate.create_approve_callback(agent_other_ws)
         assert approve_other_ws(ToolCall(id="ow1", name="write", arguments={"path": "y.txt", "content": "y"})) is False
         assert len(events) == 5
 
