@@ -1,7 +1,7 @@
 """估算模型上下文预算，裁剪工具输出，选择压缩切点并校验工具调用配对。"""
 
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 import json
@@ -42,32 +42,22 @@ COMPACTION_PROMPT: Final[str] = f"""
 要求：使用简洁、准确的中文表述，忽略寒暄与重复表达；必须在不超过{COMPACTION_MAX_TOKENS}个 token 的输出预算内完整写完摘要，不要输出半句或未完成列表。
 """
 
-# 摘要前缀、运行期上下文覆盖、旧会话只读兼容与硬熔断参数
+# 摘要前缀、运行期上下文覆盖与硬熔断参数
 SUMMARY_PREFIX: Final[str] = "[vnag:session_summary]"
 CONTEXT_UPDATE_PREFIX: Final[str] = "[vnag:context_update]"
-
-# 历史会话只读过滤兼容常量（新轮次不再生成自动续写提示消息）
-LENGTH_CONTINUATION_PREFIX: Final[str] = "[vnag:continue]"
-LENGTH_CONTINUATION_PROMPT: Final[str] = (
-    f"{LENGTH_CONTINUATION_PREFIX}\n"
-    "上一条回复因输出长度限制被截断。请直接从中断处继续完成未尽的回复或工具调用，"
-    "不要重复已输出内容，也不要展开冗长推理。"
-)
 TRUNCATED_ASSISTANT_PLACEHOLDER: Final[str] = "[... output truncated before text response ...]"
 MAX_REPEAT_TOOL_CALLS: Final[int] = 12  # 连续相同工具调用触发硬熔断的次数上限
 
-# 出站工具剪枝与历史附件剥离阈值
+# 出站工具剪枝与历史附件剥离阈值（用于溢出恢复与摘要输入裁剪）
 PRUNE_THRESHOLD_CHARS: Final[int] = 8_192  # 超过此字符数的历史工具文本触发头尾剪枝
 PRUNE_HEAD_CHARS: Final[int] = 4_096  # 剪枝保留的头部字符数
 PRUNE_TAIL_CHARS: Final[int] = 1_024  # 剪枝保留的尾部字符数
 PRUNE_MARKER: Final[str] = "\n\n[... tool result middle pruned ...]\n\n"
 PRUNE_ATTACHMENT_MARKER: Final[str] = "[... historical tool attachments omitted"
 ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024  # 单个工具结果附件的保守 token 估算值
-KEEP_RECENT_TOOLS: Final[int] = 2  # 默认保护最近 N 条工具消息不被立即文本剪枝
-KEEP_RECENT_IMAGES: Final[int] = 2  # 默认保留最近 N 条含附件工具消息的原始附件
 
 # 上下文窗口预算与默认输出上限
-MAX_HEADROOM_TOKENS: Final[int] = 65_536  # 安全余量 token 封顶，避免超长窗口浪费过多空间
+MAX_HEADROOM_TOKENS: Final[int] = 32_768  # 安全余量 token 封顶，避免超长窗口过早压缩
 DEFAULT_RETAIN_RATIO: Final[float] = 0.16  # 压缩后尾部原文默认保留占可用预算比例
 DEFAULT_MAX_TOKENS: Final[int] = 16_384  # 模型未声明输出上限时的保守默认 max_tokens
 DEFAULT_MAX_TOKENS_CAP: Final[int] = 32_768  # 自动推导 max_tokens 的软封顶，防单轮过度预留
@@ -80,7 +70,7 @@ class CompactionBudget:
 
     context_window: int  # 目标模型声明的总上下文窗口 token 数
     reserved_output: int  # 为本轮模型输出与思考预留的 token 空间
-    headroom: int  # 扣减输出预留与安全缓冲后的总余量
+    headroom: int  # 触发线在窗口末尾保留的余量（输出预留与安全缓冲取较大值）
     threshold: int  # 触发主动压缩的输入 token 阈值
     retain_tokens: int  # 摘要压缩后希望留在原文窗口中的尾部 token 预算
 
@@ -134,16 +124,6 @@ def plan_repeat_limit(
     return None, repeat_key, repeat_count
 
 
-def is_continuation_message(message: Message) -> bool:
-    """精确识别长度截断后注入的内部自动续写消息，仅服务旧会话只读兼容。"""
-    return (
-        message.role == Role.USER
-        and not message.attachments
-        and not message.tool_results
-        and message.content == LENGTH_CONTINUATION_PROMPT
-    )
-
-
 def is_context_update_message(message: Message) -> bool:
     """判断消息是否为运行期追加的工作区/模式上下文覆盖通知（内部消息，保前缀缓存不改 messages[0]）。"""
     return (
@@ -155,8 +135,8 @@ def is_context_update_message(message: Message) -> bool:
 
 
 def is_internal_user_message(message: Message) -> bool:
-    """判断消息是否为框架内部注入的 USER 消息（长度续写或运行期上下文覆盖通知）。"""
-    return is_continuation_message(message) or is_context_update_message(message)
+    """判断消息是否为框架内部注入的 USER 消息（运行期上下文覆盖通知）。"""
+    return is_context_update_message(message)
 
 
 def has_user_input(message: Message) -> bool:
@@ -196,17 +176,12 @@ def validate_fork_prefix(messages: Sequence[Message], message_count: int) -> Non
 
     if pending_call_ids:
         raise ValueError(f"分叉边界 message_count={message_count} 落在未闭合的工具调用之后，缺失工具结果: {pending_call_ids}")
-    if is_continuation_message(messages[message_count - 1]):
-        raise ValueError(f"分叉边界 message_count={message_count} 不能落在内部自动续写提示消息上")
 
 
 def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
     """构造仅含纯文本上下文的消息列表，供摘要与标题等派生请求使用。"""
     plaintext_messages: list[Message] = []
     for msg in messages:
-        if is_continuation_message(msg):
-            continue
-
         # 展开工具结果为可读文本，并剥离结构化调用与思考载荷
         plain_msg: Message = msg.model_copy(deep=True)
         tool_result_lines: list[str] = [
@@ -226,7 +201,7 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
         if plain_msg.role != Role.SYSTEM and not plain_msg.content and not plain_msg.attachments:
             continue
 
-        # 跳过内部续写提示后若出现相邻纯文本助手消息，合并为单条保持派生请求角色交替清晰
+        # 跳过空消息或工具结果后若出现相邻纯文本助手消息，合并为单条保持派生请求角色交替清晰
         if (
             plain_msg.role == Role.ASSISTANT
             and plaintext_messages
@@ -234,7 +209,7 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
             and not plaintext_messages[-1].attachments
             and not plain_msg.attachments
         ):
-            plaintext_messages[-1].content = f"{plaintext_messages[-1].content}{plain_msg.content}"
+            plaintext_messages[-1].content = f"{plaintext_messages[-1].content}\n{plain_msg.content}"
             continue
         plaintext_messages.append(plain_msg)
 
@@ -378,21 +353,21 @@ def resolve_summary_budget(
     return usable if usable > 0 else None
 
 
+def _iter_tool_results(messages: Sequence[Message], start: int, end: int) -> Iterator[ToolResult]:
+    """按序产出区间 `[start, end)` 内的全部 ToolResult 引用，供无拷贝统计复用。"""
+    upper: int = min(end, len(messages))
+    for index in range(max(0, start), upper):
+        yield from messages[index].tool_results
+
+
 def count_prunable_results(messages: Sequence[Message], start: int, end: int) -> int:
     """无拷贝统计区间 `[start, end)` 中满足文本剪枝条件的超长工具结果条数。"""
-    upper: int = min(end, len(messages))
-    if upper <= start:
-        return 0
-    results = (result for index in range(max(0, start), upper) for result in messages[index].tool_results)
-    return sum(1 for result in results if len(result.content) > PRUNE_THRESHOLD_CHARS)
+    return sum(1 for result in _iter_tool_results(messages, start, end) if len(result.content) > PRUNE_THRESHOLD_CHARS)
 
 
 def count_prunable_attachments(messages: Sequence[Message], start: int, end: int) -> int:
     """无拷贝统计区间 `[start, end)` 中携带工具附件的 ToolResult 条数。"""
-    upper: int = min(end, len(messages))
-    if upper <= start:
-        return 0
-    return sum(1 for idx in range(max(0, start), upper) for result in messages[idx].tool_results if result.attachments)
+    return sum(1 for result in _iter_tool_results(messages, start, end) if result.attachments)
 
 
 def select_attachment_cutoff(
@@ -401,7 +376,7 @@ def select_attachment_cutoff(
     offset: int = 1,
     end: int | None = None,
     keep_turns: int = 1,
-    keep_recent_images: int = KEEP_RECENT_IMAGES,
+    keep_recent_images: int = 1,
 ) -> int:
     """单次逆扫计算历史工具附件剥离水位：保留近期用户轮次与最近 N 条含附件工具消息。"""
     upper: int = len(messages) if end is None else min(end, len(messages))
@@ -437,29 +412,6 @@ def select_attachment_cutoff(
     return max(turn_cutoff, image_cutoff)
 
 
-def select_text_cutoff(
-    messages: Sequence[Message],
-    *,
-    offset: int = 1,
-    end: int | None = None,
-    keep_recent_tools: int = 0,
-) -> int:
-    """计算超长工具文本剪枝水位，按需保护最近 N 条工具结果消息不被立即剪枝。"""
-    upper: int = len(messages) if end is None else min(end, len(messages))
-    if offset < 1 or upper <= offset:
-        return max(0, offset)
-    if keep_recent_tools <= 0:
-        return upper
-
-    seen: int = 0
-    for idx in range(upper - 1, offset - 1, -1):
-        if messages[idx].tool_results:
-            seen += 1
-            if seen == keep_recent_tools:
-                return idx
-    return offset
-
-
 def advance_prune_watermarks(
     messages: Sequence[Message],
     *,
@@ -467,13 +419,12 @@ def advance_prune_watermarks(
     prune_until: int,
     text_watermark: int,
     attachment_watermark: int,
-    keep_turns: int,
-    keep_recent_tools: int = 0,
-    keep_recent_images: int = KEEP_RECENT_IMAGES,
+    keep_turns: int = 1,
+    keep_recent_images: int = 1,
 ) -> tuple[int, int, int]:
-    """推进出站文本剪枝与历史工具附件剥离水位，返回 `(新文本水位, 新附件水位, 新增处理条数)`。"""
+    """推进溢出恢复的出站文本剪枝与历史工具附件剥离水位，返回 `(新文本水位, 新附件水位, 新增处理条数)`。"""
     end: int = min(prune_until, len(messages))
-    text_cutoff: int = select_text_cutoff(messages, offset=offset, end=end, keep_recent_tools=keep_recent_tools)
+    text_cutoff: int = max(offset, end) if offset >= 1 else max(0, offset)
     text_pruned: int = count_prunable_results(messages, max(offset, text_watermark), text_cutoff)
     next_text: int = max(text_watermark, text_cutoff) if text_pruned > 0 else text_watermark
 
@@ -542,8 +493,8 @@ def compute_compaction_budget(
     if message_budget <= 0:
         return None
 
-    headroom: int = min(max(0, max_headroom_tokens), context_window // 4)  # 安全余量不超过总窗口的 1/4
-    threshold: int = math.floor(min(context_window * threshold_ratio, message_budget - headroom))  # 兼顾比例阈值与硬余量上限
+    headroom: int = max(reserved, min(max(0, max_headroom_tokens), context_window // 4))  # 避免双重扣除输出预留，同时保证触发线+输出<=窗口
+    threshold: int = math.floor(min(context_window * threshold_ratio, context_window - headroom))
     if not 0 < threshold < context_window:
         return None
 
@@ -576,35 +527,28 @@ def prune_tool_results(message: Message, *, prune_text: bool = True, strip_attac
     if not message.tool_results:
         return message
 
-    updated_results: list[ToolResult] | None = None  # 延迟拷贝：仅在首条结果真正被剪枝时才分配新列表
+    copied: Message | None = None  # 延迟拷贝：仅在首条结果真正被剪枝时深拷贝一次整条消息
     for idx, result in enumerate(message.tool_results):
         pruned_text: str | None = _prune_result_text(result.content) if prune_text else None
         drop_attachments: bool = strip_attachments and bool(result.attachments)
         if pruned_text is None and not drop_attachments:
-            if updated_results is not None:
-                updated_results.append(result.model_copy(deep=True))
             continue
 
-        if updated_results is None:
-            updated_results = [item.model_copy(deep=True) for item in message.tool_results[:idx]]
-
-        new_content: str = result.content if pruned_text is None else pruned_text
-        updates: dict[str, Any] = {}
+        if copied is None:
+            copied = message.model_copy(deep=True)
+        target: ToolResult = copied.tool_results[idx]
+        if pruned_text is not None:
+            target.content = pruned_text
         if drop_attachments:
-            note: str = _format_attachment_note(result.attachments)
-            new_content = f"{new_content}\n\n{note}" if new_content else note
-            updates["attachments"] = []
-        if new_content != result.content:
-            updates["content"] = new_content
-        updated_results.append(result.model_copy(update=updates, deep=True))
+            note: str = _format_attachment_note(target.attachments)
+            target.content = f"{target.content}\n\n{note}" if target.content else note
+            target.attachments = []
 
-    if updated_results is None:
-        return message
-    return message.model_copy(update={"tool_results": updated_results}, deep=True)
+    return message if copied is None else copied
 
 
 def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bool]:
-    """标记从 offset 起可安全切分的后边界：无未闭合 tool_calls，且下一条非 tool_results 或内部续写提示。"""
+    """标记从 offset 起可安全切分的后边界：无未闭合 tool_calls，且下一条非 tool_results。"""
     pending: list[str] = []
     total: int = len(messages)
     cuttable: list[bool] = [False] * total
@@ -618,10 +562,9 @@ def _compute_cut_boundaries(messages: Sequence[Message], offset: int) -> list[bo
                 if result.id in pending:
                     pending.remove(result.id)
 
-        # 仅当无待闭合调用且下一条不属于同一轮工具结果或自动续写时，才可在此截断
+        # 仅当无待闭合调用且下一条不属于同一轮工具结果时，才可在此截断
         next_has_results: bool = idx + 1 < total and bool(messages[idx + 1].tool_results)
-        next_is_continuation: bool = idx + 1 < total and is_continuation_message(messages[idx + 1])
-        cuttable[idx] = not pending and not next_has_results and not next_is_continuation
+        cuttable[idx] = not pending and not next_has_results
 
     return cuttable
 

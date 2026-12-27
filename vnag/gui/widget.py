@@ -299,6 +299,7 @@ class AgentWidget(QtWidgets.QWidget):
         self._cached_models_for_efforts: list[ModelInfo] | None = None
         self._running_tools: list[str] = []
         self._queued_steer_count: int = 0
+        self._pending_steer_drafts: list[tuple[str, list[Attachment]]] = []
         self._steer_view_desynced: bool = False
         self._pre_stream_summary: str = ""
         self._pre_stream_offset: int = 1
@@ -543,11 +544,38 @@ class AgentWidget(QtWidgets.QWidget):
             return
         self.tool_label.hide()
 
-    def clear_pending_steers(self) -> int:
-        """清空当前会话尚未注入的轮中转向队列并刷新提示状态（停止或切换会话时调用）。"""
+    def _restore_steer_drafts(self, drafts: list[tuple[str, list[Attachment]]]) -> None:
+        """将停止时未消费的轮中转向文本与附件回填至输入框，不覆盖用户已输入的新草稿。"""
+        restored_texts: list[str] = [text for text, _ in drafts if text]
+        if restored_texts:
+            current: str = self.input_widget.toPlainText().strip()
+            if current:
+                restored_texts.append(current)
+            self.input_widget.setPlainText("\n\n".join(restored_texts))
+
+        seen: set[str] = {att.path for att in self.pending_attachments if att.path}
+        restored: list[Attachment] = []
+        for _, atts in drafts:
+            for att in atts:
+                if not att.path or att.path not in seen:
+                    if att.path:
+                        seen.add(att.path)
+                    restored.append(att)
+        if restored:
+            self.pending_attachments = [*restored, *self.pending_attachments]
+            self.refresh_attachment_preview()
+
+    def clear_pending_steers(self, *, restore_draft: bool = False) -> int:
+        """清空当前会话尚未注入的轮中转向队列并刷新提示状态；按需回填未消费草稿。"""
         self.composer_widget.completion_popup.hide()
         cleared: int = self.agent.clear_steers()
+        restored: list[tuple[str, list[Attachment]]] = (
+            self._pending_steer_drafts[-cleared:] if restore_draft and cleared > 0 else []
+        )
+        self._pending_steer_drafts.clear()
         self._queued_steer_count = 0
+        if restored:
+            self._restore_steer_drafts(restored)
         if self.compact_worker is None:
             self._update_tool_label()
         return cleared
@@ -562,6 +590,7 @@ class AgentWidget(QtWidgets.QWidget):
             self._show_transient_notice("当前轮次正在初始化或收尾，草稿已保留，请稍候重发")
             return
 
+        self._pending_steer_drafts.append((text, list(attachments)))
         self.input_widget.clear()
         self.clear_attachments()
         self._queued_steer_count = self.agent.pending_steers
@@ -609,6 +638,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.tool_label.hide()
         self.input_widget.clear()
         self._queued_steer_count = 0
+        self._pending_steer_drafts.clear()
         self._steer_view_desynced = False
         self._pre_stream_summary = self.agent.session.summary
         self._pre_stream_offset = self.agent.history_offset
@@ -690,8 +720,8 @@ class AgentWidget(QtWidgets.QWidget):
             self._show_transient_notice("当前对话历史无需压缩")
 
     def stop_stream(self) -> None:
-        """停止在途流式回复或上下文压缩任务，清空未消费转向队列并关闭挂起的交互提问弹窗。"""
-        self.clear_pending_steers()
+        """停止在途流式回复或上下文压缩任务，回填未消费转向草稿并关闭挂起的交互提问弹窗。"""
+        self.clear_pending_steers(restore_draft=True)
         if self.worker is not None:
             self.worker.stop()
         if self.compact_worker is not None:
@@ -877,6 +907,7 @@ class AgentWidget(QtWidgets.QWidget):
             self._finish_reply_view()
 
         self._queued_steer_count = 0
+        self._pending_steer_drafts.clear()
         self._steer_view_desynced = False
         self._turn_started_at = 0.0
         self._pending_prompt = ""

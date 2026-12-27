@@ -737,11 +737,12 @@ def test_gui_steer_during_stream_and_cleanup_on_stop_and_switch(
             w1.send_message()
             assert w1.agent.pending_steers == 1
 
-            # 切换到新建的会话2 -> 会话1的未消费转向被同步清理
+            # 切换到新建的会话2 -> 会话1的未消费转向被同步清理，且不回填输入框草稿
             win.new_agent_widget()
             assert win.current_id != first_id
             assert w1.agent.pending_steers == 0
             assert w1._queued_steer_count == 0
+            assert w1.input_widget.toPlainText() == ""
         finally:
             release2.set()
             for w in list(win.agent_widgets.values()):
@@ -749,6 +750,80 @@ def test_gui_steer_during_stream_and_cleanup_on_stop_and_switch(
             win.thread_pool.waitForDone(3000)
             win.close()
             eng2.close()
+
+    # 5. GUI 点击停止（stop_stream）时回填未被消费的排队转向文本与附件，不覆盖新草稿且不自动重发
+    home_dir3 = tmp_path / "gui_restore_home"
+    with use_home_dir(home_dir3):
+        save_gateway_type("MockSteer")
+        save_favorite_models(["steer-model"])
+
+        entered3 = threading.Event()
+        release3 = threading.Event()
+
+        def _hold_for_stop(_req: Request) -> Generator[Delta]:
+            entered3.set()
+            release3.wait(timeout=5.0)
+            yield Delta(id="hs1", content="ok", finish_reason=FinishReason.STOP)
+
+        gw3 = _ScriptedGateway(steps=[_hold_for_stop])
+        eng3 = AgentEngine(gw3, home_dir=home_dir3)
+        eng3.init()
+        ag3 = eng3.create_agent(Profile(name="gui-restore", prompt="sys", tools=[]), save=False)
+        ag3.set_model("steer-model")
+        pool3 = QtCore.QThreadPool()
+        w3 = AgentWidget(eng3, ag3, lambda: None, thread_pool=pool3)
+        try:
+            att_a = tmp_path / "steer_a.txt"
+            att_b = tmp_path / "steer_b.txt"
+            att_c = tmp_path / "draft_c.txt"
+            att_a.write_text("a", encoding="utf-8")
+            att_b.write_text("b", encoding="utf-8")
+            att_c.write_text("c", encoding="utf-8")
+
+            w3.input_widget.setPlainText("首轮长请求")
+            w3.send_message()
+            assert entered3.wait(timeout=5.0)
+            _wait_until(lambda: w3.is_busy)
+
+            # 连续排队 2 条转向（含附件），并模拟第一条已被消费，只剩第二条未消费
+            w3.input_widget.setPlainText("第一条转向")
+            w3.pending_attachments = [Attachment(kind=AttachmentKind.FILE, name="steer_a.txt", path=str(att_a))]
+            w3.send_message()
+
+            w3.input_widget.setPlainText("第二条未消费转向")
+            w3.pending_attachments = [Attachment(kind=AttachmentKind.FILE, name="steer_b.txt", path=str(att_b))]
+            w3.send_message()
+            assert ag3.pending_steers == 2
+            assert len(w3._pending_steer_drafts) == 2
+            assert w3.pending_attachments == []
+
+            # 消费第一条转向，并让用户在输入框里已输入半截新草稿及新附件（含一条与待回填转向重复的路径）
+            consumed = ag3._pop_steer()
+            assert consumed is not None and consumed[0].content == "第一条转向"
+            w3.input_widget.setPlainText("刚打的新草稿")
+            w3.pending_attachments = [
+                Attachment(kind=AttachmentKind.FILE, name="steer_b.txt", path=str(att_b)),
+                Attachment(kind=AttachmentKind.FILE, name="draft_c.txt", path=str(att_c)),
+            ]
+
+            # 点击停止 -> 仅回填未消费的第二条转向并置于当前草稿之前，附件按路径去重合并且不丢新草稿附件
+            w3.stop_stream()
+            assert ag3.pending_steers == 0
+            assert w3._pending_steer_drafts == []
+            assert w3.input_widget.toPlainText() == "第二条未消费转向\n\n刚打的新草稿"
+            assert [a.path for a in w3.pending_attachments] == [str(att_b), str(att_c)]
+
+            # 队列为空时（cleared == 0）再次停止不得误把旧草稿全部回填（防 [-0:] 越界）
+            w3._pending_steer_drafts = [("残留假草稿", [])]
+            w3.clear_pending_steers(restore_draft=True)
+            assert w3._pending_steer_drafts == []
+            assert "残留假草稿" not in w3.input_widget.toPlainText()
+        finally:
+            release3.set()
+            w3.stop_stream()
+            pool3.waitForDone(3000)
+            w3.cleanup()
+            eng3.close()
 
 
 def test_gui_and_tui_workers_mark_fatal_repeat_call_limit_as_failed(tmp_path: Path) -> None:

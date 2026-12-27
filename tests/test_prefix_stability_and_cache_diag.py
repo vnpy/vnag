@@ -231,25 +231,37 @@ def _anthropic_sse(
     ).encode("utf-8")
 
 
+def _overflow_http_response(protocol: str) -> httpx.Response:
+    """构造离线 400 上下文溢出响应，用于触发真实溢出恢复路径。"""
+    if protocol == "deepseek_completion":
+        body = {"error": {"message": "This model's maximum context length is 4000 tokens.", "type": "invalid_request_error"}}
+    else:
+        body = {"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is too long: 5000 tokens > 4000 maximum"}}
+    return httpx.Response(400, headers={"content-type": "application/json"}, json=body)
+
+
 def _make_wire_gateway(
     protocol: str,
-    responses: list[bytes],
+    responses: list[bytes | httpx.Response],
     *,
     models: list[ModelInfo] | None = None,
     enable_cache: bool | None = None,
 ) -> tuple[BaseGateway, list[bytes]]:
     """构造绑定 httpx.MockTransport 的真实 DeepseekGateway / AnthropicGateway，捕获最终出站 HTTP JSON 字节。"""
     captured_bodies: list[bytes] = []
-    queue: list[bytes] = list(responses)
+    queue: list[bytes | httpx.Response] = list(responses)
 
     def _handler(request: httpx.Request) -> httpx.Response:
         captured_bodies.append(request.content)
         if not queue:
             raise AssertionError(f"No scripted HTTP SSE response left (captured {len(captured_bodies)} requests)")
+        item: bytes | httpx.Response = queue.pop(0)
+        if isinstance(item, httpx.Response):
+            return item
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream; charset=utf-8"},
-            content=queue.pop(0),
+            content=item,
         )
 
     transport = httpx.MockTransport(_handler)
@@ -752,7 +764,7 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
     big_tool = LocalTool(_big_tool, name="big_tool", description="返回超长文本")
     img_tool = LocalTool(_img_tool, name="img_tool", description="返回图片附件")
 
-    # 1. Stage 1 文本剪枝：system 与 tools 不变，首个变化精确落在被剪枝的 tool result 消息下标
+    # 1. 溢出恢复文本剪枝：system 与 tools 不变，首个变化精确落在被剪枝的 tool result 消息下标
     gw_prune, cap_prune = _make_wire_gateway(
         protocol,
         [
@@ -762,15 +774,10 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
                 usage=Usage(input_tokens=300, output_tokens=20),
                 **{stop_kw: tool_stop},
             ),
+            _overflow_http_response(protocol),
             sse(
                 response_id="p2",
-                content="已读取长输出",
-                usage=Usage(input_tokens=2600, output_tokens=20),
-                **{stop_kw: end_stop},
-            ),
-            sse(
-                response_id="p3",
-                content="剪枝后第二轮完成",
+                content="溢出剪枝后完成",
                 usage=Usage(input_tokens=1500, output_tokens=20),
                 **{stop_kw: end_stop},
             ),
@@ -786,13 +793,12 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
             prompt="你是测试助手。",
             tools=["big_tool"],
             max_tokens=512,
-            compaction_threshold=2000,
-            compaction_turns=2,
+            compaction_threshold=0,
+            compaction_ratio=None,
         )
         ag_p = eng_p.create_agent(profile_p, save=False)
         ag_p.set_model("deepseek-chat")
-        assert ag_p.invoke("获取大日志").content == "已读取长输出"
-        assert ag_p.invoke("请总结要点").content == "剪枝后第二轮完成"
+        assert ag_p.invoke("获取大日志").content == "溢出剪枝后完成"
         assert len(cap_prune) == 3
         # Chat Completions: [0=system, 1=user, 2=assistant(tool_call), 3=tool(big_tool)] -> index 3
         # Anthropic Messages: system 在顶层，messages=[0=user, 1=assistant(tool_use), 2=user(tool_result)] -> index 2
@@ -809,7 +815,7 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
             ag_p.close()
         eng_p.close()
 
-    # 2. Stage 1 历史图片附件剥离（Anthropic Messages 原生支持工具图片附件）
+    # 2. 溢出恢复历史图片附件剥离（Anthropic Messages 原生支持工具图片附件）
     if protocol == "deepseek_anthropic":
         gw_img, cap_img = _make_wire_gateway(
             protocol,
@@ -820,22 +826,14 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
                     usage=Usage(input_tokens=200, output_tokens=20),
                     stop_reason="tool_use",
                 ),
-                sse(response_id="i2", content="图1完成", usage=Usage(input_tokens=1500, output_tokens=20), stop_reason="end_turn"),
                 sse(
-                    response_id="i3",
+                    response_id="i2",
                     tool_calls=[{"id": "ic2", "name": "img_tool", "arguments": {"tag": "img2"}}],
                     usage=Usage(input_tokens=1500, output_tokens=20),
                     stop_reason="tool_use",
                 ),
-                sse(response_id="i4", content="图2完成", usage=Usage(input_tokens=2800, output_tokens=20), stop_reason="end_turn"),
-                sse(
-                    response_id="i5",
-                    tool_calls=[{"id": "ic3", "name": "img_tool", "arguments": {"tag": "img3"}}],
-                    usage=Usage(input_tokens=2800, output_tokens=20),
-                    stop_reason="tool_use",
-                ),
-                sse(response_id="i6", content="图3完成", usage=Usage(input_tokens=4200, output_tokens=20), stop_reason="end_turn"),
-                sse(response_id="i7", content="剥离旧图后完成", usage=Usage(input_tokens=3000, output_tokens=20), stop_reason="end_turn"),
+                _overflow_http_response(protocol),
+                sse(response_id="i3", content="剥离旧图后完成", usage=Usage(input_tokens=1800, output_tokens=20), stop_reason="end_turn"),
             ],
         )
         eng_i = AgentEngine(gw_img, home_dir=tmp_path / "img", path_policy=PathPolicy(cwd=tmp_path, home_dir=tmp_path / "img"))
@@ -848,25 +846,23 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
                 prompt="你是图片测试助手。",
                 tools=["img_tool"],
                 max_tokens=512,
-                compaction_threshold=3500,
-                compaction_turns=3,
+                compaction_threshold=0,
+                compaction_ratio=None,
             )
             ag_i = eng_i.create_agent(profile_i, save=False)
             ag_i.set_model("deepseek-chat")
-            assert ag_i.invoke("看图1").content == "图1完成"
-            assert ag_i.invoke("看图2").content == "图2完成"
-            assert ag_i.invoke("看图3").content == "图3完成"
-            assert ag_i.invoke("基于三张图总结").content == "剥离旧图后完成"
-            # 图 1 对应的 tool_result 位于 Anthropic messages[2]；触发剥离后首个变化精确在 messages[2]
+            assert ag_i.invoke("连续查看两张图并总结").content == "剥离旧图后完成"
+            # 图 1 对应的 tool_result 位于 Anthropic messages[2]；溢出剥离后首个变化精确在 messages[2]
             _assert_wire_first_change(
-                cap_img[5],
-                cap_img[6],
+                cap_img[2],
+                cap_img[3],
                 protocol=protocol,
                 expected_section="messages",
                 expected_index=2,
             )
-            body_after = json.loads(cap_img[6].decode("utf-8"))
+            body_after = json.loads(cap_img[3].decode("utf-8"))
             assert "historical tool attachments omitted" in json.dumps(body_after["messages"][2], ensure_ascii=False)
+            assert '"type": "image"' in json.dumps(body_after["messages"][4], ensure_ascii=False)
         finally:
             if ag_i is not None:
                 ag_i.close()

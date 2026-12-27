@@ -137,15 +137,14 @@ apply_patch(f"""*** Begin Patch
 | `empty_tool_calls` | `EMPTY_TOOL_CALLS` | 是 | 结束原因为 `TOOL_CALLS` 却没有任何工具调用 |
 | `unexpected_finish_reason` | `UNEXPECTED_FINISH_REASON` | 是 | 无工具调用且结束原因为 `UNKNOWN` 或 `None`。显式 `ERROR` 已提前结束本轮，不触发此告警 |
 | `length_truncation` | `LENGTH_TRUNCATION` | 否 | 结束原因为 `LENGTH` 且没有工具调用；本轮到此结束，不再自动续写 |
-| `compaction_failed` | `COMPACTION_FAILED` | 否 | 滚动摘要请求失败；本轮继续，连续失败 2 次后本轮只剪枝 |
+| `compaction_failed` | `COMPACTION_FAILED` | 否 | 滚动摘要请求失败；本轮继续，连续失败 2 次后本轮暂停主动压缩 |
 | `llm_retry` | `LLM_RETRY` | 否 | 首帧前瞬态故障触发退避重试，载荷含 `attempt`、`max_retries`、`delay` |
 | `steer_dropped` | `STEER_DROPPED` | 否 | 本轮提前结束且有转向消息被丢弃，载荷含 `count`。主动取消时不发此告警 |
 
-三条与长度截断相关的规则：
+两条与长度截断相关的规则：
 
-- **无工具调用的截断**：发出 `length_truncation` 后结束本轮。1.0 早期开发快照会注入 `[vnag:continue]` 伪用户消息自动续写，1.0 已移除。
+- **无工具调用的截断**：发出 `length_truncation` 后结束本轮。1.0 早期开发快照会注入 `[vnag:continue]` 伪用户消息自动续写，1.0 已彻底移除。
 - **带工具调用的截断**：响应里的工具参数可能不完整，整批调用 fail-closed，不审批、不执行，各自得到说明截断原因的错误结果，模型在下一步看到这些结果；连续发生会累计到 `protocol_error_limit`。
-- **旧会话兼容**：旧会话中的 `[vnag:continue]` 消息只读兼容：位于历史末尾的那一条在开始新一轮时被移除，TUI、GUI、ACP 回放历史时不显示这类消息，分叉与摘要切点也会跳过它；1.0 不会再生成新的续写消息。
 
 ## 权限模式
 

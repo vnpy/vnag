@@ -15,16 +15,12 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .compaction import is_continuation_message, validate_fork_prefix
+from .compaction import validate_fork_prefix
+from .constant import WINDOWS_RESERVED_NAMES
 from .gateway import sanitize_diagnostic
 from .object import Message, Profile, Session, SessionMeta
 from .profile import LEGACY_PROFILES
 
-_WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-})
 _ILLEGAL_NAME_CHARS: Final[frozenset[str]] = frozenset('<>:"/\\|?*')  # 跨平台禁用的文件名非法字符集
 
 
@@ -38,7 +34,7 @@ def validate_profile_name(name: str) -> str:
         raise ValueError(f"Profile 名称包含非法路径字符: {name!r}")
 
     stem: str = name.split(".", 1)[0].upper()
-    if (sys.platform == "win32" and os.path.isreserved(name)) or stem in _WINDOWS_RESERVED_NAMES:
+    if (sys.platform == "win32" and os.path.isreserved(name)) or stem in WINDOWS_RESERVED_NAMES:
         raise ValueError(f"Profile 名称不能使用系统保留设备名: {name!r}")
     return name
 
@@ -290,7 +286,7 @@ class SessionStore:
         size = len(session.messages)
         if not 1 <= session.offset <= size or (session.offset > 1 and not session.summary):
             raise ValueError("会话摘要边界无效")
-        validate_fork_prefix(session.messages, size - int(is_continuation_message(session.messages[-1])))
+        validate_fork_prefix(session.messages, size)
         if session.summary:
             validate_fork_prefix(session.messages, session.offset)
         return session

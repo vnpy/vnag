@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from ..compaction import is_internal_user_message
 from ..constant import Role
-from ..gateway import redact_diagnostic_text
+from ..gateway import has_secret_value, redact_diagnostic_text
 from ..interaction import active_tool_context
 from ..local import LocalTool
 from ..object import Message, ToolCall, ToolError
@@ -30,7 +30,7 @@ _MAX_SEQ: Final[int] = 2**63 - 1
 # 对疑似含凭据的字段整段舍弃，避免从截取后的片段中泄露值。
 _PRIVATE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?i)password|passwd|secret|credential|private[ _-]?key|authorization|cookie|密码|密钥|令牌|"
-    r"token|api[ _-]?key|access[ _-]?key|bearer\s|sk-[\w.-]{6,}|://[^\s/:@]+:[^\s/@]+@"
+    r"token|api[ _-]?key|access[ _-]?key|bearer\s"
 )
 _NOTICE_PATTERN: Final[re.Pattern[str]] = re.compile(r'^\s*\{\s*"source"\s*:\s*"host"')
 
@@ -197,7 +197,7 @@ def _validate(query: str | None, seq: int | None, before: int | None) -> None:
 
 
 def _safe(text: str) -> str:
-    return "" if _PRIVATE_PATTERN.search(text) else redact_diagnostic_text(text)
+    return "" if _PRIVATE_PATTERN.search(text) or has_secret_value(text) else redact_diagnostic_text(text)
 
 
 def _arguments(call: ToolCall, keys: tuple[str, ...]) -> str:

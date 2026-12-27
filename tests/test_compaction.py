@@ -551,8 +551,50 @@ def test_generate_title_strips_tool_blocks_from_history() -> None:
         "系统提示词",
         "请帮我分析报错",
         "我先查看配置",
-        "[工具结果:read_config] 配置缺少 region_name",
     ]
+
+
+def test_generate_title_uses_lowest_reasoning_effort_and_skips_tool_results() -> None:
+    gw = _ScriptedGateway(
+        steps=[_stop_deltas("标题A"), _stop_deltas("标题B")],
+        static_models={
+            "claude-sonnet-4-6": ModelInfo(
+                id="claude-sonnet-4-6",
+                provider="anthropic",
+                context_window=200_000,
+                max_output_tokens=64_000,
+                reasoning_efforts=("off", "low", "medium", "high"),
+            ),
+        },
+    )
+    engine = AgentEngine(gw)
+    profile = Profile(name="标题降档", prompt="系统提示词", tools=[], reasoning_effort="high")
+
+    # 1. 目录已知模型：标题请求降到最低推理档位并保持有效 max_tokens，且跳过 tool_results
+    agent = engine.create_agent(profile, save=False)
+    agent.set_model("claude-sonnet-4-6")
+    agent.session.messages.extend([
+        Message(role=Role.USER, content="分析回测收益"),
+        Message(role=Role.ASSISTANT, content="", tool_calls=[ToolCall(id="c1", name="read", arguments={})]),
+        Message(role=Role.USER, tool_results=[ToolResult(id="c1", name="read", content="超大日志" * 500)]),
+        Message(role=Role.ASSISTANT, content="回测年化 18%"),
+    ])
+    assert agent.generate_title(max_length=12) == "标题A"
+    req_known: Request = gw.requests[0]
+    assert req_known.reasoning_effort == "off"
+    assert req_known.max_tokens == 32_768
+    assert all("超大日志" not in msg.content for msg in req_known.messages)
+    assert [msg.content for msg in req_known.messages[:-1]] == ["系统提示词", "分析回测收益", "回测年化 18%"]
+
+    # 2. 未知模型：无法查明支持的档位列表时沿用当前会话档位，不盲传不兼容值
+    agent_unknown = engine.create_agent(profile, save=False)
+    agent_unknown.set_model("unknown-custom-model")
+    agent_unknown.session.messages.extend([
+        Message(role=Role.USER, content="简单提问"),
+        Message(role=Role.ASSISTANT, content="简单回答"),
+    ])
+    assert agent_unknown.generate_title(max_length=12) == "标题B"
+    assert gw.requests[1].reasoning_effort == "high"
 
 
 def test_summarize_context_strips_tool_blocks_from_compacted_history() -> None:
@@ -764,16 +806,39 @@ def test_summary_write_failure_during_stream(
 def test_compute_compaction_budget_guardrails() -> None:
     assert compute_compaction_budget(0, 1000, threshold_ratio=0.8) is None
     assert compute_compaction_budget(8_000, 8_000, threshold_ratio=0.8) is None
-    assert compute_compaction_budget(10_000, 8_000, threshold_ratio=0.8) is None
+    assert compute_compaction_budget(10_000, 10_000, threshold_ratio=0.8) is None
     assert compute_compaction_budget(100_000, 4_000, threshold_ratio=0.0) is None
 
+    # 预留与安全余量取较大者（不再双重扣减），且上限封顶 32,768
     budget = compute_compaction_budget(200_000, 16_000, threshold_ratio=0.8)
     assert budget is not None
     assert budget.context_window == 200_000
     assert budget.reserved_output == 16_000
-    assert budget.headroom == 50_000
-    assert budget.threshold == 134_000
+    assert budget.headroom == 32_768
+    assert budget.threshold == 160_000
     assert 0 < budget.retain_tokens < budget.threshold
+
+    budget_128k = compute_compaction_budget(128_000, 32_768, threshold_ratio=0.8)
+    assert budget_128k is not None
+    assert budget_128k.headroom == 32_768
+    assert budget_128k.threshold == 95_232
+
+    budget_64k = compute_compaction_budget(64_000, 32_768, threshold_ratio=0.8)
+    assert budget_64k is not None
+    assert budget_64k.headroom == 32_768
+    assert budget_64k.threshold == 31_232
+
+    # 大输出上限场景保证 threshold + reserved_output <= context_window
+    budget_big_out = compute_compaction_budget(128_000, 64_000, threshold_ratio=0.8)
+    assert budget_big_out is not None
+    assert budget_big_out.headroom == 64_000
+    assert budget_big_out.threshold == 64_000
+    assert budget_big_out.threshold + budget_big_out.reserved_output <= budget_big_out.context_window
+
+    budget_tight = compute_compaction_budget(10_000, 8_000, threshold_ratio=0.8)
+    assert budget_tight is not None
+    assert budget_tight.headroom == 8_000
+    assert budget_tight.threshold == 2_000
 
     # 合法的低比例（<= 0.16）与 1.0 比例均应计算有效预算而非静默返回 None
     for ratio in (0.10, 0.16, 1.0):
@@ -865,10 +930,15 @@ def test_empty_summary_emits_warning_without_mutating_session() -> None:
     assert agent.session.history_epoch == 0
 
 
-def test_stage1_projection_pruning_avoids_stage2_and_preserves_session_history() -> None:
+def test_proactive_pressure_summarizes_directly_and_overflow_prunes_safely() -> None:
     huge_output: str = "HEAD-" + ("A" * (PRUNE_THRESHOLD_CHARS + 10_000)) + "-TAIL"
+
+    # 1. 主动压力线直接进入滚动摘要（不在压力期改写前缀剪枝），持久化历史原文完整保留
     gw = _ScriptedGateway(
-        steps=[_stop_deltas("收到剪枝后的请求")],
+        steps=[
+            _stop_deltas("压力期滚动摘要"),
+            _stop_deltas("摘要后正常完成"),
+        ],
         static_models={
             "small-win": ModelInfo(
                 id="small-win",
@@ -880,7 +950,7 @@ def test_stage1_projection_pruning_avoids_stage2_and_preserves_session_history()
     )
     engine = AgentEngine(gw)
     profile = Profile(
-        name="两级压缩Stage1",
+        name="主动压力直达摘要",
         prompt="系统提示词",
         tools=[],
         compaction_ratio=0.75,
@@ -902,27 +972,41 @@ def test_stage1_projection_pruning_avoids_stage2_and_preserves_session_history()
         Message(
             role=Role.ASSISTANT,
             content="日志已读取",
-            usage=Usage(input_tokens=5_500, output_tokens=20),
+            usage=Usage(input_tokens=6_500, output_tokens=20),
         ),
     ])
 
     deltas: list[Delta] = list(agent.stream("继续分析"))
-
-    # Stage 1 剪枝足够降压，不调用 Stage 2 摘要模型，仅发出 1 次主推理请求
-    assert len(gw.requests) == 1
+    assert len(gw.requests) == 2
     assert gw.list_models_calls == 0
-    assert agent.session.summary == ""
-    assert agent.session.offset == 1
-    assert agent.session.history_epoch == 0
+    assert agent.session.summary == "压力期滚动摘要"
+    assert agent.session.offset > 1
+    assert agent.session.history_epoch == 1
     assert not any(d.event == DeltaEvent.WARNING for d in deltas)
+    assert agent.session.messages[3].tool_results[0].content == huge_output
 
-    # 出站请求中的旧工具结果已被头尾剪枝，但持久化 session.messages 原文完整保留
-    outbound_result: str = gw.requests[0].messages[3].tool_results[0].content
+    # 2. 溢出恢复路径仍执行出站剪枝，仅改写出站副本，不篡改 session.messages 原文
+    dump_tool = LocalTool(lambda: huge_output, name="dump", description="返回大日志")
+    gw_ov = _ScriptedGateway(
+        steps=[
+            [Delta(id="ov-1", tool_calls=[ToolCall(id="c1", name="dump", arguments={})], finish_reason=FinishReason.TOOL_CALLS)],
+            RuntimeError("This model's maximum context length is 8000 tokens"),
+            _stop_deltas("溢出剪枝后完成"),
+        ],
+    )
+    eng_ov = AgentEngine(gw_ov)
+    eng_ov.register_tool(dump_tool)
+    ag_ov = eng_ov.create_agent(Profile(name="溢出剪枝", prompt="系统提示词", tools=["dump"], compaction_ratio=None), save=False)
+    ag_ov.set_model("small-win")
+    assert ag_ov.invoke("读取大日志").content == "溢出剪枝后完成"
+    assert len(gw_ov.requests) == 3
+    assert ag_ov.session.summary == ""
+    outbound_result: str = gw_ov.requests[-1].messages[3].tool_results[0].content
     assert PRUNE_MARKER in outbound_result
     assert outbound_result.startswith("HEAD-")
     assert outbound_result.endswith("-TAIL")
     assert len(outbound_result) < len(huge_output)
-    assert agent.session.messages[3].tool_results[0].content == huge_output
+    assert ag_ov.session.messages[3].tool_results[0].content == huge_output
 
 
 def test_compaction_ratio_falls_back_to_list_models_and_runs_stage2_within_budget() -> None:
@@ -1027,6 +1111,18 @@ def test_is_context_overflow_error_recognition_and_rate_limit_exclusion() -> Non
     )
     assert is_context_overflow_error(
         RuntimeError("The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).")
+    )
+    # Moonshot / 智谱 / 百炼 / Anthropic 413 溢出报错覆盖
+    assert is_context_overflow_error(
+        RuntimeError("Invalid request: your request exceeded model token limit: 131072")
+    )
+    assert is_context_overflow_error(RuntimeError("Prompt exceeds max length"))
+    assert is_context_overflow_error(RuntimeError("Prompt too long for current model"))
+    assert is_context_overflow_error(
+        RuntimeError("Range of input length should be [1, 129024]")
+    )
+    assert is_context_overflow_error(
+        _FakeSdkError("Error code: 413 - {'type': 'error', 'error': {'type': 'request_too_large'}}", status_code=413)
     )
 
     # HTTP 429、rate_limit_exceeded、配额不足、鉴权与普通网络错误绝不能误判为上下文溢出

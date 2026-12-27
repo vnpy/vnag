@@ -10,12 +10,11 @@ from unittest.mock import patch
 import pytest
 
 from vnag.agent import TaskAgent
-from vnag.compaction import LENGTH_CONTINUATION_PROMPT
 from vnag.constant import DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
-from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, ToolCall
+from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall
 from vnag.policy import PathPolicy
 from vnag.window import WindowAgent, WindowEngine
 
@@ -122,17 +121,15 @@ def test_failed_compaction_keeps_committed_history(tmp_path: Path, engine_type: 
 
 
 @pytest.mark.parametrize("engine_type", [AgentEngine, WindowEngine])
-def test_failed_first_write_preserves_continuation(tmp_path: Path, engine_type: type[AgentEngine]) -> None:
+def test_failed_first_write_rolls_back_state_cleanly(tmp_path: Path, engine_type: type[AgentEngine]) -> None:
     gateway = _Gateway()
     with closing(engine_type(gateway, home_dir=tmp_path, mcp_configs={})) as engine:
         engine.init()
         agent = _create(engine)
         agent.invoke("旧问题")
-        tail = Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT)
-        agent.messages.append(tail)
+        tail = agent.messages[-1]
         limit = len(agent.messages)
         if engine_type is AgentEngine:
-            # 完整 SDK 可持有摘要刚好覆盖旧占位的历史，移除占位时偏移会收缩。
             agent.session.summary = "旧轮摘要"
             agent.session.offset = limit
         agent._pruned_until_index = agent._pruned_attachments_until_index = agent._usage_valid_from = limit

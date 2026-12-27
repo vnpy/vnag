@@ -11,6 +11,8 @@ import secrets
 import sys
 from typing import Final
 
+from .constant import WINDOWS_RESERVED_NAMES
+
 # 溢写触发阈值与豁免工具
 DEFAULT_MAX_INLINE_TOKENS: Final[int] = 12_500  # 超过此估算 token 数触发落盘溢写
 DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read", "run_shell"})  # read 须直读溢写文件、run_shell 自带截断，故跳过
@@ -18,11 +20,6 @@ DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read", "run_shell"
 # 预览分隔符、文件名安全约束与上下文状态
 _SPILL_GAP: Final[str] = "\n\n[...]\n\n"
 _MAX_SEGMENT_CHARS: Final[int] = 64  # 编码后溢写文件名片段最大字符数
-_WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({
-    "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-})
 
 _logger: logging.Logger = logging.getLogger(__name__)
 _active_spill_dir: ContextVar[Path | None] = ContextVar("vnag_active_spill_dir", default=None)  # 当前会话绑定的私有溢写目录
@@ -38,7 +35,7 @@ def _is_safe_segment(session_id: str) -> bool:
         return False
 
     stem: str = session_id.split(".", 1)[0].rstrip(" .").upper()
-    if stem in _WINDOWS_RESERVED_NAMES:
+    if stem in WINDOWS_RESERVED_NAMES:
         return False
     if sys.platform == "win32" and os.path.isreserved(session_id):
         return False

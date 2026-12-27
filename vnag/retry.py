@@ -34,7 +34,11 @@ _CONTEXT_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = tuple(
         r"\s+for\s+(?:(?:this|the|requested)\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b",
         r"\b(?:input|prompt|request|messages?)\b.{0,40}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b"
         r".{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?context(?:\s+(?:length|window))?\b",
-        r"\bprompt\s+is\s+too\s+long\b",
+        r"\bprompt\s+(?:is\s+)?too\s+long\b",
+        r"\bprompt\s+exceeds\s+max\s+length\b",
+        r"\bexceeded\s+model\s+token\s+limit\b",
+        r"\brange\s+of\s+input\s+length\s+should\s+be\b",
+        r"(?<![a-z0-9_])request_too_large(?![a-z0-9_])",
         r"\binput\s+token\s+count\b.{0,40}\bexceeds?\s+the\s+maximum\b",
         r"\btoo\s+many\s+tokens\b.{0,40}\b(?:context|window|model|maximum)\b",
     )

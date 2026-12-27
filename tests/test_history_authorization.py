@@ -9,7 +9,7 @@ import pytest
 from vnag.agent import TaskAgent
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine
-from vnag.gateway import BaseGateway
+from vnag.gateway import BaseGateway, has_secret_value, redact_diagnostic_text
 from vnag.local import LocalTool
 from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, ToolCall, ToolError, ToolOutput, ToolResult
 from vnag.policy import PathPolicy
@@ -289,6 +289,92 @@ def test_history_projection_excludes_private_and_internal_fields(history_engine:
         assert json.loads(_run_history(agent, gateway, seq=seq))["matches"] == []
     visible = _run_history(agent, gateway, seq=4)
     assert "普通答复" in visible and "隐藏" not in visible
+
+
+def test_secret_detection_and_redaction_cover_common_tokens_and_drop_history_segments(
+    history_engine: tuple[AgentEngine, _Gateway],
+) -> None:
+    import time
+
+    samples: list[tuple[str, str]] = [
+        ("请用sk-abcdef1234567890调用", "abcdef1234567890"),
+        ("使用ghp_1234567890abcdefghij登录", "1234567890abcdefghij"),
+        ("gho_1234567890abcdefghij", "1234567890abcdefghij"),
+        ("ghs_1234567890abcdefghij", "1234567890abcdefghij"),
+        ("ghu_1234567890abcdefghij", "1234567890abcdefghij"),
+        ("ghr_1234567890abcdefghij", "1234567890abcdefghij"),
+        ("KEY_sk-abcdef1234567890", "abcdef1234567890"),
+        ("github_pat_11ABCDEFGH0123456789_xyz987", "11ABCDEFGH0123456789"),
+        ("hf_" + "a1B2c3" * 6, "a1B2c3"),
+        ("npm_" + "x9Y8z7" * 6, "x9Y8z7"),
+        ("AKIAIOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("AIzaSyDummyKeyValue1234567890abcdef", "DummyKeyValue1234567890"),
+        ("LTAI5tAbCdEf123456", "5tAbCdEf123456"),
+        ("xoxb-1234567890-abcdef123456", "abcdef123456"),
+        ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturePayload123", "signaturePayload123"),
+        ("https://alice:topsecretpass@db.example.com/app", "topsecretpass"),
+        ("redis://:redispass99@cache.internal:6379/0", "redispass99"),
+        ("数据库password=mySuperSecret123", "mySuperSecret123"),
+        ("DB_PASSWORD=mySuperSecret123", "mySuperSecret123"),
+        ("OPENAI_API_KEY=xyzSecret99", "xyzSecret99"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEA"),
+    ]
+    for raw, secret_part in samples:
+        assert has_secret_value(raw), raw
+        redacted: str = redact_diagnostic_text(f"上下文 {raw} 结尾")
+        assert secret_part not in redacted, raw
+        assert "***" in redacted or "REDACTED" in redacted, raw
+
+    # 未闭合截断私钥只吞 Base64 正文、保留后文；仅提及 PEM 头时不吞后续命令输出
+    trunc_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG\n9w0BAQEFAASCBKcwggSj\n正常尾部日志"
+    redacted_trunc = redact_diagnostic_text(trunc_pem)
+    assert "MIIEvQIBADANBgkqhkiG" not in redacted_trunc and "正常尾部日志" in redacted_trunc
+
+    grep_mention = "grep '-----BEGIN PRIVATE KEY-----' .\n普通行1\n普通行2"
+    redacted_grep = redact_diagnostic_text(grep_mention)
+    assert "普通行1\n普通行2" in redacted_grep
+
+    # 常见代码标识符与 URL 不应误判为凭据
+    safe_samples: tuple[str, ...] = (
+        "普通量化策略回测日志：IF2606 收益 12.5%",
+        "import hf_hub_download, hf_transfer",
+        "npm_config_registry=https://registry.npmjs.org npm_lifecycle_event=build",
+        "ASIA_PACIFIC_REGION = 'ap-east-1'",
+        "task-abcdef1234567890",
+        "http://localhost:8080/a@b",
+        "torchbearer value123",
+    )
+    for safe in safe_samples:
+        assert not has_secret_value(safe), safe
+        assert redact_diagnostic_text(safe) == safe, safe
+
+    # 线性时间防回溯守护（64 KiB 病理输入应在毫秒级完成）
+    for pathological in (
+        "eyJ-" * 16_000,
+        "password" + " " * 64_000,
+        "authorization" + " " * 64_000,
+        ("-----BEGIN PRIVATE KEY----- " + "x" * 100) * 500,
+    ):
+        started = time.perf_counter()
+        has_secret_value(pathological)
+        redact_diagnostic_text(pathological)
+        assert time.perf_counter() - started < 0.5
+
+    # history_tools 复用共享凭据识别并保持整段丢弃语义（含中文紧邻凭据）
+    engine, gateway = history_engine
+    engine.register_tool(create_history_tool())
+    agent = _prepare_agent(engine, gateway, Profile(name="共享凭据过滤", prompt="离线", tools=[_TOOL]))
+    agent.messages.extend([
+        Message(role=Role.USER, content="记录标记 AUDIT_DROP_TAG 请用sk-abcdef1234567890调用"),
+        Message(role=Role.USER, content="记录标记 AUDIT_DROP_TAG 使用ghp_1234567890abcdefghij登录"),
+        Message(role=Role.USER, content="记录标记 AUDIT_DROP_TAG redis://:myValue99@host.internal/0"),
+        Message(role=Role.USER, content="记录标记 AUDIT_DROP_TAG AKIAIOSFODNN7EXAMPLE"),
+        Message(role=Role.USER, content="记录标记 AUDIT_SAFE_TAG hf_hub_download 普通说明"),
+    ])
+    agent.save_session()
+    assert json.loads(_run_history(agent, gateway, query="AUDIT_DROP_TAG"))["matches"] == []
+    safe_matches = json.loads(_run_history(agent, gateway, query="AUDIT_SAFE_TAG"))["matches"]
+    assert len(safe_matches) == 1 and "hf_hub_download" in safe_matches[0]["text"]
 
 
 @pytest.mark.parametrize("arguments", [

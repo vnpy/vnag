@@ -43,7 +43,7 @@ from vnag.acp.server import AcpServer
 from vnag.acp.transport import StdioJsonRpcTransport
 from vnag.acp.updates import AcpTurnTracer, sanitize_tool_input
 from vnag.agent import AgentTool
-from vnag.compaction import CONTEXT_UPDATE_PREFIX, LENGTH_CONTINUATION_PROMPT, SUMMARY_PREFIX
+from vnag.compaction import CONTEXT_UPDATE_PREFIX, SUMMARY_PREFIX
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine, TaskManager
 from vnag.gateway import BaseGateway
@@ -1841,8 +1841,8 @@ def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> Non
     assert redacted["nested"]["safe"] == "ok"
 
 
-# 12. P1-9 & P1-10：session/load 回放空 ID 多工具配对、跳过内部续写消息、回放图片附件与跨能力恢复
-def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(tmp_path: Path) -> None:
+# 12. P1-9 & P1-10：session/load 回放空 ID 多工具配对、跳过内部上下文通知、回放图片附件与跨能力恢复
+def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachments(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
     engine, gw, _ = _build_engine(tmp_path)
@@ -1862,7 +1862,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 ],
             },
         )
-        # 注入空 ID 工具调用、旧委派记录、内部续写消息和失效附件。
+        # 注入空 ID 工具调用、旧委派记录、内部上下文通知和失效附件。
         agent = engine.get_agent(sid)
         assert agent is not None
         agent.session.messages.extend([
@@ -1888,7 +1888,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                     ToolResult(id="legacy", name="subagent", content="旧分析结果"),
                 ],
             ),
-            Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
+            Message(role=Role.USER, content=f"{CONTEXT_UPDATE_PREFIX}\n内部上下文更新"),
             Message(
                 role=Role.USER,
                 content="缺图消息",
@@ -1928,7 +1928,7 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
         user_chunks = [u["update"]["content"] for u in harness2.updates if u["update"]["sessionUpdate"] == "user_message_chunk"]
         texts = [c["text"] for c in user_chunks if c.get("type") == "text"]
         images = [c for c in user_chunks if c.get("type") == "image"]
-        assert not any("[vnag:continue]" in t for t in texts)
+        assert not any(CONTEXT_UPDATE_PREFIX in t for t in texts)
         assert len(images) == 1 and images[0]["data"] == png_b64
         assert any("图片附件不可用" in t for t in texts)
 

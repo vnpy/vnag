@@ -13,7 +13,7 @@ from vnag.agent import (
     AgentTool,
     TaskAgent,
 )
-from vnag.compaction import LENGTH_CONTINUATION_PROMPT, PRUNE_THRESHOLD_CHARS
+from vnag.compaction import PRUNE_THRESHOLD_CHARS
 from vnag.constant import DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway, build_tool_call
@@ -111,7 +111,6 @@ def test_stream_init_schema_error_and_invalid_attachments_release_lock_cleanly(
     agent.session.messages.extend([
         Message(role=Role.USER, content="旧问"),
         Message(role=Role.ASSISTANT, content="旧答"),
-        Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
     ])
     agent._init_round()
 
@@ -144,7 +143,7 @@ def test_stream_init_schema_error_and_invalid_attachments_release_lock_cleanly(
             list(agent.stream("首轮触发异常"))
 
         assert len(agent.session.messages) == snapshot_len
-        assert agent.session.messages[-1].content == LENGTH_CONTINUATION_PROMPT
+        assert agent.session.messages[-1].content == "旧答"
         assert agent.round_prompt == snapshot_prompt
         assert agent.round_start == snapshot_start
         assert agent._cancel_event is prev_cancel
@@ -158,7 +157,7 @@ def test_stream_init_schema_error_and_invalid_attachments_release_lock_cleanly(
             list(agent.stream("非法附件", attachments=bad_attachments))
 
         assert len(agent.session.messages) == snapshot_len
-        assert agent.session.messages[-1].content == LENGTH_CONTINUATION_PROMPT
+        assert agent.session.messages[-1].content == "旧答"
         assert agent.round_prompt == snapshot_prompt
         assert agent.round_start == snapshot_start
         assert agent._cancel_event is prev_cancel
@@ -355,7 +354,7 @@ def test_compaction_invalidates_stale_usage_and_updates_on_delete_and_fork(
         agent.close()
 
 
-def test_compaction_fail_streak_cooldown_preserves_pruning_and_overflow_healing(
+def test_compaction_fail_streak_cooldown_skips_proactive_and_keeps_overflow_healing(
     tmp_path: Path,
 ) -> None:
     huge_payload: str = "H" * (PRUNE_THRESHOLD_CHARS + 2_000)
@@ -427,7 +426,7 @@ def test_compaction_fail_streak_cooldown_preserves_pruning_and_overflow_healing(
     finally:
         agent.close()
 
-    # 冷却期跳过主动摘要但出站剪枝继续推进水位，且下一轮重置冷却计数
+    # 冷却期跳过主动摘要且不在压力期执行剪枝，下一轮重置冷却计数后重新探测主动摘要
     pruned_summary_calls: int = 0
     pruned_main_steps: int = 0
 
@@ -446,7 +445,7 @@ def test_compaction_fail_streak_cooldown_preserves_pruning_and_overflow_healing(
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ]
-        return _stop("仅剪枝完成", rid=f"pm-end-{pruned_main_steps}", usage=Usage(input_tokens=3_500, output_tokens=20))
+        return _stop("冷却后正常结束", rid=f"pm-end-{pruned_main_steps}", usage=Usage(input_tokens=3_500, output_tokens=20))
 
     gw2 = _ScriptedGateway(
         streams=[_prune_router] * 12,
@@ -464,12 +463,12 @@ def test_compaction_fail_streak_cooldown_preserves_pruning_and_overflow_healing(
         Message(role=Role.ASSISTANT, content="旧答 " + ("丁" * 1_200), usage=Usage(input_tokens=3_500, output_tokens=20)),
     ])
     try:
-        assert ag2.invoke("持续大工具输出").content == "仅剪枝完成"
+        assert ag2.invoke("持续大工具输出").content == "冷却后正常结束"
         assert pruned_summary_calls == 2
-        assert ag2._pruned_until_index > 0
+        assert ag2._pruned_until_index == 0
 
         # 新开下一轮后冷却重置，轮前再次尝试主动摘要
-        assert ag2.invoke("新轮重探").content == "仅剪枝完成"
+        assert ag2.invoke("新轮重探").content == "冷却后正常结束"
         assert pruned_summary_calls == 3
     finally:
         ag2.close()

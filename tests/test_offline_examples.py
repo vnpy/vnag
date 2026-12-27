@@ -31,9 +31,9 @@ EXAMPLES: Final[Path] = ROOT / "examples"
             "agent/run_compaction_and_spill_offline.py", (),
             (
                 "报告开头 ... 报告结尾", "Full output stored at:", "Use read or grep", "报告权限 read=True write=False",
-                "已剪枝=['导出甲']", "已剪枝=['导出甲', '导出乙']",
-                "summary=已导出两份报告 offset=", "持久化 agent.messages=15 条，报告数=2",
-                "出站窗口=3 条", "summary=已复核两份报告 offset=13",
+                "已剪枝=['导出甲']",
+                "summary=已导出两份报告 offset=9", "持久化 agent.messages=13 条，报告数=2",
+                "出站窗口=3 条", "summary=已复核两份报告 offset=11",
             ),
         ),
         (

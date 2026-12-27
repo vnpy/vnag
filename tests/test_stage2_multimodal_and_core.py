@@ -49,7 +49,6 @@ from vnag.object import (
     ToolError,
     ToolOutput,
     ToolResult,
-    Usage,
 )
 from vnag.policy import PathAccessError, PathPolicy, get_active_path_policy, use_path_policy
 from vnag.profile import (
@@ -825,8 +824,33 @@ def test_compaction_pruning_strips_old_tool_images_preserves_recent_and_pairing(
     thinking_blocks: list[dict[str, Any]] = [
         {"index": 0, "type": "thinking", "thinking": "看图思考", "signature": "sig-keep"}
     ]
+    att_by_path: dict[str, Attachment] = {"old1.png": att1, "recent2.png": att2}
+    mock_img_tool: str = "offline_read_img"
+
+    def _read_img(path: str) -> ToolOutput:
+        return ToolOutput(content=f"已读取 {path}", attachments=[att_by_path[path]])
+
     gw: _ScriptedGateway = _ScriptedGateway(
-        steps=[[Delta(id="t3", content="仅 Stage 1 降压即完成", finish_reason=FinishReason.STOP)]],
+        steps=[
+            [
+                Delta(
+                    id="s1",
+                    thinking="看图思考",
+                    reasoning=thinking_blocks,
+                    tool_calls=[ToolCall(id="c1", name=mock_img_tool, arguments={"path": "old1.png"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [
+                Delta(
+                    id="s2",
+                    tool_calls=[ToolCall(id="c2", name=mock_img_tool, arguments={"path": "recent2.png"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            RuntimeError("This model's maximum context length is 4000 tokens"),
+            [Delta(id="s3", content="溢出剪枝即完成", finish_reason=FinishReason.STOP)],
+        ],
         static_models={
             "vision-win": ModelInfo(
                 id="vision-win",
@@ -837,63 +861,35 @@ def test_compaction_pruning_strips_old_tool_images_preserves_recent_and_pairing(
         },
     )
     engine: AgentEngine = AgentEngine(gw, home_dir=tmp_path / "home")
+    engine.register_tool(LocalTool(_read_img, name=mock_img_tool, description="离线读图"))
     profile: Profile = Profile(
         name="视觉压缩",
         prompt="系统提示",
-        tools=[],
-        compaction_ratio=0.6,
+        tools=[mock_img_tool],
+        compaction_ratio=None,
         compaction_turns=2,
     )
     agent: TaskAgent = engine.create_agent(profile, save=False)
     agent.set_model("vision-win")
-    agent.session.messages.extend([
-        Message(role=Role.USER, content="第1轮看旧图"),
-        Message(
-            role=Role.ASSISTANT,
-            content="",
-            thinking="看图思考",
-            reasoning=thinking_blocks,
-            tool_calls=[ToolCall(id="c1", name=IMAGE_READ_TOOL, arguments={"path": "old1.png"})],
-            source_gateway="Scripted",
-            source_model="vision-win",
-            history_epoch=0,
-        ),
-        Message(
-            role=Role.USER,
-            tool_results=[ToolResult(id="c1", name=IMAGE_READ_TOOL, content="已读取 old1.png", attachments=[att1])],
-        ),
-        Message(role=Role.ASSISTANT, content="旧图分析完毕", usage=Usage(input_tokens=1_200, output_tokens=20)),
-        Message(role=Role.USER, content="第2轮看新图"),
-        Message(
-            role=Role.ASSISTANT,
-            content="",
-            tool_calls=[ToolCall(id="c2", name=IMAGE_READ_TOOL, arguments={"path": "recent2.png"})],
-        ),
-        Message(
-            role=Role.USER,
-            tool_results=[ToolResult(id="c2", name=IMAGE_READ_TOOL, content="已读取 recent2.png", attachments=[att2])],
-        ),
-        Message(role=Role.ASSISTANT, content="新图分析完毕", usage=Usage(input_tokens=2_600, output_tokens=20)),
-    ])
     try:
-        deltas: list[Delta] = list(agent.stream("第3轮总结"))
+        deltas: list[Delta] = list(agent.stream("连续看两张图并总结"))
     finally:
         agent.close()
 
-    # 出站剪枝降压足够，未调用滚动摘要模型且 history_epoch 保持 0
-    assert len(gw.requests) == 1
+    # 溢出恢复仅剥离早期旧图附件，未触发滚动摘要且 history_epoch 保持 0，原签名与工具配对完整保留
+    assert len(gw.requests) == 4
     assert agent.session.summary == ""
     assert agent.session.history_epoch == 0
     assert not any(d.event == DeltaEvent.WARNING for d in deltas)
 
-    outbound: list[Message] = gw.requests[0].messages
+    outbound: list[Message] = gw.requests[-1].messages
     assert outbound[2].reasoning == thinking_blocks
     assert outbound[2].tool_calls[0].id == "c1"
     assert outbound[3].tool_results[0].id == "c1"
     assert outbound[3].tool_results[0].attachments == []
     assert PRUNE_ATTACHMENT_MARKER in outbound[3].tool_results[0].content
-    assert outbound[7].tool_results[0].id == "c2"
-    assert outbound[7].tool_results[0].attachments == [att2]
+    assert outbound[5].tool_results[0].id == "c2"
+    assert outbound[5].tool_results[0].attachments == [att2]
     assert agent.session.messages[3].tool_results[0].attachments == [att1]
 
     # 3. 单轮多图（3 批顺序读图）中，select_attachment_prune_cutoff 保留最近 2 批、剥离最早 1 批

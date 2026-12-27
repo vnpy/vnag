@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 from typing import Final, Literal, Self
 
+from .constant import WINDOWS_RESERVED_NAMES
 from .utility import DEFAULT_HOME_DIR_NAME, get_default_home_dir, resolve_home_dir
 
 PathMode = Literal["read", "write"]
@@ -27,12 +28,6 @@ VALID_PERMISSION_MODES: Final[tuple[PermissionMode, ...]] = (
     "full_auto",
 )
 WORKSPACE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({"write", "edit", "apply_patch"})
-
-_WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({  # Windows 系统保留设备名，跨平台统一拦截
-    "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-})
 
 _active_path_policy: ContextVar["PathPolicy | None"] = ContextVar("vnag_active_path_policy", default=None)  # 当前上下文绑定的活跃路径策略
 
@@ -359,7 +354,7 @@ def _validate_raw_path(raw: str) -> None:
         if not segment or segment in (".", ".."):
             continue
         stem: str = segment.split(".", 1)[0].rstrip(" .").upper()
-        if stem in _WINDOWS_RESERVED_NAMES:
+        if stem in WINDOWS_RESERVED_NAMES:
             raise PathAccessError(raw, f"禁止访问系统保留设备名: {segment}")
         if sys.platform == "win32" and os.path.isreserved(segment):
             raise PathAccessError(raw, f"禁止访问系统保留路径名: {segment}")

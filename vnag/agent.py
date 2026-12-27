@@ -18,7 +18,6 @@ from .compaction import (
     COMPACTION_MAX_TOKENS as COMPACTION_MAX_TOKENS,
     COMPACTION_PROMPT as COMPACTION_PROMPT,
     CONTEXT_UPDATE_PREFIX as CONTEXT_UPDATE_PREFIX,
-    KEEP_RECENT_IMAGES, KEEP_RECENT_TOOLS,
     MAX_REPEAT_TOOL_CALLS as MAX_REPEAT_TOOL_CALLS,
     SUMMARY_PREFIX as SUMMARY_PREFIX,
     TITLE_PROMPT as TITLE_PROMPT,
@@ -26,7 +25,7 @@ from .compaction import (
     CompactionBudget, advance_prune_watermarks,
     build_plaintext_messages,
     estimate_request_tokens, has_user_input,
-    is_context_update_message, is_continuation_message,
+    is_context_update_message,
     is_positive_int, merge_reasoning, plan_repeat_limit,
     prune_tool_results, resolve_compaction_budget, resolve_max_tokens,
     resolve_model_info, resolve_summary_budget, resolve_thinking_budget,
@@ -266,7 +265,7 @@ class _SummaryAnchor(NamedTuple):
 
 
 class _ContextCheckpoint:
-    """保存首次写入或摘要提交可能改动的窗口位置，不复制历史消息。"""
+    """保存摘要提交可能改动的窗口位置，不复制历史消息。"""
 
     def __init__(self, agent: "TaskAgent") -> None:
         self.window: tuple[int, _SummaryAnchor | None] = agent.session.offset, agent._summary_anchor
@@ -451,7 +450,7 @@ class TaskAgent:
             if self._is_turn_aborted(turn_cancel):
                 return
 
-            self._append_user_message(user_message, replace_continuation=True)
+            self._append_user_message(user_message)
             self.round_prompt = prompt
             self.round_start = len(self.session.messages) - 1
             checkpoint = len(self.session.messages)
@@ -493,7 +492,7 @@ class TaskAgent:
                     self._remaining_steer_budget = max(0, self.profile.max_iterations - iteration)
                     if self._remaining_steer_budget == 0:
                         self._streaming = False
-                # 步间按窗口比例检查。摘要连续失败达到上限后，本轮仍可剪枝。
+                # 步间按窗口比例检查；摘要连续失败达到上限后本轮暂停主动压缩。
                 if iteration > 1:
                     compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
                         tool_schemas, in_active_round=True, fail_streak=compaction_fail_streak,
@@ -1036,17 +1035,25 @@ class TaskAgent:
             self._busy_lock.release()
 
     def generate_title(self, max_length: int = 20) -> str:
-        """基于当前纯文本会话上下文生成简短会话标题并去除外层引号。"""
-        messages: list[Message] = self._build_plaintext_messages(self._get_request_messages())
+        """基于当前纯文本对话上下文（跳过工具结果、优先使用模型最低推理档位）生成简短标题。"""
+        history: list[Message] = [msg for msg in self._get_request_messages() if not msg.tool_results]
+        messages: list[Message] = build_plaintext_messages(history)
         messages.append(Message(role=Role.USER, content=TITLE_PROMPT.format(max_length=max_length)))
 
+        model_info: ModelInfo | None = self._resolve_model_info()
+        effort: str | None = (
+            model_info.reasoning_efforts[0]
+            if model_info is not None and model_info.reasoning_efforts
+            else self._resolve_reasoning_effort()
+        )
+        budget: int | None = resolve_thinking_budget(self.engine, self.session.gateway_name, self.session.model, effort)
         request: Request = Request(
             model=self.session.model,
             messages=messages,
             tool_schemas=[],
             temperature=1.0,
-            max_tokens=self._resolve_max_tokens(),
-            reasoning_effort=self._resolve_reasoning_effort(),
+            max_tokens=resolve_max_tokens(self.profile, model_info, thinking_budget=budget),
+            reasoning_effort=effort,
         )
         title: str = "".join(
             delta.content for delta in self._stream_request(request, self.session.gateway_name) if delta.content
@@ -1071,24 +1078,13 @@ class TaskAgent:
             if isinstance(self._tracer, LogTracer):
                 self._tracer.include_content = False
 
-    def _append_user_message(self, message: Message, *, replace_continuation: bool = False) -> None:
-        """提交轮首输入或转向。只有轮首输入可以替换上一轮的续写占位。"""
-        messages = self.session.messages
-        continuation: Message | None = None
-        if replace_continuation and messages and is_continuation_message(messages[-1]):
-            previous = _ContextCheckpoint(self)
-            continuation = messages.pop()
-            self._clamp_watermarks(len(messages))
-            self._normalize_offset()
-
-        messages.append(message)
+    def _append_user_message(self, message: Message) -> None:
+        """提交轮首输入或转向消息，保存失败时回滚内存追加。"""
+        self.session.messages.append(message)
         try:
             self.save_session()
         except BaseException:
-            messages.pop()
-            if continuation is not None:
-                messages.append(continuation)
-                previous.restore(self)
+            self.session.messages.pop()
             raise
 
     def _init_round(self) -> None:
@@ -1435,10 +1431,6 @@ class TaskAgent:
         projected_tail: list[Message] = self._project_messages(messages[offset:], start_index=offset)
         return [messages[0], summary_msg, *projected_tail]
 
-    def _build_plaintext_messages(self, messages: list[Message]) -> list[Message]:
-        """构造仅含纯文本上下文的消息列表，供标题/摘要等派生请求使用。"""
-        return build_plaintext_messages(messages)
-
     # --- 上下文剪枝、滚动摘要与溢出自愈 ---
 
     def _get_compaction_target(
@@ -1452,16 +1444,14 @@ class TaskAgent:
         )
 
     def _prune_context(
-        self, prune_until: int, *, keep_turns: int | None = None,
-        keep_recent_tools: int = 0, keep_recent_images: int = KEEP_RECENT_IMAGES,
+        self, prune_until: int, *, keep_turns: int = 1, keep_recent_images: int = 1,
     ) -> int:
-        """推进出站剪枝水位（长文本截断与旧图剥离，不改写历史），返回新增处理条数。"""
+        """推进溢出恢复的出站剪枝水位（长文本截断与旧图剥离，不改写历史），返回新增处理条数。"""
         self._normalize_offset()
         self._pruned_until_index, self._pruned_attachments_until_index, count = advance_prune_watermarks(
             self.session.messages, offset=self.session.offset, prune_until=prune_until,
             text_watermark=self._pruned_until_index, attachment_watermark=self._pruned_attachments_until_index,
-            keep_turns=self.profile.compaction_turns if keep_turns is None else keep_turns,
-            keep_recent_tools=keep_recent_tools, keep_recent_images=keep_recent_images,
+            keep_turns=keep_turns, keep_recent_images=keep_recent_images,
         )
         return count
 
@@ -1478,7 +1468,7 @@ class TaskAgent:
         summary_messages.append(Message(role=Role.USER, content=COMPACTION_PROMPT))
 
         return Request(
-            model=self.session.model, messages=self._build_plaintext_messages(summary_messages),
+            model=self.session.model, messages=build_plaintext_messages(summary_messages),
             tool_schemas=[], temperature=1.0, max_tokens=self._resolve_max_tokens(model_info_cache),
             reasoning_effort=self._resolve_reasoning_effort(),
         )
@@ -1626,11 +1616,12 @@ class TaskAgent:
         self, tool_schemas: list[ToolSchema], *, in_active_round: bool,
         fail_streak: int, model_info_cache: _ModelInfoCache, response_id: str,
     ) -> tuple[int, list[Delta]]:
-        """执行轮前或步间主动压缩并更新失败冷却计数，返回 `(新失败计数, 待发 Delta 列表)`。"""
+        """执行轮前或步间主动摘要压缩并更新失败冷却计数，返回 `(新失败计数, 待发 Delta 列表)`。"""
+        if fail_streak >= MAX_COMPACTION_FAIL_STREAK:
+            return fail_streak, []
         usage: Usage = Usage()
         compacted, warning = self._maybe_compact_session(
             tool_schemas, in_active_round=in_active_round,
-            allow_summarize=fail_streak < MAX_COMPACTION_FAIL_STREAK,
             model_info_cache=model_info_cache, usage=usage,
         )
         if self.aborted:
@@ -1640,9 +1631,9 @@ class TaskAgent:
 
     def _maybe_compact_session(
         self, tool_schemas: list[ToolSchema] | None = None, *, in_active_round: bool = False,
-        allow_summarize: bool = True, model_info_cache: _ModelInfoCache | None = None, usage: Usage | None = None,
+        model_info_cache: _ModelInfoCache | None = None, usage: Usage | None = None,
     ) -> tuple[bool, str | None]:
-        """按窗口预算或固定阈值执行剪枝与摘要压缩（支持轮前与单轮步间），返回 `(是否提交摘要, 失败告警)`。"""
+        """按窗口预算或固定阈值执行主动滚动摘要（不改写历史前缀剪枝），返回 `(是否提交摘要, 失败告警)`。"""
         budget: CompactionBudget | None = None
         if self.profile.compaction_ratio is not None:
             model_info: ModelInfo | None = self._resolve_model_info(model_info_cache, allow_list_models=True)
@@ -1656,38 +1647,20 @@ class TaskAgent:
             return False, None
 
         fixed_threshold: int = self.profile.compaction_threshold
-        if budget is None and fixed_threshold <= 0:
-            return False, None
-
         last_input_tokens: int = self._last_input_tokens()
-        schemas: list[ToolSchema] = tool_schemas if tool_schemas is not None else []
-        if budget is None and last_input_tokens <= fixed_threshold:
-            return False, None
-
-        estimated_before: int = estimate_request_tokens(self._get_request_messages(), schemas)
-        effective_threshold: int = (
-            min(budget.threshold, fixed_threshold) if fixed_threshold > 0 else budget.threshold
-        ) if budget is not None else fixed_threshold
-        if budget is not None and max(last_input_tokens, estimated_before) < effective_threshold:
-            return False, None
-
-        # 先在出站投影层剪枝超长旧工具输出（步间保护近期工具结果），降压达标则跳过 LLM 摘要
-        keep_recent_tools: int = KEEP_RECENT_TOOLS if in_active_round else 0
-        if self._prune_context(len(self.session.messages), keep_recent_tools=keep_recent_tools) > 0:
-            estimated_after: int = estimate_request_tokens(self._get_request_messages(), schemas)
-            adjusted_last: int = max(0, last_input_tokens - max(0, estimated_before - estimated_after))
-            relieved: bool = (
-                max(adjusted_last, estimated_after) < effective_threshold
-                if budget is not None
-                else adjusted_last <= fixed_threshold
+        if budget is None:
+            if fixed_threshold <= 0 or last_input_tokens <= fixed_threshold:
+                return False, None
+        else:
+            schemas: list[ToolSchema] = tool_schemas if tool_schemas is not None else []
+            estimated_tokens: int = estimate_request_tokens(self._get_request_messages(), schemas)
+            effective_threshold: int = (
+                min(budget.threshold, fixed_threshold) if fixed_threshold > 0 else budget.threshold
             )
-            if relieved:
+            if max(last_input_tokens, estimated_tokens) < effective_threshold:
                 return False, None
 
-        if not allow_summarize:
-            return False, None
-
-        # 再在历史用户轮平衡边界生成滚动摘要；单轮长任务步间无更早轮次时回退至本轮早期工具步
+        # 在历史用户轮平衡边界生成滚动摘要；单轮长任务步间无更早轮次时回退至本轮早期工具步
         retain_tokens: int | None = budget.retain_tokens if budget is not None else None
         target = self._get_compaction_target(retain_tokens=retain_tokens, max_preserve_start=self._round_upper_bound())
         if not target and in_active_round and retain_tokens is not None:
@@ -1704,9 +1677,7 @@ class TaskAgent:
         usage: Usage | None = None,
     ) -> tuple[bool, str | None, bool]:
         """处理首帧前溢出，返回 `(是否有效缓解, 失败告警, 能否升级到轮内摘要)`。"""
-        pruned_count: int = self._prune_context(
-            len(self.session.messages), keep_turns=1, keep_recent_tools=0, keep_recent_images=1
-        )
+        pruned_count: int = self._prune_context(len(self.session.messages))
         target = self._get_compaction_target(retain_tokens=0, max_preserve_start=self._round_upper_bound())
         # 剪枝水位只前进。相同消息重试仍溢出时，新增剪枝数为零，此时才摘要本轮早期步骤。
         if not target and pruned_count == 0:

@@ -62,3 +62,11 @@ class AttachmentKind(StrEnum):
 
     IMAGE = "image"  # 图像附件（按各网关多模态协议编码为图片内容块）
     FILE = "file"  # 通用文件附件（如 PDF、文档等非图像载荷）
+
+
+# Windows 系统保留设备名集合，供路径策略、存储命名与溢写目录统一跨平台拦截
+WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({
+    "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})

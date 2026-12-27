@@ -70,7 +70,7 @@ except → 用户输入写入成功后标记中止，否则恢复原取消状态
 finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终释放锁
 ```
 
-启用保存时，`_append_user_message()` 先提交本轮输入，随后 `stream()` 更新轮次起点。如果旧会话末尾还有续写占位，首存失败会恢复占位和原有窗口位置，本轮不会向模型发送请求。
+启用保存时，`_append_user_message()` 先提交本轮输入，随后 `stream()` 更新轮次起点。首存失败时撤回本轮输入，本轮不会向模型发送请求。
 
 ### Thought：发起一步推理
 
@@ -153,8 +153,6 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 | `ERROR` | 在 Thought 段已提前结束，不触发 `unexpected_finish_reason` |
 | `UNKNOWN`、`None` | 发出 `unexpected_finish_reason` 致命告警 |
 | 循环耗尽 `Profile.max_iterations`（默认 200） | `while ... else` 分支发出 `max_iterations` 致命告警 |
-
-1.0 早期开发快照遇到 `LENGTH` 时会注入一条 `[vnag:continue]` 续写占位。现在只保留读取兼容，界面回放时隐藏占位。`_append_user_message()` 在轮首用 `is_continuation_message()` 识别旧占位，首存成功时替换它，失败时恢复原消息。
 
 ### 异常与中止：`finally` 兜底
 

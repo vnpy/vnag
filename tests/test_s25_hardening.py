@@ -23,23 +23,18 @@ from vnag.object import (
     Profile,
     Request,
     Response,
-    Session,
     ToolCall,
     ToolResult,
     Usage,
 )
 from vnag.compaction import (
     COMPACTION_PROMPT,
-    KEEP_RECENT_TOOLS,
-    LENGTH_CONTINUATION_PREFIX,
-    LENGTH_CONTINUATION_PROMPT,
     PRUNE_MARKER,
     PRUNE_THRESHOLD_CHARS,
     TRUNCATED_ASSISTANT_PLACEHOLDER,
-    is_continuation_message,
+    build_plaintext_messages,
     resolve_model_info,
     select_round_cutoff,
-    select_text_cutoff,
 )
 from vnag.profile import CODING_SYSTEM_PROMPT, build_coding_profile
 
@@ -251,7 +246,7 @@ def test_iteration_loop_has_no_soft_reminder_and_trips_hard_max_iterations(tmp_p
     assert warnings2[0]["code"] == WarningCode.MAX_ITERATIONS
 
 
-def test_length_truncation_emits_warning_and_keeps_legacy_continuation_readonly_compat(
+def test_length_truncation_emits_warning_and_projects_truncated_assistant(
     tmp_path: Path,
 ) -> None:
     # 1. 纯思考 LENGTH 截断：不自动续写，直接发 length_truncation 告警，并在下一轮出站投影补占位保角色交替
@@ -283,10 +278,9 @@ def test_length_truncation_emits_warning_and_keeps_legacy_continuation_readonly_
     assert warnings[0]["code"] == WarningCode.LENGTH_TRUNCATION
     assert agent.session.messages[2].content == ""
 
-    # 真实用户输入以 [vnag:continue] 开头绝不误判为内部续写；次轮请求中前一条纯思考助手被投影为占位符
-    user_with_prefix: str = f"{LENGTH_CONTINUATION_PREFIX} 请解释这个标记"
+    # 真实用户输入以 [vnag:continue] 开头作为普通消息正常入历史；次轮请求中前一条纯思考助手被投影为占位符
+    user_with_prefix: str = "[vnag:continue] 请解释这个标记"
     assert agent.invoke(user_with_prefix).content == "已解释该前缀标记"
-    assert not is_continuation_message(agent.session.messages[-2])
 
     req2_msgs: list[Message] = gw.requests[1].messages
     assert [m.role for m in req2_msgs] == [Role.SYSTEM, Role.USER, Role.ASSISTANT, Role.USER]
@@ -301,50 +295,22 @@ def test_length_truncation_emits_warning_and_keeps_legacy_continuation_readonly_
     assert before_second_fork.round_start == 1
     before_second_fork.close()
 
-    # 2. 兼容旧会话只读过滤：fork 拒绝停在旧 [vnag:continue] 消息上，build_plaintext_messages 跳过并合并相邻助手消息
-    legacy_agent = TaskAgent(
-        engine,
-        profile,
-        Session(
-            id="legacy-cont-session",
-            profile=profile.name,
-            name="旧会话",
-            model="mock-model",
-            messages=[
-                Message(role=Role.SYSTEM, content="系统"),
-                Message(role=Role.USER, content="请检查 app"),
-                Message(role=Role.ASSISTANT, content="前半"),
-                Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
-                Message(role=Role.ASSISTANT, content="后半"),
-            ],
-        ),
-        save=False,
-    )
-    with pytest.raises(ValueError, match="内部自动续写提示消息"):
-        legacy_agent.fork(message_count=4, save=False)
-    forked: TaskAgent = legacy_agent.fork(save=False)
-    assert forked.round_start == 1
-    assert forked.round_prompt == "请检查 app"
-    forked.close()
-    legacy_agent.close()
-
-    plain = reloaded._build_plaintext_messages([
+    plain = build_plaintext_messages([
         Message(role=Role.SYSTEM, content="sys"),
         Message(role=Role.USER, content="q"),
         Message(role=Role.ASSISTANT, content="前半"),
-        Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
         Message(role=Role.ASSISTANT, content="后半"),
     ])
     assert [(m.role, m.content) for m in plain] == [
         (Role.SYSTEM, "sys"),
         (Role.USER, "q"),
-        (Role.ASSISTANT, "前半后半"),
+        (Role.ASSISTANT, "前半\n后半"),
     ]
     reloaded.close()
     agent.close()
 
 
-def test_length_truncation_partial_text_cross_turn_alternation_and_legacy_stale_cleanup(
+def test_length_truncation_partial_text_and_cross_turn_alternation(
     tmp_path: Path,
 ) -> None:
     # 1. 非空正文 LENGTH 截断保留有效正文与签名并直接发 length_truncation 告警，不自动续写
@@ -380,7 +346,6 @@ def test_length_truncation_partial_text_cross_turn_alternation_and_legacy_stale_
     assert "".join(d.content or "" for d in deltas_text) == "第一段"
     assert [w["code"] for w in warnings_text] == [WarningCode.LENGTH_TRUNCATION]
     assert ag_text.session.messages[-1].reasoning == valid_sig
-    assert not is_continuation_message(ag_text.session.messages[-1])
     assert ag_text.invoke("继续").content == "续问回复"
     assert gw_text.requests[1].messages[2].reasoning == valid_sig
     ag_text.close()
@@ -407,33 +372,6 @@ def test_length_truncation_partial_text_cross_turn_alternation_and_legacy_stale_
     oai_items, _ = OpenaiGateway()._convert_input(turn2_req.messages)
     assert [item["role"] for item in oai_items] == ["user", "assistant", "user"]
     ag_think.close()
-
-    # 3. 旧版会话重载后末尾残留悬挂内部续写提示 -> 新轮 stream() 自动清理不产生连续 USER
-    gw_stale = _ScriptedGateway(steps=[_stop_deltas("清理后正常回答")])
-    eng_stale = AgentEngine(gw_stale, home_dir=tmp_path / "t5")
-    eng_stale.init()
-    ag_stale = TaskAgent(
-        eng_stale,
-        Profile(name="悬挂恢复", prompt="系统", tools=[]),
-        Session(
-            id="stale-cont",
-            profile="悬挂恢复",
-            name="崩溃会话",
-            model="mock",
-            messages=[
-                Message(role=Role.SYSTEM, content="系统"),
-                Message(role=Role.USER, content="旧问题"),
-                Message(role=Role.ASSISTANT, content="半截"),
-                Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
-            ],
-        ),
-        save=False,
-    )
-    assert ag_stale.invoke("新问题").content == "清理后正常回答"
-    assert [m["role"] for m in CompletionGateway()._convert_messages(gw_stale.requests[0].messages)] == [
-        "system", "user", "assistant", "user",
-    ]
-    ag_stale.close()
 
 
 def test_single_round_low_pressure_zero_perturbation_and_unknown_model_budget_cache(
@@ -532,7 +470,7 @@ def test_single_round_low_pressure_zero_perturbation_and_unknown_model_budget_ca
     ag_unk.close()
 
 
-def test_single_round_interstep_pruning_protects_recent_and_preserves_history(
+def test_single_round_overflow_pruning_preserves_raw_session_history(
     tmp_path: Path,
 ) -> None:
     emit_tool, huge_payload, _ = _make_emit_tool()
@@ -559,10 +497,10 @@ def test_single_round_interstep_pruning_protects_recent_and_preserves_history(
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
-            _stop_deltas("Stage1单轮降压完成"),
+            RuntimeError("This model's maximum context length is 16000 tokens"),
+            _stop_deltas("溢出剪枝单轮降压完成"),
         ],
         static_models={
-            # threshold = floor(min(16000 * 0.8, (16000 - 1500) - 4000)) = 10500
             "s1-win": ModelInfo(id="s1-win", provider="scripted", context_window=16_000, max_output_tokens=1_500)
         },
     )
@@ -570,20 +508,18 @@ def test_single_round_interstep_pruning_protects_recent_and_preserves_history(
     engine.init()
     engine.register_tool(emit_tool)
     agent = engine.create_agent(
-        Profile(name="步间Stage1", prompt="系统", tools=[emit_tool.name], compaction_ratio=0.8),
+        Profile(name="单轮溢出剪枝", prompt="系统", tools=[emit_tool.name], compaction_ratio=None),
         save=False,
     )
     agent.set_model("s1-win")
-    assert agent.invoke("连续读三个大文件").content == "Stage1单轮降压完成"
-    assert len(gw.requests) == 4
+    assert agent.invoke("连续读三个大文件").content == "溢出剪枝单轮降压完成"
+    assert len(gw.requests) == 5
     assert agent.session.summary == ""
     assert agent.session.history_epoch == 0
 
     final_tool_msgs: list[Message] = [m for m in gw.requests[-1].messages if m.tool_results]
     assert len(final_tool_msgs) == 3
-    assert PRUNE_MARKER in final_tool_msgs[0].tool_results[0].content
-    assert PRUNE_MARKER not in final_tool_msgs[1].tool_results[0].content
-    assert PRUNE_MARKER not in final_tool_msgs[2].tool_results[0].content
+    assert all(PRUNE_MARKER in msg.tool_results[0].content for msg in final_tool_msgs)
     assert agent.session.messages[3].tool_results[0].content == f"1:{huge_payload}"
 
     msgs: list[Message] = [
@@ -592,7 +528,6 @@ def test_single_round_interstep_pruning_protects_recent_and_preserves_history(
         Message(role=Role.ASSISTANT, tool_calls=[ToolCall(id="a", name="t", arguments={})]),
         Message(role=Role.USER, tool_results=[ToolResult(id="a", name="t", content="x")]),
     ]
-    assert select_text_cutoff(msgs, offset=1, keep_recent_tools=KEEP_RECENT_TOOLS) == 1
     assert select_round_cutoff(msgs, offset=1, retain_tokens=0) is None
     agent.close()
 
@@ -980,14 +915,14 @@ def test_cross_gateway_wire_alternation_for_truncation_and_active_round_summary(
         Message(role=Role.SYSTEM, content="系统"),
         Message(role=Role.USER, content="首轮任务"),
         Message(role=Role.ASSISTANT, content=TRUNCATED_ASSISTANT_PLACEHOLDER),
-        Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
+        Message(role=Role.USER, content="请继续完成回答"),
         Message(
             role=Role.ASSISTANT,
             content="前半截正文",
             thinking="有效推理",
             reasoning=[{"index": 0, "type": "thinking", "thinking": "有效推理", "signature": "sig-gw"}],
         ),
-        Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
+        Message(role=Role.USER, content="请补充结尾"),
     ]
     summary_messages: list[Message] = [
         Message(role=Role.SYSTEM, content="系统"),
@@ -1051,7 +986,7 @@ def test_optional_native_gateways_wire_alternation_for_s25_messages(
         Message(role=Role.SYSTEM, content="系统"),
         Message(role=Role.USER, content="首轮任务"),
         Message(role=Role.ASSISTANT, content=TRUNCATED_ASSISTANT_PLACEHOLDER),
-        Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT),
+        Message(role=Role.USER, content="请继续完成回答"),
     ]
     summary_messages: list[Message] = [
         Message(role=Role.SYSTEM, content="系统"),

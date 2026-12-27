@@ -24,10 +24,11 @@ def export_report() -> str:
 
 
 class ReportGateway(BaseGateway):
-    """用固定的输入用量触发轮前压缩，并记录最后一次普通请求。"""
+    """用溢出异常和固定输入用量分别演示溢出剪枝与主动滚动摘要，并记录普通请求窗口。"""
 
     default_name: str = "offline"
     window: Request
+    _overflow_simulated: bool = False
 
     def init(self, setting: dict[str, Any]) -> bool:
         """无需外部服务。"""
@@ -42,7 +43,7 @@ class ReportGateway(BaseGateway):
         return Response(id="title", content="报告分析", usage=Usage(), finish_reason=FinishReason.STOP)
 
     def stream(self, request: Request) -> Generator[Delta]:
-        """前两轮各导出一份报告，之后持续模拟窗口压力。"""
+        """首份报告先触发一次溢出剪枝，随后由固定阈值触发两轮滚动摘要。"""
         last = request.messages[-1]
         if last.content == COMPACTION_PROMPT:
             has_previous = request.messages[1].content.startswith(SUMMARY_PREFIX)
@@ -50,14 +51,18 @@ class ReportGateway(BaseGateway):
             yield Delta(id="summary", content=summary, finish_reason=FinishReason.STOP)
             return
 
+        if last.tool_results and last.tool_results[0].id == "导出甲" and not self._overflow_simulated:
+            self._overflow_simulated = True
+            raise RuntimeError("This model's maximum context length is 10000 tokens")
+
         self.window = request
         if last.content.startswith("导出"):
             call = ToolCall(id=last.content, name="export_report", arguments={})
             yield Delta(id="call", tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS)
             return
 
-        # 报告轮超出阈值的部分可以由剪枝消化，后续轮次需要进一步生成摘要。
-        usage = Usage(input_tokens=13_000 if last.tool_results else 20_000)
+        # 第二份报告与复核轮超过阈值后直接进入滚动摘要，不再改写压力期前缀。
+        usage = Usage(input_tokens=6_000 if last.tool_results and last.tool_results[0].id == "导出甲" else 20_000)
         yield Delta(id="reply", content="已处理", usage=usage, finish_reason=FinishReason.STOP)
 
 
@@ -86,7 +91,7 @@ def show_views(agent: TaskAgent, window: Request) -> None:
 
 
 def run_demo(engine: AgentEngine, gateway: ReportGateway) -> None:
-    """通过连续对话让剪枝水位前进，再让摘要覆盖早期轮次。"""
+    """依次演示溢写落盘、首帧前溢出剪枝与主动滚动摘要。"""
     engine.register_tool(export_report)
     profile = Profile(
         name="报告助手", prompt="整理报告", tools=["export_report"],
@@ -94,10 +99,10 @@ def run_demo(engine: AgentEngine, gateway: ReportGateway) -> None:
     )
     agent = engine.create_agent(profile, save=True)
     agent.set_model("report")
-    for prompt in ("导出甲", "导出乙", "核对报告", "复核结果", "汇总进度"):
+    for prompt in ("导出甲", "导出乙", "复核结果", "汇总进度"):
         print(f"\n{prompt} → {agent.invoke(prompt).content}")
         if prompt == "导出甲":
-            show_spill(agent, gateway.window.messages[-1].tool_results[0].content)
+            show_spill(agent, agent.messages[3].tool_results[0].content)
         show_views(agent, gateway.window)
 
 

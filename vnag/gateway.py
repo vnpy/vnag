@@ -11,14 +11,33 @@ from .object import Delta, ModelInfo, Request, Response, ToolCall, ToolError
 _MAX_DIAGNOSTIC_CHARS: Final[int] = 512  # 错误诊断脱敏后的最大字符数
 _MAX_ARGUMENT_DEPTH: Final[int] = 128  # 工具参数嵌套深度上限（显式限制，不依赖解释器递归栈）
 
-# 诊断文本脱敏正则：依次覆盖认证头/Bearer、常见凭据键值对、sk- 令牌与控制字符
+# 诊断文本脱敏与高置信公开凭据识别正则：覆盖认证头、常见凭据键值对、前缀令牌、JWT、私钥块、URL 口令与控制字符
 _AUTH_SCHEME_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"""(?i)(\b(?:authorization\s*["']?\s*[:=]\s*["']?\s*(?:bearer|basic|token)|bearer)\s+)([^\s"',;&{}]+)"""
+    r"""(?i)(?<![A-Za-z0-9])"""
+    r"""((?:authorization\s{0,8}["']?\s{0,8}[:=]\s{0,8}["']?\s{0,8}(?:bearer|basic|token)|bearer)\s{1,8})"""
+    r"""([^\s"',;&{}]+)"""
 )
 _CREDENTIAL_KV_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"""(?i)(\b(?:api[_-]?key|x-api-key|authorization|access[_-]?token|refresh[_-]?token|token|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?key)\s*["']?\s*[:=]\s*["']?)(?!(?:bearer|basic|token)\s)([^\s"',;&{}]+)"""
+    r"""(?i)(?<![A-Za-z0-9])((?:api[_-]?key|x-api-key|authorization|access[_-]?token|refresh[_-]?token|token|"""
+    r"""aws[_-]?secret[_-]?access[_-]?key|secret[_-]?key|password|passwd)"""
+    r"""\s{0,8}["']?\s{0,8}[:=]\s{0,8}["']?)(?!(?:bearer|basic|token)\s)([^\s"',;&{}]+)"""
 )
-_SK_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\b(sk-)[a-zA-Z0-9._-]{6,}")
+_PREFIXED_SECRET_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9])(?:(sk-)[a-zA-Z0-9._-]{6,}"
+    r"|(sk_live_|sk_test_|rk_live_|rk_test_|whsec_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-)[a-zA-Z0-9._-]{8,}"
+    r"|(npm_|hf_)[a-zA-Z0-9]{30,}"
+    r"|(AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_])"
+    r"|(AIza)[a-zA-Z0-9_-]{20,}"
+    r"|(LTAI|AKID)[a-zA-Z0-9]{12,})"
+    r"|(?<![A-Za-z0-9_-])(eyJ)[a-zA-Z0-9_-]{8,}\.eyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}"
+)
+_PEM_PRIVATE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----"
+    r"(?:(?:[ \t]*\r?\n[ \t]*(?:Proc-Type|DEK-Info):[^\r\n]+)+[ \t]*\r?\n)?"
+    r"(?:[ \t]*\r?\n[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{3,}=+)(?=[ \t]*(?:\r?\n|$)))*"
+    r"(?:[ \t]*\r?\n[ \t]*-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----)?"
+)
+_URL_CREDENTIAL_PATTERN: Final[re.Pattern[str]] = re.compile(r"(://[^\s/:@]*:)([^\s/@]+)(@)")
 _CONTROL_CHAR_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -67,14 +86,30 @@ def coerce_non_negative_int(value: Any) -> int:
     return 0
 
 
+def has_secret_value(text: str) -> bool:
+    """判断文本是否包含认证头、凭据键值或高置信公开凭据格式（前缀令牌、JWT、PEM 私钥块、URL 口令）。"""
+    return bool(
+        _PREFIXED_SECRET_PATTERN.search(text)
+        or _PEM_PRIVATE_KEY_PATTERN.search(text)
+        or _URL_CREDENTIAL_PATTERN.search(text)
+        or _AUTH_SCHEME_PATTERN.search(text)
+        or _CREDENTIAL_KV_PATTERN.search(text)
+    )
+
+
 def redact_diagnostic_text(text: str) -> str:
-    """清理控制字符并对常见认证头与凭据键值执行脱敏（不截断长度）。"""
+    """清理控制字符并对常见认证头、凭据键值与公开密钥格式执行脱敏（不截断长度）。"""
     # 替换孤立代理码位，保证后续 Pydantic JSON 序列化不会因非法 UTF-8 失败
     safe_text: str = text.encode("utf-8", errors="replace").decode("utf-8")
-    cleaned: str = _CONTROL_CHAR_PATTERN.sub(" ", safe_text).strip()
+    cleaned: str = _PEM_PRIVATE_KEY_PATTERN.sub("[PRIVATE KEY REDACTED]", safe_text)
+    cleaned = _CONTROL_CHAR_PATTERN.sub(" ", cleaned).strip()
+    cleaned = _URL_CREDENTIAL_PATTERN.sub(r"\1***\3", cleaned)
     cleaned = _AUTH_SCHEME_PATTERN.sub(r"\1***", cleaned)
     cleaned = _CREDENTIAL_KV_PATTERN.sub(r"\1***", cleaned)
-    return _SK_TOKEN_PATTERN.sub(r"\1***", cleaned)
+    return _PREFIXED_SECRET_PATTERN.sub(
+        lambda m: f"{next(g for g in m.groups() if g is not None)}***",
+        cleaned,
+    )
 
 
 def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_CHARS) -> str:

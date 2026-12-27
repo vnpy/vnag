@@ -160,7 +160,7 @@ with Path("verified-session.json").open("x", encoding="utf-8") as output:
 | :--- | :--- |
 | 运行时缓存诊断模块 `cache_diag` 与引擎 `cache_diagnostics` 参数 | 移除；前缀稳定性由离线测试守护 |
 | 会话历史回查工具原型 `search_history` | 移除 |
-| `FinishReason.LENGTH` 后注入 `[vnag:continue]` 自动续写 | 移除；改为发出 `length_truncation` 告警并结束本轮。历史中的旧续写消息只读兼容 |
+| `FinishReason.LENGTH` 后注入 `[vnag:continue]` 自动续写 | 移除；改为发出 `length_truncation` 告警并结束本轮，不再保留开发快照兼容分支 |
 | 软性 `<system-reminder>` 提醒注入 | 移除；迭代上限、重复调用与协议错误熔断等硬护栏全部保留 |
 | 溢出压缩的 85% 二次重算与确定性跳段降级 | 移除；保留单调剪枝水位与滚动摘要，摘要失败显式告警 |
 

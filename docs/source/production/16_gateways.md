@@ -94,7 +94,7 @@ VNAG 的做法是给每条助手消息打上 `source_gateway`、`source_model` �
 
 `Attachment` 有 `kind`（`image` 或 `file`）、`path` 或 `url`（二选一）、`mime`、`name`、`sha256` 字段。附件可以来自用户（`agent.stream(prompt, attachments=[...])`），也可以来自工具：`read_image` 返回 `ToolOutput`，其中的图片附件随工具结果交给模型。本地路径同样受 `PathPolicy` 约束，工具附件禁止内联 `data:` URL。
 
-各网关在出站时把附件转换成自己的多模态格式。长对话中，出站剪枝只保留最近 2 条带附件的工具结果中的原图（`KEEP_RECENT_IMAGES`），更早的替换为省略说明（第 7 章）。
+各网关在出站时把附件转换成自己的多模态格式。首帧前上下文溢出恢复时，出站剪枝按最近 1 轮与最近 1 条带附件的工具结果保留原图，更早的替换为省略说明（第 7 章）。
 
 ## 关键帧：分支切换模型后的出站投影
 

@@ -817,7 +817,7 @@ class AcpSession:
         message: Message,
         pending_calls: list[tuple[str, ToolCall]],
     ) -> None:
-        """回放单条用户消息（跳过内部续写与模式/环境覆盖通知）及其对应的工具结果卡片闭合事件。"""
+        """回放单条用户消息（跳过内部模式/环境覆盖通知）及其对应的工具结果卡片闭合事件。"""
         if not is_internal_user_message(message):
             if message.content:
                 self._emit_update({
