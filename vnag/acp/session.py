@@ -8,7 +8,7 @@
 
 import base64
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from functools import partial
 import hashlib
 import ntpath
@@ -60,6 +60,7 @@ from .protocol import (
     RESOURCE_NOT_FOUND,
     AcpRpcError,
     extract_permission_option,
+    extract_prompt_text,
 )
 from .tasks import subscribe_task_notices, task_command_output, task_commands_update
 from .transport import StdioJsonRpcTransport
@@ -928,51 +929,29 @@ class AcpSession:
     ) -> tuple[str, list[Attachment]]:
         """校验并转换 ACP `ContentBlock[]` 为 VNAG 纯文本 prompt 与持久化安全附件列表。"""
         text_parts: list[str] = []
-        attachments: list[Attachment] = []
+        pending_images: list[tuple[bytes, str, str]] = []
 
         for block in blocks:
             if not isinstance(block, dict):
                 raise AcpRpcError(INVALID_PARAMS, "prompt 内容块必须为 JSON 对象")
 
-            block_type: Any = block.get("type")
-            if block_type == "text":
-                text: Any = block.get("text")
-                if not isinstance(text, str):
-                    raise AcpRpcError(INVALID_PARAMS, "text 内容块缺少字符串 text 字段")
-                text_parts.append(text)
-            elif block_type == "resource_link":
-                name: str = str(block.get("name") or "")
-                uri: str = str(block.get("uri") or "")
-                if not uri:
-                    raise AcpRpcError(INVALID_PARAMS, "resource_link 缺少 uri 字段")
-                text_parts.append(f"\n[resource_link name={name!r} uri={uri!r}]\n")
-            elif block_type == "resource":
-                resource: Any = block.get("resource")
-                if not isinstance(resource, dict):
-                    raise AcpRpcError(INVALID_PARAMS, "resource 内容块缺少 resource 对象")
-                res_text: Any = resource.get("text")
-                res_uri: str = str(resource.get("uri") or "")
-                if not isinstance(res_text, str):
-                    raise AcpRpcError(INVALID_PARAMS, "仅支持文本类型的 embedded resource")
-                header: str = f"\n[resource uri={res_uri!r}]\n" if res_uri else "\n[resource]\n"
-                text_parts.append(f"{header}{res_text}\n")
-            elif block_type == "image":
+            if block.get("type") == "image":
                 if not self._allow_image_prompts:
                     raise AcpRpcError(INVALID_PARAMS, "当前连接未启用内联图片输入能力")
-                attachments.append(self._save_inline_image(block))
-            elif block_type == "audio":
-                raise AcpRpcError(INVALID_PARAMS, "当前服务端不支持 audio 输入内容")
+                pending_images.append(self._decode_inline_image(block))
             else:
-                raise AcpRpcError(INVALID_PARAMS, f"不支持的 prompt 内容块类型: {block_type!r}")
+                text_parts.append(extract_prompt_text(block))
 
         combined_text: str = "".join(text_parts)
-        if not combined_text.strip() and not attachments:
+        if not combined_text.strip() and not pending_images:
             raise AcpRpcError(INVALID_PARAMS, "prompt 内容不能为空")
 
-        return combined_text, attachments
+        # 全部内容块通过后才落盘，避免后续块拒绝时留下本轮已解码图片
+        return combined_text, self._persist_inline_images(pending_images)
 
-    def _save_inline_image(self, block: dict[str, Any]) -> Attachment:
-        """严格校验规范 base64、真实图片魔数与 5 MiB 上限后落盘至会话持久附件目录。"""
+    @staticmethod
+    def _decode_inline_image(block: dict[str, Any]) -> tuple[bytes, str, str]:
+        """校验 base64、真实图片格式和 5 MiB 上限，返回图片字节、MIME 类型与摘要。"""
         mime: Any = block.get("mimeType")
         data_b64: Any = block.get("data")
         if not isinstance(mime, str) or mime not in _IMAGE_MIME_TO_EXT:
@@ -996,11 +975,18 @@ class AcpSession:
         if detected_mime != mime:
             raise AcpRpcError(INVALID_PARAMS, f"图片声明格式 ({mime}) 与真实魔数 ({detected_mime}) 不符")
 
-        digest: str = hashlib.sha256(raw).hexdigest()
-        suffix: str = _IMAGE_MIME_TO_EXT[detected_mime]
+        return raw, detected_mime, hashlib.sha256(raw).hexdigest()
+
+    def _persist_inline_images(
+        self,
+        images: Sequence[tuple[bytes, str, str]],
+    ) -> list[Attachment]:
+        """同一会话内按摘要复用图片，写入失败时只清理本批新建的文件。"""
+        if not images:
+            return []
 
         # 与 close() 共享 _turn_lock，防止关闭/删除完成后迟到准入线程重新创建附件目录
-        with self._turn_lock:
+        with self._turn_lock, ExitStack() as rollback:
             if self._closed or (self._turn_cancel is not None and self._turn_cancel.is_set()):
                 raise AcpRpcError(INVALID_PARAMS, "会话已关闭或当前轮次已取消")
 
@@ -1009,17 +995,22 @@ class AcpSession:
                 raise AcpRpcError(INTERNAL_ERROR, "无法解析安全的会话附件目录")
 
             attach_dir.mkdir(parents=True, exist_ok=True)
-            target_path: Path = attach_dir / f"{digest}{suffix}"
-            if not target_path.exists():
-                target_path.write_bytes(raw)
-
-        return Attachment(
-            kind=AttachmentKind.IMAGE,
-            name=target_path.name,
-            mime=detected_mime,
-            path=str(target_path),
-            sha256=digest,
-        )
+            attachments: list[Attachment] = []
+            for raw, detected_mime, digest in images:
+                target_path = attach_dir / f"{digest}{_IMAGE_MIME_TO_EXT[detected_mime]}"
+                if target_path.is_symlink() or not target_path.is_file():
+                    with target_path.open("xb") as file:
+                        rollback.callback(target_path.unlink, missing_ok=True)
+                        file.write(raw)
+                attachments.append(Attachment(
+                    kind=AttachmentKind.IMAGE,
+                    name=target_path.name,
+                    mime=detected_mime,
+                    path=str(target_path),
+                    sha256=digest,
+                ))
+            rollback.pop_all()
+            return attachments
 
     def _background_approval(self) -> Callable[[ToolCall], bool]:
         """后台任务沿用受理时的权限，切到 Plan 或关闭后拒绝后续操作。"""

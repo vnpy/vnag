@@ -554,6 +554,14 @@ class OpenaiGateway(BaseGateway):
                         )
                         return
 
+            # 单个工具项完成后仍需整轮终态，流提前结束时让引擎丢弃未结算的调用。
+            yield Delta(
+                id=response_id,
+                event=DeltaEvent.ERROR,
+                payload={"message": "Responses 流缺少整轮终态"},
+                finish_reason=FinishReason.ERROR,
+            )
+
     def list_models(self) -> list[ModelInfo]:
         """查询当前端点可用模型列表并合并静态能力元数据。"""
         if not self.client:

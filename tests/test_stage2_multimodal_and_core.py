@@ -2226,3 +2226,59 @@ def test_load_tool_image_bytes_rejects_mid_read_symlink_and_inode_swap(
         monkeypatch.setattr(_image, "ensure_regular_file", _swap_to_other_file)
         with pytest.raises(ToolError, match="读取期间发生变化"):
             _image.load_tool_image_bytes("target.png", policy=policy)
+
+
+@pytest.mark.parametrize(
+    ("header", "message"),
+    [
+        (_make_gif(width=0), "GIF 图片尺寸无效"),
+        (_make_webp_vp8()[:12], "WebP 文件头损坏"),
+        (_make_webp_vp8()[:16] + struct.pack("<I", 11) + bytes(10), "WebP 块长度声明无效"),
+        (_make_webp_vp8().replace(b"\x9d\x01\x2a", bytes(3)), "VP8"),
+        (_make_webp_vp8l().replace(b"\x2f", b"\x00"), "VP8L"),
+        (_make_webp_vp8l().replace(b"VP8L", b"VP8X"), "VP8X"),
+        (_make_webp_vp8().replace(b"VP8 ", b"NONE"), "不支持的块格式"),
+        (_make_webp_vp8(height=0), "WebP 图片尺寸无效"),
+        (b"\xff\xd8\xff", "JPEG 文件头截断"),
+        (b"\xff\xd8\xff\xe0\x00", "JPEG 段头截断"),
+        (b"\xff\xd8\xff\xe0\x00\x01", "JPEG 段长度无效"),
+        (b"\xff\xd8\xff\xe0\x00\x02", "缺少有效帧头"),
+        (b"\xff\xd8\xff\xd0\x01", "JPEG 文件头损坏"),
+        (_make_jpeg(width=0), "JPEG 图片尺寸无效"),
+    ],
+)
+def test_image_header_rejects_bad_dimensions_and_broken_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: bytes, message: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "input.png"
+    path.write_bytes(header)
+    with pytest.raises(ToolError, match=message):
+        _image.load_tool_image_bytes(str(path))
+    assert path.read_bytes() == header
+
+
+@pytest.mark.parametrize(("size", "message"), [(0, "图片文件为空"), (257, "图片文件过大")])
+def test_image_read_rechecks_actual_bytes_after_size_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, message: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "input.gif"
+    path.write_bytes(_make_gif())
+    fstat = os.fstat
+    seen: list[int] = []
+
+    def resize_after_stat(fd: int) -> os.stat_result:
+        original = fstat(fd)
+        if os.path.samestat(original, path.stat()):
+            seen.append(fd)
+            path.write_bytes(bytes(size))
+        return original
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", resize_after_stat)
+        with pytest.raises(ToolError, match=message):
+            _image.load_tool_image_bytes(str(path), max_bytes=256)
+    fd, = seen
+    with pytest.raises(OSError):
+        fstat(fd)

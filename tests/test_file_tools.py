@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from threading import Event
@@ -16,7 +17,7 @@ from vnag.interaction import ToolContext, use_tool_context
 from vnag.object import ToolError
 from vnag.policy import PathAccessError, PathMode, PathPolicy, use_path_policy
 from vnag.tools import file_tools
-from vnag.tools.helpers import file_patch
+from vnag.tools.helpers import file_patch, file_search
 
 
 @pytest.fixture
@@ -391,3 +392,92 @@ def test_file_tools_respects_active_use_path_policy(tmp_path: Path) -> None:
         assert "1: spilled-body" in file_tools.read(str(spill_file))
         with pytest.raises(PathAccessError, match="spill"):
             file_tools.write(str(spill_file), "mutate")
+
+
+@pytest.mark.parametrize("backend", ["rg", "python"])
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("{alpha,beta}.txt", {"alpha.txt", "beta.txt", "sub/alpha.txt"}),
+        ("**/a?pha.t[xy]t", {"alpha.txt", "sub/alpha.txt"}),
+        ("missing*.txt", set()),
+    ],
+)
+def test_glob_common_grammar_matches_with_and_without_rg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    pattern: str,
+    expected: set[str],
+) -> None:
+    if backend == "python":
+        monkeypatch.setenv("PATH", str(tmp_path))
+        assert shutil.which("rg") is None
+    elif shutil.which("rg") is None:
+        pytest.skip("当前环境未安装 rg")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sub").mkdir()
+    for name in ("alpha.txt", "beta.txt", "gamma.txt", "alpha.csv", "sub/alpha.txt"):
+        (workspace / name).write_text("验收\n", encoding="utf-8")
+    policy = PathPolicy(cwd=workspace)
+
+    output = file_search.run_glob(pattern, ".", policy)
+    matched = set() if output == "No files found" else {Path(line).as_posix() for line in output.splitlines()}
+    assert matched == expected
+
+
+def test_glob_python_nested_braces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    for name in ("alpha.txt", "beta.txt", "gamma.txt", "delta.txt"):
+        (tmp_path / name).touch()
+    output = file_search.run_glob("{alpha,{beta,gamma}}.txt", ".", PathPolicy(cwd=tmp_path))
+    assert set(output.splitlines()) == {"alpha.txt", "beta.txt", "gamma.txt"}
+
+
+def test_glob_python_brace_limit_and_unclosed_literal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    policy = PathPolicy(cwd=tmp_path)
+    for name in ("first.txt", "last.txt", "literal{unclosed.txt"):
+        (tmp_path / name).touch()
+    alternatives = ["first", *(f"missing{i}" for i in range(62)), "last"]
+    at_limit = "{" + ",".join(alternatives) + "}.txt"
+    assert set(file_search.run_glob(at_limit, ".", policy).splitlines()) == {"first.txt", "last.txt"}
+    over_limit = "{" + ",".join([*alternatives, "extra"]) + "}.txt"
+    with pytest.raises(ToolError, match="超过上限 64"):
+        file_search.run_glob(over_limit, ".", policy)
+    assert file_search.run_glob("literal{unclosed.txt", ".", policy) == "literal{unclosed.txt"
+
+
+def test_glob_python_filters_external_link_and_reports_scan_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("one.txt", "two.txt", "three.txt"):
+        (workspace / name).touch()
+    outside = tmp_path / "outside.txt"
+    outside.touch()
+    try:
+        (workspace / "external.txt").symlink_to(outside)
+    except OSError:
+        pytest.skip("当前环境无法创建符号链接")
+    policy = PathPolicy(cwd=workspace)
+    assert set(file_search.run_glob("*.txt", ".", policy).splitlines()) == {
+        "one.txt", "two.txt", "three.txt",
+    }
+    monkeypatch.setattr(file_search, "_MAX_SCAN_FILES", 1)
+    assert "Scan limit reached; results may be incomplete." in file_search.run_glob("*.txt", ".", policy)
+
+
+def test_glob_python_output_count_and_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    for counter, name in enumerate(("first.txt", "second.txt", "third.txt"), start=1):
+        path = tmp_path / name
+        path.touch()
+        os.utime(path, (counter, counter))
+    output = file_search.run_glob("*.txt", ".", PathPolicy(cwd=tmp_path), max_results=2)
+    assert output.splitlines()[:2] == ["first.txt", "second.txt"]
+    assert "(Showing 2 of 3 paths." in output
+    assert "third.txt" not in output

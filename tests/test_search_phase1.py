@@ -400,6 +400,9 @@ def test_web_search_malformed_payload_fallback_and_legitimate_empty_list(tmp_pat
         ("serper", "post", {"error_msg": "missing organic"}),
         ("bocha", "post", {"code": 401, "data": {"webPages": {"value": []}}}),
         ("bocha", "post", {"data": {"webPages": {}}}),
+        ("bocha", "post", {"data": None}),
+        ("bocha", "post", {"data": {"webPages": 1}}),
+        ("jina", "get", []),
         ("tavily", "post", {"results": None}),
         ("jina", "get", {"status": "no data key"}),
     ],
@@ -408,7 +411,7 @@ def test_web_search_explicit_provider_rejects_malformed_payload(
     tmp_path: Path,
     provider: str,
     method: str,
-    bad_payload: dict[str, Any],
+    bad_payload: dict[str, Any] | list[Any],
 ) -> None:
     (tmp_path / "tool_search.json").write_text(
         '{"serper_key": "k-s", "bocha_key": "k-b", "tavily_key": "k-t", "jina_key": "k-j"}',
@@ -600,3 +603,76 @@ def test_write_todos_stateless_declarative_validation() -> None:
     ):
         web_tools.web_search("single config read")
     assert mocked_get_setting.call_count == 1
+
+
+@pytest.mark.parametrize("provider", ["bocha", "tavily", "serper"])
+def test_explicit_search_provider_missing_configuration_stops_before_request(tmp_path: Path, provider: str) -> None:
+    with use_home_dir(tmp_path), pytest.raises(ToolError, match="未配置.*密钥"):
+        web_tools.web_search("合成查询", provider=provider)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("payload", "provider", "method"),
+    [
+        ({"data": {"webPages": [None, {}, {"link": "https://one.invalid"}, {"url": "https://two.invalid"}]}},
+         "bocha", "post"),
+        ({"results": [None, {}, {"url": "https://one.invalid"}, {"url": "https://two.invalid"}]},
+         "jina", "get"),
+    ],
+)
+def test_search_skips_incomplete_records_before_applying_count(
+    tmp_path: Path, payload: dict[str, Any], provider: str, method: str,
+) -> None:
+    (tmp_path / "tool_search.json").write_text('{"bocha_key":"test-only"}', encoding="utf-8")
+    with use_home_dir(tmp_path), patch.object(requests, method, return_value=_fake_response(json_data=payload)):
+        report = web_tools.web_search("合成查询", provider=provider, count=1)
+    assert report["results"] == [
+        {"title": "", "url": "https://one.invalid", "snippet": "", "rank": 1, "source": provider},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (requests.exceptions.Timeout("private"), "请求超时"),
+        (requests.exceptions.SSLError("private"), "TLS 握手失败"),
+        (requests.exceptions.ConnectionError("private"), "网络连接失败"),
+        (requests.exceptions.HTTPError("private"), "HTTPError"),
+        (requests.exceptions.TooManyRedirects("private"), "TooManyRedirects"),
+    ],
+)
+def test_search_failures_report_category_without_exception_details(
+    tmp_path: Path, error: Exception, reason: str,
+) -> None:
+    with use_home_dir(tmp_path), patch.object(requests, "get", side_effect=error):
+        with pytest.raises(ToolError, match=reason) as failure:
+            web_tools.web_search("合成查询", provider="jina")
+    assert "private" not in str(failure.value)
+
+
+def test_search_response_json_error_hides_private_details(tmp_path: Path) -> None:
+    response = _fake_response(text="private body", json_error=ValueError("private error"))
+    with use_home_dir(tmp_path), patch.object(requests, "get", return_value=response):
+        with pytest.raises(ToolError, match="响应不是有效的 JSON") as failure:
+            web_tools.web_search("合成查询", provider="jina")
+    assert "private" not in str(failure.value)
+
+
+def test_search_config_cache_respects_runtime_home_and_memory_overrides(tmp_path: Path) -> None:
+    store = _search._LazyStringSetting("tool_search.json", {"proxy": "", "jina_key": ""})
+    store.values["proxy"] = "in-memory"
+    with patch.object(_search, "load_json", return_value={"proxy": "disk", "jina_key": None}) as load:
+        snapshot = store.get()
+        assert snapshot == {"proxy": "in-memory", "jina_key": ""}
+        snapshot["proxy"] = "changed"
+        assert store.get()["proxy"] == "in-memory"
+        load.assert_called_once_with("tool_search.json")
+
+    isolated = tmp_path / "tool_search.json"
+    isolated.write_text('{"proxy": "isolated"}', encoding="utf-8")
+    with use_home_dir(tmp_path):
+        assert store.get()["proxy"] == "isolated"
+        isolated.write_text('{"proxy": null}', encoding="utf-8")
+        assert store.get()["proxy"] == ""
+    assert store.get() == {"proxy": "in-memory", "jina_key": ""}

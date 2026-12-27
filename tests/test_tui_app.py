@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 import threading
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -1960,3 +1961,357 @@ def test_tui_app_default_permission_mode_is_auto_edits(tmp_path: Path) -> None:
         asyncio.run(_scenario())
     finally:
         engine.close()
+
+
+def test_smart_ctrl_c_prioritizes_screen_selection_and_quits_on_second_press(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui import app as tui_app
+    from vnag.tui.widgets import ComposerArea
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home_dir = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home_dir)
+    engine = AgentEngine(
+        _TuiFakeGateway(), gateway_name="FakeGW", home_dir=home_dir, path_policy=policy,
+        mcp_configs={},
+    )
+    engine.init()
+
+    async def exercise() -> None:
+        profile = engine.get_profile("开发助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=False, gateway_name="FakeGW", path_policy=policy)
+        agent.set_model("fake-model-a")
+        app = tui_app.VnagApp(engine=engine, agent=agent, home_dir=home_dir, cwd=workspace)
+
+        async with app.run_test(size=(80, 24)) as pilot:
+            composer = app.query_one("#composer", ComposerArea)
+            composer.load_text("保留这份草稿")
+            composer.move_cursor(composer.document.end)
+            assert not composer.selected_text
+
+            clipboard = Mock(return_value=(True, "已复制"))
+            clear_selection = Mock()
+            get_selected_text = Mock(return_value="屏幕选中文字")
+            abort = Mock()
+            runner_type = type(app._runner)
+            monkeypatch.setattr(tui_app, "copy_text", clipboard)
+            monkeypatch.setattr(app.screen, "get_selected_text", get_selected_text)
+            monkeypatch.setattr(app.screen, "clear_selection", clear_selection)
+            monkeypatch.setattr(app._runner, "abort_current", abort)
+            monkeypatch.setattr(runner_type, "is_running", property(lambda _runner: True))
+            await pilot.press("ctrl+c")
+            clipboard.assert_called_once_with("屏幕选中文字", app=app)
+            clear_selection.assert_called_once_with()
+            abort.assert_not_called()
+            assert composer.text == "保留这份草稿"
+
+            get_selected_text.return_value = None
+            await pilot.press("ctrl+c")
+            abort.assert_called_once_with()
+            assert composer.text == "保留这份草稿"
+
+            monkeypatch.setattr(runner_type, "is_running", property(lambda _runner: False))
+            await pilot.press("ctrl+c")
+            assert composer.text == ""
+            assert not app._shutting_down
+
+            # 仅控制宿主快捷键计时，Textual 和 asyncio 继续使用真实时钟。
+            clock = Mock()
+            clock.monotonic.side_effect = [10.0, 10.1]
+            monkeypatch.setattr(tui_app, "time", clock)
+            await pilot.press("ctrl+c")
+            assert not app._shutting_down
+            await pilot.press("ctrl+c")
+            assert app._shutting_down
+            assert app._exit
+
+    with closing(engine):
+        asyncio.run(exercise())
+
+
+def test_tui_truncated_compaction_can_retry_and_export_full_history(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import NoticeWidget
+    from vnag.window import WindowEngine
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    blocked_export = workspace / "existing.md"
+    blocked_export.mkdir()
+    sentinel = blocked_export / "keep.txt"
+    sentinel.write_text("原目录内容", encoding="utf-8")
+    gateway = _TuiFakeGateway([
+        [Delta(id="summary-truncated", content="未完整摘要", finish_reason=FinishReason.LENGTH)],
+        [Delta(id="summary-complete", content="前轮方案已确认", finish_reason=FinishReason.STOP)],
+    ])
+
+    async def scenario(engine: WindowEngine) -> None:
+        profile = Profile(name="压缩恢复测试", prompt="保留原始会话历史", tools=[], compaction_turns=1)
+        assert engine.add_profile(profile)
+        agent = engine.create_agent(profile, save=True, path_policy=policy)
+        agent.rename("归档恢复")
+        agent.set_model("fake-model-a")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+
+        def notices() -> str:
+            return "\n".join(str(widget.render()) for widget in app.query(NoticeWidget))
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            await app._dispatch_user_input("/compact")
+            await _wait_for(lambda: not app._is_busy(), pilot)
+            assert "没有可压缩的历史上下文" in notices()
+            assert gateway.requests == []
+
+            agent.messages.extend([
+                Message(role=Role.USER, content="原始方案细节"),
+                Message(role=Role.ASSISTANT, content="保留最初答复"),
+                Message(role=Role.USER, content="确认当前方案"),
+                Message(role=Role.ASSISTANT, content="最近一轮答复"),
+            ])
+            agent.save_session()
+            original = engine.export_session(agent.id)
+            revision = agent.storage_revision
+
+            await app._dispatch_user_input("/compact")
+            await _wait_for(lambda: not app._is_busy(), pilot)
+            assert "上下文压缩失败" in notices() and "截断" in notices()
+            assert engine.export_session(agent.id) == original
+            assert agent.storage_revision == revision
+
+            await app._dispatch_user_input("/compact")
+            await _wait_for(lambda: not app._is_busy(), pilot)
+            compressed = engine.export_session(agent.id)
+            assert compressed.messages == original.messages
+            assert compressed.summary == "前轮方案已确认"
+            assert compressed.offset == 3
+            assert compressed.history_epoch == original.history_epoch + 1
+            assert len(gateway.requests) == 2
+
+            await app._dispatch_user_input("/export existing.md")
+            assert "导出失败" in notices()
+            assert sentinel.read_text(encoding="utf-8") == "原目录内容"
+            assert {entry.name for entry in workspace.iterdir()} == {"existing.md"}
+
+            await app._dispatch_user_input("/export recovered.md")
+            markdown = (workspace / "recovered.md").read_text(encoding="utf-8")
+            assert all(text in markdown for text in ("前轮方案已确认", "原始方案细节", "最近一轮答复"))
+            assert "未完整摘要" not in markdown
+            assert engine.export_session(agent.id) == compressed
+
+    with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def test_tui_busy_command_preserves_draft_and_quit_waits_for_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import ComposerArea
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockingGateway(_TuiFakeGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            entered.set()
+            assert release.wait(5)
+            yield from super().stream(request)
+
+    gateway = _BlockingGateway()
+
+    async def scenario(engine: AgentEngine) -> None:
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True, path_policy=policy)
+        agent.set_model("fake-model-a")
+        agent.rename("运行中")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+        exit_app = Mock(wraps=app.exit)
+        monkeypatch.setattr(app, "exit", exit_app)
+        notice = Mock(wraps=app.notify)
+        monkeypatch.setattr(app, "notify", notice)
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            try:
+                composer = app.query_one(ComposerArea)
+                composer.load_text("等待网关返回")
+                await pilot.press("enter")
+                await _wait_for(entered.is_set, pilot)
+                assert app._runner.is_chat_running
+
+                composer.load_text("/new")
+                composer.move_cursor(composer.document.end)
+                await _wait_for(lambda: composer.slash_popup_visible, pilot)
+                await pilot.press("escape")
+                assert not composer.slash_popup_visible
+                assert composer.text == "/new" and not agent.aborted
+
+                composer.load_text("/new 仍在运行")
+                composer.move_cursor(composer.document.end)
+                await pilot.press("enter")
+                await _wait_for(
+                    lambda: any("输入草稿已保留" in call.args[0] for call in notice.call_args_list),
+                    pilot,
+                )
+                assert composer.text == "/new 仍在运行"
+                assert app.agent is agent
+                assert [meta.id for meta in engine.list_session_metas()] == [agent.id]
+                assert app._prompt_history.entries == ["等待网关返回"]
+
+                await pilot.press("ctrl+q")
+                assert app._shutting_down and agent.aborted and app._runner.is_running
+                assert not app._runner.wait_idle(timeout=0)
+                timer = app._quit_timer
+                assert timer is not None
+                await app.action_quit_app()
+                assert app._quit_timer is timer
+                exit_app.assert_not_called()
+            finally:
+                release.set()
+
+            # 必须在 run_test 自动卸载之前观察到应用自行退出。
+            await _wait_for(lambda: exit_app.called, pilot, timeout=2.0)
+            exit_app.assert_called_once_with()
+            assert app._quit_timer is None and not app._runner.is_running
+
+        assert app._foreground_idle_on_unmount
+        assert not app._runner.is_running
+        assert not app._gate.has_pending
+
+    with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def test_tui_history_search_deduplicates_but_restores_multiline_text(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from textual.widgets import Input, OptionList
+
+    from vnag.tui.app import VnagApp
+    from vnag.tui.modals import PickerModal
+    from vnag.tui.widgets import ComposerArea
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    gateway = _TuiFakeGateway()
+    previous = "首行 " + "长文本" * 80 + "\n唯一检索标记"
+
+    async def scenario(engine: AgentEngine) -> None:
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, path_policy=policy)
+        history = PromptHistory(home)
+        for text in (previous, "另一条输入", previous):
+            history.record(text)
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            composer = app.query_one(ComposerArea)
+            composer.load_text("尚未提交的草稿")
+            await pilot.press("ctrl+r")
+            await _wait_for(lambda: isinstance(app.screen, PickerModal), pilot)
+            modal = app.screen
+            options = modal.query_one("#picker-list", OptionList)
+            assert options.option_count == 2
+            assert "…" in str(options.get_option_at_index(0).prompt)
+            await pilot.press("ctrl+r")
+            assert app.screen is modal
+            await pilot.press("escape")
+            assert composer.text == "尚未提交的草稿"
+
+            await pilot.press("ctrl+r")
+            await _wait_for(lambda: isinstance(app.screen, PickerModal), pilot)
+            app.screen.query_one("#picker-filter", Input).value = "唯一检索标记"
+            await _wait_for(lambda: app.screen.query_one("#picker-list", OptionList).option_count == 1, pilot)
+            await pilot.press("enter")
+            await _wait_for(lambda: composer.text == previous, pilot)
+            assert gateway.requests == []
+            assert PromptHistory(home).entries == [previous, "另一条输入", previous]
+
+    with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def test_tui_gateway_and_model_changes_recheck_persisted_reasoning(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from textual.widgets import Input, OptionList
+
+    from vnag.cli.bootstrap import get_cli_value
+    from vnag.tui.app import VnagApp
+    from vnag.tui.modals import PickerModal
+    from vnag.tui.widgets import NoticeWidget
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    primary = _TuiFakeGateway(models=[ModelInfo(id="shared", reasoning_efforts=["high"])])
+    peer = _TuiFakeGateway(
+        gateway_name="Peer",
+        models=[
+            ModelInfo(id="shared", reasoning_efforts=["low"]),
+            ModelInfo(id="detailed", reasoning_efforts=["high"]),
+        ],
+    )
+
+    async def scenario(engine: AgentEngine) -> None:
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True, path_policy=policy)
+        agent.set_model("shared")
+        agent.set_reasoning_effort("high")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            await app._dispatch_user_input("/gateway Peer")
+            persisted = engine.export_session(agent.id)
+            assert (persisted.gateway_name, persisted.model, persisted.reasoning_effort) == ("Peer", "shared", None)
+            assert get_cli_value("gateway_name", home_dir=home) == "Peer"
+
+            await app._dispatch_user_input("/reasoning")
+            await _wait_for(lambda: isinstance(app.screen, PickerModal), pilot)
+            modal = app.screen
+            options = modal.query_one("#picker-list", OptionList)
+            assert options.option_count == 2
+            await pilot.press("shift+tab")
+            assert app.screen is modal and agent.session.reasoning_effort is None
+            modal.query_one("#picker-filter", Input).value = "low"
+            await _wait_for(lambda: options.option_count == 1, pilot)
+            await pilot.press("enter")
+            await _wait_for(lambda: agent.session.reasoning_effort == "low" and not app._is_busy(), pilot)
+
+            await app._dispatch_user_input("/reasoning high")
+            assert any("不支持推理档位" in str(widget.render()) for widget in app.query(NoticeWidget))
+            assert engine.export_session(agent.id).reasoning_effort == "low"
+
+            await app._dispatch_user_input("/model detailed")
+            persisted = engine.export_session(agent.id)
+            assert (persisted.gateway_name, persisted.model, persisted.reasoning_effort) == ("Peer", "detailed", None)
+            assert get_cli_value("model_name", home_dir=home) == "detailed"
+            await app._dispatch_user_input("/reasoning high")
+            assert engine.export_session(agent.id).reasoning_effort == "high"
+            await app._dispatch_user_input("/reasoning default")
+            assert engine.export_session(agent.id).reasoning_effort is None
+
+        assert primary.requests == peer.requests == []
+
+    with closing(AgentEngine(primary, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.add_gateway("Peer", peer)
+        engine.init()
+        asyncio.run(scenario(engine))

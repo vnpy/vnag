@@ -92,6 +92,36 @@ class CancelRequestParams(_ProtocolModel):
     id: int | str | None = None
 
 
+def extract_prompt_text(block: dict[str, Any]) -> str:
+    """提取文本及嵌入资源的提示内容，拒绝不支持的非图片块。"""
+    match block.get("type"):
+        case "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise AcpRpcError(INVALID_PARAMS, "text 内容块缺少字符串 text 字段")
+            return text
+        case "resource_link":
+            name = str(block.get("name") or "")
+            uri = str(block.get("uri") or "")
+            if not uri:
+                raise AcpRpcError(INVALID_PARAMS, "resource_link 缺少 uri 字段")
+            return f"\n[resource_link name={name!r} uri={uri!r}]\n"
+        case "resource":
+            resource = block.get("resource")
+            if not isinstance(resource, dict):
+                raise AcpRpcError(INVALID_PARAMS, "resource 内容块缺少 resource 对象")
+            text = resource.get("text")
+            if not isinstance(text, str):
+                raise AcpRpcError(INVALID_PARAMS, "仅支持文本类型的 embedded resource")
+            uri = str(resource.get("uri") or "")
+            header = f"\n[resource uri={uri!r}]\n" if uri else "\n[resource]\n"
+            return f"{header}{text}\n"
+        case "audio":
+            raise AcpRpcError(INVALID_PARAMS, "当前服务端不支持 audio 输入内容")
+        case block_type:
+            raise AcpRpcError(INVALID_PARAMS, f"不支持的 prompt 内容块类型: {block_type!r}")
+
+
 def extract_permission_option(response: Any) -> str | None:
     """提取客户端选中的权限选项，忽略非法响应和未选中的结果。"""
     if not isinstance(response, dict):

@@ -1453,15 +1453,17 @@ def run_tui(
     try:
         # 2. 续接既有会话或按 CLI 参数与默认配置创建新会话
         try:
-            resumed: TaskAgent | None = resolve_resumed_agent(
+            agent = resolve_resumed_agent(
                 engine,
                 session_id=session_id,
+                explicit_gateway=primary_gateway if gateway.strip() else "",
+                explicit_model=model,
+                explicit_reasoning=reasoning,
                 continue_last=continue_last,
                 path_policy=policy,
                 cwd=resolved_cwd,
             )
-            if resumed is not None:
-                agent: TaskAgent = resumed
+            if agent is not None:
                 apply_agent_overrides(
                     engine,
                     agent,
@@ -1484,9 +1486,10 @@ def run_tui(
                     explicit_model=model,
                     primary_gateway=primary_gateway,
                 )
+                # 覆盖参数校验通过前不落盘，避免非法档位留下空会话并抢占后续续接。
                 agent = engine.create_agent(
                     selected_profile,
-                    save=True,
+                    save=False,
                     gateway_name=primary_gateway,
                     path_policy=policy,
                 )
@@ -1498,6 +1501,8 @@ def run_tui(
                     explicit_reasoning=reasoning,
                     primary_gateway=primary_gateway,
                 )
+                agent.save = True
+                agent.save_session()
         except (RuntimeError, ValueError) as exc:
             sys.stderr.write(f"[vnag] {exc}\n")
             raise SystemExit(EXIT_USAGE) from None

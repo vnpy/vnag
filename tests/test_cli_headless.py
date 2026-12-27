@@ -936,3 +936,48 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     monkeypatch.setattr(sys, "stdin", _FakeTty())
     cli_app.main([])
     assert captured_tui[-1]["permission_mode"] == "auto_edits"
+
+
+def test_entry_usage_version_and_unknown_command(capsys: pytest.CaptureFixture[str]) -> None:
+    from vnag import __version__
+
+    cli_entry.main([])
+    help_text = capsys.readouterr().out
+    assert "vnag --task" in help_text and "acp" in help_text and "tui" in help_text
+    cli_entry.main(["--version"])
+    assert capsys.readouterr().out == f"vnag {__version__}\n"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_entry.main(["unknown"])
+    assert exc_info.value.code == cli_runner.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == "" and "未知命令: unknown" in captured.err and help_text in captured.err
+
+
+@pytest.mark.parametrize("command", ["cli", "acp"])
+def test_entry_help_reaches_subcommand_parser(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli_entry.main([command, "--help"])
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.err == "" and "--home-dir" in captured.out
+    assert ("--enable-image" if command == "acp" else "--task") in captured.out
+
+
+def test_entry_tui_rejects_headless_task(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli_entry.main(["tui", "--task", "不要启动交互窗口"])
+    assert exc_info.value.code == cli_runner.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == "" and "vnag cli --task" in captured.err
+
+
+@pytest.mark.parametrize("command", ["gui", "ui"])
+def test_entry_launches_gui_alias_without_passing_cli_flags(
+    monkeypatch: pytest.MonkeyPatch, command: str,
+) -> None:
+    from unittest.mock import Mock
+
+    desktop = Mock()
+    monkeypatch.setitem(sys.modules, "vnag.__main__", desktop)
+    cli_entry.main([command])
+    desktop.main.assert_called_once_with()

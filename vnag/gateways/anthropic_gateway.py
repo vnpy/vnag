@@ -778,6 +778,7 @@ class AnthropicGateway(BaseGateway):
             usage_acc: Usage = Usage()  # 跨 message_start 与 message_delta 合并累计的用量
             pending_tools: dict[int, _PendingToolCall] = {}  # 按块序号暂存未闭合的 tool_use
             pending_thinking: dict[int, _PendingThinking] = {}  # 按块序号暂存未闭合的思考/密文块
+            last_finish_reason: FinishReason | None = None
 
             try:
                 for stream_event in stream:
@@ -868,38 +869,27 @@ class AnthropicGateway(BaseGateway):
                                     yield Delta(id=response_id, reasoning=[finished_item])
 
                         case "message_delta":
-                            finish_reason: FinishReason = FinishReason.UNKNOWN
-                            if stream_event.delta.stop_reason:
-                                finish_reason = ANTHROPIC_FINISH_REASON_MAP.get(
-                                    stream_event.delta.stop_reason, FinishReason.UNKNOWN
-                                )
-
-                            usage_acc = _merge_anthropic_usage(
-                                getattr(stream_event, "usage", None),
-                                base=usage_acc,
-                            )
-                            delta = Delta(
-                                id=response_id,
-                                finish_reason=finish_reason,
-                                usage=usage_acc.model_copy(),
+                            # 用量是累计快照。仅覆盖本次提供的字段，保留先前的缓存统计和结束原因。
+                            usage_acc = _merge_anthropic_usage(getattr(stream_event, "usage", None), base=usage_acc)
+                            last_finish_reason = ANTHROPIC_FINISH_REASON_MAP.get(
+                                stream_event.delta.stop_reason or "",
+                                last_finish_reason or FinishReason.UNKNOWN,
                             )
 
-                            if pending_tools:
-                                delta.tool_calls = [
-                                    pending_tools[tool_idx].to_tool_call()
-                                    for tool_idx in sorted(pending_tools)
-                                ]
-                                pending_tools.clear()
+                        case "message_stop":
+                            break
 
-                                # 部分兼容端点在输出工具调用时仍回报 end_turn，统一修正为 TOOL_CALLS；
-                                # 保留 LENGTH 以免遮蔽输出截断导致的残缺参数
-                                if finish_reason not in {
-                                    FinishReason.TOOL_CALLS,
-                                    FinishReason.LENGTH,
-                                }:
-                                    delta.finish_reason = FinishReason.TOOL_CALLS
-
-                            yield delta
+                # 有些兼容端点只发 message_delta 就结束流。两种结束路径都只结算一次。
+                if last_finish_reason is not None:
+                    calls = [pending_tools[index].to_tool_call() for index in sorted(pending_tools)]
+                    if calls and last_finish_reason != FinishReason.LENGTH:
+                        last_finish_reason = FinishReason.TOOL_CALLS
+                    yield Delta(
+                        id=response_id,
+                        finish_reason=last_finish_reason,
+                        usage=usage_acc,
+                        tool_calls=calls or None,
+                    )
             finally:
                 if hasattr(stream, "close"):
                     stream.close()

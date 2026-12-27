@@ -1,6 +1,6 @@
 """CLI / TUI / ACP 共享的无头引擎引导、配置持久化与只读权限判定（零 TUI/GUI 重依赖）。"""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ from ..engine import AgentEngine, TaskManager
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways import get_gateway_class, get_gateway_names
 from ..mcp import McpServerConfig
-from ..object import ModelInfo, Profile, ToolCall
+from ..object import ModelInfo, Profile, Session, SessionMeta, ToolCall
 from ..policy import (
     VALID_PERMISSION_MODES as VALID_PERMISSION_MODES,
     WORKSPACE_EDIT_TOOLS as WORKSPACE_EDIT_TOOLS,
@@ -223,32 +223,43 @@ def resolve_resumed_agent(
     continue_last: bool = False,
     path_policy: PathPolicy | None = None,
     cwd: Path | None = None,
+    explicit_gateway: str = "",
+    explicit_model: str = "",
+    explicit_reasoning: str = "",
 ) -> TaskAgent | None:
-    """按 ID 或最近更新时间恢复当前工作区的会话。会话未绑定目录或不在当前工作区时显式拒绝。"""
+    """按 ID 或最近更新时间恢复当前工作区的会话，在读取正文前校验显式推理档位。"""
     target_cwd = cwd or (path_policy.cwd if path_policy is not None else Path.cwd())
+
+    candidates: Iterable[SessionMeta]
     if cleaned_id := session_id.strip():
-        meta = engine.get_session_meta(cleaned_id)
-        if meta is None:
+        selected = engine.get_session_meta(cleaned_id)
+        if selected is None:
             raise ValueError(f"未找到会话: {cleaned_id}")
-
-        _check_session_workspace(meta.cwd, target_cwd)
-        resumed = engine.get_agent(cleaned_id, path_policy=path_policy)
-        if resumed is None:
-            raise ValueError(f"未找到会话: {cleaned_id}")
-
-        _check_session_workspace(resumed.session.cwd, target_cwd)
-        return resumed
-
-    if not continue_last:
+        _check_session_workspace(selected.cwd, target_cwd)
+        candidates = (selected,)
+    elif continue_last:
+        candidates = (
+            meta for meta, _ in engine.list_persisted_sessions()
+            if matches_session_workspace(meta.cwd, target_cwd)
+        )
+    else:
         return None
 
-    for meta, _ in engine.list_persisted_sessions():
-        if matches_session_workspace(meta.cwd, target_cwd):
-            loaded = engine.get_agent(meta.id, path_policy=path_policy)
-            if loaded is not None:
-                _check_session_workspace(loaded.session.cwd, target_cwd)
-                return loaded
+    effort = explicit_reasoning.strip()
+    for meta in candidates:
+        # 冷加载动态预设可能追加环境变更通知，必须先根据会话头拒绝非法档位。
+        if effort.lower() not in ("", "default"):
+            _resolve_override_target(
+                engine, meta, home_dir=engine.home_dir, gateway=explicit_gateway,
+                model=explicit_model, effort=effort,
+            )
+        agent = engine.get_agent(meta.id, path_policy=path_policy)
+        if agent is not None:
+            _check_session_workspace(agent.session.cwd, target_cwd)
+            return agent
 
+    if cleaned_id:
+        raise ValueError(f"未找到会话: {cleaned_id}")
     raise ValueError("当前工作区没有可继续的会话，请省略 --continue 新建会话")
 
 
@@ -268,6 +279,33 @@ def _check_session_workspace(stored_cwd: str, current_cwd: Path) -> None:
     raise ValueError(f"会话属于其他工作区，请将执行目录切换到 {directory}")
 
 
+def _resolve_override_target(
+    engine: AgentEngine,
+    session: Session | SessionMeta,
+    *,
+    home_dir: Path,
+    gateway: str,
+    model: str,
+    effort: str,
+) -> tuple[str, str]:
+    """从会话头或已加载的会话解析目标路由，校验通过前不改动会话。"""
+    current_gateway = session.gateway_name or engine.default_gateway_name
+    target_gateway = gateway or current_gateway
+    gateway_changed = target_gateway != current_gateway
+    target_model = model.strip() or ("" if gateway_changed else session.model)
+    if not target_model:
+        target_model = resolve_initial_model(
+            engine, home_dir=home_dir, explicit_gateway=gateway if gateway_changed else "",
+            primary_gateway=target_gateway,
+        )
+    if (
+        effort and effort.lower() != "default"
+        and not is_valid_reasoning_effort(engine, target_gateway, target_model, effort, allow_list_models=True)
+    ):
+        raise ValueError(f"模型 [{target_model or target_gateway}] 不支持推理档位: {effort}")
+    return target_gateway, target_model
+
+
 def apply_agent_overrides(
     engine: AgentEngine,
     agent: TaskAgent,
@@ -278,47 +316,24 @@ def apply_agent_overrides(
     explicit_reasoning: str = "",
     primary_gateway: str = "",
 ) -> None:
-    """
-    将显式 CLI/TUI 覆盖参数应用到会话：换网关时同步解析目标网关模型并清理不兼容推理档位，
-    显式传入无效推理档位时直接抛 `ValueError`（Fail-Loud）。
-    """
-    current_gw: str = agent.gateway_name or engine.default_gateway_name
-    gateway_changed: bool = False
-    if explicit_gateway.strip():
-        target_gw: str = primary_gateway or canonical_gateway_name(explicit_gateway)
-        if target_gw != current_gw:
-            agent.set_gateway(target_gw)
-            current_gw = target_gw
-            gateway_changed = True
-
-    if explicit_model.strip():
-        agent.set_model(explicit_model.strip())
-    elif gateway_changed or not agent.model:
-        fallback_model: str = resolve_initial_model(
-            engine,
-            home_dir=home_dir,
-            explicit_gateway=explicit_gateway if gateway_changed else "",
-            explicit_model="",
-            primary_gateway=current_gw,
-        )
-        if fallback_model:
-            agent.set_model(fallback_model)
-        elif gateway_changed:
-            agent.set_model("")
-
-    if explicit_reasoning.strip():
-        cleaned_effort: str = explicit_reasoning.strip()
-        if cleaned_effort.lower() == "default":
-            agent.set_reasoning_effort(None)
-        else:
-            # 启动时显式指定了档位，允许查询仅在动态目录中声明能力的模型。
-            if not is_valid_reasoning_effort(engine, current_gw, agent.model, cleaned_effort, allow_list_models=True):
-                raise ValueError(f"模型 [{agent.model or current_gw}] 不支持推理档位: {cleaned_effort}")
-            agent.set_reasoning_effort(cleaned_effort)
+    """按目标网关和模型校验显式推理档位，通过后再应用 CLI 或 TUI 的会话覆盖参数。"""
+    gateway = (primary_gateway or canonical_gateway_name(explicit_gateway)) if explicit_gateway.strip() else ""
+    effort = explicit_reasoning.strip()
+    # 列表与正文可能来自不同版本。设置网关和模型会立即保存，须按实际加载的会话复核。
+    target_gateway, target_model = _resolve_override_target(
+        engine, agent.session, home_dir=home_dir, gateway=gateway, model=explicit_model, effort=effort,
+    )
+    gateway_changed = target_gateway != (agent.gateway_name or engine.default_gateway_name)
+    if gateway_changed:
+        agent.set_gateway(target_gateway)
+    if gateway_changed or explicit_model.strip() or target_model != agent.model:
+        agent.set_model(target_model)
+    if effort:
+        agent.set_reasoning_effort(None if effort.lower() == "default" else effort)
     elif (
         gateway_changed
         and agent.session.reasoning_effort
-        and not is_valid_reasoning_effort(engine, current_gw, agent.model, agent.session.reasoning_effort)
+        and not is_valid_reasoning_effort(engine, target_gateway, target_model, agent.session.reasoning_effort)
     ):
         agent.set_reasoning_effort(None)
 

@@ -96,6 +96,13 @@ def _map_finish_reason(raw_reason: Any) -> FinishReason:
     return GEMINI_FINISH_REASON_MAP.get(key, FinishReason.UNKNOWN)
 
 
+def _resolve_finish_reason(mapped: FinishReason, *, has_tool_calls: bool) -> FinishReason:
+    """工具调用可随 STOP 返回，但不能覆盖 MAX_TOKENS 表示的截断。"""
+    if has_tool_calls and mapped != FinishReason.LENGTH:
+        return FinishReason.TOOL_CALLS
+    return mapped
+
+
 class GeminiGateway(BaseGateway):
     """连接 Google AI Studio Gemini API 的网关，支持思考配置、签名回放与函数调用。"""
 
@@ -426,12 +433,8 @@ class GeminiGateway(BaseGateway):
 
                 reasoning.append(item)
 
-        # 结束原因（Gemini 下发 function_call 时常仍标为 STOP，存在工具调用时优先覆盖为 TOOL_CALLS）
-        finish_reason: FinishReason = FinishReason.UNKNOWN
-        if tool_calls:
-            finish_reason = FinishReason.TOOL_CALLS
-        elif candidate:
-            finish_reason = _map_finish_reason(candidate.finish_reason)
+        mapped_reason = _map_finish_reason(candidate.finish_reason) if candidate else FinishReason.UNKNOWN
+        finish_reason = _resolve_finish_reason(mapped_reason, has_tool_calls=bool(tool_calls))
 
         # usage
         usage: Usage = (
@@ -714,10 +717,9 @@ class GeminiGateway(BaseGateway):
         # 尾事件：工具调用、结束原因与最终一次性 usage 快照（无有效终态回退 UNKNOWN，不伪造 STOP）
         yield Delta(
             id=response_id,
-            finish_reason=(
-                FinishReason.TOOL_CALLS
-                if accumulated_tool_calls
-                else last_finish_reason or FinishReason.UNKNOWN
+            finish_reason=_resolve_finish_reason(
+                last_finish_reason or FinishReason.UNKNOWN,
+                has_tool_calls=bool(accumulated_tool_calls),
             ),
             tool_calls=accumulated_tool_calls or None,
             usage=last_usage,

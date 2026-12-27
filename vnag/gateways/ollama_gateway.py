@@ -250,17 +250,11 @@ class OllamaGateway(BaseGateway):
         return tool_calls
 
     def _get_finish_reason(self, done_reason: str | None, has_tool_calls: bool) -> FinishReason:
-        """将 Ollama done_reason 映射为内部 FinishReason。"""
-        # Ollama 产出工具调用时 done_reason 仍上报 stop，优先覆盖为 TOOL_CALLS
-        if has_tool_calls:
+        """工具调用可随 stop 返回，但不能覆盖 length 表示的截断。"""
+        mapped = OLLAMA_FINISH_REASON_MAP.get(done_reason or "", FinishReason.UNKNOWN)
+        if has_tool_calls and mapped != FinishReason.LENGTH:
             return FinishReason.TOOL_CALLS
-
-        if not done_reason:
-            return FinishReason.UNKNOWN
-
-        return OLLAMA_FINISH_REASON_MAP.get(
-            done_reason, FinishReason.UNKNOWN
-        )
+        return mapped
 
     def init(self, setting: dict[str, Any]) -> bool:
         """初始化连接和内部服务组件，返回是否成功。"""

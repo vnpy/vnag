@@ -392,6 +392,9 @@ def run_headless_cli(
             resumed_agent: TaskAgent | None = resolve_resumed_agent(
                 engine,
                 session_id=session_id,
+                explicit_gateway=primary_gateway if gateway.strip() else "",
+                explicit_model=model,
+                explicit_reasoning=reasoning,
                 continue_last=continue_last,
                 path_policy=policy,
                 cwd=resolved_cwd,
@@ -423,9 +426,10 @@ def run_headless_cli(
                     explicit_model=model,
                     primary_gateway=primary_gateway,
                 )
+                # 覆盖参数校验通过前不落盘，避免非法档位留下空会话并抢占 --continue。
                 agent = engine.create_agent(
                     selected_profile,
-                    save=save,
+                    save=False,
                     gateway_name=primary_gateway,
                     approve=approve_fn,
                     ask_handler=_reject_headless_ask,
@@ -440,6 +444,9 @@ def run_headless_cli(
                     explicit_reasoning=reasoning,
                     primary_gateway=primary_gateway,
                 )
+                if save:
+                    agent.save = True
+                    agent.save_session()
 
             result: HeadlessResult = run_headless_agent(
                 agent,

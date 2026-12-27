@@ -188,3 +188,80 @@ def test_read_version_line_cannot_be_displaced_by_path(workspace: Path) -> None:
     name = "first\nsecond"
     (workspace / name).write_bytes(b"content")
     assert file_tools.read(name).split("\n")[1] == "version: " + sha256(b"content").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("hunk", "message"),
+    [
+        ([], "至少需要一个 hunk"),
+        (["@@", "@@", "+new"], "hunk 不能为空"),
+        (["@@", "*** End of File"], "hunk 不能为空"),
+        (["@@", "unmarked"], "预期上下文"),
+        (["@@", "-tail", "*** End of File", "+late"], "后预期为 '@@'"),
+        (["@@ missing", "+new"], "未定位到上下文"),
+        (["@@", "-head", "-tail", "-extra"], "hunk 匹配失败"),
+        (["@@", "-tail", "+new", "@@", "-head", "*** End of File"], "hunk 匹配失败"),
+    ],
+)
+def test_invalid_hunk_aborts_earlier_add(workspace: Path, hunk: list[str], message: str) -> None:
+    target = workspace / "existing"
+    target.write_bytes(b"head\r\ntail")
+    version = sha256(target.read_bytes()).hexdigest()
+    patch = _patch(
+        "*** Add File: other", "+new", "*** Update File: existing",
+        f"*** Expected Version: {version}", *hunk,
+    )
+    with pytest.raises(ToolError, match=message):
+        file_tools.apply_patch(patch)
+    assert list(workspace.iterdir()) == [target]
+    assert target.read_bytes() == b"head\r\ntail"
+
+
+@pytest.mark.parametrize(("first", "second"), [("file", "file/child"), ("file/child", "file")])
+def test_patch_rejects_file_directory_conflict_before_creating_paths(
+    workspace: Path, first: str, second: str,
+) -> None:
+    patch = _patch(f"*** Add File: {first}", "+one", f"*** Add File: {second}", "+two")
+    with pytest.raises(ToolError, match="操作 2 .*结构冲突"):
+        file_tools.apply_patch(patch)
+    assert not list(workspace.iterdir())
+
+
+def test_patch_eof_anchors_last_duplicate_and_preserves_line_endings(workspace: Path) -> None:
+    target = workspace / "note"
+    target.write_bytes(b"old\r\nmiddle\r\nold")
+    version = sha256(target.read_bytes()).hexdigest()
+    patch = _patch(
+        "*** Update File: note", f"*** Expected Version: {version}",
+        "-old", "+new", "*** End of File", "", "@@", "+added",
+    )
+    file_tools.apply_patch(patch)
+    assert target.read_bytes() == b"old\r\nmiddle\r\nnew\r\nadded"
+
+
+def test_patch_tolerates_trailing_empty_context_but_never_drops_a_deletion(workspace: Path) -> None:
+    target = workspace / "note"
+    target.write_bytes(b"old\n")
+    version = sha256(target.read_bytes()).hexdigest()
+    lines = ("*** Update File: note", f"*** Expected Version: {version}", "@@", "-old", "+new")
+    with pytest.raises(ToolError, match="hunk 匹配失败"):
+        file_tools.apply_patch(_patch(*lines, "-"))
+    assert target.read_bytes() == b"old\n"
+    file_tools.apply_patch(_patch(*lines, " "))
+    assert target.read_bytes() == b"new\n"
+
+
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [
+        ("", "第 1 行.*Begin Patch"),
+        ("\n<<EOF\n*** Bad\n*** Add File: file\n*** End Patch\nEOF", "第 3 行.*Begin Patch"),
+        ("*** Begin Patch\n*** Add File: file\n+partial", "第 3 行.*End Patch"),
+        (_patch("+orphan"), "第 2 行.*预期 Add/Delete/Update"),
+        (_patch("*** Add File: file", "unmarked"), "第 3 行.*新增文件行"),
+    ],
+)
+def test_patch_reports_original_syntax_error_line(workspace: Path, patch: str, message: str) -> None:
+    with pytest.raises(ToolError, match=message):
+        file_tools.apply_patch(patch)
+    assert not list(workspace.iterdir())

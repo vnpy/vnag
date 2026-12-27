@@ -1108,3 +1108,47 @@ def test_engine_execute_tool_validation_error_drives_model_self_correction(
     assert "mode" in first_res.content
     assert gw.requests[2].messages[-1].tool_results[0].is_error is False
     assert gw.requests[2].messages[-1].tool_results[0].content == "loose:alpha,beta"
+
+
+def test_cancel_between_submissions_keeps_completed_read_and_skips_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import Future
+    from contextlib import closing
+
+    started: list[int] = []
+    submitted = 0
+
+    @tool(name="read-number", concurrency_safe=True)
+    def read_number(number: int) -> str:
+        started.append(number)
+        return f"结果 {number}"
+
+    class _CancelAfterRead(ThreadPoolExecutor):
+        def submit[Result, **P](
+            self, fn: Callable[P, Result], /, *args: P.args, **kwargs: P.kwargs,
+        ) -> Future[Result]:
+            nonlocal submitted
+            future = super().submit(fn, *args, **kwargs)
+            # 固定在第一个任务完成、主线程尚未提交第二项时取消，保留真实工作线程和结果。
+            future.result(timeout=5)
+            submitted += 1
+            agent.abort_stream()
+            return future
+
+    monkeypatch.setattr(agent_mod, "ThreadPoolExecutor", _CancelAfterRead)
+    calls = [ToolCall(id=f"call-{i}", name=read_number.name, arguments={"number": i}) for i in (1, 2)]
+    gateway = _ScriptedGateway([[Delta(id="step", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)]])
+    with closing(AgentEngine(gateway, home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
+        engine.register_tool(read_number)
+        profile = Profile(name="提交间取消", prompt="系统", tools=[read_number.name])
+        agent = engine.create_agent(profile, save=True)
+        agent.set_model("mock")
+        list(agent.stream("读取两个数"))
+        assert submitted == 1 and started == [1]
+        saved = engine.export_session(agent.id)
+        first, second = [result for message in saved.messages for result in message.tool_results]
+        assert first.id == "call-1" and not first.is_error and first.content == "结果 1"
+        assert second.id == "call-2" and second.is_error and "未执行" in second.content
+        assert not engine.pending_calls(agent.id)
