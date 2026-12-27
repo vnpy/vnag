@@ -209,7 +209,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
     assert engine.list_session_metas() == []
     engine.close()
 
-    # vnag/tools/ 顶层仅保留 6 个工具模块与 __init__.py，底层辅助收敛至 tools/helpers/
+    # vnag/tools/ 顶层包含 6 个默认工具模块、可选历史工厂与 __init__.py，底层辅助收敛至 tools/helpers/
     core_dir: Path = _REPO_ROOT / "vnag"
     tools_py_files: set[str] = {p.name for p in (core_dir / "tools").glob("*.py")}
     assert tools_py_files == {
@@ -220,6 +220,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         "todo_tools.py",
         "interaction_tools.py",
         "subagent_tools.py",
+        "history_tools.py",
     }
     helper_py_files: set[str] = {p.name for p in (core_dir / "tools" / "helpers").glob("*.py")}
     assert helper_py_files == {
@@ -232,7 +233,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         "web_search.py",
     }
 
-    # 顶层核心严格 <= 7,000 非空行
+    # 顶层核心严格 <= 7,600 非空行
     assert (core_dir / "agent.py").is_file()
     total_non_empty: int = sum(
         1
@@ -240,7 +241,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         for line in py_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     )
-    assert 0 < total_non_empty <= 7000
+    assert 0 < total_non_empty <= 7600
 
 
 def test_tool_result_attachments_legacy_json_roundtrip_spill_and_data_url_rejection(

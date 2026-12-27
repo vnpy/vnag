@@ -250,7 +250,7 @@ def test_tracer_failure_only_closes_started_calls_once(
         assert [result.id for result in results] == ["a", "b"]
         assert all(result.is_error == (fail_at != "end") for result in results)
         validate_fork_prefix(agent.messages, len(agent.messages))
-        saved = Session.model_validate_json((engine.session_dir / f"{agent.id}.json").read_bytes())
+        saved = engine.export_session(agent.id)
         assert saved.messages == agent.messages
     finally:
         engine.close()
@@ -478,14 +478,11 @@ def test_repeat_call_limit_propagates_as_fatal_error_in_subagent_and_agent_tool(
 
 
 def test_user_input_persisted_immediately_before_first_llm_step_and_survives_crash(tmp_path: Path) -> None:
-    session_file_seen_mid_step: dict[str, Any] = {}
+    mid_msgs: list[Message] = []
 
     def _failing_first_step(_request: Request) -> Generator[Delta]:
-        # 在首步 LLM 推理尚未产出任何帧、且即将抛错崩溃时，核查磁盘 JSON 已含用户输入
-        path = engine.session_dir / f"{agent.id}.json"
-        assert path.is_file()
-        loaded = Session.model_validate_json(path.read_text(encoding="utf-8"))
-        session_file_seen_mid_step["messages"] = loaded.messages
+        # 在首步推理抛错前读取已提交内容，确认用户输入已落盘。
+        mid_msgs.extend(engine.export_session(agent.id).messages)
         raise RuntimeError("模拟首步推理期崩退")
         yield  # pragma: no cover
 
@@ -498,12 +495,11 @@ def test_user_input_persisted_immediately_before_first_llm_step_and_survives_cra
         with pytest.raises(RuntimeError, match="模拟首步推理期崩退"):
             list(agent.stream("不能丢失的超长用户需求", attachments=[att]))
 
-        mid_msgs: list[Message] = session_file_seen_mid_step["messages"]
         assert mid_msgs[-1].role == Role.USER
         assert mid_msgs[-1].content == "不能丢失的超长用户需求"
         assert len(mid_msgs[-1].attachments) == 1
 
-        reloaded = Session.model_validate_json((engine.session_dir / f"{agent.id}.json").read_text(encoding="utf-8"))
+        reloaded = engine.export_session(agent.id)
         assert reloaded.messages[-1].role == Role.USER
         assert reloaded.messages[-1].content == "不能丢失的超长用户需求"
     finally:

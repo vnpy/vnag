@@ -7,7 +7,6 @@ import pytest
 
 from vnag.agent import AgentTool, TaskAgent
 from vnag.constant import FinishReason, Role
-import vnag.engine as engine_mod
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import (
@@ -21,6 +20,7 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
+from vnag.storage import SessionStore
 
 
 class _MultiScriptedGateway(BaseGateway):
@@ -193,7 +193,7 @@ def test_gateway_registry_add_get_list_and_fail_loud(tmp_path: Path) -> None:
             engine.create_agent(profile, save=True, gateway_name=missing_name)
 
     assert engine.get_all_agents() == []
-    assert not engine.session_dir.exists()
+    assert engine.list_persisted_sessions() == []
 
 
 def test_list_models_per_gateway_cache_isolation_and_error_retry(tmp_path: Path) -> None:
@@ -277,14 +277,14 @@ def test_engine_stream_routing_and_legacy_session_json_compat(tmp_path: Path) ->
             {"role": "assistant", "content": "历史回答"},
         ],
     }
-    session_file: Path = tmp_path / "session" / f"{legacy_payload['id']}.json"
-    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file: Path = tmp_path / f"{legacy_payload['id']}.json"
     session_file.write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
 
     parsed: Session = Session.model_validate(legacy_payload)
     assert parsed.gateway_name == ""
 
     engine.init()
+    assert engine.import_session(session_file) is True
     loaded: TaskAgent | None = engine.get_agent(legacy_payload["id"])
     assert loaded is not None
     assert loaded.gateway_name == ""
@@ -377,28 +377,27 @@ def test_task_agent_gateway_switch_epoch_projection_and_same_protocol_instances(
     agent.set_gateway("anthropic-b")
     assert agent.session.history_epoch == 1
 
-    # 尝试切换未注册网关 Fail-Loud 且不破坏当前内存状态与磁盘会话文件
-    session_file: Path = engine.session_dir / f"{agent.id}.json"
-    disk_bytes_before: bytes = session_file.read_bytes()
+    # 尝试切换未注册网关时显式失败，内存状态和已提交的会话保持原值
+    committed_before: Session = engine.export_session(agent.id)
     with pytest.raises(ValueError, match="未注册"):
         agent.set_gateway("NonExistent")
     with pytest.raises(ValueError, match="未注册"):
         agent.set_gateway("   ")
     assert agent.gateway_name == "anthropic-b"
     assert agent.session.history_epoch == 1
-    assert session_file.read_bytes() == disk_bytes_before
+    assert engine.export_session(agent.id) == committed_before
 
     # 模拟写盘失败：异常向上传播，同时内存 gateway_name 与 history_epoch 完整回滚，与磁盘保持一致
-    def _fail_write_text_atomic(path: Path, content: str) -> None:
+    def _fail_save(_store: SessionStore, _session: Session, *args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(engine_mod, "write_text_atomic", _fail_write_text_atomic)
+    monkeypatch.setattr(SessionStore, "save", _fail_save)
     with pytest.raises(OSError, match="disk full"):
         agent.set_gateway("anthropic-a")
     monkeypatch.undo()
     assert agent.gateway_name == "anthropic-b"
     assert agent.session.history_epoch == 1
-    assert session_file.read_bytes() == disk_bytes_before
+    assert engine.export_session(agent.id) == committed_before
 
     assert agent.invoke("第三问").content == "次网关答复1"
     assert len(secondary.requests) == 1

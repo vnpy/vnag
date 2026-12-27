@@ -9,14 +9,14 @@ from typing import TextIO
 
 from PySide6 import QtCore, QtGui, QtWebEngineCore, QtWebEngineWidgets, QtWidgets
 
-from ..utility import TEMP_DIR
+from ..utility import get_default_home_dir
 from .setting import load_font_family, load_ui_font_px
 
 
 # Windows 下通过 pythonw.exe 无控制台启动时 stdout/stderr 为 None，
 # 直接打印或库写入会报错，因此统一重定向到临时目录下的日志文件兜底
 if sys.executable.endswith("pythonw.exe"):
-    pythonw_log_folder: Path = TEMP_DIR.joinpath("pythonw_log")
+    pythonw_log_folder: Path = get_default_home_dir() / "pythonw_log"
     pythonw_log_folder.mkdir(parents=True, exist_ok=True)
 
     file_name: str = datetime.now().strftime("%Y%m%d_%H%M%S.log")

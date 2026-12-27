@@ -42,13 +42,13 @@ python examples/agent/run_fork_and_effort.py
 
 ## 原理
 
-### JSON 会话与原子落盘
+### SQLite 会话与事务
 
-`create_agent(profile, save=True)` 创建的会话会写到 `<home_dir>/session/<会话ID>.json`，内容就是 `Session.model_dump_json(indent=4)`。会话 ID 由 `AgentEngine._generate_session_id()` 按 `年月日_时分秒_微秒` 生成。
+`create_agent(profile, save=True)` 把会话写入 `<home_dir>/sessions.db`。只有首次写入才创建数据库。`save=False` 的会话保留在内存中。会话 ID 由 `AgentEngine._generate_session_id()` 按 `年月日_时分秒_微秒` 生成。
 
-会话写盘成功只说明会话文件已保存。重启后，`engine.get_agent()` 还要按名称找到对应的 Profile 才能恢复会话。示例先用 `engine.add_profile(profile)` 持久化自定义 Profile，再创建会话。仅把临时 Profile 传给 `create_agent()` 不会自动保存这份配置。
+会话与 Profile 分开保存。重启后，`engine.get_agent()` 还要按名称找到对应的 Profile 才能恢复会话。示例先用 `engine.add_profile(profile)` 持久化自定义 Profile，再创建会话。仅把临时 Profile 传给 `create_agent()` 不会自动保存这份配置。
 
-写盘使用 `vnag/utility.py` 的 `write_text_atomic()`：先在同一目录写临时文件，`flush` 加 `fsync` 后再 `os.replace` 替换。进程在写盘中途崩溃，磁盘上要么是旧文件，要么是新文件，不会出现半截 JSON。
+`sessions` 表存放会话头和更新时间，`messages` 按会话和序号保存原文。每次保存都在一个事务内更新会话头、版本和变更的消息。Profile 继续使用独立 JSON 文件。
 
 `TaskAgent` 在这些时刻调用 `save_session()`：
 
@@ -60,11 +60,37 @@ python examples/agent/run_fork_and_effort.py
 | 本轮结束 | `_finalize_stream()` | 最终状态 |
 | 改名、切模型、切网关、切推理强度 | `rename`、`set_model`、`set_gateway`、`set_reasoning_effort` | 会话属性变化 |
 
-`session/_index.json` 是可重建的元数据索引。`engine.list_session_metas()` 只读索引就能列出全部会话（ID、名称、Profile、网关、模型、父会话），不必加载正文；`engine.get_agent(session_id)` 才真正读入完整历史。索引丢失或版本不匹配时会自动全量重建。
+浏览历史时，`engine.list_session_metas()` 仅读取元数据。`engine.get_agent(session_id)` 加载完整可变列表。为了支持 SDK 原地编辑，保存时仍需对照完整列表。只查看最近一页可调用下列接口。
+
+```python
+latest = engine.read_session_page(session_id, limit=100)
+if latest:
+    earlier = engine.read_session_page(session_id, before=latest[0][0], limit=100)
+```
+
+每项为 `(seq, Message)`，按时间正序返回。`before` 不含该序号，每页允许 1 至 1,000 条。分页可能切开工具批次。中间插入或删除历史后请从最新页重新读取。分叉仍按包含系统消息的前缀条数计算。
+
+迁移旧 JSON 用 `engine.import_session(path)`。读取独立的已提交快照用 `engine.export_session(session_id)`。完整示例见迁移指南。
 
 :::{warning}
-原子写盘只保证单个文件完整，不提供跨进程互斥。两个引擎实例（例如同时打开的 GUI 和 CLI）基于各自的旧快照保存同一个会话时，后写的一方会覆盖先写的一方。请避免多个进程同时写同一个运行目录里的同一会话。
+持久会话在推理和压缩期间独占执行权。其他进程仍可读取已提交的快照，竞争执行、保存或删除会收到 `RuntimeError`。不同会话可以继续使用。请把运行目录放在支持文件锁的本机磁盘上。
 :::
+
+### 活动窗口与故障恢复
+
+GUI、CLI、TUI 和 ACP 使用 `vnag.window.WindowEngine`。它的 `get_agent()` 返回活动窗口，`messages` 只含系统消息、必要锚点和摘要后的历史。查看全局位置请用 `agent.message_count` 和 `agent.history_offset`。窗口中的消息由引擎维护。需要任意编辑历史时请先关闭窗口实例，再用普通 `AgentEngine` 加载完整列表。
+
+已有窗口记录通常只读取少量锚点和尾部。JSON 导入或完整列表编辑后的首次恢复需要重建窗口。未纳入摘要的消息超过 1,024 条时会停止恢复，请先在普通 SDK 中加载会话并调用 `agent.compact()`，确认压缩成功后再重开。压缩会调用模型。原文仍可以分页读取。
+
+若进程在工具调用期间退出，工具可能已经生效。宿主会阻止直接续聊，避免重复执行。可用同一运行目录下的引擎查询。
+
+```python
+pending = engine.pending_calls(session_id)
+for call_id, name in pending:
+    print(call_id, name)
+```
+
+**先核实工具是否已经生效。** 确认完成后，取当前会话的 `agent.storage_revision`，调用 `engine.acknowledge_pending(session_id, revision=agent.storage_revision)`，释放实例并重新加载。确认操作清除未决标记，不会重派工具或补造结果。下一轮请告诉模型核实结论。
 
 ### `fork()`：从平衡前缀分支
 
@@ -108,13 +134,13 @@ python examples/agent/run_fork_and_effort.py
 | `TaskAgent.save_session`、`fork`、`steer`、`clear_steers`、`abort_stream` | `vnag/agent.py` | 持久化、分支、转向、取消 |
 | `TaskAgent._commit_next_steer`、`_drain_unconsumed_steers_warning` | `vnag/agent.py` | 转向注入与丢弃告警 |
 | `AgentEngine.fork_agent`、`get_agent`、`list_session_metas`、`list_persisted_sessions`、`delete_agent` | `vnag/engine.py` | 会话生命周期 |
-| `SessionIndexStore`、`SESSION_INDEX_FILENAME` | `vnag/storage.py` | 索引与正文的读写 |
+| `SessionStore` | `vnag/storage.py` | 索引与正文的读写 |
 | `write_text_atomic`、`write_json_atomic` | `vnag/utility.py` | 原子写盘 |
 | `validate_fork_prefix` | `vnag/compaction.py` | 平衡前缀校验 |
 
 ## 断点观察点
 
-- 在 `SessionIndexStore.save_agent_session` 打断点，看 `file_path` 和写入内容。
+- 在 `SessionStore.save` 打断点，检查提交前的版本和变更消息。
 - 在 `TaskAgent.fork` 里观察 `prefix_len`、`new_session.history_epoch` 与 `effective_path_policy.spill_dir`。
 - 在另一个线程调用 `steer()` 后，在 `_commit_next_steer` 打断点，看 `prefix_len` 与 `remaining`。
 

@@ -29,7 +29,6 @@ from vnag.object import (
     Profile,
     Request,
     Response,
-    Session,
     ToolCall,
     ToolError,
     ToolResult,
@@ -961,12 +960,9 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
 
     # 3. save=True 在工具批次闭合后立即增量原子落盘；save=False 全程零落盘
     mid_stream_snapshots: list[int] = []
-    session_file_holder: list[Path] = []
 
     def _inspect_disk_on_step2(_req: Request) -> Generator[Delta]:
-        path: Path = session_file_holder[0]
-        assert path.is_file()
-        persisted = Session.model_validate_json(path.read_text(encoding="utf-8"))
+        persisted = eng_save.export_session(ag_save.id)
         mid_stream_snapshots.append(len(persisted.messages))
         assert persisted.messages[-2].role == Role.ASSISTANT
         assert persisted.messages[-2].tool_calls[0].id == "save-t1"
@@ -993,7 +989,6 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
     assert eng_save.add_profile(save_profile) is True
     ag_save = eng_save.create_agent(save_profile, save=True)
     ag_save.set_model("mock")
-    session_file_holder.append(eng_save.session_dir / f"{ag_save.id}.json")
     try:
         assert ag_save.invoke("测试增量落盘").content == "落盘后完成"
         assert mid_stream_snapshots == [4]
@@ -1019,6 +1014,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
     ag_nosave.set_model("mock")
     try:
         assert ag_nosave.invoke("测试不落盘").content == "无落盘完成"
-        assert not (eng_nosave.session_dir / f"{ag_nosave.id}.json").exists()
+        with pytest.raises(ValueError):
+            eng_nosave.export_session(ag_nosave.id)
     finally:
         ag_nosave.close()

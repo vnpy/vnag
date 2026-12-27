@@ -370,16 +370,6 @@
     ]
   },
   {
-    "path": "vnag/storage.py",
-    "file_name": "storage.py",
-    "functions": [
-      {
-        "name": "SessionIndexStore::sync",
-        "complexity": 16
-      }
-    ]
-  },
-  {
     "path": "vnag/tools/file_tools.py",
     "file_name": "file_tools.py",
     "functions": [
@@ -578,20 +568,8 @@
         "complexity": 17
       },
       {
-        "name": "AgentWidget::on_stream_finished",
-        "complexity": 18
-      },
-      {
         "name": "AgentWidget::eventFilter",
         "complexity": 23
-      },
-      {
-        "name": "AgentWidget::build_markdown_text",
-        "complexity": 28
-      },
-      {
-        "name": "AgentWidget::display_history",
-        "complexity": 80
       }
     ]
   },

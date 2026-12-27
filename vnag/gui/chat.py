@@ -433,6 +433,10 @@ class HistoryWidget(QtWebEngineWidgets.QWebEngineView):
         if self.page_loaded and self._history_page is not None:
             self.page().runJavaScript("clearHistory();")
 
+    def scroll_history(self, *, to_end: bool) -> None:
+        """切到相邻页后停在与上一页衔接的一端。"""
+        self._run_js("scrollToBottom();" if to_end else "window.scrollTo(0, 0);")
+
     def cleanup(self) -> None:
         """停止合并定时器、清理缓冲并幂等释放 QWebEnginePage，防止退出期释放顺序冲突。"""
         self._reset_pending_buffers()

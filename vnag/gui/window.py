@@ -14,7 +14,9 @@ from ..gateway import sanitize_diagnostic
 from ..object import SessionMeta
 from ..policy import PathPolicy
 from ..profile import BUILTIN_PROFILES
-from ..utility import WORKING_DIR, write_text_file
+from ..utility import write_text_file
+from ..window import WindowEngine
+from .archive import show_archive
 from .ask import AskDialogManager
 from .dialog.settings import SettingsDialog
 from .qt import QtCore, QtGui, QtWidgets
@@ -477,48 +479,29 @@ class MainWindow(QtWidgets.QMainWindow):
         except (OSError, RuntimeError, ValueError):
             return None
 
-    def _build_project_policy_for_session(self, cwd: str) -> tuple[PathPolicy | None, bool]:
-        """
-        根据历史会话的 cwd 构造 PathPolicy，返回 `(策略, 是否允许继续加载)`。
-
-        - 旧会话 `cwd` 为空串：允许沿用引擎默认策略（向后兼容）；
-        - 已绑定 `cwd` 有效：构造该目录的 PathPolicy；
-        - 已绑定 `cwd` 失效/被删除：显式弹窗拦截，禁止静默回退到错误工作区执行工具。
-        """
-        cleaned: str = cwd.strip()
-        if not cleaned:
-            return None, True
-
-        resolved: Path | None = self._resolve_directory_path(cleaned)
-        if resolved is None:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "项目目录已失效",
-                f"该会话绑定的项目目录不存在或无法访问：\n{cleaned}\n\n"
-                "为防止工具在错误目录中执行，已阻止加载。请恢复该目录后重试。",
-            )
-            return None, False
-
-        return PathPolicy(resolved, home_dir=self.engine.home_dir), True
-
     def _get_bound_agent(self, session_id: str) -> TaskAgent | None:
-        """按会话元数据统一加载并绑定正确 PathPolicy 的 TaskAgent，冲突时显式报错不降级。"""
-        meta: SessionMeta | None = self.engine.get_session_meta(session_id)
+        """绑定历史会话的项目。目录缺失或不再可用时，窗口宿主仅提供只读原文。"""
+        meta = self.engine.get_session_meta(session_id)
         if meta is None:
             return None
 
-        policy, ok = self._build_project_policy_for_session(meta.cwd)
-        if not ok:
+        project = self._resolve_directory_path(meta.cwd)
+        if isinstance(self.engine, WindowEngine) and (not project or not Path(meta.cwd).is_absolute()):
+            show_archive(self, self.engine, meta, "工作目录不可用")
             return None
 
+        if meta.cwd and not project:
+            QtWidgets.QMessageBox.warning(self, "项目目录已失效", "请恢复项目目录后重试。")
+            return None
+
+        policy = PathPolicy(project, home_dir=self.engine.home_dir) if project else None
         try:
             return self.engine.get_agent(session_id, path_policy=policy)
-        except ValueError as exc:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "项目路径冲突",
-                sanitize_diagnostic(f"无法按绑定项目目录加载会话：{exc}"),
-            )
+        except (ValueError, RuntimeError) as exc:
+            if isinstance(self.engine, WindowEngine):
+                show_archive(self, self.engine, meta, sanitize_diagnostic(str(exc)))
+            else:
+                QtWidgets.QMessageBox.warning(self, "项目路径冲突", sanitize_diagnostic(str(exc)))
             return None
 
     def _ensure_agent_widget(self, session_id: str) -> AgentWidget | None:
@@ -598,7 +581,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """解析新建会话的项目目录；显式所选目录失效时提示并中止，绝不静默切换工作区。"""
         raw: str = self.sidebar.current_project().strip()
         if not raw:
-            return WORKING_DIR.resolve()
+            return Path.cwd().resolve()
 
         resolved: Path | None = self._resolve_directory_path(raw)
         if resolved is None:
@@ -628,8 +611,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         policy: PathPolicy = PathPolicy(project_dir, home_dir=self.engine.home_dir)
         agent: TaskAgent = self.engine.create_agent(profile, save=True, path_policy=policy)
-        agent.session.cwd = str(project_dir)
-        agent.save_session()
+        if not agent.session.cwd:
+            agent.session.cwd = str(project_dir)
+            agent.save_session()
 
         self.add_agent_widget(agent)
         self.switch_agent_widget(agent.id)
@@ -744,11 +728,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if parent is None:
             return
 
-        parent_cwd: str = parent.session.cwd
-        if parent_cwd:
-            _, cwd_ok = self._build_project_policy_for_session(parent_cwd)
-            if not cwd_ok:
-                return
+        if parent.session.cwd and not self._resolve_directory_path(parent.session.cwd):
+            QtWidgets.QMessageBox.warning(self, "项目目录已失效", "请恢复项目目录后重试。")
+            return
 
         try:
             child: TaskAgent = parent.fork(
@@ -758,10 +740,6 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "分叉失败", str(exc))
             return
-
-        if parent_cwd and not child.session.cwd:
-            child.session.cwd = parent_cwd
-            child.save_session()
 
         self.add_agent_widget(child)
         self.switch_agent_widget(child.id)
@@ -788,7 +766,11 @@ class MainWindow(QtWidgets.QMainWindow):
             text=agent.name,
         )
         if ok and text:
-            agent.rename(text)
+            try:
+                agent.rename(text)
+            except RuntimeError as exc:
+                QtWidgets.QMessageBox.warning(self, "重命名失败", str(exc))
+                return
             widget: AgentWidget | None = self.agent_widgets.get(session_id)
             if widget is not None:
                 widget.update_header()
@@ -816,8 +798,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         try:
             deleted: bool = self.engine.delete_agent(session_id)
-        except OSError as exc:
-            QtWidgets.QMessageBox.warning(self, "删除失败", f"无法删除会话文件：{exc}")
+        except (OSError, RuntimeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "删除失败", str(exc))
             return
 
         if not deleted:
@@ -856,7 +838,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if not widget:
             return
 
-        text: str = widget.build_markdown_text()
         safe_name: str = re.sub(r'[<>:"/\\|?*]', "_", widget.agent.name).strip()
         default_name: str = f"{safe_name}.md" if safe_name else f"{session_id}.md"
 
@@ -870,8 +851,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         try:
-            write_text_file(path, text)
-        except OSError as exc:
+            write_text_file(path, widget.build_markdown_text())
+        except (OSError, RuntimeError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "错误", f"无法保存文件：{exc}")
 
     def rename_current_widget(self) -> None:

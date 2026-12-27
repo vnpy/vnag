@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Generator
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import threading
@@ -351,6 +352,7 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
         profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True, gateway_name="MainGW", path_policy=policy)
+        agent.session.cwd = str(ws)
         agent.set_model("fake-model-a")
 
         app = VnagApp(
@@ -653,6 +655,7 @@ def test_tui_background_notices_match_current_session_binding(tmp_path: Path) ->
     agent = engine.create_agent(
         profile, path_policy=PathPolicy(cwd=tmp_path, home_dir=engine.home_dir),
     )
+    agent.session.cwd = str(tmp_path)
     agent.set_model("fake-model-a")
     original_approval = agent.background_approval
 
@@ -699,6 +702,81 @@ def test_tui_background_notices_match_current_session_binding(tmp_path: Path) ->
     finally:
         release.set()
         engine.close()
+
+
+def test_tui_window_restores_todos_counts_full_export_and_fork(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.status import TodoBar
+    from vnag.tui.widgets import NoticeWidget
+    from vnag.tui.worker import CompactFinished
+    from vnag.window import WindowAgent, WindowEngine
+
+    workspace = tmp_path / "workspace"
+    other_workspace = tmp_path / "other"
+    workspace.mkdir()
+    other_workspace.mkdir()
+    home = tmp_path / "home"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    call = ToolCall(
+        id="tasks-1", name="write_todos",
+        arguments={"todos": [{"content": "恢复旧待办", "status": "in_progress"}]},
+    )
+    session = Session(
+        id="stored", profile="聊天助手", name="已压缩历史", cwd=str(workspace),
+        summary="历史摘要", offset=5,
+        messages=[
+            Message(role=Role.SYSTEM, content="原始提示"),
+            Message(role=Role.USER, content="只在原文出现的提问"),
+            Message(role=Role.ASSISTANT, tool_calls=[call], usage=Usage(input_tokens=8, output_tokens=2)),
+            Message(role=Role.USER, tool_results=[ToolResult(id=call.id, name=call.name, content="已记录")]),
+            Message(role=Role.ASSISTANT, content="旧答复", usage=Usage(input_tokens=12, output_tokens=3)),
+            Message(role=Role.USER, content="最近的请求"),
+            Message(role=Role.ASSISTANT, content="最近的答复", usage=Usage(input_tokens=7, output_tokens=4)),
+        ],
+    )
+    with closing(WindowEngine(_TuiFakeGateway(), home_dir=home, mcp_configs={}, path_policy=policy)) as engine:
+        engine.init()
+        source = tmp_path / "legacy.json"
+        source.write_text(session.model_dump_json(), encoding="utf-8")
+        assert engine.import_session(source)
+        source.write_text(
+            session.model_copy(update={"id": "other", "cwd": str(other_workspace)}).model_dump_json(),
+            encoding="utf-8",
+        )
+        assert engine.import_session(source)
+
+        agent = engine.get_agent(session.id, path_policy=policy)
+        assert isinstance(agent, WindowAgent)
+        assert len(agent.messages) < len(session.messages)
+        assert agent.total_tokens() == (27, 9)
+
+        async def scenario() -> None:
+            app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                assert "恢复旧待办" in str(app.query_one(TodoBar).render())
+                assert "已压缩前 4 条历史消息" in str(app.query_one(NoticeWidget).render())
+                await app._handle_compact_finished(CompactFinished(turn_id=1, compacted=True, warning=None, usage=Usage()))
+                assert "已归档前 4 条历史消息" in str(list(app.query(NoticeWidget))[-1].render())
+                await app._dispatch_user_input("/stats")
+                notices = [str(widget.render()) for widget in app.query(NoticeWidget)]
+                assert any("消息数: 7" in notice and "累计 Token: 36" in notice for notice in notices)
+
+                await app._dispatch_user_input("/sessions other")
+                assert app.agent is agent
+                assert "会话属于其他工作区" in str(list(app.query(NoticeWidget))[-1].render())
+
+                await app._dispatch_user_input("/export completed.md")
+                markdown = (workspace / "completed.md").read_text(encoding="utf-8")
+                assert "只在原文出现的提问" in markdown and "最近的答复" in markdown
+
+                await app._dispatch_user_input("/fork 已分支")
+                assert isinstance(app.agent, WindowAgent)
+                assert app.agent.parent_id == agent.id
+                assert engine.export_session(app.agent.id).messages == session.messages
+
+        asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(

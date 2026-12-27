@@ -36,6 +36,7 @@ from ..policy import (
     matches_workspace_policy,
 )
 from ..tools.helpers.file_image import IMAGE_MAX_BYTES, inspect_image_bytes
+from ..window import WindowEngine
 from .config import (
     _PLAN_READ_ONLY_TOOLS,
     DEFAULT_REASONING_VALUE,
@@ -64,7 +65,7 @@ from .tasks import subscribe_task_notices, task_command_output, task_commands_up
 from .transport import StdioJsonRpcTransport
 from .updates import (
     AcpTurnTracer,
-    build_recovery_summary,
+    RecoverySummary,
     build_usage_payload,
     classify_tool_kind,
     describe_tool_call,
@@ -72,6 +73,7 @@ from .updates import (
     extract_latest_plan,
     extract_tool_locations,
     format_tool_output_text,
+    iter_replay_messages,
     pop_matching_tool_call,
     sanitize_tool_input,
 )
@@ -276,7 +278,7 @@ class AcpSession:
                 mcp_tool_names=mcp_tool_names,
                 plan_mode=False,
             )
-            # 初始 save=False 避免 T3 Code 探测扫描污染 ~/.vnag/session/
+            # 首次实际对话前不创建会话数据库。
             agent: TaskAgent = session_engine.create_agent(
                 effective_profile,
                 save=False,
@@ -324,13 +326,14 @@ class AcpSession:
         model_cache: dict[str, list[ModelInfo]],
     ) -> Self:
         """从持久化存储恢复既有会话：校验目录一致、挂接本次 MCP 并完整重绑审批与提问回调。"""
-        # 同步磁盘索引以兼容多 ACP 进程并发创建的历史会话
-        base_engine.sync_sessions()
         meta = base_engine.get_session_meta(session_id)
         if meta is None:
             raise AcpRpcError(RESOURCE_NOT_FOUND, f"会话不存在: {session_id}")
-        if meta.cwd and not is_same_directory(meta.cwd, str(cwd)):
-            raise AcpRpcError(INVALID_PARAMS, f"会话工作目录不匹配: 期望 {meta.cwd}，实际 {cwd}")
+        if (
+            meta.cwd and not is_same_directory(meta.cwd, str(cwd))
+            or isinstance(base_engine, WindowEngine) and (not meta.cwd or not Path(meta.cwd).is_absolute())
+        ):
+            raise AcpRpcError(INVALID_PARAMS, f"会话工作目录不匹配: 期望 {meta.cwd or '未绑定'}，实际 {cwd}")
 
         policy: PathPolicy = PathPolicy(cwd=cwd, home_dir=base_engine.home_dir)
         session_engine, mcp_manager, mcp_tool_names = mount_session_mcp(
@@ -418,19 +421,19 @@ class AcpSession:
 
     def replay_history(self) -> None:
         """用于 `session/load`：按时间顺序回放可见历史消息、附件、工具调用记录、最新待办与恢复摘要。"""
-        messages: list[Message] = self.agent.messages
-        if len(messages) > 1:
-            pending_calls: list[tuple[str, ToolCall]] = []
-            replay_seq: int = 0
+        recovery = RecoverySummary(self.cwd)
+        pending_calls: list[tuple[str, ToolCall]] = []
+        replay_seq: int = 0
 
-            for message in messages[1:]:
-                if message.role == Role.USER:
-                    self._replay_user_message(message, pending_calls)
-                elif message.role == Role.ASSISTANT:
-                    pending_calls.clear()
-                    replay_seq = self._replay_assistant_message(message, pending_calls, replay_seq)
+        for message in iter_replay_messages(self.agent, self._transport):
+            recovery.add(message)
+            if message.role == Role.USER:
+                self._replay_user_message(message, pending_calls)
+            elif message.role == Role.ASSISTANT:
+                pending_calls.clear()
+                replay_seq = self._replay_assistant_message(message, pending_calls, replay_seq)
 
-        if summary := build_recovery_summary(self.agent.session, cwd=self.cwd):
+        if summary := recovery.render(self.agent.session.summary):
             self._emit_update({
                 "sessionUpdate": "agent_thought_chunk",
                 "content": {"type": "text", "text": summary},
@@ -634,8 +637,8 @@ class AcpSession:
             self.agent.save_session()
         return prompt_text, attachments
 
-    def close(self, *, wait_timeout: float = 5.0, disable_save: bool = False) -> None:
-        """停止接收任务通知，等待前台收尾，取消后台后释放本会话的 MCP。"""
+    def close(self, *, wait_timeout: float = 5.0, disable_save: bool = False, release_agent: bool = True) -> None:
+        """停止会话，等待前台收尾并释放 MCP。删除路径暂留实例以校验数据库版本。"""
         with self._turn_lock:
             if self._closed:
                 return
@@ -657,7 +660,8 @@ class AcpSession:
         with self._emit_lock:
             self._silence_updates = True
 
-        self._base_engine.release_agent(self.session_id, disable_save=disable_save or not finished)
+        if release_agent:
+            self._base_engine.release_agent(self.session_id, disable_save=disable_save or not finished)
         if self._mcp_manager is not None:
             with suppress(Exception):
                 self._mcp_manager.close()
@@ -671,7 +675,9 @@ class AcpSession:
 
     def _has_user_turns(self) -> bool:
         """判断会话是否已经存在用户对话消息。"""
-        return any(message.role == Role.USER for message in self.agent.messages)
+        agent = self.agent
+        # 已归档的对话可能只留下系统消息。
+        return agent.message_count > len(agent.messages) or any(message.role == Role.USER for message in agent.messages)
 
     def _build_config_options_locked(self) -> list[dict[str, Any]]:
         """在 `_config_lock` 保护下构建最新配置选项列表并刷新反查缓存。"""

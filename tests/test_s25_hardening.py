@@ -294,13 +294,7 @@ def test_length_truncation_emits_warning_and_keeps_legacy_continuation_readonly_
     assert req2_msgs[2].thinking == ""
     assert req2_msgs[2].reasoning == []
 
-    session_file: Path = tmp_path / "h1" / "session" / f"{agent.id}.json"
-    reloaded = TaskAgent(
-        engine,
-        profile,
-        Session.model_validate_json(session_file.read_text(encoding="utf-8")),
-        save=False,
-    )
+    reloaded = TaskAgent(engine, profile, engine.export_session(agent.id), save=False)
     assert reloaded.round_prompt == user_with_prefix
     before_second_fork: TaskAgent = reloaded.fork(message_count=len(reloaded.session.messages) - 2, save=False)
     assert before_second_fork.round_prompt == "请检查 app"

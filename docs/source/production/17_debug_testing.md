@@ -27,7 +27,7 @@
 :pyobject: LogTracer
 ```
 
-- 日志写到 `<home_dir>/log/<会话ID>.log`，文件级别为 `DEBUG`，包含完整的请求与响应 JSON。排查“界面上看不到”的问题时，先看这个文件。
+- 日志写到 `<home_dir>/log/<会话ID>.log`。官方宿主记录模型和工具调用的开始、结束等信息，省略请求、回复、工具参数与结果正文。每个会话约 10 MB 轮换，保留最近 3 份归档。直接使用普通 SDK 默认保留详细的 `DEBUG` 追踪。
 - 控制台默认输出 `INFO` 级别。无头进程、测试或自己的宿主不需要控制台日志时，调用 `setup_logging(enable_console=False)`。
 - 宿主可以继承 `LogTracer`，覆写 5 个 `on_*` 钩子拿到完整的 `Request`、`Message`、`ToolCall`、`ToolResult`，再赋值给 `agent.tracer`。TUI、GUI、ACP 都是这么做的（第 11 章）。
 - 日志里的诊断文本都经过 `sanitize_diagnostic()` 脱敏，但完整请求 JSON 仍可能包含你的业务数据，请妥善保管日志目录。

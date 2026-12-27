@@ -157,7 +157,8 @@ apply_patch(f"""*** Begin Patch
 
 | 入口 | 规则 |
 | :--- | :--- |
-| 库调用 `AgentEngine(...)`、桌面 GUI、`load_json()` 等工具函数 | `vnag/utility.py` 的 `resolve_home_dir()`：显式传入的 `home_dir` → `use_home_dir()` 绑定的上下文目录 → 当前工作目录下**已存在**的 `.vnag/` → 用户主目录下的 `~/.vnag/` |
+| 库调用 `AgentEngine(...)`、`load_json()` 等工具函数 | `vnag/utility.py` 的 `resolve_home_dir()`：显式传入的 `home_dir` → `use_home_dir()` 绑定的上下文目录 → 当前工作目录下**已存在**的 `.vnag/` → 用户主目录下的 `~/.vnag/` |
+| 桌面 GUI | 默认 `~/.vnag/`，嵌入启动时可用 `use_home_dir()` 指定 |
 | `vnag cli`、`vnag tui`、`vnag acp` | `vnag/cli/bootstrap.py` 的 `resolve_home_dir_arg()`：`--home-dir` 参数，否则**固定**为 `~/.vnag/`，不受当前目录 `.vnag/` 影响 |
 
 构造 `AgentEngine` 时**显式**传入 `home_dir`，用户工具和技能目录也会收口到 `<home_dir>/tools/`、`<home_dir>/skills/`；未传时它们位于 `get_working_dir()` 下（当前目录有 `.vnag/` 时为当前目录，否则为用户主目录）。导入 `vnag` 不会创建任何目录，目录在首次写入时才创建。
@@ -174,7 +175,8 @@ apply_patch(f"""*** Begin Patch
 | `cli_history.txt` | TUI 输入历史 | TUI |
 | `ui_setting.json` | GUI 偏好：网关类型、常用模型、字体、缩放、侧栏状态等 | GUI |
 | `profile/` | 自定义 Profile，每个一份 JSON | 引擎 |
-| `session/<会话ID>.json`、`session/_index.json` | 会话正文与可重建的元数据索引（第 6 章） | 引擎 |
+| `sessions.db` | SQLite 会话头与消息（第 6 章） | 引擎 |
+| `locks/` | 每会话独立的本机执行锁，文件存在不表示正在执行 | 引擎 |
 | `spill/<会话ID>/` | 超长工具输出溢写文件（第 7 章） | 引擎 |
 | `log/<会话ID>.log` | 按会话分文件的调试日志（第 17 章） | 引擎 |
 | `acp_attachments/` | ACP 会话的持久化附件 | ACP 服务端 |

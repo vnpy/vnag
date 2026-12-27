@@ -33,6 +33,7 @@ from ..engine import AgentEngine
 from ..object import Attachment, ModelInfo, Profile
 from ..policy import PathPolicy
 from ..tracer import setup_logging
+from ..window import WindowAgent
 from .banner import WelcomeBanner, extract_loaded_skill_names
 from .clipboard import copy_text
 from .commands import (
@@ -50,8 +51,7 @@ from .commands import (
 from .history import (
     PromptHistory,
     detect_git_branch,
-    extract_latest_todos,
-    project_session_history,
+    project_active_session,
 )
 from .modals import (
     ApproveDecision,
@@ -239,12 +239,7 @@ class VnagApp(App[None]):
         self.watch(scroll, "scroll_y", self._on_chat_scroll_y)
         self._refresh_hud()
 
-        if len(self.agent.messages) > 1 or self.agent.session.summary:
-            await self._replay_current_session()
-        else:
-            await self._mount_welcome()
-
-        self.query_one("#todo-bar", TodoBar).set_todos(extract_latest_todos(self.agent.session))
+        await self._replay_current_session()
         for warning in self._startup_warnings:
             await self._append_notice(f"⚠ {warning}", level="warning")
 
@@ -647,7 +642,7 @@ class VnagApp(App[None]):
 
         if event.compacted:
             await self._append_notice(
-                f"上下文压缩已完成（已归档前 {self.agent.session.offset - 1} 条历史消息）。",
+                f"上下文压缩已完成（已归档前 {self.agent.history_offset - 1} 条历史消息）。",
                 level="summary",
             )
         elif event.warning:
@@ -1261,9 +1256,9 @@ class VnagApp(App[None]):
         """清空当前视图并直接从 `self.agent.session` 回放活跃历史消息、工具卡片与最新待办状态。"""
         await self.action_clear_view()
         self._last_assistant_text = ""
-        self.query_one("#todo-bar", TodoBar).set_todos(extract_latest_todos(self.agent.session))
 
-        entries = project_session_history(self.agent.session, cwd=self.cwd)
+        entries, todos = project_active_session(self.agent, cwd=self.cwd)
+        self.query_one("#todo-bar", TodoBar).set_todos(todos)
         if not entries:
             await self._mount_welcome()
             return
@@ -1389,6 +1384,9 @@ class VnagApp(App[None]):
     @staticmethod
     def _sum_session_tokens(agent: TaskAgent) -> tuple[int, int]:
         """分别累计历史会话中的总输入 Token 与总输出 Token。"""
+        if isinstance(agent, WindowAgent):
+            return agent.total_tokens()
+
         input_tokens: int = sum(message.usage.total_input_tokens for message in agent.messages)
         output_tokens: int = sum(message.usage.output_tokens for message in agent.messages)
         return input_tokens, output_tokens
@@ -1437,6 +1435,9 @@ def run_tui(
     setup_logging(enable_console=False)
     resolved_home: Path = resolve_home_dir_arg(home_dir)
     resolved_cwd: Path = cwd.resolve() if cwd is not None else Path.cwd().resolve()
+    if not resolved_cwd.is_dir():
+        sys.stderr.write(f"[vnag] 工作目录不存在或不是目录: {resolved_cwd}\n")
+        raise SystemExit(EXIT_USAGE)
     policy = PathPolicy(cwd=resolved_cwd, home_dir=resolved_home)
 
     startup_warnings: list[str] = []
@@ -1489,7 +1490,6 @@ def run_tui(
                     gateway_name=primary_gateway,
                     path_policy=policy,
                 )
-                agent.session.cwd = str(resolved_cwd)
                 apply_agent_overrides(
                     engine,
                     agent,
@@ -1498,7 +1498,7 @@ def run_tui(
                     explicit_reasoning=reasoning,
                     primary_gateway=primary_gateway,
                 )
-        except ValueError as exc:
+        except (RuntimeError, ValueError) as exc:
             sys.stderr.write(f"[vnag] {exc}\n")
             raise SystemExit(EXIT_USAGE) from None
 

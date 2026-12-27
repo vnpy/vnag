@@ -9,7 +9,7 @@
 
 ## 升级前先做三件事
 
-1. **备份运行目录。** 退出所有正在使用该目录的程序，把整个 `.vnag/`（至少包括 `session/`、`profile/` 和会话引用的附件）复制一份。1.0 首次打开旧目录时会写入会话索引 `session/_index.json`，0.9.1 无法再直接读取这个目录，见下文“会话数据”。
+1. **备份运行目录。** 退出所有正在使用该目录的程序，把整个 `.vnag/`（至少包括 `session/`、`profile/` 和会话引用的附件）复制一份。用独立目录试迁，勿同时运行两个版本写入同一份数据。
 2. **准备 Python 3.13。** 1.0 要求 `requires-python >= 3.13`，0.9.1 支持 3.10 起的版本。
 3. **按需重新安装可选依赖。** 0.9.1 把 PySide6 与全部厂商 SDK 都放在核心依赖里；1.0 的核心安装只包含 OpenAI 协议栈，其他按 extra 安装（首页有安装表）。
 
@@ -100,7 +100,7 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 原有固定角色白名单继续填写 `agent_<名称>`。模型调用改成 `delegate(task=..., agent="agent_<名称>")`。自由咨询省略 `agent`，只允许 `task`、`gateway`、`model` 和 `reasoning_effort`。原来通过 `read_only=False` 委派的写操作由主会话执行，或交给宿主注册并授权的可写角色。宿主调用 `engine.execute_tool()` 时，固定角色仍以真实工具名寻址，参数字典改用 `task`。
 
-直接导入工具的 Python 代码改用 `from vnag.tools.subagent_tools import delegate, list_models`。旧工具名无内置别名，旧会话 JSON 保留原调用名、参数、结果和 ID，可以继续打开。已有对话保留创建时的系统提示。如果模型续聊时仍尝试 `consult`，请在完成重新授权后新建会话，以使用新的工具提示。
+直接导入工具的 Python 代码改用 `from vnag.tools.subagent_tools import delegate, list_models`。旧工具名无内置别名，旧会话 JSON 显式导入后保留原调用名、参数、结果和 ID。已有对话保留创建时的系统提示。如果模型续聊时仍尝试 `consult`，请在完成重新授权后新建会话，以使用新的工具提示。
 
 引擎加载缺少 `tool_contract` 标记的磁盘 Profile 时，会忽略其中的 `consult`、`subagent`、`list_subagent_models` 和 `delegate`，并通过网关日志提示重新授权。其他权限照常加载，磁盘文件保持原样。请核对实际注册的工具后重新授权并保存 Profile。新 Profile 的 `tool_contract` 默认为 `1`，可显式授权与这三个旧名同名的自定义工具。没有注册同名工具时，新白名单中的旧名会在发出模型请求前报错。
 
@@ -126,12 +126,30 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 运行目录的确定方式
 
-库调用与 GUI 仍是“当前目录已存在 `.vnag/` 则优先，否则用户主目录”。新的 `vnag cli` / `vnag tui` / `vnag acp` 默认**固定**使用 `~/.vnag/`。旧会话放在项目内 `.vnag/` 的，用命令行打开时需要加 `--home-dir <项目>/.vnag`。
+直接使用 SDK 仍优先选择当前目录下已存在的 `.vnag/`。GUI、CLI、TUI 和 ACP 默认共享 `~/.vnag/`。请检查用户目录中的网关、工具、技能和 Profile。命令行可用 `--home-dir <项目>/.vnag` 指定独立库。旧 JSON 文件仍需显式导入。`--continue` 仅查找当前工作区，显式恢复其他项目的会话需要先切换到该目录。
 
 ## 会话数据
 
-- **向前兼容**：0.9.1 的 `Session` 字段在 1.0 都保留，新字段有默认值，旧会话 JSON 可以直接打开、续聊和保存。旧会话没有记录网关，空的 `gateway_name` 跟随当前主网关。
-- **不支持来回切换**：1.0 初始化时可能写出 `session/_index.json`，0.9.1 会把它当作会话文件校验并在初始化时失败；0.9.1 重新保存 1.0 会话时也会丢弃新字段。需要回退时，请在独立目录恢复升级前的备份。
+1.0 只向 `<home_dir>/sessions.db` 保存会话。旧目录里的 `session/*.json` 保持原样，启动时不会自动导入。`engine.session_dir` 仍指向旧目录。先在目标引擎中注册同名 Profile，核对网关和工作目录，再按父会话在先的顺序导入选定文件。跳过 `_index.json`。下例假设 `engine` 已初始化。
+
+```python
+from pathlib import Path
+from vnag.object import Session
+
+source = Path("backup/session/20260101_000000_000001.json")
+if engine.import_session(source, dry_run=True):
+    engine.import_session(source)
+
+original = Session.model_validate_json(source.read_bytes())
+saved = engine.export_session(original.id)
+assert saved == original
+with Path("verified-session.json").open("x", encoding="utf-8") as output:
+    output.write(saved.model_dump_json(indent=2))
+```
+
+- **重试**。每个会话单独提交。相同 ID、相同内容返回 `False`，同 ID 内容不同则报错。预检不写库。损坏、缺少配置或工具配对不完整的文件应保留原件，核对后再试。
+- **外部文件**。JSON 保留附件路径和溢写引用，文件本身需另行备份。核对原路径与工作区权限。空的 `gateway_name` 跟随当前主网关。
+- **回退**。停止写入，备份数据库、Profile、附件及溢写文件。在独立目录恢复升级前的副本。已在新库续聊的会话应另存最新快照，0.9.1 重新保存会丢弃新字段。
 - **ACP 列表**：ACP 只列出记录了绝对 `cwd` 的会话，0.9.1 创建的会话不会出现在 `session/list` 中。
 
 ## 1.0 开发快照中被移除的实验行为

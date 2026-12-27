@@ -10,6 +10,7 @@ import re
 import time
 from typing import Final
 
+from ..agent import TaskAgent
 from ..compaction import is_internal_user_message
 from ..constant import Role
 from ..gateway import redact_diagnostic_text
@@ -279,18 +280,32 @@ def detect_git_branch(cwd: Path) -> str:
     return ""
 
 
-def project_session_history(session: Session, *, cwd: Path) -> list[HistoryEntry]:
-    """将持久化 `Session` 投影为按时间顺序排列的活跃历史展示条目（存在摘要时仅回放 `offset` 之后的新消息）。"""
+def _format_history_summary(summary: str, offset: int) -> str:
+    """用完整历史偏移标注摘要覆盖的消息条数。"""
+    archived_count = max(0, offset - 1)
+    if archived_count:
+        return f"[已压缩前 {archived_count} 条历史消息]\n{summary}"
+    return summary
+
+
+def project_active_session(
+    agent: TaskAgent, *, cwd: Path,
+) -> tuple[list[HistoryEntry], tuple[tuple[str, str], ...]]:
+    """生成恢复界面的对话和待办，从活动窗口读取已保留的待办批次。"""
+    entries = project_session_history(agent.session, cwd=cwd, history_offset=agent.history_offset)
+    return entries, extract_latest_todos(agent.session)
+
+
+def project_session_history(
+    session: Session, *, cwd: Path, history_offset: int | None = None,
+) -> list[HistoryEntry]:
+    """按会话内偏移回放活跃消息。全局偏移仅用于标注摘要覆盖的历史条数。"""
     entries: list[HistoryEntry] = []
 
     has_summary: bool = bool(session.summary.strip())
     if has_summary:
-        archived_count: int = max(0, session.offset - 1)
-        header: str = (
-            f"[已压缩前 {archived_count} 条历史消息]\n{session.summary.strip()}"
-            if archived_count > 0
-            else session.summary.strip()
-        )
+        offset = session.offset if history_offset is None else history_offset
+        header = _format_history_summary(session.summary.strip(), offset)
         entries.append(HistoryEntry(kind="summary", content=header))
 
     start_index: int = max(1, session.offset) if has_summary else 0

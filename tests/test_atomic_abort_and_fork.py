@@ -1,8 +1,10 @@
 from collections.abc import Callable, Generator, Iterable
+from contextlib import closing
 from datetime import datetime, tzinfo
 import json
 import os
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 import pytest
@@ -25,6 +27,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
+from vnag.storage import SessionStore
 from vnag.tracer import _file_sink_map
 from vnag.utility import load_json, save_json, write_json_atomic
 
@@ -148,8 +151,8 @@ def test_profile_and_session_saves_use_atomic_write_and_protect_on_failure(
 
     agent: TaskAgent = engine.create_agent(profile, save=True)
     agent.rename("初始名称")
-    session_file: Path = engine.session_dir / f"{agent.id}.json"
-    assert json.loads(session_file.read_text(encoding="utf-8"))["name"] == "初始名称"
+    committed: Session = engine.export_session(agent.id)
+    assert committed.name == "初始名称"
 
     def _fail_replace(
         src: str | os.PathLike[str],
@@ -167,10 +170,14 @@ def test_profile_and_session_saves_use_atomic_write_and_protect_on_failure(
     assert current_profile is not None and current_profile.prompt == "初始提示"
     assert list(engine.profile_dir.glob("*.tmp")) == []
 
-    with pytest.raises(OSError, match="disk replace failure"):
+    with closing(sqlite3.connect(engine.home_dir / "sessions.db")) as db, db:
+        db.execute(
+            "CREATE TRIGGER reject_rename BEFORE UPDATE ON sessions "
+            "BEGIN SELECT RAISE(ABORT, 'session write failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="session write failure"):
         agent.rename("坏会话名")
-    assert json.loads(session_file.read_text(encoding="utf-8"))["name"] == "初始名称"
-    assert list(engine.session_dir.glob("*.tmp")) == []
+    assert engine.export_session(agent.id) == committed
 
 
 @pytest.mark.parametrize(
@@ -207,7 +214,7 @@ def test_engine_rejects_unsafe_profile_names_before_writing(
         engine.add_profile(Profile(name=bad_name, prompt="恶意提示", tools=[]))
 
     assert engine.get_profile(bad_name) is None
-    assert not engine.session_dir.exists()
+    assert engine.list_persisted_sessions() == []
     assert not engine.profile_dir.exists()
 
 
@@ -295,9 +302,7 @@ def test_abort_during_tool_batch_preserves_settled_and_closes_remaining_in_order
     assert "未执行" in tool_msg.tool_results[2].content
 
     # 磁盘持久化与内存一致
-    saved: Session = Session.model_validate(
-        json.loads((engine.session_dir / f"{agent.id}.json").read_text(encoding="utf-8"))
-    )
+    saved: Session = engine.export_session(agent.id)
     assert saved == agent.session
 
     # 工具已配对闭合：可以正常 fork，也可以继续发起新一轮对话
@@ -452,9 +457,7 @@ def test_abort_via_keyboard_interrupt_closes_in_flight_and_persists_to_disk(
     assert res[2].is_error is True and "未执行" in res[2].content
 
     # 重新从磁盘解析并核对中断闭合结果已真实写盘
-    disk_session: Session = Session.model_validate(
-        json.loads((engine.session_dir / f"{agent.id}.json").read_text(encoding="utf-8"))
-    )
+    disk_session: Session = engine.export_session(agent.id)
     assert disk_session == agent.session
     assert len(disk_session.messages) == 4
     assert [r.id for r in disk_session.messages[3].tool_results] == ["i1", "i2", "i3"]
@@ -600,7 +603,6 @@ def test_session_parent_id_is_backward_compatible_with_legacy_json(
     gw: _ScriptedGateway = _ScriptedGateway()
     engine: AgentEngine = AgentEngine(gw, home_dir=tmp_path)
     engine.profile_dir.mkdir(parents=True, exist_ok=True)
-    engine.session_dir.mkdir(parents=True, exist_ok=True)
 
     legacy_profile: dict[str, Any] = {
         "name": "老配置",
@@ -623,12 +625,13 @@ def test_session_parent_id_is_backward_compatible_with_legacy_json(
             {"role": "assistant", "content": "你好！"},
         ],
     }
-    (engine.session_dir / "20260101_000000_000001.json").write_text(
-        json.dumps(legacy_session, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    legacy_file: Path = tmp_path / "20260101_000000_000001.json"
+    legacy_file.write_text(json.dumps(legacy_session, ensure_ascii=False), encoding="utf-8")
 
     engine.init()
+    assert engine.get_agent("20260101_000000_000001") is None
+    assert engine.import_session(legacy_file) is True
+    assert engine.import_session(legacy_file) is False
     loaded: TaskAgent | None = engine.get_agent("20260101_000000_000001")
     assert loaded is not None
     assert loaded.parent_id is None
@@ -722,7 +725,7 @@ def test_fork_deep_copies_prefix_increments_epoch_and_persists_parent_id(
     assert full_child.session.history_epoch == parent.session.history_epoch + 1
     assert len(full_child.messages) == len(parent.messages)
     assert engine.get_agent(full_child.id) is full_child
-    assert (engine.session_dir / f"{full_child.id}.json").is_file()
+    assert engine.export_session(full_child.id) == full_child.session
 
     # 从工具闭合点（message_count=4）部分分叉并自定义名称
     mid_child: TaskAgent = engine.fork_agent(
@@ -777,7 +780,9 @@ def test_fork_blocks_persisting_unregistered_profile_and_allows_after_registrati
     # 非持久化分叉允许使用临时 Profile
     mem_child: TaskAgent = parent.fork(save=False)
     assert mem_child.parent_id == parent.id
-    assert not engine.session_dir.exists()
+    with pytest.raises(ValueError):
+        engine.export_session(mem_child.id)
+    assert engine.list_persisted_sessions() == []
 
     # 持久化分叉必须拒绝未注册 Profile，且不残留引擎条目或日志 sink
     before_agents: set[str] = set(engine._agents.keys())
@@ -786,12 +791,12 @@ def test_fork_blocks_persisting_unregistered_profile_and_allows_after_registrati
         parent.fork(save=True)
     assert set(engine._agents.keys()) == before_agents
     assert set(_file_sink_map.keys()) == before_sinks
-    assert not engine.session_dir.exists()
+    assert engine.list_persisted_sessions() == []
 
     # 注册该 Profile 后，持久化分叉成功且重启引擎可完整恢复
     assert engine.add_profile(temp_profile) is True
     saved_child: TaskAgent = parent.fork(save=True, name="已注册持久化分支")
-    assert (engine.session_dir / f"{saved_child.id}.json").is_file()
+    assert engine.export_session(saved_child.id) == saved_child.session
 
     reloaded: AgentEngine = AgentEngine(_ScriptedGateway(), home_dir=tmp_path)
     reloaded.init()
@@ -987,9 +992,9 @@ def test_engine_fork_agent_collisions_rollback_and_delete_round_compatibility(
     child1: TaskAgent = engine.fork_agent(parent.id)
     child2: TaskAgent = engine.fork_agent(parent.id)
     assert len({parent.id, child1.id, child2.id}) == 3
-    assert (engine.session_dir / f"{parent.id}.json").is_file()
-    assert (engine.session_dir / f"{child1.id}.json").is_file()
-    assert (engine.session_dir / f"{child2.id}.json").is_file()
+    assert engine.export_session(parent.id) == parent.session
+    assert engine.export_session(child1.id) == child1.session
+    assert engine.export_session(child2.id) == child2.session
 
     # 从更早前缀再分叉互不影响父会话与兄弟分支
     child_early: TaskAgent = engine.fork_agent(child1.id, message_count=3)
@@ -1002,13 +1007,10 @@ def test_engine_fork_agent_collisions_rollback_and_delete_round_compatibility(
     before_agents: set[str] = set(engine._agents.keys())
     before_sinks: set[tuple[str, Path]] = set(_file_sink_map.keys())
 
-    def _fail_replace(
-        src: str | os.PathLike[str],
-        dst: str | os.PathLike[str],
-    ) -> None:
+    def _fail_save(_store: SessionStore, _session: Session, *args: object, **kwargs: object) -> None:
         raise OSError("write denied")
 
-    monkeypatch.setattr(os, "replace", _fail_replace)
+    monkeypatch.setattr(SessionStore, "save", _fail_save)
     with pytest.raises(OSError, match="write denied"):
         engine.fork_agent(parent.id, save=True)
 

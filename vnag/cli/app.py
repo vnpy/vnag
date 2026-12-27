@@ -27,13 +27,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--continue",
         dest="continue_last",
         action="store_true",
-        help="续接当前工作区（或全局）最近一次持久化会话",
+        help="续接当前工作区最近一次持久化会话",
     )
     parser.add_argument(
         "-r",
         "--resume",
         default="",
-        help="按会话 ID 恢复已有会话",
+        help="按会话 ID 恢复当前工作区的会话",
     )
     parser.add_argument(
         "--session-id",

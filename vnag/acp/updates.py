@@ -1,21 +1,28 @@
 """
 ACP `session/update` 投影、工具元数据构造、Trace 钩子与零模型恢复摘要。
 
-初读建议先看 `AcpTurnTracer`（单轮工具生命周期与用量投影）与 `build_recovery_summary`（会话恢复速览）。
+初读建议先看 `AcpTurnTracer`（单轮工具生命周期与用量投影）与 `RecoverySummary`（会话恢复速览）。
 """
 
-from collections.abc import Callable, Mapping, Sequence
+
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
+from itertools import islice
 from pathlib import Path
 import re
 import threading
 from typing import Any, Final
 
+from ..agent import TaskAgent
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..object import Delta, Message, Request, Session, SubagentProgress, ToolCall, ToolResult, Usage
 from ..tools.subagent_tools import get_active_subagent_context
 from ..tracer import LogTracer
+from ..window import WindowEngine
+from .protocol import INTERNAL_ERROR, AcpRpcError
+from .transport import StdioJsonRpcTransport
 
 type _ToolCallKey = tuple[str, str]  # (模型侧 call_id, tool_name)
 
@@ -256,64 +263,92 @@ def extract_latest_plan(messages: Sequence[Message]) -> list[dict[str, str]] | N
     return extract_plan_entries(latest_call.arguments)
 
 
-def build_recovery_summary(session: Session, *, cwd: Path) -> str:
-    """零模型调用从持久化历史提炼简洁恢复摘要（目标进展、变更文件、验证退出码、未决报错与待办）。"""
-    changed_files: list[str] = []
-    shell_checks: list[str] = []
-    recent_errors: list[str] = []
+def iter_replay_messages(agent: TaskAgent, transport: StdioJsonRpcTransport) -> Iterator[Message]:
+    """跳过系统消息。窗口会话从已提交的同一版本逐页读取原文。"""
+    engine, revision = agent.engine, agent.storage_revision
+    if isinstance(engine, WindowEngine) and revision is not None:
+        messages = engine.iter_history(agent.id, revision=revision)
+    else:
+        messages = iter(agent.messages)
 
-    # 阶段 1：扫描历史工具调用与结果配对，提取事实证据
-    pending: list[tuple[None, ToolCall]] = []
-    for message in session.messages:
+    for message in islice(messages, 1, None):
+        if transport.write_closed:
+            raise AcpRpcError(INTERNAL_ERROR, "历史回放中断，ACP 写入通道已关闭")
+        yield message
+
+
+class RecoverySummary:
+    """随历史回放提取事实，保留文件名、最近执行结果及待办。"""
+
+    def __init__(self, cwd: Path) -> None:
+        """记录回放工作目录并初始化工具配对状态。"""
+        self._cwd = cwd
+        self._pending: list[tuple[None, ToolCall]] = []
+        self._files: dict[str, None] = {}
+        self._checks: deque[str] = deque(maxlen=4)
+        self._errors: deque[str] = deque(maxlen=3)
+        self._plan: list[dict[str, str]] | None = None
+
+    def add(self, message: Message) -> None:
+        """按历史顺序消费消息，在调用和结果配对后更新恢复信息。"""
         if message.role == Role.ASSISTANT:
-            pending = [(None, call) for call in message.tool_calls]
-            continue
+            self._pending = [(None, call) for call in message.tool_calls]
+            return
         if message.role != Role.USER or not message.tool_results:
-            continue
+            return
 
         for result in message.tool_results:
-            matched = pop_matching_tool_call(pending, result)
-            origin: ToolCall | None = matched[1] if matched is not None else None
+            matched = pop_matching_tool_call(self._pending, result)
             if result.is_error:
-                recent_errors.append(f"{result.name}: {_preview_text(result.content, max_len=100)}")
-                continue
+                self._errors.append(f"{result.name}: {_preview_text(result.content, max_len=100)}")
+            elif matched is not None:
+                self._record_success(matched[1], result)
 
-            if origin is not None and result.name in ("write", "edit", "apply_patch"):
-                for location in extract_tool_locations(result.name, origin.arguments, cwd=cwd):
-                    changed_files.append(location["path"])
-            elif origin is not None and result.name == "run_shell":
-                command_preview: str = _preview_text(origin.arguments.get("command", ""), max_len=60)
-                match = _EXIT_CODE_PATTERN.search(result.content)
-                code_str: str = f"exit={match.group(1)}" if match else "done"
-                shell_checks.append(f"`{command_preview}` ({code_str})")
+        self._pending.clear()
 
-        pending = []
+    def render(self, summary: str) -> str:
+        """将已有摘要和回放事实拼成 ACP 的恢复速览。"""
+        lines: list[str] = []
+        if summary.strip():
+            lines.append("[会话恢复摘要]\n" + summary.strip())
 
-    # 阶段 2：将已有压缩摘要与结构化事实拼装为紧凑恢复文本
-    lines: list[str] = []
-    if session.summary.strip():
-        lines.append("[会话恢复摘要]\n" + session.summary.strip())
+        facts: list[str] = []
+        if self._files:
+            shown_files = ", ".join(reversed(list(islice(reversed(self._files), 8))))
+            facts.append(f"- 已修改文件 ({len(self._files)}): {shown_files}")
+        if self._checks:
+            facts.append(f"- 最近命令验证: {'; '.join(self._checks)}")
+        if self._errors:
+            facts.append(f"- 近期未决错误/阻塞: {'; '.join(self._errors)}")
+        if self._plan:
+            done = sum(item["status"] == "completed" for item in self._plan)
+            facts.append(f"- 待办进度: {done}/{len(self._plan)} 已完成")
 
-    facts: list[str] = []
-    unique_files: list[str] = list(dict.fromkeys(changed_files))
-    if unique_files:
-        shown_files: str = ", ".join(unique_files[-8:])
-        facts.append(f"- 已修改文件 ({len(unique_files)}): {shown_files}")
-    if shell_checks:
-        facts.append(f"- 最近命令验证: {'; '.join(shell_checks[-4:])}")
-    if recent_errors:
-        facts.append(f"- 近期未决错误/阻塞: {'; '.join(recent_errors[-3:])}")
+        if facts:
+            lines.append("[当前状态速览]\n" + "\n".join(facts))
 
-    latest_plan: list[dict[str, str]] | None = extract_latest_plan(session.messages)
-    if latest_plan:
-        remaining = [item["content"] for item in latest_plan if item["status"] != "completed"]
-        done_count: int = len(latest_plan) - len(remaining)
-        facts.append(f"- 待办进度: {done_count}/{len(latest_plan)} 已完成")
+        return "\n\n".join(lines)
 
-    if facts:
-        lines.append("[当前状态速览]\n" + "\n".join(facts))
+    def _record_success(self, call: ToolCall, result: ToolResult) -> None:
+        """提取已配对的成功结果中的文件、验证命令或待办信息。"""
+        if result.name in ("write", "edit", "apply_patch"):
+            for location in extract_tool_locations(result.name, call.arguments, cwd=self._cwd):
+                self._files[location["path"]] = None
+        elif result.name == "run_shell":
+            command = _preview_text(call.arguments.get("command", ""), max_len=60)
+            match = _EXIT_CODE_PATTERN.search(result.content)
+            code = f"exit={match.group(1)}" if match else "done"
+            self._checks.append(f"`{command}` ({code})")
+        elif result.name == "write_todos":
+            self._plan = extract_plan_entries(call.arguments)
 
-    return "\n\n".join(lines)
+
+def build_recovery_summary(session: Session, *, cwd: Path) -> str:
+    """从完整会话提炼恢复速览，无需模型调用。"""
+    recovery = RecoverySummary(cwd)
+    for message in session.messages:
+        recovery.add(message)
+    return recovery.render(session.summary)
 
 
 class AcpTurnTracer(LogTracer):
@@ -536,6 +571,7 @@ class AcpTurnTracer(LogTracer):
                     session_id=self.session_id,
                     profile_name=self.profile_name,
                     log_dir=self._log_dir,
+                    include_content=False,
                 )
         return self._file_tracer
 

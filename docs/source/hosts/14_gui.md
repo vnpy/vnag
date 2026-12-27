@@ -24,7 +24,9 @@ vnag gui                              # 兼容旧命令 vnag ui；也可以 pyth
 
 三个要点：先用 `vnag.gui.qt.create_qapp()` 创建 `QApplication`，再创建 `AgentEngine` 并 `init()`，最后用 `vnag.gui.window.MainWindow(engine)` 打开窗口，并把 `aboutToQuit` 连到 `window.cleanup`，保证退出时排空工作线程、关闭引擎与 MCP。
 
-GUI 构造 `AgentEngine(gateway)` 时不传 `home_dir`，运行目录按库层默认规则确定：当前目录存在 `.vnag/` 时用它，否则用 `~/.vnag/`（第 18 章）。
+GUI 启动时默认使用 `~/.vnag/` 保存网关配置、界面偏好和 `sessions.db`。从不同项目启动都能看到同一份会话列表。项目选择只影响新会话，打开历史会话时仍绑定原工作目录。目录缺失或不可用时可只读查看原文。
+
+长会话先显示最近一页，按“更早”和“更新”向前或向后翻页。分叉位置按完整历史计算，导出 Markdown 包含其他页面的对话。
 
 ## 原理
 

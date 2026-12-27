@@ -485,19 +485,14 @@ def test_saved_session_roundtrips_redacted_content(tmp_path: Path) -> None:
     )
     agent.set_model("global.openai.gpt-5.6-sol")
     agent.invoke("set targets")
-    saved_path: Path = engine.session_dir.joinpath("redacted-save.json")
-    saved: dict[str, Any] = json.loads(saved_path.read_text(encoding="utf-8"))
-
-    redacted_values: list[str] = []
-    for message in saved["messages"]:
-        if message["role"] != Role.ASSISTANT.value:
-            continue
-        for item in message["reasoning"]:
-            if "redacted_content" in item:
-                redacted_values.append(item["redacted_content"])
+    restored = engine.export_session(session.id)
+    redacted_values = [
+        item["redacted_content"]
+        for message in restored.messages if message.role == Role.ASSISTANT
+        for item in message.reasoning if "redacted_content" in item
+    ]
 
     assert redacted_values == [base64.b64encode(b"chunk-achunk-b").decode("ascii")]
-    restored = Session.model_validate(saved)
     _, converted = gateway._convert_messages(restored.messages)
     assistant = next(message for message in converted if message["role"] == "assistant")
     assert assistant["content"][0]["reasoningContent"] == {

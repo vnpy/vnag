@@ -42,9 +42,9 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 | 本地工具 | `LocalManager` | 第 4 章 |
 | MCP 工具 | `McpManager` | 第 9 章 |
 | 技能 | `SkillManager` | 第 9 章 |
-| 会话存储 | `SessionIndexStore` | 第 6 章 |
+| 会话存储 | `SessionStore` | 第 6 章 |
 
-`engine.init()` 依次加载本地工具、MCP 工具、技能目录、Profile 与会话索引；`engine.close()` 释放会话日志句柄并关闭 MCP 后台线程。宿主应保证 `close()` 一定被调用，示例里用 `try/finally` 或 `contextlib.closing`。
+`engine.init()` 依次加载本地工具、MCP 工具、技能目录、Profile 并检查已有会话库；`engine.close()` 释放会话日志句柄并关闭 MCP 后台线程。宿主应保证 `close()` 一定被调用，示例里用 `try/finally` 或 `contextlib.closing`。
 
 `create_agent(profile, save=False, *, gateway_name=None, approve=None, ask_handler=None, path_policy=None, register=True)` 创建一个 `TaskAgent`：
 
@@ -52,7 +52,7 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 - `approve` 是工具审批回调，签名为 `(ToolCall) -> bool`（第 8 章）。
 - `ask_handler` 处理 `ask_user` 工具的提问（第 8 章）。
 - `path_policy` 为这个会话单独指定路径边界，覆盖引擎级策略。
-- `register=False` 创建不进入会话索引的临时会话，子代理用的就是这种。
+- `register=False` 创建不常驻引擎的临时会话。若另设 `save=True`，记录会写入数据库，在本引擎释放临时实例后可见。
 
 ## 主循环：`TaskAgent.stream()`
 

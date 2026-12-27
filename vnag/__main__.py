@@ -1,7 +1,8 @@
 """VNAG PySide6 桌面图形界面启动入口。"""
 
 from vnag.gateway import BaseGateway
-from vnag.engine import AgentEngine
+from vnag.utility import get_active_home_dir, get_default_home_dir, use_home_dir
+from vnag.window import WindowEngine
 from vnag.tracer import setup_logging
 from vnag.gui.window import MainWindow
 from vnag.gui.widget import GatewayDialog
@@ -11,6 +12,12 @@ from vnag.gui.qt import create_qapp, QtWidgets
 
 def main() -> None:
     """启动桌面图形界面：初始化日志、解析可用网关、初始化引擎并进入 Qt 事件循环。"""
+    with use_home_dir(get_active_home_dir() or get_default_home_dir()):
+        _run_gui()
+
+
+def _run_gui() -> None:
+    """在整个 Qt 事件循环中固定偏好、网关与引擎共用的运行目录。"""
     setup_logging(enable_console=True)
 
     qapp: QtWidgets.QApplication = create_qapp()
@@ -33,7 +40,7 @@ def main() -> None:
             if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                 return
 
-    engine: AgentEngine = AgentEngine(gateway)
+    engine = WindowEngine(gateway, home_dir=get_active_home_dir())
     register_configured_gateways(engine)  # 加载其余已配置厂商网关，供多模型/子代理切换
     engine.init()
 

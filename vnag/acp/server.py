@@ -520,7 +520,7 @@ class AcpServer:
         return {}
 
     def _handle_session_delete(self, params: SessionIdParams) -> dict[str, Any]:
-        """删除会话（先禁用落盘并关闭活跃实例，再彻底删除磁盘持久化文件与图片附件目录）。"""
+        """停止活跃会话，按版本删除已提交记录，再清理图片附件目录。"""
         self._assert_open()
         session_id: str = params.sessionId
 
@@ -532,9 +532,15 @@ class AcpServer:
 
         try:
             if session is not None:
-                session.close(disable_save=True)
+                session.close(disable_save=True, release_agent=False)
 
-            self._engine.delete_agent(session_id)
+            try:
+                self._engine.delete_agent(session_id)
+            except BaseException:
+                if session is not None:
+                    # 放弃旧缓存后，客户端可以重新加载另一端提交的版本。
+                    self._engine.release_agent(session_id, disable_save=True)
+                raise
 
             attachment_dir: Path | None = session_attachment_dir(self._engine.home_dir, session_id)
             if attachment_dir is not None and attachment_dir.exists():

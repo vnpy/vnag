@@ -196,6 +196,8 @@ print(json.dumps({
 
 def test_agent_engine_home_dir_isolates_all_state(tmp_path: Path) -> None:
     custom_home: Path = tmp_path / "isolated_home"
+    default_database: Path = utility.TEMP_DIR / "sessions.db"
+    default_modified_ns: int | None = default_database.stat().st_mtime_ns if default_database.exists() else None
     before_sys_path: list[str] = list(sys.path)
     before_modules: set[str] = set(sys.modules.keys())
 
@@ -242,6 +244,7 @@ def test_agent_engine_home_dir_isolates_all_state(tmp_path: Path) -> None:
         assert "isolated-demo" in engine.get_skill_catalog()
         assert not (custom_home / "profile").exists()
         assert not (custom_home / "session").exists()
+        assert not (custom_home / "sessions.db").exists()
         assert not (custom_home / "log").exists()
 
         profile = Profile(
@@ -257,16 +260,18 @@ def test_agent_engine_home_dir_isolates_all_state(tmp_path: Path) -> None:
         assert response.content == "pong"
 
         profile_file: Path = custom_home / "profile" / "隔离助手.json"
-        session_file: Path = custom_home / "session" / f"{agent.id}.json"
+        database_file: Path = custom_home / "sessions.db"
         log_file: Path = custom_home / "log" / f"{agent.id}.log"
 
         assert profile_file.is_file()
-        assert session_file.is_file()
+        assert database_file.is_file()
+        assert not (custom_home / "session").exists()
+        assert engine.export_session(agent.id) == agent.session
         assert log_file.is_file()
 
         # 默认目录不受任何污染
         assert not (utility.PROFILE_DIR / "隔离助手.json").exists()
-        assert not (utility.SESSION_DIR / f"{agent.id}.json").exists()
+        assert (default_database.stat().st_mtime_ns if default_database.exists() else None) == default_modified_ns
         assert not (utility.TEMP_DIR / "log" / f"{agent.id}.log").exists()
 
         # 新建同 home_dir 引擎可完整恢复已落盘的 profile 与 session

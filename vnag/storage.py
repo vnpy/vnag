@@ -1,25 +1,24 @@
-"""校验 Profile 文件名，管理会话文件与可重建的元数据索引。"""
+"""校验配置文件名，并以短事务保存会话头和有序消息。"""
 
-
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+import hashlib
+import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import threading
-from typing import TYPE_CHECKING, Final
+from time import time_ns
+from typing import BinaryIO, Final
+from uuid import uuid4
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import ValidationError
 
+from .compaction import is_continuation_message, validate_fork_prefix
 from .gateway import sanitize_diagnostic
-from .object import Profile, Session, SessionMeta
-from .utility import write_text_atomic
-
-if TYPE_CHECKING:
-    from .agent import TaskAgent
-
-SESSION_INDEX_FILENAME: Final[str] = "_index.json"  # 可重建会话元数据索引文件名
-_SESSION_INDEX_VERSION: Final[int] = 1  # 索引格式版本，不匹配时自动全量重建
+from .object import Message, Profile, Session, SessionMeta
+from .profile import LEGACY_PROFILES
 
 _WINDOWS_RESERVED_NAMES: Final[frozenset[str]] = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -46,15 +45,7 @@ def validate_profile_name(name: str) -> str:
 
 def session_to_meta(session: Session) -> SessionMeta:
     """从完整 Session 提取轻量列表元数据。"""
-    return SessionMeta(
-        id=session.id,
-        profile=session.profile,
-        name=session.name,
-        gateway_name=session.gateway_name,
-        model=session.model,
-        parent_id=session.parent_id,
-        cwd=session.cwd,
-    )
+    return SessionMeta.model_validate(session, from_attributes=True)
 
 
 def format_load_error(exc: Exception) -> str:
@@ -68,263 +59,318 @@ def format_load_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
-class _SessionIndexEntry(BaseModel):
-    """单个会话文件的磁盘指纹与轻量元数据。"""
+class SessionStore:
+    """每个运行目录一个 SQLite 库。每次操作独占短连接，按版本拒绝过期写入。"""
 
-    mtime_ns: int  # 文件最后修改时间（纳秒），用于变更校验
-    size: int  # 文件字节数，与 mtime_ns 共同构成磁盘指纹
-    meta: SessionMeta  # 缓存的轻量元数据，避免列表阶段解析正文
+    def __init__(self, path: Path, profiles: dict[str, Profile], warn: Callable[[str], None]) -> None:
+        """只记录路径，首次持久化时才建库。"""
+        self.path: Path = path
+        self.profiles: dict[str, Profile] = profiles
+        self.warn: Callable[[str], None] = warn
 
+        self.ephemeral: set[str] = set()  # 临时实例释放前，本引擎不再物化第二个实例
+        self.damaged: dict[str, str] = {}  # 只隐藏解析失败的版本，修复后允许重读
 
-class _SessionIndex(BaseModel):
-    """session/_index.json 持久化结构，损坏或版本不匹配时可全量重建。"""
+    def pending(self, key: str, *, revision: str | None = None) -> list[tuple[str, str]]:
+        """读取未结算调用。轮次开始前还要核对打开时的版本。"""
+        if not self._ready() and revision is None:
+            return []
 
-    version: int = _SESSION_INDEX_VERSION
-    sessions: dict[str, _SessionIndexEntry] = Field(default_factory=dict)
+        with self._transaction() as db:
+            row = db.execute("SELECT header, revision FROM sessions WHERE id=?", (key,)).fetchone()
 
+        if revision is not None and (not row or row[1] != revision):
+            raise RuntimeError("会话已变更或删除，请重新加载")
 
-class SessionIndexStore:
-    """管理 session/ 目录下轻量可重建元数据索引与按需单会话读写。"""
+        return [(i, name) for i, name in json.loads(row[0]).get("pending", [])] if row else []
 
-    def __init__(self, session_dir: Path, *, lock: "threading.RLock | None" = None) -> None:
-        """初始化索引存储（纯内存构造，不触碰磁盘）。"""
-        self.session_dir: Path = session_dir
-        self._lock: threading.RLock = lock if lock is not None else threading.RLock()  # 可重入锁，支持与宿主引擎共享写锁
+    def mark(self, key: str, revision: str, calls: list[tuple[str, str]]) -> str:
+        """派发前只追加调用标识和名称。空列表仅用于显式核对后的恢复。"""
+        token = uuid4().hex
+        with self._transaction(write=True) as db:
+            row = db.execute("SELECT header FROM sessions WHERE id=? AND revision=?", (key, revision)).fetchone()
+            if not row:
+                raise RuntimeError("会话已变更或删除，请重新加载")
 
-        self._visible: dict[str, tuple[Path, _SessionIndexEntry]] = {}  # 会话 ID 对应的可信路径和索引条目
-        self._ephemeral_ids: set[str] = set()  # 免常驻列表曝光的临时会话 ID 集合
-        self._index: _SessionIndex = _SessionIndex()  # 内存镜像，与 _index.json 保持同步
+            header = json.loads(row[0])
+            if calls:
+                header.setdefault("pending", []).extend(calls)
+            elif not header.pop("pending", None):
+                raise RuntimeError("没有需要核对的工具调用")
 
-    @property
-    def index_path(self) -> Path:
-        """返回索引文件路径。"""
-        return self.session_dir / SESSION_INDEX_FILENAME
+            db.execute("UPDATE sessions SET header=?, revision=? WHERE id=?", (json.dumps(header), token, key))
+        return token
 
-    def _read_index(self) -> tuple[_SessionIndex, bool]:
-        """读取已有索引文件；缺失、损坏或版本不匹配时返回空索引与重建标志。"""
-        if not self.index_path.is_file():
-            return _SessionIndex(), True
+    def _ready(self) -> bool:
+        # 首次建库的写事务可能已创建空文件，读者不能抢先升级为写事务。
+        return self.path.is_file() and self.path.stat().st_size > 0
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if self.path.is_symlink():
+            raise ValueError("会话库不能是符号链接")
+        if write:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if write and version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                db.execute(
+                    "CREATE TABLE sessions(id TEXT PRIMARY KEY, header TEXT NOT NULL, updated_ns INTEGER NOT NULL,"
+                    " revision TEXT NOT NULL, next_seq INTEGER NOT NULL, count INTEGER NOT NULL)"
+                )
+                db.execute("CREATE INDEX recent ON sessions(updated_ns, id)")
+                db.execute(
+                    "CREATE TABLE messages(id TEXT REFERENCES sessions(id) ON DELETE CASCADE,"
+                    " seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id, seq))"
+                )
+                db.execute("PRAGMA user_version=1")
+            elif version != 1:
+                raise ValueError(f"不支持的会话库版本 {version}")
+
+            yield db
+
+    def _report(self, key: str, revision: str, exc: ValueError) -> None:
+        self.damaged[key] = revision
+        self.warn(sanitize_diagnostic(f"跳过损坏的会话 [{key}]: {format_load_error(exc)}"))
+
+    def _visible(self, key: str, header: str, revision: str) -> SessionMeta | None:
+        if key in self.ephemeral or self.damaged.get(key) == revision:
+            return None
         try:
-            index: _SessionIndex = _SessionIndex.model_validate_json(self.index_path.read_bytes())
-        except Exception:
-            return _SessionIndex(), True
-        if index.version != _SESSION_INDEX_VERSION:
-            return _SessionIndex(), True
-        return index, False
+            validate_profile_name(key)
+            meta = SessionMeta.model_validate_json(header)
+            if meta.id != key:
+                raise ValueError("会话 ID 不匹配")
+        except ValueError as exc:
+            self._report(key, revision, exc)
+            return None
+        return meta if meta.profile in self.profiles or meta.profile in LEGACY_PROFILES else None
 
-    def _persist_index(self) -> None:
-        """将索引以紧凑 JSON 原子写盘；无任何持久化条目时清理旧索引文件。"""
-        with suppress(OSError):  # 索引可从会话文件重建，缓存写入或删除失败不阻断主流程。
-            if self._index.sessions:
-                write_text_atomic(self.index_path, self._index.model_dump_json())
-            else:
-                self.index_path.unlink(missing_ok=True)
+    def entries(self, key: str | None = None) -> list[tuple[SessionMeta, int]]:
+        """按最近更新时间列出可恢复的会话，列表不查询消息表。"""
+        if not self._ready():
+            return []
 
-    def sync(self, profiles: dict[str, Profile], *, warn: Callable[[str], None]) -> None:
-        """校准索引：未变更文件复用缓存，新增/变更按需解析，跳过孤儿与损坏会话。"""
-        warnings: list[str] = []
-        with self._lock:
-            self._visible.clear()
-            self._index = _SessionIndex()
+        sql = "SELECT id, header, updated_ns, revision FROM sessions"
+        if key is not None:
+            sql += " WHERE id=?"
+        result: list[tuple[SessionMeta, int]] = []
+        with self._transaction() as db:
+            rows = db.execute(sql + " ORDER BY updated_ns DESC, id DESC", () if key is None else (key,)).fetchall()
 
-            if not self.session_dir.is_dir():
-                return
+        for session_id, header, updated, revision in rows:
+            if (meta := self._visible(session_id, header, revision)) is not None:
+                result.append((meta, updated))
+        return result
 
-            disk_files: list[Path] = sorted(
-                path for path in self.session_dir.glob("*.json") if path.name != SESSION_INDEX_FILENAME
-            )
-            if not disk_files:
-                self._persist_index()
-                return
+    def version(self, key: str, *, visible: bool = False) -> str | None:
+        """查询持久化版本，包括缺少配置或尚未释放的临时会话。"""
+        if not self._ready():
+            return None
 
-            cached, dirty = self._read_index()
-            rebuilt: dict[str, _SessionIndexEntry] = {}
+        with self._transaction() as db:
+            row = db.execute("SELECT header,revision FROM sessions WHERE id=?", (key,)).fetchone()
+            if row and (not visible or self._visible(key, *row)):
+                return str(row[1])
+            return None
 
-            for file_path in disk_files:
-                try:
-                    stat = file_path.stat()
-                except OSError:
-                    continue
+    def load(self, key: str) -> tuple[Session, str] | None:
+        """从同一快照物化完整可变列表。正文损坏时保留原行并隐藏该版本。"""
+        if not self._ready():
+            return None
 
-                entry: _SessionIndexEntry | None = cached.sessions.get(file_path.name)
-                if entry is None or entry.mtime_ns != stat.st_mtime_ns or entry.size != stat.st_size:  # 磁盘指纹变更时才反序列化正文
-                    dirty = True
-                    try:
-                        session: Session = Session.model_validate_json(file_path.read_bytes())
-                    except Exception as exc:
-                        warnings.append(sanitize_diagnostic(f"跳过损坏的会话文件 [{file_path.name}]: {format_load_error(exc)}"))
-                        continue
-                    entry = _SessionIndexEntry(mtime_ns=stat.st_mtime_ns, size=stat.st_size, meta=session_to_meta(session))
-
-                rebuilt[file_path.name] = entry
-
-                # 孤儿会话仍写入索引缓存以避免下次重复解析，但不发布到当前可见列表
-                meta: SessionMeta = entry.meta
-                if meta.profile not in profiles:
-                    warnings.append(sanitize_diagnostic(f"跳过孤儿会话 [{meta.id}]：关联配置 [{meta.profile}] 不存在"))
-                    continue
-                self._visible[meta.id] = (file_path, entry)
-
-            self._index = _SessionIndex(sessions=rebuilt)
-            if dirty or len(rebuilt) != len(cached.sessions):  # 文件移除时也需清理旧条目。
-                self._persist_index()
-
-        # 在释放索引锁后再触发外部日志回调，避免持锁执行回调
-        for message in warnings:
-            warn(message)
-
-    def mark_ephemeral(self, session_id: str) -> None:
-        """标记免常驻注册的临时会话 ID，落盘时仅更新缓存而不发布到当前引擎可见列表。"""
-        with self._lock:
-            self._ephemeral_ids.add(session_id)
-
-    def clear_ephemeral(self, session_id: str) -> None:
-        """清除临时会话标记。"""
-        with self._lock:
-            self._ephemeral_ids.discard(session_id)
-
-    def save_agent_session(
-        self,
-        agent: "TaskAgent",
-        *,
-        write_fn: Callable[[str | Path, str], None] = write_text_atomic,
-    ) -> None:
-        """与删除操作共用一把锁，确保会话文件和索引按同一顺序更新。"""
-        with self._lock:
-            if not agent.save:  # 删除操作可能已在等待锁期间关闭保存。
-                return
-
-            file_path: Path = self.session_dir / f"{agent.session.id}.json"
-            write_fn(file_path, agent.session.model_dump_json(indent=4))
-
-            # 临时会话也更新磁盘索引，但不加入当前引擎的可见列表。
-            session: Session = agent.session
-            visible: bool = session.id not in self._ephemeral_ids
-            try:
-                stat = file_path.stat()
-            except OSError:
-                return
-
-            entry: _SessionIndexEntry = _SessionIndexEntry(
-                mtime_ns=stat.st_mtime_ns, size=stat.st_size, meta=session_to_meta(session)
-            )
-            if visible:
-                self._visible[session.id] = (file_path, entry)
-            self._index.sessions[file_path.name] = entry
-            self._persist_index()
-
-    def hide_profile(self, profile_name: str) -> None:
-        """当 Profile 被删除后，将依赖该 Profile 的未物化条目移出可见元数据（保留磁盘正文）。"""
-        with self._lock:
-            stale_ids: list[str] = [
-                session_id for session_id, (_, entry) in self._visible.items() if entry.meta.profile == profile_name
-            ]
-            for session_id in stale_ids:
-                self._visible.pop(session_id, None)
-
-    def hide_session(self, session_id: str) -> None:
-        """将单个失效会话移出当前进程可见索引（保留磁盘文件）。"""
-        with self._lock:
-            self._visible.pop(session_id, None)
-
-    def contains(self, session_id: str) -> bool:
-        """判断会话 ID 是否已存在于当前可见元数据索引中。"""
-        with self._lock:
-            return session_id in self._visible
-
-    def get_meta(self, session_id: str) -> SessionMeta | None:
-        """返回指定会话的元数据深拷贝（不触碰会话正文）。"""
-        with self._lock:
-            visible = self._visible.get(session_id)
-            return visible[1].meta.model_copy(deep=True) if visible is not None else None
-
-    def snapshot_metas(self) -> dict[str, SessionMeta]:
-        """返回全部索引元数据的深拷贝快照。"""
-        with self._lock:
-            return {session_id: entry.meta.model_copy(deep=True) for session_id, (_, entry) in self._visible.items()}
-
-    def snapshot_entries(self) -> list[tuple[SessionMeta, int]]:
-        """返回全部持久化可见会话的 `(SessionMeta, mtime_ns)` 快照。"""
-        with self._lock:
-            return [(entry.meta.model_copy(deep=True), entry.mtime_ns) for _, entry in self._visible.values()]
-
-    def session_ids(self) -> list[str]:
-        """返回索引中全部已知可见会话 ID 列表。"""
-        with self._lock:
-            return list(self._visible)
-
-    def _hide_and_warn(self, session_id: str, message: str, warn: Callable[[str], None] | None) -> None:
-        """隐藏失效会话条目并输出脱敏诊断告警。"""
-        self.hide_session(session_id)
-        if warn is not None:
-            warn(sanitize_diagnostic(message))
-
-    def load_session(
-        self,
-        session_id: str,
-        *,
-        profiles: dict[str, Profile],
-        warn: Callable[[str], None] | None = None,
-    ) -> tuple[Session, Profile] | None:
-        """在锁外按需读取并校验单会话 JSON 与关联 Profile；失效条目自动剔除并脱敏告警。"""
-        with self._lock:
-            visible = self._visible.get(session_id)
-            if visible is None:
+        with self._transaction() as db:
+            row = db.execute("SELECT header, revision, count FROM sessions WHERE id=?", (key,)).fetchone()
+            if not row:
                 return None
-            file_path, _ = visible
+            header, revision, count = row
+            try:
+                session = Session.model_validate_json(header)
+                cursor = db.execute("SELECT body FROM messages WHERE id=? ORDER BY seq", (key,))
+                session.messages = [Message.model_validate_json(body) for (body,) in cursor]
+                if session.id != key or len(session.messages) != count:
+                    raise ValueError("会话 ID 或消息数不匹配")
+                return session, revision
+            except ValueError as exc:
+                self._report(key, revision, exc)
+                return None
+
+    def page(self, key: str, before: int | None, limit: int) -> list[tuple[int, Message]]:
+        """按消息序号向前翻页，结果按时间正序排列。"""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("每页消息数应为 1 至 1000 之间的整数")
+        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or not 0 <= before < 2**63):
+            raise ValueError("分页游标应为有效的消息序号")
+        if not self._ready():
+            return []
+
+        with self._transaction() as db:
+            row = db.execute("SELECT header,revision FROM sessions WHERE id=?", (key,)).fetchone()
+            if not row or self._visible(key, *row) is None:
+                return []
+            rows = db.execute(
+                "SELECT seq,body FROM messages WHERE id=? AND seq<? ORDER BY seq DESC LIMIT ?",
+                (key, 2**63 - 1 if before is None else before, limit),
+            ).fetchall()
+        try:
+            return [(seq, Message.model_validate_json(body)) for seq, body in reversed(rows)]
+        except ValidationError as exc:
+            self._report(key, row[1], exc)
+            raise ValueError("会话消息损坏，无法读取该页") from None
+
+    def _compare(self, key: str, bodies: list[str]) -> tuple[list[tuple[str, str, int]], int | None]:
+        """在读事务中逐行对照 SDK 可变列表，写入时再校验版本。"""
+        with self._transaction() as db:
+            rows = db.execute("SELECT seq, body FROM messages WHERE id=? ORDER BY seq", (key,))
+            updates = [(new, key, seq) for new, (seq, old) in zip(bodies, rows, strict=False) if new != old]
+            # 先迭代新列表，耗尽后游标恰好指向撤销的第一条旧消息。
+            removed = rows.fetchone()
+        return updates, removed[0] if removed else None
+
+    def save(self, session: Session, revision: str | None = None) -> str:
+        """保持 SDK 任意原地编辑语义，比较完整历史，只提交变更行。"""
+        key = session.id
+        bodies = [msg.model_dump_json(exclude_defaults=True) for msg in session.messages]
+        header = session.model_dump_json(exclude={"messages"})
+        updates, removed = self._compare(key, bodies) if revision else ([], None)
+
+        # 每次提交都生成新版本，同 ID 删除重建后也不允许旧实例保存。
+        token = uuid4().hex
+        with self._transaction(write=True) as db:
+            row = db.execute("SELECT revision,next_seq,count FROM sessions WHERE id=?", (key,)).fetchone()
+            if (row[0] if row else None) != revision:
+                raise RuntimeError("会话已变更或删除，请重新加载")
+
+            next_seq, count = row[1:] if row else (0, 0)
+            values = (header, time_ns(), token, next_seq + max(0, len(bodies) - count), len(bodies))
+            if row:
+                db.execute(
+                    "UPDATE sessions SET header=?,updated_ns=?,revision=?,next_seq=?,count=? WHERE id=?", (*values, key)
+                )
+            else:
+                db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)", (key, *values))
+
+            if removed is not None:
+                db.execute("DELETE FROM messages WHERE id=? AND seq>=?", (key, removed))
+            db.executemany("UPDATE messages SET body=? WHERE id=? AND seq=?", updates)
+            db.executemany(
+                "INSERT INTO messages VALUES (?,?,?)",
+                ((key, seq, body) for seq, body in enumerate(bodies[count:], next_seq)),
+            )
+        return token
+
+    def delete(self, key: str, revision: str) -> None:
+        """只删除指定版本的会话，关联消息随同事务删除。"""
+        with self._transaction(write=True) as db:
+            if not db.execute("DELETE FROM sessions WHERE id=? AND revision=?", (key, revision)).rowcount:
+                raise RuntimeError("会话已变更或删除，请重新加载")
+
+    def _read_json(self, path: Path) -> Session:
+        """校验旧文件及其依赖，不执行迁移或改写原件。"""
+        if (
+            path.is_symlink() or path.suffix.lower() != ".json"
+            or path.name.lower() == "_index.json" or path.name.lower().startswith("connect_")
+        ):
+            raise ValueError("请选择会话 JSON 正文")
 
         try:
-            raw_bytes: bytes = file_path.read_bytes()  # 锁外读取与解析正文，避免阻塞并发查询
-        except FileNotFoundError:  # 文件已被外部删除，静默清理内存与索引条目
-            with self._lock:
-                self._visible.pop(session_id, None)
-                self._index.sessions.pop(file_path.name, None)
-                self._persist_index()
-            return None
+            session = Session.model_validate_json(path.read_bytes())
+        except ValidationError as exc:
+            raise ValueError(f"会话格式无效: {format_load_error(exc)}") from None
+
+        validate_profile_name(session.id)
+        if session.profile not in self.profiles and session.profile not in LEGACY_PROFILES:
+            raise ValueError(f"缺少会话配置 [{session.profile}]")
+        if session.parent_id and (session.parent_id == session.id or not self.version(session.parent_id)):
+            raise ValueError("请先导入有效的父会话")
+
+        size = len(session.messages)
+        if not 1 <= session.offset <= size or (session.offset > 1 and not session.summary):
+            raise ValueError("会话摘要边界无效")
+        validate_fork_prefix(session.messages, size - int(is_continuation_message(session.messages[-1])))
+        if session.summary:
+            validate_fork_prefix(session.messages, session.offset)
+        return session
+
+    def import_json(self, path: Path, *, dry_run: bool) -> bool:
+        """导入单份旧 Session，内容相同可重试，同 ID 不同内容拒绝覆盖。"""
+        session = self._read_json(path)
+        if self.version(session.id) is not None:
+            old = self.load(session.id)
+            if old is None:
+                raise ValueError("同 ID 会话已损坏，无法导入")
+            if old[0] != session:
+                raise ValueError("相同 ID 的会话内容冲突")
+            return False
+
+        if not dry_run:
+            self.save(session)
+        return True
+
+
+class SessionLease:
+    """按会话持有非阻塞文件锁，进程退出时由系统释放，模型推理期间不占 SQLite 写事务。"""
+
+    def __init__(self, store: SessionStore, key: str) -> None:
+        """仅在首次实际写入或执行时创建锁文件。"""
+        self.store = store
+        self.key = key
+        self._file: BinaryIO | None = None
+        self._owner: int | None = None
+
+    def start(self, revision: str | None, *, recovering: bool = False) -> None:
+        """锁定后检查旧版本和上次中断留下的调用，失败时释放锁。"""
+        directory = self.store.path.parent / "locks"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / hashlib.sha256(self.key.encode()).hexdigest()
+        if directory.is_symlink() or path.is_symlink():
+            raise ValueError("会话锁不能是符号链接")
+
+        # 锁文件不随解锁删除，避免其他进程仍持有旧文件时出现两把锁。
+        handle = path.open("a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            self._hide_and_warn(session_id, f"读取会话文件失败 [{file_path.name}]: {format_load_error(exc)}", warn)
-            return None
+            handle.close()
+            raise RuntimeError("当前会话已有任务正在执行") from exc
 
+        self._file = handle
+        self._owner = threading.get_ident()
         try:
-            session: Session = Session.model_validate_json(raw_bytes)
-        except Exception as exc:
-            self._hide_and_warn(session_id, f"跳过损坏的会话文件 [{file_path.name}]: {format_load_error(exc)}", warn)
-            return None
+            if revision and self.store.pending(self.key, revision=revision) and not recovering:
+                raise RuntimeError("工具执行结果未知，请先核对 pending_calls 并调用 acknowledge_pending 后重新加载")
+        except BaseException:
+            self.close()
+            raise
 
-        profile: Profile | None = profiles.get(session.profile)
-        if profile is None:
-            self._hide_and_warn(session_id, f"跳过孤儿会话 [{session.id}]：关联配置 [{session.profile}] 不存在", warn)
-            return None
+    def close(self) -> None:
+        """释放当前轮次的执行权。"""
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+            self._owner = None
 
-        return session, profile
+    @contextmanager
+    def writing(self, revision: str | None, *, recovering: bool = False) -> Iterator[None]:
+        """当前轮次可以提交自己的结果。轮外保存和删除需单独竞争执行权。"""
+        if self._owner == threading.get_ident():
+            yield
+            return
 
-    def delete_known_session(self, session_id: str, *, registered_agent: "TaskAgent | None") -> bool:
-        """仅删除已知会话对应的可信磁盘文件：先删文件失败保状态，成功后再清索引并禁用原实例写盘。"""
-        with self._lock:
-            visible = self._visible.get(session_id)
-            if registered_agent is None and visible is None:
-                return False
-
-            target_path: Path | None = visible[0] if visible is not None else None
-            if target_path is None and registered_agent is not None and registered_agent.save:
-                target_path = self.session_dir / f"{registered_agent.session.id}.json"
-
-            # 先删除磁盘文件；若发生权限/占用错误，直接向上抛出并完整保留内存状态供重试
-            if target_path is not None:
-                target_path.unlink(missing_ok=True)
-            if registered_agent is not None:
-                registered_agent.save = False
-
-            self._visible.pop(session_id, None)
-            self._ephemeral_ids.discard(session_id)
-
-            removed_keys: list[str] = [
-                file_name
-                for file_name, entry in self._index.sessions.items()
-                if (target_path is not None and file_name == target_path.name) or entry.meta.id == session_id
-            ]
-            if removed_keys:
-                for key in removed_keys:
-                    self._index.sessions.pop(key, None)
-                self._persist_index()
-            return True
+        lease = SessionLease(self.store, self.key)
+        lease.start(revision, recovering=recovering)
+        try:
+            yield
+        finally:
+            lease.close()

@@ -95,7 +95,7 @@ def _resolve_log_file(session_id: str, log_dir: Path | None = None) -> Path:
     return (log_path / f"{session_id}.log").resolve()
 
 
-def _add_file_sink(session_id: str, *, log_dir: Path | None = None) -> Path:
+def _add_file_sink(session_id: str, *, log_dir: Path | None = None, rotate: bool = False) -> Path:
     """为指定会话和日志目录添加文件日志 sink（按复合键去重，多目录互不干扰）。"""
     file_path: Path = _resolve_log_file(session_id, log_dir)
     sink_key: tuple[str, Path] = (session_id, file_path)
@@ -114,6 +114,8 @@ def _add_file_sink(session_id: str, *, log_dir: Path | None = None) -> Path:
         handler_id: int = logger.add(
             file_path,
             level="DEBUG",
+            rotation="10 MB" if rotate else None,
+            retention=3 if rotate else None,
             filter=_create_session_filter(session_id, str(file_path)),
             format=_FILE_FORMAT,
         )
@@ -156,13 +158,15 @@ class LogTracer:
         profile_name: str,
         *,
         log_dir: Path | None = None,
+        include_content: bool = True,
     ) -> None:
         """初始化追踪器，绑定会话与日志目录上下文并注册独立文件 sink。"""
         self.session_id: str = session_id
         self.profile_name: str = profile_name
+        self.include_content: bool = include_content
 
         setup_logging()
-        file_path: Path = _add_file_sink(self.session_id, log_dir=log_dir)
+        file_path: Path = _add_file_sink(self.session_id, log_dir=log_dir, rotate=not include_content)
 
         # vnag_module 与 log_file 用于 filter 隔离，避免多目录或宿主应用日志串写
         self.logger: Logger = logger.bind(
@@ -175,23 +179,28 @@ class LogTracer:
     def on_llm_start(self, request: Request) -> None:
         """记录 LLM 调用开始事件。"""
         self.logger.info(f"LLM -> 请求已发送 (模型: {request.model})")
-        self.logger.debug(f"LLM -> 完整请求数据: {request.model_dump_json(indent=4)}")
+        if self.include_content:
+            self.logger.debug(f"LLM -> 完整请求数据: {request.model_dump_json(indent=4)}")
 
     def on_llm_delta(self, delta: Delta) -> None:
         """记录 LLM 返回流式数据块（Delta）事件。"""
-        self.logger.trace(f"LLM -> 收到数据块: {delta.model_dump_json(indent=4)}")  # 文件 sink 默认 DEBUG 级别，TRACE 仅显式降级时落盘
+        if self.include_content:
+            self.logger.trace(f"LLM -> 收到数据块: {delta.model_dump_json(indent=4)}")  # 文件 sink 默认 DEBUG 级别，TRACE 仅显式降级时落盘
 
     def on_llm_end(self, message: Message) -> None:
         """记录 LLM 调用结束事件。"""
         self.logger.info("LLM <- 响应已接收")
-        self.logger.debug(f"LLM <- 完整响应数据: {message.model_dump_json(indent=4)}")
+        if self.include_content:
+            self.logger.debug(f"LLM <- 完整响应数据: {message.model_dump_json(indent=4)}")
 
     def on_tool_start(self, tool_call: ToolCall) -> None:
         """记录工具调用开始事件。"""
         self.logger.info(f"工具 -> 开始执行: {tool_call.name}")
-        self.logger.debug(f"工具 -> 调用参数: {tool_call.arguments}")
+        if self.include_content:
+            self.logger.debug(f"工具 -> 调用参数: {tool_call.arguments}")
 
     def on_tool_end(self, result: ToolResult) -> None:
         """记录工具调用结束事件。"""
         self.logger.info(f"工具 <- 执行完毕: {result.name}")
-        self.logger.debug(f"工具 <- 返回结果: {result.content}")
+        if self.include_content:
+            self.logger.debug(f"工具 <- 返回结果: {result.content}")

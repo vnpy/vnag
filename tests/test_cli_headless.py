@@ -1,9 +1,11 @@
 from collections.abc import Generator
+from contextlib import closing
 from hashlib import sha256
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from typing import Any
@@ -14,16 +16,18 @@ from vnag.cli import app as cli_app
 from vnag.cli import bootstrap as cli_bootstrap
 from vnag.cli import entry as cli_entry
 from vnag.cli import runner as cli_runner
-from vnag.constant import DeltaEvent, FinishReason
+from vnag.constant import DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
 from vnag.object import (
     Delta,
+    Message,
     ModelInfo,
     Profile,
     Request,
     Response,
+    Session,
     ToolCall,
     Usage,
 )
@@ -289,6 +293,7 @@ def test_headless_runner_default_read_only_blocks_write_and_allows_read(
 
     assert code == 0
     assert not (ws / "out.txt").exists()
+    assert not (tmp_path / "home" / "sessions.db").exists()
 
     payload: dict[str, Any] = json.loads(out_buf.getvalue())
     assert payload["ok"] is True
@@ -520,8 +525,10 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
     home_dir: Path = (tmp_path / "resume_home").resolve()
     ws_a: Path = (tmp_path / "ws_a").resolve()
     ws_b: Path = (tmp_path / "ws_b").resolve()
+    ws_c: Path = (tmp_path / "ws_c").resolve()
     ws_a.mkdir()
     ws_b.mkdir()
+    ws_c.mkdir()
 
     # 参数冲突校验
     with pytest.raises(SystemExit) as conflict_exc:
@@ -535,7 +542,12 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
     seen_requests: list[Request] = []
     replies: list[str] = ["第一轮完成", "第二轮续接", "工作区B会话", "工作区A续接"]
 
-    def _fake_bootstrap(**kwargs: Any) -> tuple[AgentEngine, str]:
+    def _init_gateway(
+        _name: str, *, require_init: bool, **_kwargs: Any,
+    ) -> _ScriptGateway | None:
+        if require_init:
+            return None
+
         reply_text: str = replies.pop(0) if replies else "默认"
         gw = _ScriptGateway(
             steps=[[Delta(id="d", content=reply_text, finish_reason=FinishReason.STOP)]]
@@ -547,11 +559,9 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
             yield from orig_stream(req)
 
         gw.stream = _capture_stream  # type: ignore[method-assign]
-        eng = AgentEngine(gw, home_dir=kwargs["home_dir"], path_policy=kwargs.get("path_policy"))
-        eng.init()
-        return eng, eng.default_gateway_name
+        return gw
 
-    monkeypatch.setattr(cli_runner, "bootstrap_engine", _fake_bootstrap)
+    monkeypatch.setattr(cli_bootstrap, "_try_init_gateway", _init_gateway)
 
     # 1. 首轮在 ws_a 创建持久化会话
     out1 = io.StringIO()
@@ -643,7 +653,7 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
     assert code_bad_reason == cli_runner.EXIT_USAGE
     assert "不支持推理档位" in err_bad_reason.getvalue()
 
-    # 6. 同一 cwd 存在两个会话时，--continue 必须选最近更新（mtime 更晚）的旧 ID 会话而非仅按 ID 排序
+    # 6. 同一 cwd 存在两个会话时，--continue 必须选最近更新的会话，即使其 ID 更早
     out_new = io.StringIO()
     code_new: int = cli_runner.run_headless_cli(
         prompt="新会话但不更新",
@@ -660,25 +670,58 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
     sid_newer_id: str = json.loads(out_new.getvalue())["session_id"]
     assert sid_newer_id > sid_a
 
-    # 人为抬高旧 ID 会话 sid_a 的 mtime（模拟旧会话刚刚被续写），验证 --continue 选中 sid_a
-    older_file: Path = home_dir / "session" / f"{sid_a}.json"
-    newer_file: Path = home_dir / "session" / f"{sid_newer_id}.json"
-    newer_mtime: float = newer_file.stat().st_mtime
-    os.utime(older_file, (newer_mtime + 60.0, newer_mtime + 60.0))
+    # 模拟旧会话的更新时间晚于新会话，避免依赖实际时钟精度
+    with closing(sqlite3.connect(home_dir / "sessions.db")) as database, database:
+        updated = database.execute(
+            "UPDATE sessions SET updated_ns = (SELECT updated_ns + 1 FROM sessions WHERE id = ?) WHERE id = ?",
+            (sid_newer_id, sid_a),
+        )
+        assert updated.rowcount == 1
 
-    out_mtime = io.StringIO()
-    code_mtime: int = cli_runner.run_headless_cli(
+    out_recent = io.StringIO()
+    code_recent: int = cli_runner.run_headless_cli(
         prompt="按更新时间续接",
         home_dir=str(home_dir),
         cwd=str(ws_a),
         continue_last=True,
         output_format="json",
         save=True,
-        stdout=out_mtime,
+        stdout=out_recent,
         stderr=io.StringIO(),
     )
-    assert code_mtime == 0
-    assert json.loads(out_mtime.getvalue())["session_id"] == sid_a
+    assert code_recent == 0
+    assert json.loads(out_recent.getvalue())["session_id"] == sid_a
+
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as engine:
+        engine.init()
+        for session_id, abandoned_cwd in (("legacy", ""), ("missing", str(tmp_path / "removed"))):
+            source = tmp_path / f"{session_id}.json"
+            session = Session(
+                id=session_id, profile="聊天助手", name=session_id, cwd=abandoned_cwd,
+                messages=[Message(role=Role.SYSTEM, content="原始提示")],
+            )
+            source.write_text(session.model_dump_json(), encoding="utf-8")
+            assert engine.import_session(source)
+
+    requests_before = len(seen_requests)
+    for session_id, continue_last, diagnostic in (
+        ("", True, "当前工作区没有可继续的会话"),
+        (sid_a, False, "会话属于其他工作区"),
+        ("legacy", False, "会话缺少有效工作目录"),
+        ("missing", False, "会话缺少有效工作目录"),
+    ):
+        errors = io.StringIO()
+        assert cli_runner.run_headless_cli(
+            prompt="不可发送",
+            home_dir=str(home_dir),
+            cwd=str(ws_c),
+            session_id=session_id,
+            continue_last=continue_last,
+            stdout=io.StringIO(),
+            stderr=errors,
+        ) == cli_runner.EXIT_USAGE
+        assert diagnostic in errors.getvalue()
+    assert len(seen_requests) == requests_before
 
 
 def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(

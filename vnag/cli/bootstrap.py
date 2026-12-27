@@ -13,7 +13,7 @@ from ..engine import AgentEngine, TaskManager
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways import get_gateway_class, get_gateway_names
 from ..mcp import McpServerConfig
-from ..object import ModelInfo, Profile, SessionMeta, ToolCall
+from ..object import ModelInfo, Profile, ToolCall
 from ..policy import (
     VALID_PERMISSION_MODES as VALID_PERMISSION_MODES,
     WORKSPACE_EDIT_TOOLS as WORKSPACE_EDIT_TOOLS,
@@ -24,6 +24,7 @@ from ..policy import (
 from ..profile import agentic_profile
 from ..skill import SkillManager
 from ..utility import get_default_home_dir, load_json, save_json
+from ..window import WindowEngine
 
 CLI_SETTING_FILENAME: Final[str] = "cli_setting.json"
 DEFAULT_CLI_PROFILE_NAME: Final[str] = agentic_profile.name
@@ -223,40 +224,48 @@ def resolve_resumed_agent(
     path_policy: PathPolicy | None = None,
     cwd: Path | None = None,
 ) -> TaskAgent | None:
-    """
-    按 `--resume`/`--session-id` 或 `--continue` 恢复已有持久化会话。
+    """按 ID 或最近更新时间恢复当前工作区的会话。会话未绑定目录或不在当前工作区时显式拒绝。"""
+    target_cwd = cwd or (path_policy.cwd if path_policy is not None else Path.cwd())
+    if cleaned_id := session_id.strip():
+        meta = engine.get_session_meta(cleaned_id)
+        if meta is None:
+            raise ValueError(f"未找到会话: {cleaned_id}")
 
-    显式指定 `session_id` 但会话不存在时抛出 `ValueError`；`continue_last=True` 基于
-    `list_persisted_sessions(sync=True)` 按最近更新时间倒序，优先匹配同 `cwd` 会话并保留全局回退候选。
-    """
-    cleaned_id: str = session_id.strip()
-    if cleaned_id:
-        resumed: TaskAgent | None = engine.get_agent(cleaned_id, path_policy=path_policy)
+        _check_session_workspace(meta.cwd, target_cwd)
+        resumed = engine.get_agent(cleaned_id, path_policy=path_policy)
         if resumed is None:
             raise ValueError(f"未找到会话: {cleaned_id}")
+
+        _check_session_workspace(resumed.session.cwd, target_cwd)
         return resumed
 
     if not continue_last:
         return None
 
-    persisted: list[tuple[SessionMeta, int]] = engine.list_persisted_sessions(sync=True)
-    if not persisted:
-        return None
+    for meta, _ in engine.list_persisted_sessions():
+        if matches_session_workspace(meta.cwd, target_cwd):
+            loaded = engine.get_agent(meta.id, path_policy=path_policy)
+            if loaded is not None:
+                _check_session_workspace(loaded.session.cwd, target_cwd)
+                return loaded
 
-    metas: list[SessionMeta] = [meta for meta, _ in persisted]
-    ordered: list[SessionMeta] = metas
-    if cwd is not None:
-        target_cwd: str = str(cwd)
-        same_cwd: list[SessionMeta] = [m for m in metas if m.cwd and is_same_directory(m.cwd, target_cwd)]
-        if same_cwd:
-            same_ids: set[str] = {m.id for m in same_cwd}
-            ordered = [*same_cwd, *(m for m in metas if m.id not in same_ids)]
+    raise ValueError("当前工作区没有可继续的会话，请省略 --continue 新建会话")
 
-    for meta in ordered:
-        loaded: TaskAgent | None = engine.get_agent(meta.id, path_policy=path_policy)
-        if loaded is not None:
-            return loaded
-    return None
+
+def matches_session_workspace(stored_cwd: str, current_cwd: Path) -> bool:
+    """会话须绑定一个仍存在的物理目录，并与当前工作区相符。"""
+    directory = Path(stored_cwd)
+    return directory.is_absolute() and is_same_directory(directory, current_cwd) and current_cwd.is_dir()
+
+
+def _check_session_workspace(stored_cwd: str, current_cwd: Path) -> None:
+    if matches_session_workspace(stored_cwd, current_cwd):
+        return
+
+    directory = Path(stored_cwd)
+    if not directory.is_absolute() or not directory.is_dir():
+        raise ValueError("会话缺少有效工作目录，请导出历史并核对目录后再导入")
+    raise ValueError(f"会话属于其他工作区，请将执行目录切换到 {directory}")
 
 
 def apply_agent_overrides(
@@ -346,7 +355,7 @@ def bootstrap_engine(
         primary_name = "OpenAI"
         tried_gateways.add(primary_name)
 
-    engine: AgentEngine = AgentEngine(
+    engine = WindowEngine(
         primary_gateway,
         gateway_name=primary_name,
         home_dir=home_dir,

@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from contextlib import closing
 import json
 from pathlib import Path
 import threading
@@ -716,5 +717,47 @@ def test_main_window_lazy_v1_controls_prefix_fork_guards_and_cleanup(
             assert call_order == ["cancel_all", "wait_pool", "wait_pool", "engine_close"]
         finally:
             window.cleanup(wait_ms=500)
-            index_data = json.loads((home_dir / "session" / "_index.json").read_text(encoding="utf-8"))
-            assert index_data["version"] == 1
+
+        with closing(AgentEngine(gw_primary, gateway_name="Primary", home_dir=home_dir)) as restored:
+            restored.init()
+            persisted_ids = {meta.id for meta, _ in restored.list_persisted_sessions()}
+            assert persisted_ids == {ids[1], newest_id, forked_widget.agent.id}
+            assert restored.export_session(forked_widget.agent.id).parent_id == newest_id
+
+
+def test_gui_bootstrap_uses_one_user_database_for_two_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag import __main__ as desktop
+    from vnag.gui.setting import get_setting, set_setting
+    from vnag.utility import get_active_home_dir
+    from vnag.window import WindowEngine
+
+    user = tmp_path / "user"
+    monkeypatch.setattr(desktop, "get_default_home_dir", lambda: user)
+    ids: list[str] = []
+
+    def launch() -> None:
+        assert get_active_home_dir() == user.resolve()
+        assert get_setting("example", []) == ids
+        with closing(WindowEngine(_FakeUiGateway(), home_dir=get_active_home_dir(), mcp_configs={})) as engine:
+            engine.init()
+            assert [meta.id for meta in engine.list_session_metas()] == ids
+            profile = engine.get_profile("聊天助手")
+            assert profile
+            from vnag.policy import PathPolicy
+
+            agent = engine.create_agent(profile, save=True, path_policy=PathPolicy(Path.cwd(), home_dir=user))
+            ids.append(agent.id)
+            set_setting("example", ids)
+
+    monkeypatch.setattr(desktop, "_run_gui", launch)
+    for project in ("A", "B"):
+        directory = tmp_path / project
+        (directory / ".vnag").mkdir(parents=True)
+        monkeypatch.chdir(directory)
+        desktop.main()
+        assert not list((directory / ".vnag").iterdir())
+
+    assert (user / "sessions.db").is_file()
+    assert len(ids) == 2

@@ -92,6 +92,8 @@ VNAG 的 ACP v1 服务端拒绝同会话并发 `session/prompt`。上一轮仍�
 
 `vnag/acp/session.py` 中的 `execute_reserved_turn()` 将 `WarningCode.MAX_ITERATIONS` 映射为 `stopReason="max_turn_requests"`，将 `WarningCode.LENGTH_TRUNCATION` 映射为 `stopReason="max_tokens"`。其余致命告警按错误处理。
 
+`session/resume` 恢复活动窗口及状态。`session/load` 另按时间顺序分批回放所有已提交消息。回放途中如有其他端改写会话，请重新加载。
+
 恢复旧会话时，`session/list` 只返回记录了绝对 `cwd` 的会话，0.9.1 创建的会话没有这个字段，不会出现在 ACP 列表里。
 
 ## 关键帧：Demo 的三次往返

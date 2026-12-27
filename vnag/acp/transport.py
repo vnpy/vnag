@@ -62,6 +62,11 @@ class StdioJsonRpcTransport:
         """传输通道读写是否均已关闭。"""
         return self._read_closed and self._write_closed
 
+    @property
+    def write_closed(self) -> bool:
+        """判断出站通道是否已关闭。"""
+        return self._write_closed
+
     def read_message(self) -> dict[str, Any] | None:
         """读取并解析下一条 NDJSON 帧；遇 EOF 返回 None，超长或非法 JSON 抛出 AcpRpcError。"""
         while True:

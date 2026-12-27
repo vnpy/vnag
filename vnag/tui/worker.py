@@ -543,6 +543,7 @@ class TuiTurnTracer(LogTracer):
                 session_id=self.session_id,
                 profile_name=self.profile_name,
                 log_dir=self._log_dir,
+                include_content=False,
             )
         if created is None:
             return None

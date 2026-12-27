@@ -6,7 +6,6 @@ import time
 from typing import Final
 
 from ..object import SessionMeta
-from ..utility import WORKING_DIR
 from .qt import QtCore, QtGui, QtWidgets
 from .setting import (
     DEFAULT_UI_FONT_PX,
@@ -617,7 +616,7 @@ class SidebarWidget(QtWidgets.QWidget):
 
         self._collapsed: bool = False
         self._saved_projects: list[str] = []
-        self._selected_project: str = str(WORKING_DIR)
+        self._selected_project: str = str(Path.cwd())
         self._collapsed_sections: set[str] = set(load_collapsed_sections())
         self._latest_metas: list[SessionMeta] = []
         self._latest_mtimes_ns: dict[str, int] = {}
@@ -918,7 +917,7 @@ class SidebarWidget(QtWidgets.QWidget):
             self._selected_project = self._saved_projects[0]
             self.project_combo.setCurrentIndex(0)
 
-        self.project_combo.setToolTip(f"新建会话项目目录：{self._selected_project or str(WORKING_DIR)}")
+        self.project_combo.setToolTip(f"新建会话项目目录：{self._selected_project or str(Path.cwd())}")
         self.project_combo.blockSignals(False)
 
     def _on_project_combo_changed(self, index: int) -> None:
@@ -946,7 +945,7 @@ class SidebarWidget(QtWidgets.QWidget):
                 normalized.append(cleaned)
 
         default_proj: str = selected_project.strip() or (
-            normalized[0] if normalized else str(WORKING_DIR)
+            normalized[0] if normalized else str(Path.cwd())
         )
         if default_proj and default_proj not in seen:
             normalized.insert(0, default_proj)
@@ -957,7 +956,7 @@ class SidebarWidget(QtWidgets.QWidget):
 
     def current_project(self) -> str:
         """返回当前新建会话默认绑定的项目工作区目录路径。"""
-        return self._selected_project or str(WORKING_DIR)
+        return self._selected_project or str(Path.cwd())
 
     def browse_and_add_project(self) -> None:
         """弹出目录选择对话框登记新项目，并立即将其设为当前默认新建项目。"""

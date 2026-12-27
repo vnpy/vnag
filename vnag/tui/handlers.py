@@ -9,6 +9,8 @@ from ..agent import TaskAgent
 from ..cli.bootstrap import (
     is_valid_reasoning_effort,
     list_gateway_models,
+    matches_session_workspace,
+    resolve_resumed_agent,
     set_cli_value,
 )
 from ..cli.tasks import handle_task_command
@@ -17,6 +19,7 @@ from ..gateway import sanitize_diagnostic
 from ..object import ModelInfo, Profile, SessionMeta
 from ..policy import PathPolicy
 from ..utility import write_text_atomic
+from ..window import WindowAgent
 from .clipboard import copy_text, extract_code_blocks
 from .commands import (
     DEFAULT_REASONING_EFFORTS,
@@ -143,13 +146,16 @@ async def _cmd_new_session(app: "VnagApp") -> None:
 
 async def _cmd_sessions(app: "VnagApp", arg: str) -> None:
     """按 ID 切换会话或弹出可过滤历史会话选择器。"""
-    metas: list[SessionMeta] = app.engine.list_session_metas()
-    if not metas:
-        await app._append_notice("当前没有历史会话。", level="info")
-        return
-
     if arg:
         await _load_session_by_id(app, arg)
+        return
+
+    metas: list[SessionMeta] = [
+        meta for meta in await asyncio.to_thread(app.engine.list_session_metas)
+        if matches_session_workspace(meta.cwd, app.cwd)
+    ]
+    if not metas:
+        await app._append_notice("当前工作区没有可继续的会话。", level="info")
         return
 
     options: list[PickerOption] = [
@@ -173,15 +179,17 @@ async def _cmd_sessions(app: "VnagApp", arg: str) -> None:
 
 async def _load_session_by_id(app: "VnagApp", session_id: str) -> None:
     """加载指定历史会话并切换当前活动智能体。"""
-    target: TaskAgent | None = app.engine.get_agent(
-        session_id,
-        path_policy=_build_path_policy(app),
-    )
-    if target is None:
-        await app._append_notice(f"未找到会话: {session_id}", level="error")
+    try:
+        target = await asyncio.to_thread(
+            resolve_resumed_agent, app.engine, session_id=session_id,
+            path_policy=_build_path_policy(app), cwd=app.cwd,
+        )
+    except (ValueError, RuntimeError) as exc:
+        await app._append_notice(sanitize_diagnostic(str(exc)), level="error")
         return
 
-    await app._switch_active_agent(target, notice=f"已切换至会话: {target.name} ({target.id})")
+    if target is not None:
+        await app._switch_active_agent(target, notice=f"已切换至会话: {target.name} ({target.id})")
 
 
 async def _cmd_model(app: "VnagApp", arg: str) -> None:
@@ -457,14 +465,19 @@ async def _cmd_export(app: "VnagApp", arg: str) -> None:
         await app._append_notice(sanitize_diagnostic(f"导出路径被拒绝: {exc}"), level="error")
         return
 
-    markdown: str = export_session_markdown(
-        app.agent.session,
-        cwd=app.cwd,
-        gateway_name=_current_gateway_name(app),
-    )
+    agent, cwd, gateway_name = app.agent, app.cwd, _current_gateway_name(app)
+
+    def write_export() -> None:
+        if isinstance(agent, WindowAgent) and agent.storage_revision is not None:
+            session = agent.engine.export_session(agent.id)
+        else:
+            session = agent.session
+        markdown = export_session_markdown(session, cwd=cwd, gateway_name=gateway_name)
+        write_text_atomic(resolved_path, markdown)
+
     try:
-        await asyncio.to_thread(write_text_atomic, resolved_path, markdown)
-    except OSError as exc:
+        await asyncio.to_thread(write_export)
+    except (OSError, RuntimeError, ValueError) as exc:
         if not app._shutting_down:
             await app._append_notice(sanitize_diagnostic(f"导出失败: {exc}"), level="error")
         return
@@ -520,7 +533,7 @@ async def _apply_profile(app: "VnagApp", profile_name: str) -> None:
 async def _cmd_fork(app: "VnagApp", arg: str) -> None:
     """创建分支会话并在切换后接管其界面钩子。"""
     try:
-        child = app._hooks.fork(name=arg or None, path_policy=_build_path_policy(app))
+        child = await asyncio.to_thread(app._hooks.fork, name=arg or None, path_policy=_build_path_policy(app))
     except Exception as exc:
         await app._append_notice(sanitize_diagnostic(f"分叉会话失败: {exc}"), level="error")
         return
@@ -596,7 +609,7 @@ async def _cmd_stats(app: "VnagApp") -> None:
         f"Profile: {app.agent.profile.name}  |  工具数: {len(app.agent.profile.tools)}",
         f"模型: {gateway_name}/{app.agent.model or '未设置'}  |  推理档位: {app.agent.reasoning_effort or '默认'}",
         (
-            f"消息数: {len(app.agent.messages)}  |  压缩偏移: {app.agent.session.offset}"
+            f"消息数: {app.agent.message_count}  |  压缩偏移: {app.agent.history_offset}"
             f"  |  累计 Token: {app._total_tokens:,} (↑{app._input_tokens:,} ↓{app._output_tokens:,})"
         ),
         f"最近步输入/窗口: {window_str}{cache_str}  |  权限模式: {app.permission_mode}",

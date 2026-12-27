@@ -5,26 +5,26 @@ PySide6 单会话交互主控件（SessionHeaderBar + AgentWidget）与公共符
 本模块底部通过 __all__ 保持常用 `from vnag.gui.widget import ...` 公开符号的向后兼容。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import mimetypes
 from pathlib import Path
 import time
-from typing import Any, Final, cast
+from typing import Final, cast
 
 from ..agent import TaskAgent
-from ..compaction import is_internal_user_message, validate_fork_prefix
+from ..compaction import validate_fork_prefix
 from ..constant import AttachmentKind, Role
 from ..engine import AgentEngine
 from ..catalog import get_model_info
-from ..object import Attachment, ModelInfo, ToolCall
+from ..object import Attachment, Message, ModelInfo
 from ..skill import parse_skill_catalog
 from ..tui.commands import match_workspace_paths
+from ..window import WindowAgent, WindowEngine
 from .chat import (
     HistoryPage,
     HistoryWidget,
     QueuedMessage,
     format_attachment_text,
-    format_tool_arguments,
     get_attachment_display_name,
     get_attachment_source,
     resolve_safe_open_target,
@@ -40,6 +40,7 @@ from .composer import (
 )
 from .dialog.legacy import ErrorDialog, GatewayDialog, ModelDialog, ProfileDialog, ToolDialog
 from .dialog.settings import SettingsDialog
+from .history import HistoryPager, build_markdown_text, render_history
 from .qt import QtCore, QtGui, QtWidgets
 from .setting import get_setting, load_favorite_models
 from .sidebar import project_display_name
@@ -341,6 +342,11 @@ class AgentWidget(QtWidgets.QWidget):
         self.history_widget: HistoryWidget = HistoryWidget(profile_name=self.agent.profile.name)
         self.history_widget.fork_requested.connect(self._on_history_fork_requested)
         self.history_widget.file_open_requested.connect(self._on_file_open_requested)
+        self._history_pager: HistoryPager | None = None
+        if isinstance(self.agent, WindowAgent) and isinstance(self.engine, WindowEngine) and self.agent.save:
+            self._history_pager = HistoryPager(
+                self.engine, self.agent, self.history_widget, self._show_transient_notice, self,
+            )
 
         # 3. 与 820px 正文中轴对齐的一体式圆角输入卡片（组合模型选择器、@ / 补全与圆形发送/停止）
         self.composer_widget: ComposerWidget = ComposerWidget(self)
@@ -384,6 +390,8 @@ class AgentWidget(QtWidgets.QWidget):
         vbox.setContentsMargins(0, 0, 0, 0)
         vbox.setSpacing(0)
         vbox.addWidget(self.header_bar)
+        if self._history_pager is not None:
+            vbox.addWidget(self._history_pager)
         vbox.addWidget(self.history_widget, 1)
         vbox.addWidget(self.composer_widget)
 
@@ -399,8 +407,10 @@ class AgentWidget(QtWidgets.QWidget):
 
     def _safe_fork_prefix_len(self, prefix_len: int) -> int:
         """校验给定前缀长度是否为合法工具平衡分叉点；不合法时返回 0。"""
+        local_limit = prefix_len - (self.agent.message_count - len(self.agent.messages))
+
         try:
-            validate_fork_prefix(self.agent.messages, prefix_len)
+            validate_fork_prefix(self.agent.messages, local_limit)
         except ValueError:
             return 0
         return prefix_len
@@ -497,161 +507,23 @@ class AgentWidget(QtWidgets.QWidget):
             return
         self.fork_requested.emit(self.agent.id, 0)
 
-    def display_history(self) -> None:  # noqa: C901
-        """显示当前会话的聊天记录（按时间顺序交错渲染思考、工具调用与正文，并在摘要偏移处渲染折叠分隔卡）。"""
-        self.history_widget.clear()
-
-        assistant_segments: list[dict[str, Any]] = []
-        assistant_input_tokens: int = 0
-        assistant_output_tokens: int = 0
-        pending_calls: list[ToolCall] = []
-        balanced_so_far: bool = bool(
-            self.agent.messages and self.agent.messages[0].role is Role.SYSTEM
-        )
-
-        summary_text: str = self.agent.session.summary
-        compaction_offset: int = (
-            self.agent.session.offset
-            if summary_text and 1 < self.agent.session.offset <= len(self.agent.messages)
-            else -1
-        )
-        divider_inserted: bool = False
-
-        def _append_text_segment(seg_type: str, text: str) -> None:
-            if not text:
-                return
-            if assistant_segments and assistant_segments[-1]["type"] == seg_type:
-                sep: str = "\n\n" if seg_type == "thinking" else ""
-                assistant_segments[-1]["text"] += sep + text
-            else:
-                assistant_segments.append({"type": seg_type, "text": text})
-
-        def _append_tool_segment(
-            name: str,
-            success: bool,
-            summary: str,
-            detail: str,
-        ) -> None:
-            item: dict[str, Any] = {
-                "name": name,
-                "success": success,
-                "summary": summary,
-                "detail": detail,
-            }
-            if assistant_segments and assistant_segments[-1]["type"] == "tool":
-                assistant_segments[-1]["items"].append(item)
-            else:
-                assistant_segments.append({"type": "tool", "items": [item]})
-
-        def _flush_assistant(prefix_len: int) -> None:
-            nonlocal assistant_input_tokens, assistant_output_tokens
-            if not assistant_segments:
-                return
-            fork_len: int = prefix_len if (balanced_so_far and not pending_calls) else 0
-            self.history_widget.append_assistant_segments(
-                assistant_segments,
-                input_tokens=assistant_input_tokens,
-                output_tokens=assistant_output_tokens,
-                fork_prefix_len=fork_len,
-            )
-            assistant_segments.clear()
-            assistant_input_tokens = 0
-            assistant_output_tokens = 0
-
-        for idx, message in enumerate(self.agent.messages):
-            if not divider_inserted and idx == compaction_offset:
-                _flush_assistant(idx)
-                self.history_widget.append_compaction_divider(summary_text)
-                divider_inserted = True
-
-            if message.role is Role.SYSTEM:
-                continue
-
-            if message.role is Role.USER:
-                if message.tool_results:
-                    for tool_result in message.tool_results:
-                        # 空 ID 或重复 ID 的同名委派按原调用顺序逐个取走。
-                        call = next((
-                            item for item in pending_calls if (item.id, item.name) == (tool_result.id, tool_result.name)
-                        ), None)
-                        if call is None:
-                            balanced_so_far = False
-                        else:
-                            pending_calls.remove(call)
-                        summary, detail = format_tool_arguments(call.arguments if call else None)
-                        _append_tool_segment(tool_result.name, not tool_result.is_error, summary, detail)
-                    if pending_calls and (message.content or message.attachments):
-                        balanced_so_far = False
-                    if not message.content and not message.attachments:
-                        continue
-                elif pending_calls:
-                    balanced_so_far = False
-
-                if is_internal_user_message(message):
-                    continue
-
-                if message.content or message.attachments:
-                    _flush_assistant(idx)
-                    self.history_widget.append_message(
-                        Role.USER,
-                        message.content,
-                        attachments=message.attachments,
-                    )
-            elif message.role is Role.ASSISTANT:
-                if pending_calls:
-                    balanced_so_far = False
-
-                if message.thinking:
-                    _append_text_segment("thinking", message.thinking)
-
-                if message.content:
-                    _append_text_segment("content", message.content)
-
-                pending_calls = list(message.tool_calls)
-                assistant_input_tokens += message.usage.total_input_tokens
-                assistant_output_tokens += message.usage.output_tokens
-
-        _flush_assistant(len(self.agent.messages))
-        if not divider_inserted and compaction_offset == len(self.agent.messages):
-            self.history_widget.append_compaction_divider(summary_text)
+    def display_history(self) -> None:
+        """重绘完整 SDK 列表，或读取官方窗口引擎已提交的最新一页。"""
+        if self._history_pager is None:
+            render_history(self.history_widget, self.agent.session, self.agent.messages)
+        else:
+            self._history_pager.show_latest()
 
         self.update_buttons()
 
     def build_markdown_text(self) -> str:
-        """生成会话的 Markdown 纯文本（包含用户附件摘要，不含思考与工具信息）。"""
-        parts: list[str] = [f"# {self.agent.name}\n\n"]
-        assistant_content: str = ""
+        """导出全部用户与助手正文，包含浏览页之外的消息。"""
+        messages: Iterable[Message] = self.agent.messages
+        revision = self.agent.storage_revision
+        if isinstance(self.agent, WindowAgent) and isinstance(self.engine, WindowEngine) and revision is not None:
+            messages = self.engine.iter_history(self.agent.id, revision=revision)
 
-        for message in self.agent.messages:
-            if message.role is Role.SYSTEM:
-                continue
-            if message.role is Role.USER:
-                if is_internal_user_message(message):
-                    continue
-                if message.content or message.attachments:
-                    if assistant_content:
-                        parts.append(f"## 助手\n\n{assistant_content}\n\n")
-                        assistant_content = ""
-                    body_parts: list[str] = []
-                    if message.content:
-                        body_parts.append(message.content)
-                    if message.attachments:
-                        attachment_lines: str = "\n".join(
-                            f"- {format_attachment_text(attachment)}"
-                            for attachment in message.attachments
-                        )
-                        body_parts.append(f"附件:\n{attachment_lines}")
-                    user_body: str = "\n\n".join(body_parts)
-                    parts.append(f"## 用户\n\n{user_body}\n\n")
-                else:
-                    continue
-            elif message.role is Role.ASSISTANT and message.content:
-                assistant_content += message.content
-
-        if assistant_content:
-            parts.append(f"## 助手\n\n{assistant_content}\n\n")
-
-        return "".join(parts).rstrip() + "\n"
+        return build_markdown_text(self.agent.name, messages)
 
     # --- 消息发送、上下文压缩、中止与轮次操作 ---
 
@@ -730,6 +602,8 @@ class AgentWidget(QtWidgets.QWidget):
 
         if not attachments and self._try_execute_gui_slash(text):
             return
+        if self._history_pager is not None and not self._history_pager.prepare_live():
+            return
 
         self._notice_timer.stop()
         self.tool_label.hide()
@@ -737,7 +611,7 @@ class AgentWidget(QtWidgets.QWidget):
         self._queued_steer_count = 0
         self._steer_view_desynced = False
         self._pre_stream_summary = self.agent.session.summary
-        self._pre_stream_offset = self.agent.session.offset
+        self._pre_stream_offset = self.agent.history_offset
         self._pending_prompt = text
         self._pending_attachments_backup = list(attachments)
         self._turn_started_at = time.monotonic()
@@ -839,8 +713,11 @@ class AgentWidget(QtWidgets.QWidget):
     def update_buttons(self) -> None:
         """按当前忙碌状态与历史内容同步功能按钮、顶栏与下拉框可用状态。"""
         running: bool = self.is_busy
-        can_fork: bool = (not running) and len(self.agent.messages) > 1
-        can_compact: bool = (not running) and len(self.agent.messages) > 1
+        if self._history_pager is not None:
+            self._history_pager.sync_controls(busy=running)
+        count = self.agent.message_count
+        can_fork: bool = not running and count > 1
+        can_compact: bool = not running and len(self.agent.messages) > 1
 
         self.header_bar.set_action_states(
             busy=running,
@@ -972,10 +849,6 @@ class AgentWidget(QtWidgets.QWidget):
             and finished_worker.stopped
             and not finished_worker.started
         )
-        compaction_changed: bool = (
-            self.agent.session.summary != self._pre_stream_summary
-            or self.agent.session.offset != self._pre_stream_offset
-        )
 
         if queued_cancelled:
             self._running_tools.clear()
@@ -989,7 +862,7 @@ class AgentWidget(QtWidgets.QWidget):
                 self.refresh_attachment_preview()
         elif (
             self._running_tools
-            or compaction_changed
+            or self._reply_history_changed()
             or self._steer_view_desynced
             or (
                 self.agent.aborted
@@ -1001,16 +874,7 @@ class AgentWidget(QtWidgets.QWidget):
             self.tool_label.hide()
             self.display_history()
         else:
-            prefix_len: int = self._safe_fork_prefix_len(len(self.agent.messages))
-            elapsed_seconds: float = (
-                max(0.0, time.monotonic() - self._turn_started_at)
-                if self._turn_started_at > 0
-                else 0.0
-            )
-            self.history_widget.finish_stream(
-                fork_prefix_len=prefix_len,
-                elapsed_seconds=elapsed_seconds,
-            )
+            self._finish_reply_view()
 
         self._queued_steer_count = 0
         self._steer_view_desynced = False
@@ -1033,6 +897,24 @@ class AgentWidget(QtWidgets.QWidget):
             and not finished_worker.had_error
         ):
             self.turn_completed.emit(self.agent.id)
+
+    def _reply_history_changed(self) -> bool:
+        """检查本轮压缩或追加是否需要重新读取历史页。"""
+        offset = self.agent.history_offset
+        if offset != self._pre_stream_offset or self.agent.session.summary != self._pre_stream_summary:
+            return True
+
+        pager = self._history_pager
+        return pager is not None and pager.needs_refresh()
+
+    def _finish_reply_view(self) -> None:
+        """提交流式气泡和最新页的位置，保留实时记录的耗时。"""
+        count = self.agent.message_count
+        prefix_len = self._safe_fork_prefix_len(count)
+        elapsed_seconds = max(0.0, time.monotonic() - self._turn_started_at) if self._turn_started_at else 0.0
+        self.history_widget.finish_stream(fork_prefix_len=prefix_len, elapsed_seconds=elapsed_seconds)
+        if self._history_pager is not None:
+            self._history_pager.settle_live_page()
 
     def on_stream_error(self, error_msg: str) -> None:
         """处理数据流错误事件（流收尾由随后的 finished 信号统一处理）。"""

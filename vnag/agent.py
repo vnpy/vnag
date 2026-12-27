@@ -53,18 +53,20 @@ from .skill import SkillManager, parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .tools.helpers.subagent_progress import SubagentReporter, SubagentRun
 from .tools.helpers.task_manager import TaskOwner
+from .tools.history_tools import _HistoryTool
 from .tools.subagent_tools import (
     DELEGATE_TOOL_NAME, ToolDirectory, _progress_scope, _run_role, _tool_scope,
     collect_child_stream as collect_child_stream,
     commit_task_notice, is_task_notice, task_notice, wait_for_tool_cleanup,
 )
+from .storage import SessionLease
 from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
 
 # 宿主可在审批期间自行调用工具，只有待分发的原始调用受本轮绑定约束。
-_dispatching_call: contextvars.ContextVar[ToolCall | None] = contextvars.ContextVar(
+_dispatching_call: contextvars.ContextVar[tuple[ToolCall, "TaskAgent"] | None] = contextvars.ContextVar(
     "vnag_dispatching_call", default=None,
 )
 
@@ -266,11 +268,13 @@ class _SummaryAnchor(NamedTuple):
 class TaskAgent:
     """标准任务智能体：编排单个会话的 ReAct 流式对话、工具调度、上下文压缩与持久化。"""
 
+    log_content: bool = True  # SDK 延续详细追踪，窗口宿主关闭正文日志
+
     def __init__(
         self, engine: "AgentEngine", profile: Profile, session: Session, save: bool = False,
         *, approve: ToolApproveCallback | None = None, ask_handler: AskHandler | None = None,
         on_subagent_progress: SubagentProgressCallback | None = None,
-        path_policy: PathPolicy | None = None,
+        path_policy: PathPolicy | None = None, storage_revision: str | None = None,
     ) -> None:
         """初始化任务智能体，可选通过 approve / ask_handler / path_policy 绑定会话级回调与路径策略。"""
         _validate_callback(approve, "approve")
@@ -282,6 +286,8 @@ class TaskAgent:
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.session: Session = session
+        self.storage_revision: str | None = storage_revision
+        self.lease: SessionLease = SessionLease(engine.session_store, session.id)
         self._task_owner: TaskOwner = TaskOwner(session.id)
         self.save: bool = save  # 是否在关键状态节点将 session 原子落盘
 
@@ -322,7 +328,7 @@ class TaskAgent:
             self._tracer = LogTracer(
                 session_id=self.session.id,
                 profile_name=self.profile.name,
-                log_dir=self.engine.log_dir,
+                log_dir=self.engine.log_dir, include_content=self.log_content,
             )
         return self._tracer
 
@@ -373,6 +379,16 @@ class TaskAgent:
         """会话历史消息列表。"""
         return self.session.messages
 
+    @property
+    def message_count(self) -> int:
+        """完整历史的消息条数，含系统消息和已归档消息。"""
+        return len(self.messages)
+
+    @property
+    def history_offset(self) -> int:
+        """全局摘要边界，减去首条系统消息即为归档消息数。"""
+        return self.session.offset
+
     def stream(self, prompt: str, attachments: list[Attachment] | None = None) -> Generator[Delta]:  # noqa: C901
         """
         流式执行一轮 ReAct 对话。
@@ -395,6 +411,8 @@ class TaskAgent:
         prev_cancel_event: threading.Event = self._cancel_event
 
         try:
+            self._prepare_turn()
+
             # 先发布本轮取消信号，供轮前准备期间到达的 abort_stream() 使用。
             turn_cancel: threading.Event = threading.Event()
             self.aborted = False
@@ -703,6 +721,7 @@ class TaskAgent:
                     else:
                         self._finalize_stream(checkpoint, pending_tools)
             finally:
+                self.lease.close()
                 self._busy_lock.release()
 
     def invoke(self, prompt: str, attachments: list[Attachment] | None = None) -> Response:
@@ -883,9 +902,11 @@ class TaskAgent:
         self.engine._clear_ephemeral_session(self.session.id)
 
     def save_session(self) -> None:
-        """以 Pydantic v2 Rust JSON 编码原子保存会话，并经引擎同步边界更新索引。"""
+        """在单个 SQLite 事务中保存会话头和变更的消息。"""
         if not self.save:
             return
+        if self._busy_lock.locked() and self.messages and self.messages[-1].tool_calls:
+            raise RuntimeError("工具批次尚未结算，无法单独保存")
         self.engine._save_agent_session(self)
 
     def get_spill_dir(self) -> Path | None:
@@ -961,9 +982,9 @@ class TaskAgent:
             gateway_name=self.session.gateway_name, model=self.session.model,
             messages=[msg.model_copy(deep=True) for msg in self.session.messages[:prefix_len]],
             summary=new_summary, offset=new_offset, reasoning_effort=self.session.reasoning_effort,
-            history_epoch=self.session.history_epoch + 1, parent_id=self.session.id,
+            history_epoch=self.session.history_epoch + 1, parent_id=self.session.id, cwd=self.session.cwd,
         )
-        child: TaskAgent = TaskAgent(
+        child: TaskAgent = self.engine.agent_class(
             self.engine, self.profile, new_session,
             save=effective_save, approve=self.approve, ask_handler=self.ask_handler, path_policy=effective_path_policy,
             on_subagent_progress=self.on_subagent_progress,
@@ -998,6 +1019,7 @@ class TaskAgent:
         if not self._busy_lock.acquire(blocking=False):
             raise RuntimeError("当前轮次正在执行，无法手动压缩上下文")
         try:
+            self._prepare_turn()
             if self.session.gateway_name:
                 self.engine.get_gateway(self.session.gateway_name)
 
@@ -1011,6 +1033,7 @@ class TaskAgent:
 
             return self._summarize_context(*target, usage=usage)
         finally:
+            self.lease.close()
             self._busy_lock.release()
 
     def generate_title(self, max_length: int = 20) -> str:
@@ -1035,6 +1058,19 @@ class TaskAgent:
         return title
 
     # --- 会话初始化与持久化 ---
+
+    def _prepare_turn(self) -> None:
+        """在首次请求或手动压缩前校验会话版本并独占执行权。"""
+        if self.save:
+            self.lease.start(self.storage_revision)
+
+        # 回查结果会出现在后续模型请求中，整个会话停止记录正文。
+        if "search_history" in self.profile.tools and isinstance(
+            self.engine.get_local_tool("search_history"), _HistoryTool
+        ):
+            self.log_content = False
+            if isinstance(self._tracer, LogTracer):
+                self._tracer.include_content = False
 
     def _init_round(self) -> None:
         """从已有消息逆向推导最后一轮的起始下标与用户提示，并按需恢复步间摘要锚点。"""
@@ -1529,7 +1565,7 @@ class TaskAgent:
         return True, None
 
     def _commit_compaction(self, summary: str, preserve_start: int) -> None:
-        """更新压缩摘要、保留起点、用量有效水位、代际签名与剪枝水位并持久化会话（底层原子替换落盘）。"""
+        """更新压缩摘要、保留起点、用量有效水位、代际签名与剪枝水位并持久化会话（同一事务提交）。"""
         self.session.summary = summary
         self.session.offset = preserve_start
         self._summary_anchor = (
@@ -1726,7 +1762,7 @@ class TaskAgent:
         if denied is not None:
             return denied
 
-        token = _dispatching_call.set(tool_call)
+        token = _dispatching_call.set((tool_call, self))
         try:
             context = active_tool_context.get()
             scope = nullcontext if context else _tool_scope(
@@ -1757,6 +1793,11 @@ class TaskAgent:
         if is_task_notice(self.id):
             return []
         schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
+        if not self.save and "search_history" in self.profile.tools and isinstance(
+            self.engine.get_local_tool("search_history"), _HistoryTool
+        ):
+            schemas = [item for item in schemas if item.name != "search_history"]
+
         if self.profile.use_skills:
             known: dict[str, str] = (
                 parse_skill_catalog(self.session.messages[0].content)
@@ -1833,6 +1874,7 @@ class TaskAgent:
             return
 
         try:
+            self._mark_pending(items)
             if len(items) == 1:
                 index, call = items[0]
                 pending_tools.in_flight_indices.add(index)
@@ -1843,6 +1885,18 @@ class TaskAgent:
                 self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
         finally:
             pending_tools.progress.close_group()
+
+    def _mark_pending(self, items: list[tuple[int, ToolCall]]) -> None:
+        """审批完成后只记录可能有副作用的调用，提交完整批次时随会话头一并清除。"""
+        if not self.save or self.storage_revision is None:
+            return
+
+        calls = [
+            (call.id, call.name) for _, call in items
+            if (tool := self.engine.get_local_tool(call.name)) is None or not tool.read_only
+        ]
+        if calls:
+            self.storage_revision = self.engine.session_store.mark(self.id, self.storage_revision, calls)
 
     def _execute_batch_item(
         self, call: ToolCall, run: SubagentRun | None, allowed_tools: tuple[str, ...] | None, cancel: threading.Event,

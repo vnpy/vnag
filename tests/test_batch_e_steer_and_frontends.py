@@ -29,8 +29,9 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
+from vnag.storage import SessionStore
 from vnag.tui.worker import InteractionGate, SteerInjected, TuiTurnTracer, TurnFinished, TurnNotice, TurnRunner, WorkerEvent
-from vnag.utility import use_home_dir, write_text_atomic
+from vnag.utility import use_home_dir
 
 
 class _ScriptedGateway(BaseGateway):
@@ -279,19 +280,19 @@ def test_tool_results_survive_session_write_failure(
     engine.register_tool(work)
     agent = engine.create_agent(Profile(name="steer", prompt="系统", tools=["work"]), save=True)
     agent.set_model("steer-model")
-    session_path = engine.session_dir / f"{agent.id}.json"
     writes: list[str] = []
+    save = SessionStore.save
 
-    def fail_once(path: str | Path, content: str) -> None:
-        if Path(path) == session_path:
-            last = Session.model_validate_json(content).messages[-1]
+    def fail_once(store: SessionStore, session: Session, *args: Any, **kwargs: Any) -> str:
+        if session.id == agent.id:
+            last = session.messages[-1]
             stage = "results" if last.tool_results else last.content
             writes.append(stage)
             if stage == failed_write and writes.count(stage) == 1:
                 raise OSError("会话正文写入失败")
-        write_text_atomic(path, content)
+        return save(store, session, *args, **kwargs)
 
-    monkeypatch.setattr("vnag.engine.write_text_atomic", fail_once)
+    monkeypatch.setattr(SessionStore, "save", fail_once)
     events: list[DeltaEvent] = []
     try:
         with pytest.raises(OSError, match="会话正文写入失败"):
@@ -307,7 +308,7 @@ def test_tool_results_survive_session_write_failure(
         assert agent.messages[-2].tool_calls == [call]
         results = agent.messages[-1].tool_results
         assert [(result.id, result.content, result.is_error) for result in results] == [("c1", "已完成", False)]
-        assert Session.model_validate_json(session_path.read_bytes()).messages == agent.messages
+        assert engine.export_session(agent.id).messages == agent.messages
     finally:
         engine.close()
 

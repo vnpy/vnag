@@ -1,7 +1,8 @@
 # VNAG ACP v1 stdio 服务端离线 L1 单元测试
 
 import base64
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import closing
 from hashlib import sha256
 import io
 import json
@@ -37,7 +38,7 @@ from vnag.acp.server import AcpServer
 from vnag.acp.transport import StdioJsonRpcTransport
 from vnag.acp.updates import AcpTurnTracer, sanitize_tool_input
 from vnag.agent import AgentTool
-from vnag.compaction import LENGTH_CONTINUATION_PROMPT
+from vnag.compaction import CONTEXT_UPDATE_PREFIX, LENGTH_CONTINUATION_PROMPT, SUMMARY_PREFIX
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine, TaskManager
 from vnag.gateway import BaseGateway
@@ -56,6 +57,8 @@ from vnag.object import (
     ToolSchema,
     Usage,
 )
+from vnag.policy import PathPolicy
+from vnag.window import WindowAgent, WindowEngine
 
 
 class _ScriptGateway(BaseGateway):
@@ -300,6 +303,7 @@ def _build_engine(
     scripts_b: list[Any] | None = None,
     *,
     task_manager: TaskManager | None = None,
+    engine_class: type[AgentEngine] = AgentEngine,
 ) -> tuple[AgentEngine, _ScriptGateway, _ScriptGateway]:
     gw_a = _ScriptGateway(
         "DeepSeek",
@@ -339,7 +343,7 @@ def _build_engine(
         scripts=scripts_b,
     )
     home_dir = tmp_path / "vnag_home"
-    engine = AgentEngine(
+    engine = engine_class(
         gw_a, gateway_name="DeepSeek", home_dir=home_dir, mcp_configs={}, task_manager=task_manager,
     )
     engine.add_gateway("Ollama", gw_b)
@@ -419,10 +423,10 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
         assert {o["id"]: o for o in set_perm["configOptions"]}["permission"]["currentValue"] == "read_only"
         assert agent.session.history_epoch == epoch_before
 
-        # 探测期 list 不暴露未落盘会话，close 后 session/ 与 log/ 均零残留
+        # 探测期 list 不暴露未落盘会话，close 后也不创建数据库或日志
         assert harness.request("session/list", {})["sessions"] == []
         assert harness.request("session/close", {"sessionId": sid}) == {}
-        assert not (engine.session_dir.exists() and list(engine.session_dir.glob("*.json")))
+        assert not (engine.home_dir / "sessions.db").exists()
         assert not (engine.log_dir.exists() and list(engine.log_dir.glob("*.log")))
     finally:
         harness.close()
@@ -1219,7 +1223,7 @@ def test_cancel_aborts_long_shell_command_and_blocked_permission(tmp_path: Path)
         engine_b.close()
 
 
-# 7. P0-1：session/delete 在阻塞 prompt 期间调用后，即使轮次稍后解除阻塞也绝不复活已删文件
+# 7. session/delete 在阻塞 prompt 期间调用后，即使轮次稍后解除阻塞也绝不复活已删会话
 def test_delete_while_prompt_blocked_never_resurrects_session(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -1252,7 +1256,8 @@ def test_delete_while_prompt_blocked_never_resurrects_session(tmp_path: Path) ->
         harness.wait_response(req_id, timeout=5.0)
         time.sleep(0.1)
 
-        assert not (engine.session_dir / f"{sid}.json").exists()
+        with pytest.raises(ValueError):
+            engine.export_session(sid)
         assert harness.request("session/list", {})["sessions"] == []
     finally:
         release.set()
@@ -1408,7 +1413,7 @@ def test_session_lifecycle_list_load_resume_delete_and_cold_approval(tmp_path: P
 
         harness.request("session/close", {"sessionId": sid_a})
         harness.request("session/close", {"sessionId": sid_b})
-        assert (engine.session_dir / f"{sid_a}.json").is_file()
+        assert engine.export_session(sid_a).cwd == str(ws_a.resolve())
 
         page1 = harness.request("session/list", {})
         assert len(page1["sessions"]) == 1
@@ -1443,9 +1448,197 @@ def test_session_lifecycle_list_load_resume_delete_and_cold_approval(tmp_path: P
         assert "agent_message_chunk" not in resumed_types
 
         harness.request("session/delete", {"sessionId": sid_b})
-        assert not (engine.session_dir / f"{sid_b}.json").exists()
+        with pytest.raises(ValueError):
+            engine.export_session(sid_b)
         not_found = harness.request_expect_error("session/load", {"sessionId": sid_b, "cwd": str(ws_b), "mcpServers": []})
         assert not_found["code"] == RESOURCE_NOT_FOUND
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_window_resume_and_load_preserve_compacted_plan_and_cross_page_tool_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    engine, gateway, _ = _build_engine(tmp_path, engine_class=WindowEngine)
+    profile = engine.get_profile(DEFAULT_PROFILE_NAME)
+    assert profile is not None
+    agent = engine.create_agent(profile, save=True, path_policy=PathPolicy(cwd=workspace, home_dir=engine.home_dir))
+    assert isinstance(agent, WindowAgent)
+    agent.set_model("deepseek-v4-pro")
+    for index in range(48):
+        agent.messages.extend([
+            Message(role=Role.USER, content=f"归档输入 {index}"),
+            Message(role=Role.ASSISTANT, content=f"归档回复 {index}"),
+        ])
+
+    # 首个 100 条的 SQL 页以工具调用收尾，工具结果是下一页首条。
+    agent.messages.extend([
+        Message(role=Role.USER, content=f"{CONTEXT_UPDATE_PREFIX}\n内部环境通知"),
+        Message(role=Role.USER, content="清点任务"),
+        Message(role=Role.ASSISTANT, tool_calls=[ToolCall(
+            id="plan-1", name="write_todos", arguments={"todos": [{"content": "回放检查", "status": "completed"}]},
+        )]),
+        Message(role=Role.USER, tool_results=[ToolResult(id="plan-1", name="write_todos", content="已更新")]),
+        Message(role=Role.ASSISTANT, content="完成清点"),
+        Message(role=Role.USER, content="尾部问题"),
+        Message(role=Role.ASSISTANT, content="尾部回答", usage=Usage(input_tokens=42)),
+    ])
+    agent._commit_compaction("历史已归档", 102)
+    session_id = agent.id
+    assert engine.release_agent(session_id)
+    unbound_id = engine.create_agent(profile, save=True).id
+
+    decoded = 0
+    decode = Message.model_validate_json
+
+    def decode_message(*args: Any, **kwargs: Any) -> Message:
+        nonlocal decoded
+        decoded += 1
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(Message, "model_validate_json", decode_message)
+    harness = _AcpTestHarness(engine)
+    params = {"sessionId": session_id, "cwd": str(workspace), "mcpServers": []}
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        other_workspace = tmp_path / "other"
+        other_workspace.mkdir()
+        err = harness.request_expect_error("session/load", {**params, "cwd": str(other_workspace)})
+        assert err["code"] == INVALID_PARAMS
+        err = harness.request_expect_error("session/resume", {**params, "sessionId": unbound_id})
+        assert err["code"] == INVALID_PARAMS
+        assert "未绑定" in err["message"]
+        assert decoded == 0
+
+        harness.request("session/resume", params)
+        assert decoded == 6
+        updates = [frame["update"] for frame in harness.updates]
+        assert all(update["sessionUpdate"] not in {"user_message_chunk", "agent_message_chunk"} for update in updates)
+        assert [update["entries"] for update in updates if update["sessionUpdate"] == "plan"] == [
+            [{"content": "回放检查", "priority": "medium", "status": "completed"}],
+        ]
+        harness.request("session/close", {"sessionId": session_id})
+
+        harness.updates.clear()
+        decoded = 0
+        harness.request("session/load", params)
+        updates = [frame["update"] for frame in harness.updates]
+        assert decoded == 104 + 6
+        assert updates[0]["content"]["text"] == "归档输入 0"
+        assert updates[1]["content"]["text"] == "归档回复 0"
+        calls = [update for update in updates if update["sessionUpdate"].startswith("tool_call")]
+        assert [(update["toolCallId"], update["status"]) for update in calls] == [
+            ("replay-1", "in_progress"), ("replay-1", "completed"),
+        ]
+        assert any(
+            update["sessionUpdate"] == "agent_thought_chunk"
+            and "历史已归档" in update["content"]["text"]
+            and "待办进度: 1/1 已完成" in update["content"]["text"]
+            for update in updates
+        )
+        assert all("内部环境通知" not in update.get("content", {}).get("text", "")
+                   for update in updates if isinstance(update.get("content"), dict))
+
+        prompt = "不会进入日志正文的输入"
+        harness.request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
+        assert len(gateway.requests) == 1
+        assert [message.content for message in gateway.requests[0].messages[1:]] == [
+            f"{SUMMARY_PREFIX}\n历史已归档", "尾部问题", "尾部回答", prompt,
+        ]
+        assert prompt not in (engine.log_dir / f"{session_id}.log").read_text(encoding="utf-8")
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_window_load_rejects_version_change_between_history_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    engine, gateway, _ = _build_engine(tmp_path, engine_class=WindowEngine)
+    profile = engine.get_profile(DEFAULT_PROFILE_NAME)
+    assert profile is not None
+    agent = engine.create_agent(profile, save=True, path_policy=PathPolicy(cwd=workspace, home_dir=engine.home_dir))
+    for index in range(60):
+        agent.messages.extend([
+            Message(role=Role.USER, content=f"归档输入 {index}"),
+            Message(role=Role.ASSISTANT, content=f"归档回复 {index}"),
+        ])
+    agent._commit_compaction("已压缩历史", 119)
+    session_id = agent.id
+    assert engine.release_agent(session_id)
+
+    iter_history = WindowEngine.iter_history
+
+    def replay_with_concurrent_update(
+        window: WindowEngine, session_id: str, *, revision: str,
+    ) -> Iterator[Message]:
+        for index, message in enumerate(iter_history(window, session_id, revision=revision), 1):
+            yield message
+            if index == 100:
+                # 在第二页读取前用另一个引擎提交新版本。
+                with closing(WindowEngine(gateway, home_dir=window.home_dir, mcp_configs={})) as writer:
+                    writer.init()
+                    loaded = writer.get_agent(session_id)
+                    assert loaded is not None
+                    loaded.rename("并发改名")
+
+    harness = _AcpTestHarness(engine)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        params = {"sessionId": session_id, "cwd": str(workspace), "mcpServers": []}
+        with monkeypatch.context() as patch:
+            patch.setattr(WindowEngine, "iter_history", replay_with_concurrent_update)
+            err = harness.request_expect_error("session/load", params)
+        assert err["code"] == INTERNAL_ERROR
+        assert "重新加载" in err["message"]
+        replayed = [frame["update"].get("content", {}).get("text") for frame in harness.updates]
+        assert "归档输入 0" in replayed
+        assert "归档回复 59" not in replayed
+
+        # 首次失败时不可发布会话，重试可读取完整新版本。
+        harness.updates.clear()
+        harness.request("session/load", params)
+        replayed = [frame["update"].get("content", {}).get("text") for frame in harness.updates]
+        assert "归档回复 59" in replayed
+        meta = engine.get_session_meta(session_id)
+        assert meta is not None
+        assert meta.name == "并发改名"
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_window_acp_delete_rejects_stale_active_revision(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    engine, gateway, _ = _build_engine(tmp_path, engine_class=WindowEngine)
+    harness = _AcpTestHarness(engine)
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        directory = {"cwd": str(workspace), "mcpServers": []}
+        session_id = harness.request("session/new", directory)["sessionId"]
+        harness.request("session/prompt", {
+            "sessionId": session_id, "prompt": [{"type": "text", "text": "对话已开始"}],
+        })
+        with closing(WindowEngine(gateway, home_dir=engine.home_dir, mcp_configs={})) as writer:
+            writer.init()
+            loaded = writer.get_agent(session_id)
+            assert loaded is not None
+            loaded.rename("第二个引擎的新版本")
+
+        err = harness.request_expect_error("session/delete", {"sessionId": session_id})
+        assert err["code"] == INTERNAL_ERROR
+        assert "重新加载" in err["message"]
+        assert engine.export_session(session_id).name == "第二个引擎的新版本"
+
+        harness.request("session/resume", {**directory, "sessionId": session_id})
+        assert harness.request("session/delete", {"sessionId": session_id}) == {}
+        assert engine.get_session_meta(session_id) is None
     finally:
         harness.close()
         engine.close()

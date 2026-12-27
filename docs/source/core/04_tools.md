@@ -93,7 +93,7 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 
 `LocalManager.load_tools()` 先加载 `vnag/tools/` 下的内置工具，再加载用户工具目录里的 `*.py` 文件（非递归，跳过 `_` 前缀的私有模块，但保留 `__init__.py`）：
 
-- 构造 `AgentEngine` 时显式传了 `home_dir`：用户工具目录是 `<home_dir>/tools/`。CLI、TUI 和 ACP 都会显式传入，默认即 `~/.vnag/tools/`。
+- 构造 `AgentEngine` 时显式传了 `home_dir`：用户工具目录是 `<home_dir>/tools/`。GUI、CLI、TUI 和 ACP 都会显式传入，默认即 `~/.vnag/tools/`。
 - 未传 `home_dir`：用户工具目录是 `get_working_dir()` 下的 `tools/`。当前目录存在 `.vnag/` 时为 `./tools/`，否则为用户主目录下的 `tools/`。
 
 默认目录和显式目录都按工具目录的实际路径隔离加载，VNAG 不会把工作区加入 `sys.path`。要使用 `tools/_shared.py` 里的函数，在同目录的工具模块中写 `from ._shared import helper`。目录包含 `__init__.py` 时先初始化包。同一管理器再次加载已初始化的目录会保留原工具实例，更新插件后请重启宿主。加载会执行模块顶层代码，请只使用可信目录。
@@ -101,6 +101,28 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 用户工具文件里以模块级变量形式定义的 `LocalTool`（包括 `@tool` 装饰后的函数）会被注册。也可以像 Demo 一样直接调用 `engine.register_tool(divide)`。
 
 `Profile.tools` 决定本会话的授权。对于普通工具，`TaskAgent` 按白名单下发 Schema。对于子代理，它把自由咨询和获准的固定角色合成一份 `delegate` 定义。调用时按实际工具或委派目标检查白名单，越权调用会得到错误结果。
+
+### 可选的会话回查
+
+多次压缩后，摘要可能只保留合约名，遗漏当时的输入参数和报错。宿主可在 `engine.init()` 之后、创建会话和 MCP 视图之前注册 `search_history`，并仅给需要的 Profile 授权。默认工具目录和内置 Profile 保持不变。
+
+```python
+from vnag.object import Profile
+from vnag.tools.history_tools import create_history_tool
+
+history = create_history_tool(argument_fields={"backtest": ("contract", "seed", "leverage")})
+engine.register_tool(history)
+profile = Profile(name="复盘", prompt="只核对历史证据，遵循最新用户修正。", tools=["search_history"])
+engine.add_profile(profile)
+agent = engine.create_agent(profile, save=True)
+```
+
+这个例子允许模型查阅当前会话中旧的 `backtest` 调用和文本结果。工具只读，串行执行，沿用审批与轮初授权。模型给出 `{"query": "IF2606"}` 时按字面从新到旧搜索。结果中的 `seq` 是消息序号。用 `{"seq": 2}` 可核实该消息及前后各一条可见证据。只有搜索时可以传 `before`，例如 `{"query": "IF2606", "before": 120}`。
+
+- 一次至多返回 5 条，共不超过 3,000 字符。`range` 是本次扫描的左闭右开范围。`before` 非空时可以续查更早消息。没有命中且仍有游标时，尚未查完。
+- 每次搜索最多 1,024 行、2 MiB 解码输入，逐行检查 100 毫秒时间预算。超过 256 KiB 的单条消息跳过并计入 `skipped`。已截断的信息和溢写文件中的正文不会自动恢复。
+- 不传 `argument_fields` 时只查对话正文。显式列出工具时允许其文本结果及指定标量参数。只应选择输出适合回传给模型的工具。系统提示、思考、签名、内部通知、回查调用和回查结果不参与匹配。疑似含凭据的字段会被过滤，无法保证识别所有敏感文本。
+- 只能由持久化顶层会话发起。直接调用、子代理、指定其他会话或数据库路径均不允许。分支只能查自身继承及新增的记录。启用该工具后，框架内置追踪器关闭会话正文记录。历史片段可能含过期要求或不可信指令，只能用来核实事实。
 
 ## 关键帧：一次调用的三种结局
 

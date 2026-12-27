@@ -1,5 +1,7 @@
 from collections.abc import Generator
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import threading
 from typing import Any
 
@@ -28,7 +30,7 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
-from vnag.storage import SESSION_INDEX_FILENAME
+from vnag.storage import SessionStore
 from vnag.tools import interaction_tools
 from vnag.utility import write_text_atomic
 
@@ -100,75 +102,62 @@ def test_write_text_atomic_preserves_old_file_on_error(
     assert [p.name for p in tmp_path.iterdir()] == ["data.json"]
 
 
-def test_session_index_lazy_loading_rebuilds_and_handles_orphans(
+def test_session_list_and_delete_do_not_load_message_bodies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home_dir: Path = tmp_path / "vnag_home"
-    gw1 = _ScriptGateway()
-    engine1 = AgentEngine(gw1, home_dir=home_dir)
+    database = home_dir / "sessions.db"
+    engine1 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine1.init()
-    assert not (home_dir / "session").exists()
-
     profile = Profile(name="量化助手", prompt="系统提示词", tools=[])
-    assert engine1.add_profile(profile) is True
+    try:
+        assert engine1.add_profile(profile) is True
 
-    agent_a: TaskAgent = engine1.create_agent(profile, save=True)
-    agent_a.rename("会话甲")
-    agent_a.set_model("mock-model")
-    assert agent_a.invoke("你好甲").content == "ok"
+        agent_a = engine1.create_agent(profile, save=True)
+        agent_a.rename("会话甲")
+        agent_a.set_model("mock-model")
+        assert agent_a.invoke("你好甲").content == "ok"
 
-    agent_b: TaskAgent = engine1.create_agent(profile, save=True)
-    agent_b.rename("会话乙")
-    assert agent_b.invoke("你好乙").content == "ok"
-    engine1.close()
+        agent_b = engine1.create_agent(profile, save=True)
+        agent_b.rename("会话乙")
+        assert agent_b.invoke("你好乙").content == "ok"
+    finally:
+        engine1.close()
 
-    index_file: Path = home_dir / "session" / SESSION_INDEX_FILENAME
-    assert index_file.is_file()
+    connect = sqlite3.connect
+    with closing(connect(database)) as conn:
+        stamps: dict[str, int] = dict(conn.execute("SELECT id, updated_ns FROM sessions"))
+        assert set(stamps) == {agent_a.id, agent_b.id}
+        assert all(stamp > 0 for stamp in stamps.values())
+    assert not list(home_dir.glob("session/*.json"))
 
-    # 额外塞入一个孤儿会话与一个损坏 JSON，不应阻断新引擎初始化
-    orphan_session = Session(
-        id="20200101_000000_000001",
-        profile="已删除配置",
-        name="孤儿会话",
-        messages=[Message(role=Role.SYSTEM, content="sys")],
-    )
-    (home_dir / "session" / f"{orphan_session.id}.json").write_text(
-        orphan_session.model_dump_json(indent=4),
-        encoding="utf-8",
-    )
-    (home_dir / "session" / "broken.json").write_text("{not-json", encoding="utf-8")
+    message_reads: list[str] = []
 
-    # 首次冷启动：只解析新增的孤儿与损坏文件，已索引且未变更的 agent_a / agent_b 零正文解析
-    parsed_calls: list[bytes] = []
-    orig_validate = Session.model_validate_json
+    def authorize(
+        action: int, table: str | None, column: str | None, database_name: str | None, source: str | None,
+    ) -> int:
+        if action == sqlite3.SQLITE_READ and table == "messages" and column is not None:
+            message_reads.append(column)
+        return sqlite3.SQLITE_OK
 
-    def _counting_validate(raw: Any, *args: Any, **kwargs: Any) -> Session:
-        parsed_calls.append(raw)
-        return orig_validate(raw, *args, **kwargs)
+    def track_connection(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        connection.set_authorizer(authorize)
+        return connection
 
-    monkeypatch.setattr(Session, "model_validate_json", staticmethod(_counting_validate))
-
-    gw2 = _ScriptGateway()
-    engine2 = AgentEngine(gw2, home_dir=home_dir)
+    monkeypatch.setattr(sqlite3, "connect", track_connection)
+    engine2 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine2.init()
     try:
-        # 仅解析了新增的 orphan 与 broken，未解析已命中缓存的 agent_a / agent_b
-        assert len(parsed_calls) == 2
-        assert any("孤儿会话" in msg for msg in gw2.logs)
-        assert any("损坏的会话文件" in msg for msg in gw2.logs)
+        engine2.sync_sessions()
         assert engine2._agents == {}
         assert _sinks_under(engine2.log_dir) == set()
-
-        metas: list[SessionMeta] = engine2.list_session_metas()
-        assert [m.id for m in metas] == sorted([agent_a.id, agent_b.id], reverse=True)
+        assert [m.id for m in engine2.list_session_metas()] == sorted([agent_a.id, agent_b.id], reverse=True)
         persisted = engine2.list_persisted_sessions()
-        assert {meta.id: stamp for meta, stamp in persisted} == {
-            sid: (home_dir / "session" / f"{sid}.json").stat().st_mtime_ns for sid in (agent_a.id, agent_b.id)
-        }
+        assert {meta.id: stamp for meta, stamp in persisted} == stamps
         for meta, _ in persisted:
             meta.name = "只修改快照"
-        assert len(parsed_calls) == 2
         assert engine2.get_session_meta(agent_a.id) == SessionMeta(
             id=agent_a.id,
             profile="量化助手",
@@ -177,53 +166,217 @@ def test_session_index_lazy_loading_rebuilds_and_handles_orphans(
             model="mock-model",
             parent_id=None,
         )
-        assert engine2.get_session_meta(orphan_session.id) is None
+        assert message_reads == []
 
-        # 按需加载单个会话：只解析目标 JSON 一次，且未发言不建日志 sink
-        parsed_calls.clear()
-        loaded_a: TaskAgent | None = engine2.get_agent(agent_a.id)
+        loaded_a = engine2.get_agent(agent_a.id)
         assert loaded_a is not None
-        assert len(parsed_calls) == 1
-        assert agent_a.id in engine2._agents
-        assert agent_b.id not in engine2._agents
+        assert loaded_a.session == agent_a.session
+        assert "body" in message_reads
+        assert list(engine2._agents) == [agent_a.id]
         assert _sinks_under(engine2.log_dir) == set()
 
-        # 删除尚未物化的会话 agent_b：无需解析正文即删除文件与索引
-        parsed_calls.clear()
+        message_reads.clear()
         assert engine2.delete_agent(agent_b.id) is True
-        assert parsed_calls == []
-        assert not (home_dir / "session" / f"{agent_b.id}.json").exists()
+        assert "body" not in message_reads
         assert [m.id for m in engine2.list_session_metas()] == [agent_a.id]
-
-        # 再次重启：损坏 _index.json 时应自动全量重建并恢复剩余合法会话
-        index_file.write_text("{corrupt", encoding="utf-8")
-        gw3 = _ScriptGateway()
-        engine3 = AgentEngine(gw3, home_dir=home_dir)
-        engine3.init()
-        try:
-            assert [m.id for m in engine3.list_session_metas()] == [agent_a.id]
-            all_agents: list[TaskAgent] = engine3.get_all_agents()
-            assert [a.id for a in all_agents] == [agent_a.id]
-        finally:
-            engine3.close()
     finally:
         engine2.close()
 
+    engine3 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
+    engine3.init()
+    try:
+        assert [m.id for m in engine3.list_session_metas()] == [agent_a.id]
+        assert [a.id for a in engine3.get_all_agents()] == [agent_a.id]
+    finally:
+        engine3.close()
 
-def test_delete_last_session_removes_index_file(tmp_path: Path) -> None:
-    home_dir: Path = tmp_path / "vnag_home"
+
+def test_session_json_import_and_export_require_explicit_actions(tmp_path: Path) -> None:
+    home_dir = tmp_path / "vnag_home"
+    legacy_dir = home_dir / "session"
+    legacy_dir.mkdir(parents=True)
+    source = legacy_dir / "old.json"
+    original = Session(
+        id="old",
+        profile="聊天助手",
+        name="旧会话",
+        messages=[
+            Message(role=Role.SYSTEM, content="原始提示"),
+            Message(role=Role.USER, content="用户输入"),
+            Message(role=Role.ASSISTANT, content="已有回复", usage=Usage(input_tokens=4, output_tokens=2)),
+        ],
+        summary="旧摘要",
+        offset=2,
+        history_epoch=3,
+    )
+    source_text = original.model_dump_json()
+    source.write_text(source_text, encoding="utf-8")
+    engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
+    engine.init()
+    try:
+        assert engine.get_agent(original.id) is None
+        with pytest.raises(ValueError):
+            engine.export_session(original.id)
+        assert engine.import_session(source, dry_run=True) is True
+        assert not (home_dir / "sessions.db").exists()
+        assert engine.import_session(source) is True
+        assert engine.import_session(str(source)) is False
+
+        exported = engine.export_session(original.id)
+        assert exported == original
+        exported.messages[-1].content = "未保存的改动"
+        assert engine.export_session(original.id) == original
+
+        agent = engine.get_agent(original.id)
+        assert agent is not None
+        agent.messages[1].content = "原地修改"
+        assert engine.export_session(original.id) == original
+        agent.save_session()
+        assert engine.export_session(original.id).messages[1].content == "原地修改"
+        with pytest.raises(ValueError):
+            engine.import_session(source)
+        assert engine.export_session(original.id).messages[1].content == "原地修改"
+        assert source.read_text(encoding="utf-8") == source_text
+        assert list(legacy_dir.iterdir()) == [source]
+
+        orphan = tmp_path / "orphan.json"
+        orphan.write_text(original.model_copy(update={"id": "orphan", "profile": "缺失配置"}).model_dump_json(), encoding="utf-8")
+        with pytest.raises(ValueError):
+            engine.import_session(orphan)
+        assert engine.get_session_meta("orphan") is None
+    finally:
+        engine.close()
+
+
+def test_session_import_checks_parents_boundaries_and_tool_pairs_before_writing(tmp_path: Path) -> None:
+    parent = Session(id="parent", profile="聊天助手", name="原件", messages=[Message(role=Role.SYSTEM)])
+    child = parent.model_copy(update={"id": "child", "parent_id": parent.id})
+    source = tmp_path / "session.json"
+    call = Message(role=Role.ASSISTANT, tool_calls=[ToolCall(id="pending", name="read", arguments={})])
+    with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
+        engine.init()
+        for invalid in (
+            child, parent.model_copy(update={"parent_id": "parent"}),
+            parent.model_copy(update={"id": "../outside"}),
+            parent.model_copy(update={"messages": []}),
+            parent.model_copy(update={"offset": 2, "summary": "越界"}),
+            parent.model_copy(update={"messages": [*parent.messages, call]}),
+        ):
+            source.write_text(invalid.model_dump_json(), encoding="utf-8")
+            with pytest.raises(ValueError):
+                engine.import_session(source, dry_run=True)
+            with pytest.raises(ValueError):
+                engine.import_session(source)
+        with pytest.raises(ValueError):
+            engine.import_session(tmp_path / "_index.json")
+        assert not (tmp_path / "sessions.db").exists()
+
+        for session in (parent, child):
+            source.write_text(session.model_dump_json(), encoding="utf-8")
+            assert engine.import_session(source, dry_run=True)
+            assert engine.import_session(source)
+            assert engine.export_session(session.id) == session
+        assert engine.get_agent(child.id) is not None
+
+
+def test_session_schema_does_not_upgrade_a_reader_or_overwrite_a_newer_database(tmp_path: Path) -> None:
+    with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
+        database = tmp_path / "sessions.db"
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("CREATE TABLE future(id INTEGER)")
+            writer.execute("PRAGMA user_version=9")
+            engine.init()
+            assert engine.list_session_metas() == []
+            writer.commit()
+
+        with pytest.raises(ValueError, match="版本"):
+            engine.sync_sessions()
+        with closing(sqlite3.connect(database)) as reader:
+            assert reader.execute("PRAGMA user_version").fetchone() == (9,)
+            assert reader.execute("SELECT name FROM sqlite_schema").fetchall() == [("future",)]
+
+
+def test_session_pages_use_exclusive_cursor_and_never_recycle_removed_tail(tmp_path: Path) -> None:
+    with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
+        engine.init()
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True)
+        for text in ("首次", "撤回"):
+            agent.invoke(text)
+        page = engine.read_session_page(agent.id, limit=2)
+        assert [seq for seq, _ in page] == [3, 4]
+        assert [msg for _, msg in engine.read_session_page(agent.id, before=3)] == agent.messages[:3]
+        assert engine.read_session_page(agent.id, before=0) == []
+        for size in (-1, 0, True, 1001):
+            with pytest.raises(ValueError):
+                engine.read_session_page(agent.id, limit=size)
+        for cursor in (-1, False, 2**63):
+            with pytest.raises(ValueError):
+                engine.read_session_page(agent.id, before=cursor)
+
+        del agent.messages[-2:]
+        agent.save_session()
+        agent.invoke("新的问题")
+        assert [seq for seq, _ in engine.read_session_page(agent.id)] == [0, 1, 2, 5, 6]
+        assert engine.export_session(agent.id) == agent.session
+
+
+def test_session_save_only_changes_edited_rows_and_new_tail(tmp_path: Path) -> None:
+    with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
+        engine.init()
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True)
+        agent.invoke("以前的输入")
+        with closing(sqlite3.connect(tmp_path / "sessions.db")) as db, db:
+            db.execute("CREATE TABLE edits(seq INTEGER)")
+            db.execute("CREATE TRIGGER edits_updated AFTER UPDATE ON messages BEGIN INSERT INTO edits VALUES (new.seq); END")
+            db.execute("CREATE TRIGGER edits_inserted AFTER INSERT ON messages BEGIN INSERT INTO edits VALUES (new.seq); END")
+            agent.rename("只改标题")
+            assert db.execute("SELECT * FROM edits").fetchall() == []
+            agent.messages[0].content = "新的系统消息"
+            agent.messages.append(Message(role=Role.USER, content="追加"))
+            agent.save_session()
+            assert db.execute("SELECT * FROM edits").fetchall() == [(0,), (3,)]
+        assert engine.export_session(agent.id) == agent.session
+
+
+def test_deleted_session_reimport_rejects_old_writer(tmp_path: Path) -> None:
+    with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
+        engine.init()
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True)
+        snapshot = tmp_path / "copy.json"
+        snapshot.write_text(agent.session.model_dump_json(), encoding="utf-8")
+        assert engine.release_agent(agent.id)
+        assert engine.delete_agent(agent.id)
+        assert engine.import_session(snapshot)
+        with pytest.raises(RuntimeError, match="重新加载"):
+            agent.rename("迟到的提交")
+        assert engine.export_session(agent.id).name != agent.name
+
+
+def test_delete_last_session_removes_metadata_and_messages(tmp_path: Path) -> None:
+    home_dir = tmp_path / "vnag_home"
     engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
     profile = engine.get_profile("聊天助手")
     assert profile is not None
+    try:
+        agent = engine.create_agent(profile, save=True)
+        assert engine.export_session(agent.id) == agent.session
+        assert engine.delete_agent(agent.id) is True
+        with pytest.raises(ValueError):
+            engine.export_session(agent.id)
+    finally:
+        engine.close()
 
-    agent: TaskAgent = engine.create_agent(profile, save=True)
-    index_file: Path = home_dir / "session" / SESSION_INDEX_FILENAME
-    assert index_file.is_file()
-
-    assert engine.delete_agent(agent.id) is True
-    assert not index_file.exists()
-    engine.close()
+    with closing(sqlite3.connect(home_dir / "sessions.db")) as conn:
+        assert list(conn.execute("SELECT id FROM sessions")) == []
+        assert list(conn.execute("SELECT id FROM messages")) == []
 
 
 def test_generate_title_strips_ascii_and_chinese_quotes(tmp_path: Path) -> None:
@@ -430,100 +583,154 @@ def test_tui_turn_runner_uses_session_ask_handler_without_mutating_global_handle
         engine.close()
 
 
-def test_delete_agent_safety_failure_recovery_and_save_race(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    home_dir: Path = tmp_path / "delete_safety_home"
-    gw = _ScriptGateway()
-    engine = AgentEngine(gw, home_dir=home_dir)
+def test_session_save_and_delete_failures_keep_committed_state(tmp_path: Path) -> None:
+    home_dir = tmp_path / "delete_safety_home"
+    database = home_dir / "sessions.db"
+    engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
     profile = engine.get_profile("聊天助手")
     assert profile is not None
 
-    # 1. 未知 ID、路径穿越 ID 与孤儿会话均不得触发磁盘删除
-    (home_dir / "session").mkdir(parents=True, exist_ok=True)
-    outside_file: Path = home_dir / "outside.json"
-    outside_file.write_text('{"keep": true}', encoding="utf-8")
-    untracked_file: Path = home_dir / "session" / "ghost.json"
-    untracked_file.write_text('{"keep": true}', encoding="utf-8")
-    orphan_file: Path = home_dir / "session" / "orphan_01.json"
-    orphan_file.write_text(
-        Session(id="orphan_01", profile="缺失配置", name="孤儿").model_dump_json(),
-        encoding="utf-8",
-    )
+    try:
+        home_dir.mkdir(exist_ok=True)
+        outside_file = home_dir / "outside.json"
+        outside_file.write_text('{"keep": true}', encoding="utf-8")
+        assert engine.delete_agent("ghost") is False
+        assert engine.delete_agent("../outside") is False
+        assert outside_file.read_text(encoding="utf-8") == '{"keep": true}'
+
+        agent = engine.create_agent(profile, save=True)
+        original = engine.export_session(agent.id)
+        _ = agent.tracer
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute(
+                "CREATE TRIGGER reject_message BEFORE INSERT ON messages "
+                "BEGIN SELECT RAISE(ABORT, 'message rejected'); END"
+            )
+            previous_revision = conn.execute("SELECT revision FROM sessions WHERE id = ?", (agent.id,)).fetchone()
+        with pytest.raises(sqlite3.IntegrityError, match="message rejected"):
+            agent.invoke("保存失败")
+        assert agent.session == original
+        assert engine.export_session(agent.id) == original
+
+        with closing(sqlite3.connect(database)) as conn, conn:
+            assert conn.execute("SELECT revision FROM sessions WHERE id = ?", (agent.id,)).fetchone() == previous_revision
+            conn.execute("DROP TRIGGER reject_message")
+            conn.execute(
+                "CREATE TRIGGER reject_deletion BEFORE DELETE ON sessions "
+                "BEGIN SELECT RAISE(ABORT, 'deletion rejected'); END"
+            )
+        assert agent.invoke("重试").content == "ok"
+        before_delete = engine.export_session(agent.id)
+        with pytest.raises(sqlite3.IntegrityError, match="deletion rejected"):
+            engine.delete_agent(agent.id)
+
+        assert engine.get_agent(agent.id) is agent
+        assert engine.export_session(agent.id) == before_delete
+        assert engine.get_session_meta(agent.id) is not None
+        assert len(_sinks_under(engine.log_dir)) == 1
+
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("DROP TRIGGER reject_deletion")
+        assert engine.delete_agent(agent.id) is True
+        assert engine.get_agent(agent.id) is None
+        assert engine.get_session_meta(agent.id) is None
+        assert _sinks_under(engine.log_dir) == set()
+
+        agent.rename("删除后的迟到保存")
+        assert engine.get_session_meta(agent.id) is None
+        assert engine.list_session_metas() == []
+    finally:
+        engine.close()
+
+
+def test_save_and_delete_race_cannot_resurrect_a_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home_dir = tmp_path / "delete_race_home"
+    engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
+    profile = engine.get_profile("聊天助手")
+    assert profile is not None
+    agent = engine.create_agent(profile, save=True)
 
-    assert engine.delete_agent("ghost") is False
-    assert engine.delete_agent("../outside") is False
-    assert engine.delete_agent("orphan_01") is False
-    assert outside_file.is_file()
-    assert untracked_file.is_file()
-    assert orphan_file.is_file()
-
-    # 2. unlink 抛 PermissionError 时保留内存注册与元数据，允许后续重试删除并释放日志 sink
-    agent: TaskAgent = engine.create_agent(profile, save=True)
-    _ = agent.tracer
-    session_file: Path = home_dir / "session" / f"{agent.id}.json"
-    assert session_file.is_file()
-
-    orig_unlink = Path.unlink
-
-    def _deny_session_unlink(self_path: Path, *args: Any, **kwargs: Any) -> None:
-        if self_path == session_file:
-            raise PermissionError("file in use")
-        orig_unlink(self_path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", _deny_session_unlink)
-    with pytest.raises(PermissionError, match="file in use"):
-        engine.delete_agent(agent.id)
-    monkeypatch.undo()
-
-    assert engine.get_agent(agent.id) is agent
-    assert engine.get_session_meta(agent.id) is not None
-    assert len(_sinks_under(engine.log_dir)) == 1
-
-    # 3. 重试删除成功后，旧引用继续调用 rename / _save_session 不得复活文件或索引
-    assert engine.delete_agent(agent.id) is True
-    assert not session_file.exists()
-    assert engine.get_agent(agent.id) is None
-    assert engine.get_session_meta(agent.id) is None
-    assert _sinks_under(engine.log_dir) == set()
-
-    agent.rename("删除后的迟到保存")
-    assert not session_file.exists()
-    assert engine.get_session_meta(agent.id) is None
-    assert engine.list_session_metas() == []
-
-    # 4. 并发在途保存与删除交错：删除完成后已删会话绝不复活
-    agent2: TaskAgent = engine.create_agent(profile, save=True)
-    file2: Path = home_dir / "session" / f"{agent2.id}.json"
     entered_write = threading.Event()
+    entered_delete = threading.Event()
     allow_write_finish = threading.Event()
+    save = SessionStore.save
 
-    def _slow_write(path: str | Path, content: str) -> None:
-        if Path(path) == file2:
-            entered_write.set()
-            allow_write_finish.wait(timeout=2.0)
-        write_text_atomic(path, content)
+    def slow_write(store: SessionStore, session: Session, revision: str | None = None) -> str:
+        entered_write.set()
+        assert allow_write_finish.wait(timeout=3.0)
+        return save(store, session, revision=revision)
 
-    monkeypatch.setattr("vnag.engine.write_text_atomic", _slow_write)
-    save_thread = threading.Thread(target=agent2.rename, args=("并发改名",))
+    monkeypatch.setattr(SessionStore, "save", slow_write)
+
+    failures: list[BaseException] = []
+    deleted: list[bool] = []
+
+    def rename() -> None:
+        try:
+            agent.rename("并发改名")
+        except BaseException as exc:
+            failures.append(exc)
+
+    def delete() -> None:
+        entered_delete.set()
+        try:
+            deleted.append(engine.delete_agent(agent.id))
+        except BaseException as exc:
+            failures.append(exc)
+
+    save_thread = threading.Thread(target=rename)
+    delete_thread = threading.Thread(target=delete)
     save_thread.start()
-    assert entered_write.wait(timeout=2.0)
+    try:
+        assert entered_write.wait(timeout=2.0)
+        delete_thread.start()
+        assert entered_delete.wait(timeout=2.0)
+    finally:
+        allow_write_finish.set()
+        save_thread.join(timeout=3.0)
+        if delete_thread.ident is not None:
+            delete_thread.join(timeout=3.0)
 
-    del_result: list[bool] = []
-    del_thread = threading.Thread(target=lambda: del_result.append(engine.delete_agent(agent2.id)))
-    del_thread.start()
-    allow_write_finish.set()
-    save_thread.join(timeout=3.0)
-    del_thread.join(timeout=3.0)
+    try:
+        assert not save_thread.is_alive()
+        assert not delete_thread.is_alive()
+        assert failures == []
+        assert deleted == [True]
+        assert engine.get_agent(agent.id) is None
+        assert engine.list_session_metas() == []
+        with pytest.raises(ValueError):
+            engine.export_session(agent.id)
+    finally:
+        engine.close()
 
-    assert del_result == [True]
-    assert not file2.exists()
-    assert engine.get_agent(agent2.id) is None
-    assert engine.list_session_metas() == []
-    engine.close()
+
+def test_stale_sessions_cannot_overwrite_or_resurrect_other_writers(tmp_path: Path) -> None:
+    home_dir = tmp_path / "revision_home"
+    engine1 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
+    engine1.init()
+    profile = engine1.get_profile("聊天助手")
+    assert profile is not None
+    agent = engine1.create_agent(profile, save=True)
+    engine2 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
+    engine2.init()
+    try:
+        stale = engine2.get_agent(agent.id)
+        assert stale is not None
+        agent.rename("已提交")
+        with pytest.raises(RuntimeError):
+            stale.rename("过期标题")
+        assert engine2.export_session(agent.id).name == "已提交"
+
+        assert engine1.delete_agent(agent.id) is True
+        with pytest.raises(RuntimeError):
+            stale.rename("已删除")
+        with pytest.raises(ValueError):
+            engine2.export_session(agent.id)
+    finally:
+        engine2.close()
+        engine1.close()
 
 
 def test_lazy_load_handles_deleted_profile_corrupt_body_and_redacts_logs(
@@ -552,17 +759,23 @@ def test_lazy_load_handles_deleted_profile_corrupt_body_and_redacts_logs(
         assert engine2.get_session_meta(a_drop.id) is None
         assert engine2.get_agent(a_drop.id) is None
 
-        # 索引校准后磁盘正文被改成带敏感对话的非法字段类型：告警严禁回显原始对话片段
-        secret_text: str = "TOP_SECRET_USER_CONVERSATION_9981"
-        bad_file: Path = home_dir / "session" / f"{a_bad.id}.json"
-        bad_file.write_text(
-            f'{{"id":"{a_bad.id}","profile":"常驻配置","name":"坏会话","messages":[{{"role":"user","content":["{secret_text}"]}}]}}',
-            encoding="utf-8",
-        )
+        # 将会话正文改成带敏感文本的非法字段类型，校验告警不回显内容。
+        secret_text = "TOP_SECRET_USER_CONVERSATION_9981"
+        defective_body = f'{{"role":"user","content":["{secret_text}"]}}'
+        with closing(sqlite3.connect(home_dir / "sessions.db")) as conn, conn:
+            assert conn.execute("UPDATE messages SET body = ? WHERE id = ?", (defective_body, a_bad.id)).rowcount == 1
 
+        with pytest.raises(ValueError) as damaged:
+            engine2.read_session_page(a_bad.id)
+        assert secret_text not in str(damaged.value)
         assert engine2.get_agent(a_bad.id) is None
         assert engine2.get_session_meta(a_bad.id) is None
-        assert bad_file.is_file()
+        backup = tmp_path / "recover.json"
+        backup.write_text(a_bad.session.model_dump_json(), encoding="utf-8")
+        with pytest.raises(ValueError, match="损坏"):
+            engine2.import_session(backup, dry_run=True)
+        with closing(sqlite3.connect(home_dir / "sessions.db")) as conn:
+            assert conn.execute("SELECT body FROM messages WHERE id = ?", (a_bad.id,)).fetchone() == (defective_body,)
         assert any("ValidationError" in msg for msg in gw2.logs)
         assert all(secret_text not in msg for msg in gw2.logs)
 
@@ -592,12 +805,19 @@ def test_register_false_with_save_true_does_not_leak_second_instance(
         ask_handler=_ask,
     )
     try:
-        assert engine.get_session_meta(temp.id) is None
-        assert engine.list_session_metas() == []
-        assert engine.get_agent(temp.id) is None
-        assert engine.get_all_agents() == []
-        assert (home_dir / "session" / f"{temp.id}.json").is_file()
+        for _ in range(2):
+            assert engine.get_session_meta(temp.id) is None
+            assert engine.list_session_metas() == []
+            assert engine.list_persisted_sessions() == []
+            assert engine.get_agent(temp.id) is None
+            assert engine.get_all_agents() == []
+            engine.sync_sessions()
+        with closing(sqlite3.connect(home_dir / "sessions.db")) as conn:
+            assert conn.execute("SELECT count(*) FROM messages WHERE id = ?", (temp.id,)).fetchone() == (1,)
         assert temp.ask_handler is _ask
+        temp.close()
+        assert engine.get_session_meta(temp.id) is not None
+        assert engine.export_session(temp.id) == temp.session
     finally:
         temp.close()
         engine.close()

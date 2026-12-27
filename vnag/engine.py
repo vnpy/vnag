@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import threading
 from typing import Any, Self
+from weakref import WeakValueDictionary
 
 from .agent import AgentTool, TaskAgent, ToolApproveCallback, _dispatching_call
 from .gateway import BaseGateway, sanitize_diagnostic
@@ -14,7 +15,7 @@ from .interaction import AskHandler, ToolContext, active_tool_context, get_cance
 from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
 from .mcp import McpManager, McpServerConfig
 from .object import (
-    Attachment, Delta, ModelInfo, Profile, Request, Response, Session, SessionMeta,
+    Attachment, Delta, Message, ModelInfo, Profile, Request, Response, Session, SessionMeta,
     SubagentProgressCallback, ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
 from .policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
@@ -24,13 +25,9 @@ from .profile import (
 )
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
-from .storage import (
-    SESSION_INDEX_FILENAME as SESSION_INDEX_FILENAME,
-    SessionIndexStore,
-    session_to_meta,
-    validate_profile_name,
-)
+from .storage import SessionLease, SessionStore, session_to_meta, validate_profile_name
 from .tools.helpers.task_manager import TaskManager as TaskManager, TaskReport as TaskReport
+from .tools.history_tools import _HistoryTool
 from .tools.subagent_tools import TASK_TOOLS, delegate, submit_background
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
@@ -41,6 +38,8 @@ class AgentEngine:
     智能体运行时引擎：统一协调多网关注册、工具目录（本地/MCP/技能）、
     Profile 与会话存储，并负责创建、路由与调度 TaskAgent。
     """
+
+    agent_class: type[TaskAgent] = TaskAgent
 
     def __init__(
         self,
@@ -97,8 +96,9 @@ class AgentEngine:
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
 
         self._session_id_lock: threading.Lock = threading.Lock()  # 保护 _session_seq 递增；锁序严格先于 _session_lock
-        self._session_lock: threading.RLock = threading.RLock()  # 保护 _agents 与会话索引；RLock 允许与 _session_store 共用重入
-        self._session_store: SessionIndexStore = SessionIndexStore(self.session_dir, lock=self._session_lock)
+        self._session_lock: threading.RLock = threading.RLock()  # 只保护实例和锁的登记表
+        self._session_writes: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
+        self._session_store: SessionStore = SessionStore(self.home_dir / "sessions.db", self._profiles, gateway.write_log)
         self._mcp_schema_lock: threading.Lock = threading.Lock()  # 串行化本地注册与 MCP 目录换表
         self._session_seq: int = 0  # 免注册临时会话进程内自增序号（受 _session_id_lock 保护）
 
@@ -163,7 +163,7 @@ class AgentEngine:
     # --- 引擎初始化、工具目录与显式刷新 ---
 
     def init(self) -> None:
-        """初始化引擎：依次加载本地工具、MCP 工具、技能目录、配置预设与会话索引。"""
+        """初始化引擎：依次加载本地工具、MCP 工具、技能目录、配置预设与会话库。"""
         self._load_local_schemas()
         self._load_mcp_schemas()
         self._skill_manager.load_skills()
@@ -211,7 +211,7 @@ class AgentEngine:
         )
 
     def with_mcp(self, manager: McpManager) -> Self:
-        """派生共享网关、配置与会话索引、但绑定独立 MCP 管理器与工具目录的轻量引擎视图。"""
+        """派生共享网关、配置与会话库、但绑定独立 MCP 管理器与工具目录的轻量引擎视图。"""
         # 独立目录避免后续注册覆盖另一个视图的同名 MCP 工具。
         with self._mcp_schema_lock:
             view: Self = copy.copy(self)
@@ -303,8 +303,6 @@ class AgentEngine:
             return True
 
         self._profiles.pop(name)
-        if name not in LEGACY_PROFILES:
-            self._session_store.hide_profile(name)
         return True
 
     def get_profile(self, name: str) -> Profile | None:
@@ -316,6 +314,20 @@ class AgentEngine:
         return list(self._profiles.values())
 
     # --- 会话生命周期 ---
+
+    @property
+    def session_store(self) -> SessionStore:
+        """返回本引擎和派生视图共用的会话库。"""
+        return self._session_store
+
+    def pending_calls(self, session_id: str) -> list[tuple[str, str]]:
+        """列出中断后需人工核实的工具调用 ID 和名称。"""
+        return self._session_store.pending(session_id)
+
+    def acknowledge_pending(self, session_id: str, *, revision: str) -> None:
+        """确认已在外部核实执行结果，旧实例需重载。不会自动重试工具。"""
+        with SessionLease(self._session_store, session_id).writing(revision, recovering=True):
+            self._session_store.mark(session_id, revision, [])
 
     def create_agent(
         self,
@@ -337,18 +349,18 @@ class AgentEngine:
 
         session_id: str = self._generate_session_id(unique_suffix=not register)
         if not register:
-            self._session_store.mark_ephemeral(session_id)  # 阻止免注册临时会话落入持久化索引
+            self._session_store.ephemeral.add(session_id)
 
         session: Session = Session(id=session_id, profile=profile.name, name="默认会话", gateway_name=target_gateway)
         try:
-            agent: TaskAgent = TaskAgent(
+            agent: TaskAgent = self.agent_class(
                 self, profile, session, save=save,
                 approve=approve, ask_handler=ask_handler, path_policy=path_policy,
                 on_subagent_progress=on_subagent_progress,
             )
         except BaseException:
             if not register:
-                self._session_store.clear_ephemeral(session_id)
+                self._session_store.ephemeral.discard(session_id)
             raise
 
         if register:
@@ -371,12 +383,21 @@ class AgentEngine:
         return parent.fork(message_count=message_count, name=name, save=save, path_policy=path_policy)
 
     def delete_agent(self, session_id: str) -> bool:
-        """删除已知智能体（兼容未物化索引会话）：先删磁盘文件再清理内存与日志句柄。"""
-        with self._session_lock:
-            agent: TaskAgent | None = self._agents.get(session_id)
-            if not self._session_store.delete_known_session(session_id, registered_agent=agent):
+        """按版本删除已知会话，成功后禁用原实例的保存。"""
+        with self._write_lock(session_id):
+            with self._session_lock:
+                agent = self._agents.get(session_id)
+
+            revision = agent.storage_revision if agent else self._session_store.version(session_id, visible=True)
+            if agent is None and revision is None:
                 return False
-            self._agents.pop(session_id, None)
+            if revision:
+                with SessionLease(self._session_store, session_id).writing(revision):
+                    self._session_store.delete(session_id, revision)
+            if agent:
+                agent.save = False
+            with self._session_lock:
+                self._agents.pop(session_id, None)
 
         if agent is not None:
             agent.close()
@@ -386,7 +407,7 @@ class AgentEngine:
 
     def release_agent(self, session_id: str, *, disable_save: bool = False) -> bool:
         """仅从内存活跃表卸载指定智能体并释放日志句柄，保留磁盘持久化会话文件。"""
-        with self._session_lock:
+        with self._write_lock(session_id), self._session_lock:
             agent: TaskAgent | None = self._agents.pop(session_id, None)
             if agent is not None and disable_save:
                 agent.save = False
@@ -396,18 +417,29 @@ class AgentEngine:
         return True
 
     def sync_sessions(self) -> None:
-        """重新校准磁盘会话元数据索引，使多进程并发写入的新会话立即可见。"""
+        """重新检查会话库，后续查询直接读取已提交的最新数据。"""
         self._load_agents()
 
     def list_persisted_sessions(self, *, sync: bool = False) -> list[tuple[SessionMeta, int]]:
-        """返回已持久化到磁盘的可见会话 `(SessionMeta, mtime_ns)` 列表（排除未落盘内存会话）。"""
-        if sync:
-            self.sync_sessions()
-        return sorted(
-            self._session_store.snapshot_entries(),
-            key=lambda item: (item[1], item[0].id),
-            reverse=True,
-        )
+        """按最近更新时间列出持久会话。每次都查最新快照，保留 sync 参数兼容旧调用。"""
+        return self._session_store.entries()
+
+    def import_session(self, path: str | Path, *, dry_run: bool = False) -> bool:
+        """导入单份 Session JSON。相同内容返回 False，dry_run 只校验不写入。"""
+        return self._session_store.import_json(Path(path), dry_run=dry_run)
+
+    def export_session(self, session_id: str) -> Session:
+        """独立读取最近一次提交的完整快照，可用 model_dump_json 导出。"""
+        loaded = self._session_store.load(session_id)
+        if loaded is None:
+            raise ValueError(f"未找到可导出的会话 [{session_id}]")
+        return loaded[0]
+
+    def read_session_page(
+        self, session_id: str, *, before: int | None = None, limit: int = 100,
+    ) -> list[tuple[int, Message]]:
+        """从指定序号之前读取至多一页消息，默认从末尾起读，结果按时间正序排列。"""
+        return self._session_store.page(session_id, before, limit)
 
     def get_session_meta(self, session_id: str) -> SessionMeta | None:
         """返回指定会话的轻量元数据（不触发未加载会话的磁盘正文反序列化）。"""
@@ -415,11 +447,12 @@ class AgentEngine:
             agent: TaskAgent | None = self._agents.get(session_id)
             if agent is not None:
                 return session_to_meta(agent.session)
-        return self._session_store.get_meta(session_id)
+        entries = self._session_store.entries(session_id)
+        return entries[0][0] if entries else None
 
     def list_session_metas(self) -> list[SessionMeta]:
-        """按会话 ID 倒序返回全部会话的轻量元数据（合并活跃实例与惰性索引，零正文解析）。"""
-        merged: dict[str, SessionMeta] = self._session_store.snapshot_metas()
+        """按会话 ID 倒序返回全部会话的轻量元数据（合并活跃实例与数据库记录，零正文解析）。"""
+        merged = {meta.id: meta for meta, _ in self._session_store.entries()}
         with self._session_lock:
             for session_id, agent in self._agents.items():
                 merged[session_id] = session_to_meta(agent.session)
@@ -434,24 +467,26 @@ class AgentEngine:
                 _check_policy_compatible(session_id, cached, path_policy)
                 return cached
 
-        # 磁盘反序列化放在锁外执行，避免大历史加载阻塞其他会话的并发索引访问
-        loaded: tuple[Session, Profile] | None = self._session_store.load_session(
-            session_id, profiles=LEGACY_PROFILES | self._profiles, warn=self.gateway.write_log
-        )
-        if loaded is None:
+        # 全量加载在引擎锁外进行。构造时可能追加工作区通知，必须事先绑定读取版本。
+        if not self._session_store.entries(session_id):
+            return None
+        agent = self._restore_agent(session_id, path_policy)
+        if agent is None:
             return None
 
-        session, profile = loaded
-        agent: TaskAgent = TaskAgent(self, profile, session, save=True, path_policy=path_policy)
-        with self._session_lock:
-            existing: TaskAgent | None = self._agents.get(session.id)
+        session = agent.session
+        with self._write_lock(session_id):
+            current = self._session_store.version(session_id)
+            with self._session_lock:
+                existing: TaskAgent | None = self._agents.get(session.id)
             if existing is not None:
                 # 并发加载命中已有实例时直接丢弃临时对象，避免误关已有实例的日志句柄
                 _check_policy_compatible(session_id, existing, path_policy)
                 return existing
-            # 复查索引确认加载期间未被 delete_agent 删除，防删后回填僵尸实例
-            if self._session_store.contains(session_id):
-                self._agents[session.id] = agent
+            # 复查版本，避免冷加载期间被删除或改写的会话回到缓存
+            if current == agent.storage_revision:
+                with self._session_lock:
+                    self._agents[session.id] = agent
                 return agent
 
         agent.close()
@@ -459,8 +494,8 @@ class AgentEngine:
 
     def get_all_agents(self) -> list[TaskAgent]:
         """获取所有智能体（按需物化全部未加载历史会话，保持向后兼容）。"""
-        for session_id in self._session_store.session_ids():
-            self.get_agent(session_id)
+        for meta, _ in self._session_store.entries():
+            self.get_agent(meta.id)
         with self._session_lock:
             return list(self._agents.values())
 
@@ -559,21 +594,27 @@ class AgentEngine:
         """复核本地绑定，并将显式策略与包含本会话溢写目录的执行策略分开传递。"""
         # 本地工具注册后不能换绑。在选定本地分支后核对，避免新工具接手旧 MCP 调用。
         turn = active_tool_context.get()
-        if (
-            _dispatching_call.get() is call and turn and turn.engine is self
-            and turn.permits and not turn.permits(call.name)
-        ):
-            raise ToolError(f"工具 [{call.name}] 当前已不可用或未被授权")
+        dispatch = _dispatching_call.get()
+        agent = dispatch[1] if dispatch and dispatch[0] is call else None
+        local = self.get_local_tool(call.name)
+        history = None
+        if agent and turn and turn.engine is self and turn.permits:
+            if not turn.permits(call.name):
+                raise ToolError(f"工具 [{call.name}] 当前已不可用或未被授权")
 
-        context = ToolContext(self, explicit_policy, get_cancel_check())
+            if isinstance(local, _HistoryTool) and agent.save and agent.storage_revision:
+                history = (agent.id, agent.storage_revision)
+
+        context = ToolContext(self, explicit_policy, get_cancel_check(), history=history)
         with (
             use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext(),
             use_path_policy(policy), use_spill_dir(policy.spill_dir), use_tool_context(context),
         ):
-            if _dispatching_call.get() is call and call.arguments.get("background") is True:
-                local = self.get_local_tool(call.name)
-                if local is delegate or isinstance(local, AgentTool):
-                    return submit_background(call, policy, role=local if isinstance(local, AgentTool) else None)
+            if (
+                agent and call.arguments.get("background") is True
+                and (local is delegate or isinstance(local, AgentTool))
+            ):
+                return submit_background(call, policy, role=local if isinstance(local, AgentTool) else None)
             return self._local_manager.execute_tool(call.name, call.arguments)
 
     def _resolve_gateway_name(self, name: str | None) -> str:
@@ -653,19 +694,44 @@ class AgentEngine:
         """原子保存智能体配置到 JSON 文件。"""
         write_text_atomic(self._profile_path(profile.name), profile.model_dump_json(indent=4))
 
+    def _restore_agent(self, session_id: str, policy: PathPolicy | None) -> TaskAgent | None:
+        """SDK 恢复完整可变列表，构造时可能追加环境通知。"""
+        loaded = self._session_store.load(session_id)
+        if loaded is None:
+            return None
+
+        session, revision = loaded
+        profile = self.get_profile(session.profile)
+        if profile is None:
+            return None
+
+        return self.agent_class(self, profile, session, save=True, path_policy=policy, storage_revision=revision)
+
+    def _write_lock(self, session_id: str) -> threading.RLock:
+        """串行化同一会话的提交、释放和删除，避免慢磁盘阻塞其他会话的缓存访问。"""
+        with self._session_lock:
+            return self._session_writes.setdefault(session_id, threading.RLock())
+
     def _save_agent_session(self, agent: TaskAgent) -> None:
-        """在引擎会话锁内原子保存单个智能体会话并增量同步索引。"""
-        self._session_store.save_agent_session(agent, write_fn=write_text_atomic)
+        """与删除串行化，事务提交成功后才推进实例版本。"""
+        with self._write_lock(agent.id):
+            if agent.save:
+                with agent.lease.writing(agent.storage_revision):
+                    agent.storage_revision = self._persist(agent)
+
+    def _persist(self, agent: TaskAgent) -> str:
+        """在同会话独占期间提交完整 SDK 列表。"""
+        return self._session_store.save(agent.session, agent.storage_revision)
 
     def _register_agent(self, agent: TaskAgent) -> None:
         """持锁将智能体实例登记到引擎活跃会话表。"""
         with self._session_lock:
-            self._session_store.clear_ephemeral(agent.session.id)
+            self._session_store.ephemeral.discard(agent.session.id)
             self._agents[agent.session.id] = agent
 
     def _clear_ephemeral_session(self, session_id: str) -> None:
         """清除指定免注册临时会话的隔离标记。"""
-        self._session_store.clear_ephemeral(session_id)
+        self._session_store.ephemeral.discard(session_id)
 
     def _generate_session_id(self, *, unique_suffix: bool = False) -> str:
         """线程安全生成进程内单调唯一且不与磁盘会话冲突的会话编号。"""
@@ -684,15 +750,14 @@ class AgentEngine:
             return candidate
 
     def _load_agents(self) -> None:
-        """校准会话元数据索引而不预解析全部历史正文，跳过孤儿或损坏会话。"""
-        self._session_store.sync(LEGACY_PROFILES | self._profiles, warn=self.gateway.write_log)
+        """检查已有会话库，保留按需加载正文的行为。"""
+        self._session_store.entries()
 
     def _session_id_exists(self, candidate: str) -> bool:
-        """检查候选会话编号是否已被活跃实例、索引或磁盘文件占用。"""
+        """检查编号是否已被活跃实例或数据库占用。"""
         with self._session_lock:
-            if candidate in self._agents or self._session_store.contains(candidate):
-                return True
-        return (self.session_dir / f"{candidate}.json").exists()
+            active = candidate in self._agents
+        return active or self._session_store.version(candidate) is not None
 
     def _local_path_policy(self, *, path_policy: PathPolicy | None = None, spill_dir: Path | None = None) -> PathPolicy:
         """确定执行期生效的 PathPolicy（会话级 > 引擎默认 > 上下文绑定 > cwd），保护引擎 home_dir 并按需挂载 spill_dir。"""

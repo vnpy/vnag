@@ -93,7 +93,7 @@
 
 ### 配置与会话：`Profile`、`Session`
 
-`Profile` 描述一个 Agent“是谁、能用什么工具”，`Session` 是一次对话的完整历史。两者都以 JSON 保存在运行目录下，字段说明直接看源码注释：
+`Profile` 描述一个 Agent“是谁、能用什么工具”，`Session` 是一次对话的完整历史。Profile 以 JSON 文件保存，持久化会话写入同一运行目录下的 `sessions.db`。两者都支持 JSON 序列化。字段说明见源码注释。
 
 ```{literalinclude} ../../../vnag/object.py
 :language: python

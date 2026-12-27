@@ -123,7 +123,7 @@ def bootstrap_engine(
     gateway_name: str = "",
 ) -> tuple[AgentEngine, str]:
     """
-    以固定可信 `home_dir` 无头初始化 ACP `AgentEngine` 并自动注册所有已配置厂商网关。
+    以固定可信 `home_dir` 初始化 ACP 窗口引擎并注册已配置的厂商网关。
 
     ACP 显式传 `mcp_configs={}` 避免全局 MCP 跨会话泄漏，仅由各会话挂载客户端 `mcpServers`。
     """

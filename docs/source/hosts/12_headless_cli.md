@@ -58,7 +58,7 @@ vnag cli --task "..." --output json          # 输出一行 JSON
 | 参数 | 含义 |
 | :--- | :--- |
 | `-t`, `--task` | 任务文本；`-` 表示从 stdin 读取 |
-| `-c`, `--continue` | 续接最近一次持久化会话，优先匹配同一工作区 |
+| `-c`, `--continue` | 只续接同一工作区最近的会话。没有匹配项时提示新建 |
 | `-r`, `--resume` / `--session-id` | 按会话 ID 恢复 |
 | `--home-dir` | 运行目录，默认固定为 `~/.vnag` |
 | `--cwd` | 会话工作区，默认当前目录；`PathPolicy` 以它为边界 |
@@ -66,7 +66,7 @@ vnag cli --task "..." --output json          # 输出一行 JSON
 | `--permission-mode` | 权限模式，无头默认 `read_only` |
 | `-y`, `--yes` | 等价于 `--permission-mode full_auto` |
 | `--output` | `text`（默认）或 `json` |
-| `--no-save` | 不保存会话文件 |
+| `--no-save` | 本轮新建会话不写入数据库 |
 
 不带 `--task` 且 stdin 是终端时，`vnag cli` 进入交互 TUI（第 13 章）。
 
