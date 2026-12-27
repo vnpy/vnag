@@ -884,6 +884,11 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
     assert was_cut is True
     assert tail_str.encode("utf-8") and len(tail_str.encode("utf-8")) <= 10
     assert tail_str == "汉" * 3
+    assert spill.slice_utf8_tail("🍎x", 4) == ("x", True)
+    assert spill.slice_utf8_tail("🍎x", 5) == ("🍎x", False)
+    assert spill.slice_utf8_tail("汉", 0) == ("", True)
+    assert spill.slice_utf8_tail("汉", -1) == ("", True)
+    assert spill.slice_utf8_tail("", 0) == ("", False)
 
     # spill_tool_output 正常溢写、极小预算、跳过工具与落盘失败降级不标错
     large: str = "HEAD_SIG_" + ("Z" * 2000) + "_TAIL_SIG"

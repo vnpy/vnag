@@ -107,6 +107,8 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 
 例如，同组有 A、B、C，审批拒绝 B。A 和 C 可以并发，B 保留中间的结果槽位。正常消费时，三项的结束事件仍按 A、B、C 排列。通过权限检查且 `parse_error` 非空的调用会跳过审批回调。它仍会进入 `calls_to_run`，由引擎返回解析错误，不运行工具函数。
 
+`plan_repeat_limit()` 在审批前按模型原始请求的工具名和参数计数，忽略 JSON 对象的键顺序。参数解析失败或整步截断会打断连续计数。正常响应进入工具调度时，`on_llm_end` 和 `on_tool_start` 接收独立副本。即使工具或这两个追踪回调修改了嵌套参数，下一步仍沿用执行前的计数。
+
 **哪些调用不参与分组？** 若模型因 `LENGTH` 截断，参数可能不完整，整步都预填失败结果。若工具 A 已连续收到 11 次相同参数的调用，下一步又收到两次相同的 A 和一次 B，首个 A 是第 12 次（`MAX_REPEAT_TOOL_CALLS`），仍可参与分组。第二个 A 和后面的 B 都会跳过。预填失败的调用无需审批或执行，正常消费时仍逐项发出 `TOOL_START` 和失败的 `TOOL_END`。
 
 审批回调收到的是 `ToolCall` 的深拷贝。回调返回 `False`、返回非 `bool`、抛出异常都视为拒绝（fail-closed）；抛出 `ToolError` 时，其消息会作为拒绝原因交给模型。
@@ -121,7 +123,7 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 :dedent:
 ```
 
-正常执行后，`collect_tool_results()` 按调用顺序收集结果并更新重复计数。主循环把结果作为一条 `Role.USER` 消息追加进历史，清空 `pending_tools`，推进 `checkpoint`，然后才调用 `save_session()`。`checkpoint` 标出中止时应保留的内存历史长度。即使这次保存失败，调用和结果仍成对保留。
+工具处理结束后，主循环按原始调用顺序收集结果，把它们作为一条 `Role.USER` 消息追加进历史，清空 `pending_tools`，推进 `checkpoint`，然后才调用 `save_session()`。`checkpoint` 标出中止时应保留的内存历史长度。即使这次保存失败，调用和结果仍成对保留。
 
 这里有两道熔断：连续 3 批工具调用全部是协议错误（未授权工具、坏 JSON、连续截断）时发出 `protocol_error_limit`；重复调用达到上限时发出 `repeat_call_limit`。两者都会结束本轮。未触发熔断且还有迭代预算时，主循环最多注入一条排队的转向消息。即使队列为空，下一步仍会把工具结果交给模型（第 6 章）。
 
@@ -163,7 +165,7 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 
 宿主调用 `agent.abort_stream()` 会置位本轮取消信号。例如，刚收到 `TOOL_START` 就中止，主循环恢复后会在审批和执行前退出，也不会再发 `TOOL_END`。`_finalize_stream()` 按中止时的状态处理历史。
 
-- 有 `pending_tools` 时，保留助手的工具调用和已完成的结果，按原顺序为其余调用补齐错误结果（“已中止，未执行”或“执行结果未知”）。
+- 有 `pending_tools` 时，保留助手的工具调用和已完成的结果，按原顺序为其余调用补齐错误结果（“已中止，未执行”或“执行结果未知”）。中止收尾时，若追踪器的 `on_tool_end` 抛错，仍会将整批结果追加到历史，按配置尝试保存，然后向调用方传播异常。
 - 没有待结算工具时，回滚 `checkpoint` 之后的消息。若当前推理尚未入历史，保留已合并的正文与思考。
 
 VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副作用无法撤销，取消只保证历史一致、配对完整。
@@ -188,14 +190,14 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 | `TaskAgent._stream_step`、`_prepare_step`、`_apply_delta` | `vnag/agent.py` | 单步推理、请求构造与帧聚合 |
 | `TaskAgent._partition_tool_batches`、`_check_approval`、`_execute_tool_batch`、`_run_concurrent_tools` | `vnag/agent.py` | 分组、审批与派发 |
 | `TaskAgent._commit_next_steer`、`_finalize_stream` | `vnag/agent.py` | 转向提交与整轮清理 |
-| `collect_tool_results`、`plan_repeat_limit`、`MAX_REPEAT_TOOL_CALLS` | `vnag/compaction.py` | 结果收集与重复调用判定 |
+| `plan_repeat_limit`、`MAX_REPEAT_TOOL_CALLS` | `vnag/compaction.py` | 执行前的重复调用判定 |
 | `MAX_TOOL_CONCURRENCY`、`MAX_PROTOCOL_ERROR_STREAK` | `vnag/agent.py` | 并发与熔断阈值 |
 
 ## 断点观察点
 
 - 在 `_stream_step()` 的 `yield delta` 处看 `step` 已经收集了什么，再对照 `stream()` 内的 `outcome`。
 - `# Action:` 下一行：观察 `step.tool_calls` 与 `step.finish_reason`。
-- 在 `for execution_group in execution_groups` 处看 `preset_indices`。整步截断时，执行组为空，预填范围包含全部调用。正常分组时，再看传给 `_execute_tool_batch` 的 `calls_to_run` 保留了哪些原始下标。
+- 在调用 `_partition_tool_batches()` 处看 `preset_indices`。整步截断时，`calls_to_group` 为空，预填范围包含全部调用。正常分组时，再看传给 `_execute_tool_batch` 的 `calls_to_run` 保留了哪些原始下标。
 - `# Observation:` 下一行：观察 `pending_tools.results` 是否全部非空。
 - `_finalize_stream` 入口：分别在正常结束与调用 `abort_stream()` 后观察 `self.aborted`、`checkpoint` 和 `pending_tools`。
 

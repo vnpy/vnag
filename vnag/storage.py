@@ -1,4 +1,5 @@
-"""Profile 文件名安全校验与 Session 元数据索引存储辅助。"""
+"""校验 Profile 文件名，管理会话文件与可重建的元数据索引。"""
+
 
 from collections.abc import Callable
 from contextlib import suppress
@@ -90,8 +91,7 @@ class SessionIndexStore:
         self.session_dir: Path = session_dir
         self._lock: threading.RLock = lock if lock is not None else threading.RLock()  # 可重入锁，支持与宿主引擎共享写锁
 
-        self._metas: dict[str, SessionMeta] = {}  # 当前进程可见会话元数据（session_id -> meta）
-        self._paths: dict[str, Path] = {}  # 当前进程可见会话可信路径（session_id -> path）
+        self._visible: dict[str, tuple[Path, _SessionIndexEntry]] = {}  # 会话 ID 对应的可信路径和索引条目
         self._ephemeral_ids: set[str] = set()  # 免常驻列表曝光的临时会话 ID 集合
         self._index: _SessionIndex = _SessionIndex()  # 内存镜像，与 _index.json 保持同步
 
@@ -114,20 +114,17 @@ class SessionIndexStore:
 
     def _persist_index(self) -> None:
         """将索引以紧凑 JSON 原子写盘；无任何持久化条目时清理旧索引文件。"""
-        if not self._index.sessions:
-            with suppress(OSError):
+        with suppress(OSError):  # 索引可从会话文件重建，缓存写入或删除失败不阻断主流程。
+            if self._index.sessions:
+                write_text_atomic(self.index_path, self._index.model_dump_json())
+            else:
                 self.index_path.unlink(missing_ok=True)
-            return
-
-        with suppress(OSError):  # 索引属可重建缓存，落盘失败不阻断主流程
-            write_text_atomic(self.index_path, self._index.model_dump_json())
 
     def sync(self, profiles: dict[str, Profile], *, warn: Callable[[str], None]) -> None:
         """校准索引：未变更文件复用缓存，新增/变更按需解析，跳过孤儿与损坏会话。"""
         warnings: list[str] = []
         with self._lock:
-            self._metas.clear()
-            self._paths.clear()
+            self._visible.clear()
             self._index = _SessionIndex()
 
             if not self.session_dir.is_dir():
@@ -166,13 +163,10 @@ class SessionIndexStore:
                 if meta.profile not in profiles:
                     warnings.append(sanitize_diagnostic(f"跳过孤儿会话 [{meta.id}]：关联配置 [{meta.profile}] 不存在"))
                     continue
-                self._metas[meta.id] = meta
-                self._paths[meta.id] = file_path
+                self._visible[meta.id] = (file_path, entry)
 
-            if len(rebuilt) != len(cached.sessions):  # 条目总数变化说明存在移除或损坏文件，须回写索引
-                dirty = True
             self._index = _SessionIndex(sessions=rebuilt)
-            if dirty:
+            if dirty or len(rebuilt) != len(cached.sessions):  # 文件移除时也需清理旧条目。
                 self._persist_index()
 
         # 在释放索引锁后再触发外部日志回调，避免持锁执行回调
@@ -195,74 +189,69 @@ class SessionIndexStore:
         *,
         write_fn: Callable[[str | Path, str], None] = write_text_atomic,
     ) -> None:
-        """在锁保护下原子保存会话并同步索引，防止与 delete_agent 交错复活已删会话。"""
+        """与删除操作共用一把锁，确保会话文件和索引按同一顺序更新。"""
         with self._lock:
-            if not agent.save:  # 锁内二次检查，防止与 delete_known_session 竞态复活已删会话
+            if not agent.save:  # 删除操作可能已在等待锁期间关闭保存。
                 return
+
             file_path: Path = self.session_dir / f"{agent.session.id}.json"
             write_fn(file_path, agent.session.model_dump_json(indent=4))
-            self._record_saved(agent.session, file_path, visible=agent.session.id not in self._ephemeral_ids)
 
-    def _record_saved(self, session: Session, file_path: Path, *, visible: bool) -> None:
-        """持锁增量更新索引条目并落盘；仅 visible=True 时发布至当前引擎可见集合。"""
-        try:
-            stat = file_path.stat()
-        except OSError:
-            return
+            # 临时会话也更新磁盘索引，但不加入当前引擎的可见列表。
+            session: Session = agent.session
+            visible: bool = session.id not in self._ephemeral_ids
+            try:
+                stat = file_path.stat()
+            except OSError:
+                return
 
-        meta: SessionMeta = session_to_meta(session)
-        if visible:
-            self._metas[session.id] = meta
-            self._paths[session.id] = file_path
-
-        self._index.sessions[file_path.name] = _SessionIndexEntry(mtime_ns=stat.st_mtime_ns, size=stat.st_size, meta=meta)
-        self._persist_index()
+            entry: _SessionIndexEntry = _SessionIndexEntry(
+                mtime_ns=stat.st_mtime_ns, size=stat.st_size, meta=session_to_meta(session)
+            )
+            if visible:
+                self._visible[session.id] = (file_path, entry)
+            self._index.sessions[file_path.name] = entry
+            self._persist_index()
 
     def hide_profile(self, profile_name: str) -> None:
         """当 Profile 被删除后，将依赖该 Profile 的未物化条目移出可见元数据（保留磁盘正文）。"""
         with self._lock:
-            stale_ids = [session_id for session_id, meta in self._metas.items() if meta.profile == profile_name]
+            stale_ids: list[str] = [
+                session_id for session_id, (_, entry) in self._visible.items() if entry.meta.profile == profile_name
+            ]
             for session_id in stale_ids:
-                self._metas.pop(session_id, None)
-                self._paths.pop(session_id, None)
+                self._visible.pop(session_id, None)
 
     def hide_session(self, session_id: str) -> None:
         """将单个失效会话移出当前进程可见索引（保留磁盘文件）。"""
         with self._lock:
-            self._metas.pop(session_id, None)
-            self._paths.pop(session_id, None)
+            self._visible.pop(session_id, None)
 
     def contains(self, session_id: str) -> bool:
         """判断会话 ID 是否已存在于当前可见元数据索引中。"""
         with self._lock:
-            return session_id in self._metas
+            return session_id in self._visible
 
     def get_meta(self, session_id: str) -> SessionMeta | None:
         """返回指定会话的元数据深拷贝（不触碰会话正文）。"""
         with self._lock:
-            meta: SessionMeta | None = self._metas.get(session_id)
-            return meta.model_copy(deep=True) if meta is not None else None
+            visible = self._visible.get(session_id)
+            return visible[1].meta.model_copy(deep=True) if visible is not None else None
 
     def snapshot_metas(self) -> dict[str, SessionMeta]:
         """返回全部索引元数据的深拷贝快照。"""
         with self._lock:
-            return {session_id: meta.model_copy(deep=True) for session_id, meta in self._metas.items()}
+            return {session_id: entry.meta.model_copy(deep=True) for session_id, (_, entry) in self._visible.items()}
 
     def snapshot_entries(self) -> list[tuple[SessionMeta, int]]:
         """返回全部持久化可见会话的 `(SessionMeta, mtime_ns)` 快照。"""
         with self._lock:
-            result: list[tuple[SessionMeta, int]] = []
-            for session_id, meta in self._metas.items():
-                path: Path | None = self._paths.get(session_id)
-                entry: _SessionIndexEntry | None = self._index.sessions.get(path.name) if path is not None else None
-                mtime_ns: int = entry.mtime_ns if entry is not None else 0
-                result.append((meta.model_copy(deep=True), mtime_ns))
-            return result
+            return [(entry.meta.model_copy(deep=True), entry.mtime_ns) for _, entry in self._visible.values()]
 
     def session_ids(self) -> list[str]:
         """返回索引中全部已知可见会话 ID 列表。"""
         with self._lock:
-            return list(self._metas.keys())
+            return list(self._visible)
 
     def _hide_and_warn(self, session_id: str, message: str, warn: Callable[[str], None] | None) -> None:
         """隐藏失效会话条目并输出脱敏诊断告警。"""
@@ -279,16 +268,16 @@ class SessionIndexStore:
     ) -> tuple[Session, Profile] | None:
         """在锁外按需读取并校验单会话 JSON 与关联 Profile；失效条目自动剔除并脱敏告警。"""
         with self._lock:
-            file_path: Path | None = self._paths.get(session_id) if session_id in self._metas else None
-            if file_path is None:
+            visible = self._visible.get(session_id)
+            if visible is None:
                 return None
+            file_path, _ = visible
 
         try:
             raw_bytes: bytes = file_path.read_bytes()  # 锁外读取与解析正文，避免阻塞并发查询
         except FileNotFoundError:  # 文件已被外部删除，静默清理内存与索引条目
             with self._lock:
-                self._metas.pop(session_id, None)
-                self._paths.pop(session_id, None)
+                self._visible.pop(session_id, None)
                 self._index.sessions.pop(file_path.name, None)
                 self._persist_index()
             return None
@@ -312,11 +301,11 @@ class SessionIndexStore:
     def delete_known_session(self, session_id: str, *, registered_agent: "TaskAgent | None") -> bool:
         """仅删除已知会话对应的可信磁盘文件：先删文件失败保状态，成功后再清索引并禁用原实例写盘。"""
         with self._lock:
-            known_path: Path | None = self._paths.get(session_id)
-            if registered_agent is None and session_id not in self._metas:
+            visible = self._visible.get(session_id)
+            if registered_agent is None and visible is None:
                 return False
 
-            target_path: Path | None = known_path
+            target_path: Path | None = visible[0] if visible is not None else None
             if target_path is None and registered_agent is not None and registered_agent.save:
                 target_path = self.session_dir / f"{registered_agent.session.id}.json"
 
@@ -326,8 +315,7 @@ class SessionIndexStore:
             if registered_agent is not None:
                 registered_agent.save = False
 
-            self._metas.pop(session_id, None)
-            self._paths.pop(session_id, None)
+            self._visible.pop(session_id, None)
             self._ephemeral_ids.discard(session_id)
 
             removed_keys: list[str] = [

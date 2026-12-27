@@ -1,4 +1,5 @@
-"""超长工具输出溢写（Spill）纯函数与会话级 spill_dir 上下文管理。"""
+"""将超长工具输出写入会话目录，并生成供模型阅读的截断预览。"""
+
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -106,15 +107,10 @@ def slice_utf8_tail(text: str, max_bytes: int) -> tuple[str, bool]:
     raw: bytes = text.encode("utf-8")
     if len(raw) <= max_bytes:
         return text, False
-    if max_bytes <= 0:
+    if max_bytes <= 0:  # raw[-0:] 会保留全部字节。
         return "", True
 
-    tail_bytes: bytes = raw[-max_bytes:]
-    # 跳过截断落在多字节 UTF-8 字符中间的续字节（0b10xxxxxx）
-    start: int = 0
-    while start < len(tail_bytes) and (tail_bytes[start] & 0xC0) == 0x80:
-        start += 1
-    return tail_bytes[start:].decode("utf-8", errors="ignore"), True
+    return raw[-max_bytes:].decode("utf-8", errors="ignore"), True
 
 
 def _encode_segment(raw: str) -> str:

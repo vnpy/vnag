@@ -1,9 +1,5 @@
-"""
-窗口安全上下文压缩（出站剪枝与滚动摘要）、模型预算估算与工具配对边界校验。
+"""估算模型上下文预算，裁剪工具输出，选择压缩切点并校验工具调用配对。"""
 
-初读建议先看 `resolve_compaction_budget`、`prune_tool_results` 与 `select_compaction_cutoff`；
-多轮切点扫描属于细节边界，可第二遍再细读。溢出与瞬态故障识别见 `retry.py`。
-"""
 
 from collections.abc import Sequence
 from contextlib import suppress
@@ -112,55 +108,30 @@ def canonical_json(value: Any, *, sort_keys: bool = False) -> str:
     return json.dumps(value, sort_keys=sort_keys, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def collect_tool_results(
-    calls: Sequence[ToolCall],
-    results: Sequence[ToolResult | None],
-    repeat_key: tuple[str, str] | None,
-    repeat_count: int,
-) -> tuple[list[ToolResult], tuple[str, str] | None, int]:
-    """按原请求序收集本轮工具结果并追踪连续重复调用计数（参数解析失败重置连续链）。"""
-    completed: list[ToolResult] = []
-    for tool_call, result in zip(calls, results, strict=True):
-        if result is None:
-            continue
-        if tool_call.parse_error:  # 参数解析失败不计入重复调用，且打断连续计数
-            repeat_key, repeat_count = None, 0
-            completed.append(result)
-            continue
-
-        canonical_args: str = canonical_json(tool_call.arguments, sort_keys=True)
-        call_key: tuple[str, str] = (tool_call.name, canonical_args)
-        repeat_count = repeat_count + 1 if call_key == repeat_key else 1
-        repeat_key = call_key
-        completed.append(result)
-    return completed, repeat_key, repeat_count
-
-
 def plan_repeat_limit(
     calls: Sequence[ToolCall],
     repeat_key: tuple[str, str] | None,
     repeat_count: int,
     *,
     limit: int = MAX_REPEAT_TOOL_CALLS,
-) -> tuple[int | None, str, int]:
+) -> tuple[int | None, tuple[str, str] | None, int]:
     """
     在工具审批与执行前按请求顺序扫描连续重复调用链，定位首次触达硬上限的下标。
 
-    返回 `(首次达上限下标或 None, 触发工具名, 触发时的连续次数)`；允许该下标工具执行并闭合，
-    后续调用应跳过执行以阻止单批或跨批绕过硬熔断。
+    用工具名和按键排序的参数 JSON 判重，解析失败时重新计数。
+    返回首次触达上限的下标、末次扫描的调用键和连续次数。触达上限的调用仍参与审批。
     """
-    current_key: tuple[str, str] | None = repeat_key
-    current_count: int = repeat_count
     for index, tool_call in enumerate(calls):
         if tool_call.parse_error:
-            current_key, current_count = None, 0
+            repeat_key, repeat_count = None, 0
             continue
+
         call_key: tuple[str, str] = (tool_call.name, canonical_json(tool_call.arguments, sort_keys=True))
-        current_count = current_count + 1 if call_key == current_key else 1
-        current_key = call_key
-        if current_count >= limit:
-            return index, tool_call.name, current_count
-    return None, "", 0
+        repeat_count = repeat_count + 1 if call_key == repeat_key else 1
+        repeat_key = call_key
+        if repeat_count >= limit:
+            return index, repeat_key, repeat_count
+    return None, repeat_key, repeat_count
 
 
 def is_continuation_message(message: Message) -> bool:

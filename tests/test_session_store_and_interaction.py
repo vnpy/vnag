@@ -162,6 +162,13 @@ def test_session_index_lazy_loading_rebuilds_and_handles_orphans(
 
         metas: list[SessionMeta] = engine2.list_session_metas()
         assert [m.id for m in metas] == sorted([agent_a.id, agent_b.id], reverse=True)
+        persisted = engine2.list_persisted_sessions()
+        assert {meta.id: stamp for meta, stamp in persisted} == {
+            sid: (home_dir / "session" / f"{sid}.json").stat().st_mtime_ns for sid in (agent_a.id, agent_b.id)
+        }
+        for meta, _ in persisted:
+            meta.name = "只修改快照"
+        assert len(parsed_calls) == 2
         assert engine2.get_session_meta(agent_a.id) == SessionMeta(
             id=agent_a.id,
             profile="量化助手",

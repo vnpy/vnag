@@ -1,5 +1,6 @@
 """框架核心数据模型定义（消息、请求/响应、流式块、工具、配置与会话）。"""
 
+
 from collections.abc import Mapping
 from typing import Any, Self
 
@@ -8,7 +9,7 @@ from pydantic import BaseModel, Field, PrivateAttr, field_validator
 from .constant import AttachmentKind, DeltaEvent, FinishReason, Role
 
 
-def _reject_bool_max_tokens(value: Any) -> Any:
+def _reject_bool_max_tokens(value: object) -> object:
     """拒绝将 bool 隐式强转为 int 作为 max_tokens。"""
     if isinstance(value, bool):
         raise ValueError("max_tokens 不能为 bool")
@@ -59,11 +60,7 @@ class Request(BaseModel):
     max_tokens: int | None = Field(default=None, gt=0)
     reasoning_effort: str | None = None  # 推理强度档位（如 low/medium/high），None 走网关默认
 
-    @field_validator("max_tokens", mode="before")
-    @classmethod
-    def _validate_max_tokens(cls, value: Any) -> Any:
-        """禁止 bool 隐式强转为 1/0 绕过正整数约束。"""
-        return _reject_bool_max_tokens(value)
+    _validate_max_tokens = field_validator("max_tokens", mode="before")(_reject_bool_max_tokens)
 
 
 class Response(BaseModel):
@@ -168,11 +165,7 @@ class Profile(BaseModel):
             copied._dynamic_prompt = None
         return copied
 
-    @field_validator("max_tokens", mode="before")
-    @classmethod
-    def _validate_max_tokens(cls, value: Any) -> Any:
-        """禁止 bool 隐式强转为 1/0 绕过输出预算校验。"""
-        return _reject_bool_max_tokens(value)
+    _validate_max_tokens = field_validator("max_tokens", mode="before")(_reject_bool_max_tokens)
 
 
 class SessionMeta(BaseModel):

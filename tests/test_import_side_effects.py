@@ -451,7 +451,7 @@ def test_tracer_isolates_logs_for_same_session_id_across_dirs(tmp_path: Path) ->
     assert "model-alpha-only" not in log_text_b
 
 
-def test_local_manager_default_mode_only_adds_sys_path_when_tools_exist(
+def test_local_manager_default_mode_never_modifies_sys_path(
     tmp_path: Path,
 ) -> None:
     work_dir: Path = tmp_path / "work"
@@ -511,7 +511,7 @@ print(json.dumps({
     assert payload_init["loaded"] is True
     assert payload_init["output"] == "init:ok"
 
-    # 3. 工作目录下存在 .vnag 与 tools/*.py 时，LocalManager 显式补齐 sys.path 并加载用户工具
+    # 3. 默认目录与显式目录都无需把工作区加入模块搜索路径
     (work_dir / ".vnag").mkdir()
     user_tools: Path = work_dir / "tools"
     user_tools.mkdir()
@@ -530,18 +530,56 @@ import json
 import sys
 from vnag.local import LocalManager
 
+before_path = list(sys.path)
 manager = LocalManager()
+original = manager.get_tool("echo_user")
+manager.load_tools()
 output = manager.execute_tool("echo_user", {"msg": "ok"})
 print(json.dumps({
-    "loaded": "echo_user" in manager.tools,
+    "same_tool": original is manager.get_tool("echo_user"),
     "output": output,
-    "cwd_in_sys_path": any(p.endswith("work") for p in sys.path),
+    "path_unchanged": before_path == sys.path,
 }))
 """
     payload_user: dict[str, Any] = _run_probe(work_dir, fake_home, probe_user)
-    assert payload_user["loaded"] is True
+    assert payload_user["same_tool"] is True
     assert payload_user["output"] == "user:ok"
-    assert payload_user["cwd_in_sys_path"] is True
+    assert payload_user["path_unchanged"] is True
+
+
+def test_local_manager_isolates_default_workspace_imports(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    for name in ("A", "B"):
+        folder = tmp_path / name / "tools"
+        folder.mkdir(parents=True)
+        (folder.parent / ".vnag").mkdir()
+        (folder / "__init__.py").touch()
+        (folder / "_shared.py").write_text(f"VALUE = {name!r}\n", encoding="utf-8")
+        (folder / "Demo.py").write_text(
+            "from vnag.local import tool\n"
+            "from ._shared import VALUE\n"
+            "@tool\n"
+            "def workspace() -> str:\n"
+            "    return VALUE\n",
+            encoding="utf-8",
+        )
+
+    probe = """
+import json
+import os
+from vnag.local import LocalManager
+
+os.chdir("A")
+first = LocalManager()
+os.chdir("../B")
+second = LocalManager()
+print(json.dumps({
+    "second": second.execute_tool("workspace", {}),
+    "first": first.execute_tool("workspace", {}),
+}))
+"""
+    assert _run_probe(tmp_path, fake_home, probe) == {"first": "A", "second": "B"}
 
 
 def test_gateways_and_mcp_lazy_loading_and_missing_sdk_errors(tmp_path: Path) -> None:

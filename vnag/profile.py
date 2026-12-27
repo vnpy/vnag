@@ -1,22 +1,16 @@
 """内置默认 Profile、动态工具契约系统提示词与静态运行环境上下文构造器。"""
 
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import date
-import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import sys
-from typing import Any, Final
+from typing import Final
 
 from .object import Profile
-
-_CGROUP_ROOT: Final[Path] = Path("/sys/fs/cgroup")
-_PROC_CGROUP: Final[Path] = Path("/proc/self/cgroup")
-_PROC_MEMINFO: Final[Path] = Path("/proc/meminfo")
-_MEM_UNLIMITED_SENTINEL: Final[int] = 1 << 60  # cgroup v1 无限制常表现为极大页对齐数（~8 EiB），达 1 EiB 视为不限额
 
 # 匹配提示词中的静态“运行环境:”块：分组 1 为整块文本，分组 2 为当前 cwd 路径
 _RUNTIME_BLOCK_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -102,133 +96,11 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
     return "工具约定：\n" + "\n".join(lines) if lines else ""
 
 
-# --- 静态运行环境与 cgroup 资源探测 ---
-
-
-def _read_text(path: Path) -> str:
-    """静默读取文本文件内容，权限拒绝或不可读时返回空串。"""
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
-        return ""
-
-
-def _pos_int(raw: str) -> int | None:
-    """将文本解析为正整数，非法或非正值返回 None。"""
-    return value if raw.isascii() and raw.isdigit() and (value := int(raw)) > 0 else None
-
-
-def _walk_ancestors(base: Path, relative_path: str) -> list[Path]:
-    """返回从相对 cgroup 目录逐级回溯至 base 的目录列表，拒绝含 .. 的越界路径。"""
-    current: Path = base / relative_path if relative_path and ".." not in Path(relative_path).parts else base
-    dirs: list[Path] = [current]
-    while current != base and current.parent != current:
-        current = current.parent
-        dirs.append(current)
-    return dirs
-
-
-def _detect_host_memory(platform_name: str) -> int | None:
-    """探测宿主机物理总内存字节数（仅静态上限，失败优雅返回 None）。"""
-    if platform_name.startswith("linux"):
-        for line in _read_text(_PROC_MEMINFO).splitlines():
-            if line.startswith("MemTotal:"):
-                tokens: list[str] = line.split()
-                return kib * 1024 if len(tokens) >= 2 and (kib := _pos_int(tokens[1])) is not None else None
-        return None
-
-    if platform_name == "win32":
-        import ctypes
-
-        windll: Any = getattr(ctypes, "windll", None)
-        # MEMORYSTATUSEX 共 64 字节：offset 0 为 32 位 dwLength，offset 8（buffer[1]）为 64 位 ullTotalPhys
-        buffer = (ctypes.c_uint64 * 8)()
-        ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[0] = ctypes.sizeof(buffer)
-        try:
-            ok: bool = bool(windll is not None and windll.kernel32.GlobalMemoryStatusEx(buffer))
-            return int(buffer[1]) if ok and buffer[1] > 0 else None
-        except (AttributeError, OSError, TypeError, ValueError):
-            return None
-
-    sysconf: Callable[[str], int] | None = getattr(os, "sysconf", None)
-    try:
-        pages, page_size = (int(sysconf("SC_PHYS_PAGES")), int(sysconf("SC_PAGE_SIZE"))) if callable(sysconf) else (0, 0)
-        return pages * page_size if pages > 0 and page_size > 0 else None
-    except (OSError, ValueError):
-        return None
-
-
-def _detect_resources() -> tuple[float | None, int | None]:
-    """探测静态 CPU 核数与总内存上限（Linux 感知 cgroup v2/v1 配额并回退宿主机）。"""
-    platform_name: str = sys.platform
-    raw_cpu: int | None = os.cpu_count()
-    host_cpu: float | None = float(raw_cpu) if isinstance(raw_cpu, int) and raw_cpu > 0 else None
-    host_mem: int | None = _detect_host_memory(platform_name)
-    if not platform_name.startswith("linux"):
-        return host_cpu, host_mem
-
-    # 解析 /proc/self/cgroup 中的统一层级（v2）与 cpu/memory 控制器（v1）相对路径
-    cgroup_paths: dict[str, str] = {"": "", "cpu": "", "memory": ""}
-    for line in _read_text(_PROC_CGROUP).splitlines():
-        if len(parts := line.split(":", 2)) != 3:
-            continue
-        relative_path: str = parts[2].strip().lstrip("/")
-        if parts[0] == "0" and not parts[1]:  # cgroup v2 统一层级条目固定格式为 "0::<path>"
-            cgroup_paths[""] = relative_path
-        for controller in ("cpu", "memory"):
-            if controller in parts[1].split(",") and not cgroup_paths[controller]:
-                cgroup_paths[controller] = relative_path
-
-    # 优先读取 cgroup v2 祖先链配额，缺失时回退 cgroup v1，并与宿主机硬件上限取较小值
-    v2_dirs: list[Path] = _walk_ancestors(_CGROUP_ROOT, cgroup_paths[""])
-    cgroup_cpus: list[float] = [
-        quota / period
-        for directory in v2_dirs
-        if len(tokens := _read_text(directory / "cpu.max").split()) == 2
-        and (quota := _pos_int(tokens[0]))
-        and (period := _pos_int(tokens[1]))
-    ]
-    if not cgroup_cpus:
-        cgroup_cpus = [
-            quota / period
-            for mount in ("cpu", "cpu,cpuacct")
-            for directory in _walk_ancestors(_CGROUP_ROOT / mount, cgroup_paths["cpu"])
-            if (quota := _pos_int(_read_text(directory / "cpu.cfs_quota_us")))
-            and (period := _pos_int(_read_text(directory / "cpu.cfs_period_us")))
-        ]
-
-    cgroup_mems: list[int] = [
-        limit
-        for directory in v2_dirs
-        if (limit := _pos_int(_read_text(directory / "memory.max"))) and limit < _MEM_UNLIMITED_SENTINEL
-    ]
-    if not cgroup_mems:
-        cgroup_mems = [
-            limit
-            for directory in _walk_ancestors(_CGROUP_ROOT / "memory", cgroup_paths["memory"])
-            if (limit := _pos_int(_read_text(directory / "memory.limit_in_bytes")))
-            and limit < _MEM_UNLIMITED_SENTINEL
-        ]
-
-    effective_cpu: float | None = min([*cgroup_cpus, host_cpu] if host_cpu is not None else cgroup_cpus, default=None)
-    effective_mem: int | None = min([*cgroup_mems, host_mem] if host_mem is not None else cgroup_mems, default=None)
-    return effective_cpu, effective_mem
-
-
-def _format_resources(cpus: float | None, mem_bytes: int | None) -> str:
-    """将静态 CPU 核数与总内存上限格式化为单行摘要，缺失项自动省略。"""
-    parts: list[str] = [f"{cpus:g} CPU"] if cpus is not None and cpus > 0 else []
-    if mem_bytes is not None and mem_bytes >= 1024 * 1024:
-        if mem_bytes >= 1024**3:
-            gib_text: str = f"{mem_bytes / (1024**3):.1f}".rstrip("0").rstrip(".")
-            parts.append(f"{gib_text} GiB RAM")
-        else:
-            parts.append(f"{mem_bytes // (1024**2)} MiB RAM")
-    return ", ".join(parts)
+# --- 静态运行环境 ---
 
 
 def _detect_shell_name() -> str:
-    """按当前平台返回默认 Shell 可执行文件名（不暴露完整 PATH 或环境变量值）。"""
+    """按平台和可用性选择 Shell，仅返回可执行文件名。"""
     if sys.platform == "win32":
         resolved: str = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
     else:
@@ -237,7 +109,7 @@ def _detect_shell_name() -> str:
 
 
 def build_runtime_context(cwd: str | Path | None = None, *, include_date: bool = True) -> str:
-    """生成静态、前缀缓存友好的运行环境上下文块（含 cgroup 感知静态资源上限，绝不含易变值或环境变量）。"""
+    """生成工作目录、平台、Shell、Python 与可选日期组成的运行环境块。"""
     resolved_cwd: Path = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
     os_label: str = f"{platform.system()} {platform.machine()}".strip()
     lines: list[str] = [
@@ -247,8 +119,6 @@ def build_runtime_context(cwd: str | Path | None = None, *, include_date: bool =
         f"- shell: {_detect_shell_name()}",
         f"- python: {platform.python_version()} ({sys.executable})",
     ]
-    if resources := _format_resources(*_detect_resources()):
-        lines.append(f"- resources: {resources}")
     if include_date:
         lines.append(f"- date: {date.today().isoformat()}")
     return "\n".join(lines)

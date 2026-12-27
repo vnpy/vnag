@@ -50,7 +50,9 @@ python examples/tool/run_mcp_tool.py
 | `sse` | 显式指定，或 `url` 路径以 `/sse` 结尾 | `url`、`headers`、`timeout`、`sse_read_timeout` |
 | `streamable_http` | 显式指定 `http` / `streamable-http`，或其他 `url` | 同上 |
 
-MCP 服务返回的每个工具以 `<服务名>_<工具名>` 注册，例如 `filesystem_list_directory`。要让 Agent 使用它，同样需要把这个名字写进 `Profile.tools` 白名单。不同服务暴露出同名工具时，`build_tool_snapshot()` 显式报错，不会静默覆盖。
+MCP 服务返回的每个工具以 `<服务名>_<工具名>` 注册，例如 `filesystem_list_directory`。要让 Agent 使用它，同样需要把这个名字写进 `Profile.tools` 白名单。不同服务可能生成同一个完整名称。例如，`db` 的 `admin_query` 与 `db_admin` 的 `query` 都叫 `db_admin_query`。
+
+启动时各服务并发连接。每有一个服务就绪，管理器就按配置顺序从全部已连接服务中重新选择工具。某个服务内部重名，或与已选服务的完整名称冲突时，该服务的整批工具都会落选，且不会占用其他名称。启动结束后，可从 `get_server_errors()` 查看落选原因。`list_tools()` 等待超时时会返回当前快照，最终目录以启动结束时的结果为准。
 
 ### 唯一的异步岛
 

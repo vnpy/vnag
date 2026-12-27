@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Generator
 from contextlib import AsyncExitStack, asynccontextmanager
+from itertools import permutations
 import json
 from pathlib import Path
 import threading
@@ -266,6 +267,7 @@ def test_startup_partial_slow_cancel_and_loop_init_failure_never_deadlock(
             "ok": {"command": "fake-ok"},
             "broken": {"command": "fake-broken"},
             "cancelled": {"command": "fake-cancel"},
+            "duplicate": {"command": "fake-duplicate"},
         },
     )
 
@@ -281,11 +283,17 @@ def test_startup_partial_slow_cancel_and_loop_init_failure_never_deadlock(
         ) -> Any:
             return SimpleNamespace(isError=False, content=[SimpleNamespace(text=f"pong:{name}")])
 
+    class _DuplicateSession:
+        async def list_tools(self, cursor: str | None = None) -> Any:
+            return SimpleNamespace(tools=[_make_tool_obj("ping"), _make_tool_obj("ping")], nextCursor=None)
+
     async def _fake_open(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
         if config.name == "broken":
             raise RuntimeError("connect refused Authorization: Bearer super_secret_tok_999")
         if config.name == "cancelled":
             raise asyncio.CancelledError("upstream cancelled")
+        if config.name == "duplicate":
+            return _DuplicateSession()
         return _OkSession()
 
     monkeypatch.setattr(mcp_mod, "_open_mcp_session", _fake_open)
@@ -296,6 +304,7 @@ def test_startup_partial_slow_cancel_and_loop_init_failure_never_deadlock(
         errors = mgr.get_server_errors()
         assert "broken" in errors
         assert "cancelled" in errors
+        assert "冲突" in errors["duplicate"]
         assert "super_secret_tok_999" not in errors["broken"]
         assert "Authorization: Bearer ***" in errors["broken"]
 
@@ -1259,3 +1268,96 @@ def test_mcp_startup_collision_resolution_is_deterministic_across_completion_ord
             errors = mgr.get_server_errors()
             assert "db_admin" in errors and "冲突" in errors["db_admin"]
             assert "db" not in errors
+
+
+@pytest.mark.parametrize("order", [*permutations(("a", "a_b", "a_b_c")), ("a_b", "a")])
+def test_mcp_transitive_collision_and_cancel(order: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        # a 击败 a_b 后，a_b 的另一个工具不再与 a_b_c 争用暴露名。
+        tools = {"a": ("b_x",), "a_b": ("x", "c_y"), "a_b_c": ("y",), "other": ("ok",)}
+        manager = McpManager(configs={})
+        manager._configs = {name: mcp_mod.McpServerConfig(name, "stdio") for name in tools}
+        gates = {name: asyncio.Event() for name in tools}
+        ready = {name: asyncio.Event() for name in tools}
+        created: dict[str, mcp_mod._ServerRuntime] = {}
+
+        async def connect(config: mcp_mod.McpServerConfig, timeout: float) -> mcp_mod._ServerRuntime:
+            name = config.name
+            await gates[name].wait()
+            schemas, raw = mcp_mod.build_server_schemas(name, [_make_tool_obj(x) for x in tools[name]])
+            stop = asyncio.Event()
+
+            async def owner() -> None:
+                await stop.wait()
+
+            created[name] = mcp_mod._ServerRuntime(None, schemas, raw, stop, asyncio.create_task(owner()))
+            ready[name].set()
+            return created[name]
+
+        monkeypatch.setattr(manager, "_connect_server", connect)
+        startup = asyncio.create_task(manager._startup_servers())
+        try:
+            gates["other"].set()
+            await ready["other"].wait()
+            assert manager._snapshot.active_servers == {"other"}
+            for name in order:
+                gates[name].set()
+                await ready[name].wait()
+            if len(order) == 2:
+                # a_b 已经落选，a_b_c 仍在连接时关闭。
+                manager._closed = True
+                startup.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await startup
+                assert manager._snapshot.active_servers == {"other", "a"}
+            else:
+                await startup
+                assert manager._snapshot.routes == {
+                    "a_b_x": ("a", "b_x"), "a_b_c_y": ("a_b_c", "y"), "other_ok": ("other", "ok")
+                }
+                assert set(manager.get_server_errors()) == {"a_b"}
+            await asyncio.gather(*manager._retiring_tasks)
+            rejected = created["a_b"]
+            assert rejected.stop_event.is_set()
+            assert rejected.owner_task.done() and not rejected.owner_task.cancelled()
+        finally:
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+            await asyncio.gather(*(runtime.aclose() for runtime in created.values()))
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3.0))
+
+
+def test_mcp_prefix_timeout_keeps_healthy_engine_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_stub_sdk(monkeypatch)
+    slow_closing = threading.Event()
+    release = threading.Event()
+
+    class Session:
+        async def list_tools(self, cursor: str | None = None) -> Any:
+            return SimpleNamespace(tools=[_make_tool_obj("query")], nextCursor=None)
+
+    async def open_session(stack: AsyncExitStack, config: mcp_mod.McpServerConfig, sdk: Any) -> Any:
+        if config.name == "db":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                slow_closing.set()
+                await asyncio.to_thread(release.wait, 5.0)
+        return Session()
+
+    monkeypatch.setattr(mcp_mod, "_open_mcp_session", open_session)
+    engine = AgentEngine(_ScriptedGateway([]), home_dir=tmp_path)
+    configs = {name: mcp_mod.McpServerConfig(name, "stdio") for name in ("db", "db_admin")}
+    try:
+        with McpManager(configs=configs, start_timeout=0.2) as manager:
+            try:
+                assert slow_closing.wait(3.0)
+                view = engine.with_mcp(manager)
+            finally:
+                release.set()
+            assert manager.started_event.wait(3.0)
+            assert set(manager.get_server_errors()) == {"db"}
+            assert set(view.get_mcp_schemas()) == {"db_admin_query"}
+    finally:
+        engine.close()

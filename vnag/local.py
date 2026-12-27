@@ -1,4 +1,5 @@
-"""本地工具封装、@tool 装饰器、Schema 推导与参数校验及模块发现管理器。"""
+"""封装和发现本地工具，从函数签名生成工具 Schema 与参数校验器。"""
+
 
 from collections.abc import Callable
 import copy
@@ -210,6 +211,7 @@ class LocalManager:
     def __init__(self, *, tools_dir: Path | None = None) -> None:
         """初始化本地工具管理器并加载内置与用户自定义工具。"""
         self._tools_dir: Path | None = tools_dir
+        self._loaded_tools_dir: Path | None = None
         self.tools: dict[str, LocalTool] = {}
         self.load_tools()
 
@@ -246,26 +248,20 @@ class LocalManager:
         return self.tools.get(tool_name)
 
     def load_tools(self) -> None:
-        """加载内置本地工具与用户目录自定义工具。"""
-        builtin_files: list[Path] = self._iter_tool_files(Path(__file__).parent / "tools")
-        self._load_package_files(builtin_files, "vnag.tools")
+        """加载内置与用户工具，同一管理器重复加载已初始化的用户目录时保留原实例。"""
+        for filepath in self._iter_tool_files(Path(__file__).parent / "tools"):
+            module_name: str = "vnag.tools" if filepath.stem == "__init__" else f"vnag.tools.{filepath.stem}"
+            try:
+                module: ModuleType = importlib.import_module(module_name)
+            except Exception:
+                print(f"Local tool [{module_name}] load failed: {traceback.format_exc()}")
+                continue
+            self._register_module_tools(module)
 
-        if self._tools_dir is not None:
-            self._load_tools_from_files(self._tools_dir)
-            return
-
-        user_tools_dir: Path = get_working_dir() / "tools"
-        user_files: list[Path] = self._iter_tool_files(user_tools_dir)
-        if not user_files:
-            return
-
-        # 仅当默认工作目录下存在用户工具文件时，才按需补齐 sys.path 供 tools.* 导入
-        parent_str: str = str(user_tools_dir.parent)
-        if parent_str not in sys.path:
-            sys.path.append(parent_str)
-            importlib.invalidate_caches()
-
-        self._load_package_files(user_files, "tools")
+        user_tools_dir: Path = self._tools_dir if self._tools_dir is not None else get_working_dir() / "tools"
+        resolved: Path = user_tools_dir.resolve()
+        if resolved != self._loaded_tools_dir:
+            self._load_tools_from_files(resolved)
 
     def list_tools(self) -> list[ToolSchema]:
         """列出所有已注册的本地工具 Schema。"""
@@ -279,12 +275,12 @@ class LocalManager:
         return local_tool.execute(arguments)
 
     def _iter_tool_files(self, folder_path: Path) -> list[Path]:
-        """返回目录中排序后的公开工具 Python 文件列表（跳过私有 `_*.py` 辅助模块，保留 `__init__.py`）。"""
+        """优先返回包初始化文件，其余公开模块按路径排序。"""
         if not folder_path.is_dir():
             return []
         return [
             filepath
-            for filepath in sorted(folder_path.glob("*.py"))
+            for filepath in sorted(folder_path.glob("*.py"), key=lambda path: (path.stem != "__init__", path))
             if filepath.stem == "__init__" or not filepath.stem.startswith("_")
         ]
 
@@ -294,17 +290,11 @@ class LocalManager:
             if isinstance(value, LocalTool):
                 self.register_tool(value)
 
-    def _load_package_files(self, tool_files: list[Path], package_name: str) -> None:
-        """按包名导入指定文件列表中的本地工具模块（兼容 `__init__.py` 导出的工具）。"""
-        for filepath in tool_files:
-            target_module: str = package_name if filepath.stem == "__init__" else f"{package_name}.{filepath.stem}"
-            self._load_tools_from_module(target_module)
-
     @staticmethod
     def _clear_synthetic_package(package_name: str) -> None:
         """清理隔离目录加载使用的合成包及其子模块在 sys.modules 中的残留项。"""
         prefix: str = f"{package_name}."
-        for key in list(sys.modules.keys()):
+        for key in list(sys.modules):
             if key == package_name or key.startswith(prefix):
                 sys.modules.pop(key, None)
 
@@ -314,13 +304,13 @@ class LocalManager:
         if not tool_files:
             return
 
-        resolved_dir: str = str(folder_path.resolve())
+        resolved_dir: str = str(folder_path)
         dir_key: str = hashlib.sha1(resolved_dir.encode("utf-8")).hexdigest()[:8]
         package_name: str = f"_vnag_tools_{dir_key}"
         self._clear_synthetic_package(package_name)
 
         # 目录缺少 __init__.py 时注册内存虚拟包，使同目录工具模块支持相对导入且不污染 sys.path
-        if not any(filepath.stem == "__init__" for filepath in tool_files):
+        if tool_files[0].stem != "__init__":
             pkg_module: ModuleType = ModuleType(package_name)
             pkg_module.__path__ = [resolved_dir]
             pkg_module.__package__ = package_name
@@ -331,10 +321,8 @@ class LocalManager:
             module_name: str = package_name if is_init else f"{package_name}.{filepath.stem}"
 
             # 同轮由 __init__.py 或兄弟模块经相对导入已加载的子模块直接复用，避免重复实例化 LocalTool
-            existing_module: ModuleType | None = sys.modules.get(module_name)
-            if existing_module is not None:
-                module: ModuleType = existing_module
-            else:
+            module: ModuleType | None = sys.modules.get(module_name)
+            if module is None:
                 try:
                     spec = importlib.util.spec_from_file_location(
                         module_name,
@@ -356,18 +344,10 @@ class LocalManager:
             except ValueError:
                 self._clear_synthetic_package(package_name)
                 raise
-
-    def _load_tools_from_module(self, module_name: str) -> None:
-        """从模块加载本地工具，导入错误记录后跳过，工具重名冲突显式向上抛错。"""
-        try:
-            module: ModuleType = importlib.import_module(module_name)
-        except Exception:
-            print(f"Local tool [{module_name}] load failed: {traceback.format_exc()}")
-            return
-        self._register_module_tools(module)
+        self._loaded_tools_dir = folder_path
 
 
-# --- 自动 Schema 五步管线：1.签名解析 -> 2.标量加固 -> 3.构建校验器 -> 4.导出 -> 5.清洗 ---
+# --- 从函数签名生成参数校验器与工具 Schema ---
 
 
 def _harden_annotation(annotation: Any) -> Any:

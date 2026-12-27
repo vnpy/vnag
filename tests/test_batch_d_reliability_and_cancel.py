@@ -163,6 +163,99 @@ def test_repeat_call_hard_limit_trips_at_12_and_invoke_returns_error(tmp_path: P
         engine2.close()
 
 
+@pytest.mark.parametrize("mutator", ["tool", "on_tool_start", "on_llm_end"])
+def test_repeat_limit_ignores_nested_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutator: str
+) -> None:
+    calls: list[int] = []
+    traced: list[str] = []
+
+    def probe(values: list[int]) -> str:
+        calls.append(len(values))
+        if mutator == "tool":
+            values.append(len(calls))
+        return "ok"
+
+    def mutate(call: ToolCall) -> None:
+        traced.append(call.id)
+        call.arguments["values"].append(int(call.id))
+
+    def mutate_message(message: Message) -> None:
+        for call in message.tool_calls:
+            mutate(call)
+
+    gateway = _ScriptedGateway(steps=[
+        _tool_deltas(ToolCall(id=str(i), name="probe", arguments={"values": []}))
+        for i in range(MAX_REPEAT_TOOL_CALLS + 1)
+    ])
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    parameters = {"type": "object", "properties": {"values": {"type": "array", "items": {"type": "integer"}}}}
+    engine.register_tool(LocalTool(probe, parameters=parameters))
+    agent = engine.create_agent(Profile(name="p", prompt="s", tools=["probe"], max_iterations=25), save=False)
+    agent.set_model("mock")
+    if mutator != "tool":
+        monkeypatch.setattr(agent.tracer, mutator, mutate_message if mutator == "on_llm_end" else mutate)
+    try:
+        deltas = list(agent.stream("重复测试"))
+        assert len(gateway.requests) == MAX_REPEAT_TOOL_CALLS
+        assert calls == [0] * MAX_REPEAT_TOOL_CALLS
+        if mutator != "tool":
+            assert traced == [str(i) for i in range(MAX_REPEAT_TOOL_CALLS)]
+        assert any(d.event == DeltaEvent.WARNING and d.payload["code"] == "repeat_call_limit" for d in deltas)
+        assert all(call.arguments == {"values": []} for msg in agent.messages for call in msg.tool_calls)
+        validate_fork_prefix(agent.messages, len(agent.messages))
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("fail_at", ["start", "end", "cleanup"])
+def test_tracer_failure_only_closes_started_calls_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: str
+) -> None:
+    events: list[str] = []
+
+    @tool(concurrency_safe=True)
+    def probe() -> str:
+        return "ok"
+
+    def on_start(call: ToolCall) -> None:
+        events.append(f"start:{call.id}")
+        if fail_at == "start":
+            raise RuntimeError("start failed")
+
+    def on_end(result: ToolResult) -> None:
+        events.append(f"end:{result.id}")
+        if fail_at != "start" and result.id == "a":
+            raise RuntimeError(f"{fail_at} failed")
+
+    calls = [ToolCall(id=name, name="probe", arguments={}) for name in ("a", "b")]
+    gateway = _ScriptedGateway(steps=[[Delta(id="step", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)]])
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    try:
+        engine.register_tool(probe)
+        agent = engine.create_agent(Profile(name="p", prompt="s", tools=["probe"]), save=True)
+        agent.set_model("mock")
+        monkeypatch.setattr(agent.tracer, "on_tool_start", on_start)
+        monkeypatch.setattr(agent.tracer, "on_tool_end", on_end)
+        with pytest.raises(RuntimeError, match=f"{fail_at} failed"):
+            for delta in agent.stream("追踪回调异常"):
+                if fail_at == "cleanup" and delta.event == DeltaEvent.TOOL_START and events:
+                    agent.abort_stream()
+
+        if fail_at == "end":
+            assert events == ["start:a", "start:b", "end:a", "end:b"]
+        else:
+            assert events == ["start:a", "end:a"]
+        results = agent.messages[-1].tool_results
+        assert [result.id for result in results] == ["a", "b"]
+        assert all(result.is_error == (fail_at != "end") for result in results)
+        validate_fork_prefix(agent.messages, len(agent.messages))
+        saved = Session.model_validate_json((engine.session_dir / f"{agent.id}.json").read_bytes())
+        assert saved.messages == agent.messages
+    finally:
+        engine.close()
+
+
 def test_repeat_call_streak_resets_on_different_args_or_parse_error(tmp_path: Path) -> None:
     @tool(name="ping", concurrency_safe=True)
     def ping(x: int) -> str:

@@ -64,6 +64,22 @@
 
 ## 需要改代码的行为变化
 
+### 用户工具改用包内相对导入
+
+默认工具目录和显式指定的 `<home_dir>/tools/` 现在都按目录隔离加载。这样同一进程切换工作区时，不会复用上一个工作区的同名工具。目录位置和 Profile 中的工具名都不用改。
+
+检查 `tools/*.py` 和 `tools/__init__.py` 中导入同目录模块的语句。假设 `tools/demo.py` 使用 `tools/_shared.py` 里的 `format_result`，请将 `from tools._shared import format_result` 改为以下写法。
+
+```python
+from ._shared import format_result
+```
+
+即使没有 `__init__.py`，相对导入也能工作。`_shared.py` 这类私有辅助文件不会被单独扫描。第三方库和 `vnag` 继续使用绝对导入。VNAG 不再向 `sys.path` 追加工作区，请勿依赖全局 `tools` 包，它可能指向其他目录。修改后重启宿主并试调工具。加载插件会执行 Python 代码，只加载可信来源的工具。
+
+### 运行环境中的资源提示
+
+新生成的运行环境块保留工作目录、操作系统、Shell、Python 和可选日期，移除了自动探测 CPU 和内存的 `resources` 行。已有会话保留原始历史。需要告知模型配额的宿主可在自定义 Profile 的提示词中写明实际可用额度。提示词只提供信息，资源限制仍由宿主或容器执行。
+
 ### 自定义 `AgentEngine.create_agent()` 的签名
 
 0.9.1 的 `AgentTool.execute()` 以 `create_agent(profile, save=False)` 调用引擎。1.0 总是额外传入关键字参数 `register=False`，需要时还会传 `gateway_name`、`approve`、`path_policy`。如果你继承 `AgentEngine` 并把 `create_agent` 覆写成只接受 `(profile, save)`，`AgentTool` 调用时会抛出 `TypeError`，并以 `is_error=True` 的工具结果回传给模型。1.0 开发早期曾用 `inspect.signature` 探测签名后静默降级，这一探测已经移除。请让覆写方法接受并转发 `**kwargs`。

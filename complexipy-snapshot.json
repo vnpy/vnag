@@ -91,7 +91,7 @@
       },
       {
         "name": "TaskAgent::_run_concurrent_tools",
-        "complexity": 33
+        "complexity": 23
       },
       {
         "name": "TaskAgent::_stream_step",
@@ -99,7 +99,7 @@
       },
       {
         "name": "TaskAgent::stream",
-        "complexity": 199
+        "complexity": 185
       }
     ]
   },
@@ -356,10 +356,6 @@
       {
         "name": "McpManager::_submit",
         "complexity": 31
-      },
-      {
-        "name": "McpManager::_startup_servers",
-        "complexity": 35
       }
     ]
   },
@@ -370,14 +366,6 @@
       {
         "name": "build_tool_contracts",
         "complexity": 18
-      },
-      {
-        "name": "_detect_host_memory",
-        "complexity": 22
-      },
-      {
-        "name": "_detect_resources",
-        "complexity": 23
       }
     ]
   },

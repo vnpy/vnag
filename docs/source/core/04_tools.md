@@ -96,6 +96,8 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 - 构造 `AgentEngine` 时显式传了 `home_dir`：用户工具目录是 `<home_dir>/tools/`。CLI、TUI 和 ACP 都会显式传入，默认即 `~/.vnag/tools/`。
 - 未传 `home_dir`：用户工具目录是 `get_working_dir()` 下的 `tools/`。当前目录存在 `.vnag/` 时为 `./tools/`，否则为用户主目录下的 `tools/`。
 
+默认目录和显式目录都按工具目录的实际路径隔离加载，VNAG 不会把工作区加入 `sys.path`。要使用 `tools/_shared.py` 里的函数，在同目录的工具模块中写 `from ._shared import helper`。目录包含 `__init__.py` 时先初始化包。同一管理器再次加载已初始化的目录会保留原工具实例，更新插件后请重启宿主。加载会执行模块顶层代码，请只使用可信目录。
+
 用户工具文件里以模块级变量形式定义的 `LocalTool`（包括 `@tool` 装饰后的函数）会被注册。也可以像 Demo 一样直接调用 `engine.register_tool(divide)`。
 
 注册了工具不等于 Agent 能用：`Profile.tools` 是白名单，`TaskAgent` 只把白名单内的工具 Schema 发给模型，模型越权调用白名单外的工具会被拒绝并收到可用工具清单（`TaskAgent._evaluate_tool_access`）。

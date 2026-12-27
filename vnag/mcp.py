@@ -1,9 +1,5 @@
-"""
-MCP 客户端桥接管理器，基于官方 mcp SDK 并在单一后台线程运行 asyncio 事件循环。
+"""McpManager 在单一后台事件循环中管理 MCP 连接，对外提供同步工具接口。"""
 
-本模块是框架内唯一的 asyncio 异步岛，对外全部暴露纯同步接口；
-初读建议先看 McpManager 公开方法与 ToolSnapshot 无锁快照，再看 _run_loop 与 _connect_server 生命周期管理。
-"""
 
 import asyncio
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -130,14 +126,14 @@ class McpManager:
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT_SECONDS,
     ) -> None:
         """初始化 MCP 管理器；传入 configs 时直接内存注入（不读磁盘），仅配置非空时启动后台循环线程。"""
-        # 1. 基础路径与超时配置
+        # 基础路径与超时配置
         self._home_dir: str | Path | None = home_dir
         self._in_memory_configs: bool = configs is not None
         self._start_timeout: float = _validate_timeout(start_timeout, "start_timeout")
         self._call_timeout: float = _validate_timeout(call_timeout, "call_timeout")
         self._close_timeout: float = _validate_timeout(close_timeout, "close_timeout")
 
-        # 2. 跨线程生命周期状态（由 _state_lock 保护）
+        # 跨线程生命周期状态（由 _state_lock 保护）
         self._state_lock: Lock = Lock()
         self._closed: bool = False
         self._accepting: bool = False
@@ -148,7 +144,7 @@ class McpManager:
         self.started_event: Event = Event()
         self._startup_error: BaseException | None = None
 
-        # 3. 后台事件循环独占运行态（_snapshot/_server_errors 整表替换供无锁读取）
+        # 后台事件循环独占运行态（_snapshot/_server_errors 整表替换供无锁读取）
         self._configs: dict[str, McpServerConfig] = (
             dict(configs)
             if configs is not None
@@ -161,7 +157,7 @@ class McpManager:
         self._retiring_tasks: set[asyncio.Task[Any]] = set()
         self._snapshot: ToolSnapshot = EMPTY_SNAPSHOT
 
-        # 4. 仅当存在配置项时按需加载 SDK 并启动后台循环线程
+        # 仅当存在配置项时按需加载 SDK 并启动后台循环线程
         if self._configs:
             self._sdk = import_mcp_sdk()
             self.thread = Thread(target=self._run_loop, name="vnag-mcp-loop", daemon=True)
@@ -303,7 +299,7 @@ class McpManager:
 
                 try:
                     try:
-                        candidate: ToolSnapshot = self._build_candidate_snapshot({name: new_runtime})
+                        candidate: ToolSnapshot = self._build_runtime_snapshot({**self._runtimes, name: new_runtime})
                     except ValueError as exc:
                         raise ToolError(sanitize_diagnostic(f"MCP 服务 [{name}] 重连失败: {exc}")) from None
 
@@ -362,7 +358,7 @@ class McpManager:
 
     def _run_loop(self) -> None:
         """在单一后台线程运行独立 asyncio 事件循环，确保初始化、运行与退场全路径安全收敛。"""
-        # 1. 初始化后台线程专属事件循环与关闭信号
+        # 初始化后台线程专属事件循环与关闭信号
         try:
             loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -481,10 +477,10 @@ class McpManager:
                 ready.cancel()
             raise
 
-    def _build_candidate_snapshot(self, overrides: dict[str, _ServerRuntime] | None = None) -> ToolSnapshot:
-        """基于当前运行态（可选覆盖项）构造候选工具快照并校验无暴露名冲突。"""
-        merged: dict[str, _ServerRuntime] = {**self._runtimes, **(overrides or {})}
-        return build_tool_snapshot({name: (runtime.schemas, runtime.raw_names) for name, runtime in merged.items()})
+    @staticmethod
+    def _build_runtime_snapshot(runtimes: dict[str, _ServerRuntime]) -> ToolSnapshot:
+        """用待发布的连接集合构造工具路由快照，暴露名冲突时抛出异常。"""
+        return build_tool_snapshot({name: (runtime.schemas, runtime.raw_names) for name, runtime in runtimes.items()})
 
     async def _close_candidate(self, name: str, runtime: _ServerRuntime) -> str | None:
         """在受追踪的独立退场任务中关闭未提交的候选连接，隔离调用方取消以确保清理完成。"""
@@ -507,15 +503,40 @@ class McpManager:
         self._retiring_tasks.add(task)
         task.add_done_callback(self._retiring_tasks.discard)
 
-    async def _startup_servers(self) -> None:  # noqa: C901
-        """并发连接全部配置的服务；增量发布健康快照，暴露名冲突按配置顺序确定性裁决。"""
-        config_order: dict[str, int] = {server_name: idx for idx, server_name in enumerate(self._configs)}
+    def _publish_startup(self, connected: dict[str, _ServerRuntime]) -> None:
+        """按配置顺序从全部已连接服务中选取互不重名的工具集，保留暂时落选的候选。"""
+        selected: dict[str, _ServerRuntime] = {}
+        owners: dict[str, str] = {}
+        for name in self._configs:
+            if (runtime := connected.get(name)) is None:
+                continue
+
+            # 整个服务校验通过后才占用名称，同一服务内部也不能重名。
+            offered: dict[str, str] = {}
+            for schema in runtime.schemas:
+                previous: str | None = owners.get(schema.name, offered.get(schema.name))
+                if previous is not None:
+                    error: str = f"MCP 工具暴露名 [{schema.name}] 冲突：同时来自服务 [{previous}] 与 [{name}]"
+                    self._set_server_error(name, sanitize_diagnostic(error))
+                    break
+                offered[schema.name] = name
+            else:
+                selected[name] = runtime
+                owners.update(offered)
+                self._clear_server_error(name)
+
+        snapshot: ToolSnapshot = self._build_runtime_snapshot(selected)
+        self._runtimes, self._snapshot = selected, snapshot
+
+    async def _startup_servers(self) -> None:
+        """并发连接并增量发布健康服务，启动结束后统一关闭落选的连接。"""
+        connected: dict[str, _ServerRuntime] = {}
 
         async def _try_connect(name: str, config: McpServerConfig) -> None:
             try:
                 runtime: _ServerRuntime = await self._connect_server(config, self._start_timeout)
             except asyncio.CancelledError as exc:
-                if self._closed:  # 外部主动关闭触发的取消须向上传播以快速结束启动
+                if self._closed:
                     raise
                 self._set_server_error(name, sanitize_diagnostic(f"CancelledError: {exc}"))
                 return
@@ -523,66 +544,19 @@ class McpManager:
                 self._set_server_error(name, sanitize_diagnostic(f"{type(exc).__name__}: {exc}"))
                 return
 
-            if self._closed:
-                await runtime.aclose()
-                return
+            connected[name] = runtime
+            if not self._closed:
+                self._publish_startup(connected)
 
-            try:
-                candidate: ToolSnapshot = self._build_candidate_snapshot({name: runtime})
-            except ValueError as exc:
-                # 暴露名冲突时按 mcp_config.json 配置顺序裁决，避免并发连接完成竞态改变最终路由
-                incoming_names: set[str] = {schema.name for schema in runtime.schemas}
-                colliding_servers: list[str] = [
-                    other_name
-                    for other_name, other_runtime in self._runtimes.items()
-                    if any(schema.name in incoming_names for schema in other_runtime.schemas)
-                ]
-                my_rank: int = config_order.get(name, len(config_order))
-                if not colliding_servers or any(config_order.get(other, -1) <= my_rank for other in colliding_servers):
-                    await runtime.aclose()
-                    self._set_server_error(name, sanitize_diagnostic(str(exc)))
-                    return
-
-                evicted: list[tuple[str, _ServerRuntime]] = [
-                    (other_name, self._runtimes.pop(other_name)) for other_name in colliding_servers
-                ]
-                try:
-                    candidate = self._build_candidate_snapshot({name: runtime})
-                except ValueError as retry_exc:
-                    for other_name, other_runtime in evicted:
-                        self._runtimes[other_name] = other_runtime
-                    await runtime.aclose()
-                    self._set_server_error(name, sanitize_diagnostic(str(retry_exc)))
-                    return
-
-                self._runtimes[name], self._snapshot = runtime, candidate
-                self._clear_server_error(name)
-                for other_name, other_runtime in evicted:
-                    self._set_server_error(other_name, sanitize_diagnostic(str(exc)))
-                    self._schedule_retire(other_name, other_runtime)
-                return
-
-            self._runtimes[name], self._snapshot = runtime, candidate
-            self._clear_server_error(name)
-
-        tasks: list[asyncio.Task[None]] = [
-            asyncio.create_task(_try_connect(server_name, server_config), name=f"vnag-mcp-start-{server_name}")
-            for server_name, server_config in self._configs.items()
-        ]
-        if not tasks:
-            return
         try:
-            results: list[object] = await asyncio.gather(*tasks, return_exceptions=True)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+            async with asyncio.TaskGroup() as group:
+                for name, config in self._configs.items():
+                    group.create_task(_try_connect(name, config), name=f"vnag-mcp-start-{name}")
+        finally:
+            # 后到的高优先级服务可让此前冲突的候选重新入选。启动完成前没有工具调用在途。
+            for name, runtime in connected.items():
+                if name not in self._runtimes:
+                    self._schedule_retire(name, runtime)
 
     def _ensure_ready(self, action: str, *, cancel_check: Callable[[], bool] | None = None) -> None:
         """校验管理器处于已配置、未关闭且已完成启动的状态，启动等待期同步感知外部取消信号。"""

@@ -1,5 +1,6 @@
 """任务智能体（TaskAgent）ReAct 流式编排器与 AgentTool 封装。"""
 
+
 from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -24,7 +25,7 @@ from .compaction import (
     TITLE_PROMPT as TITLE_PROMPT,
     TRUNCATED_ASSISTANT_PLACEHOLDER,
     CompactionBudget, advance_prune_watermarks,
-    build_plaintext_messages, collect_tool_results,
+    build_plaintext_messages,
     estimate_request_tokens, has_user_input,
     is_context_update_message, is_continuation_message,
     is_positive_int, merge_reasoning, plan_repeat_limit,
@@ -124,12 +125,16 @@ class _PendingToolBatch:
     calls: list[ToolCall]
     results: list[ToolResult | None] = field(init=False)  # 与 calls 下标对齐的结果槽，None 表示尚未结算
     in_flight_indices: set[int] = field(default_factory=set, init=False)  # 已派发未返回的工具下标，中止时标为结果未知
-    traced_start_indices: set[int] = field(default_factory=set, init=False)  # 已触发 on_tool_start 的下标，避免中止时产生孤立 end
-    traced_end_indices: set[int] = field(default_factory=set, init=False)  # 已触发 on_tool_end 的下标，防止追踪重复记录
+    open_trace_indices: set[int] = field(default_factory=set, init=False)  # 已开始追踪、尚未通知结束的下标
 
     def __post_init__(self) -> None:
         """为本步每个工具调用预留结果槽位。"""
         self.results = [None] * len(self.calls)
+
+    def settle(self, index: int, result: ToolResult | None) -> None:
+        """由派发线程回填已返回的结果，派发后未执行的调用留待中止时补齐。"""
+        self.results[index] = result
+        self.in_flight_indices.discard(index)
 
 
 def _build_truncated_tool_result(tool_call: ToolCall) -> ToolResult:
@@ -361,12 +366,15 @@ class TaskAgent:
         if not self._busy_lock.acquire(blocking=False):
             raise RuntimeError("当前会话已有任务正在执行")
 
+        # 首次保存完成后才允许按本轮回滚点收尾。
         user_appended: bool = False
         steer_commit_failed: bool = False
         checkpoint: int = 0  # 普通回滚时要保留的内存消息条数
         pending_tools: _PendingToolBatch | None = None
+
         prev_aborted: bool = self.aborted
         prev_cancel_event: threading.Event = self._cancel_event
+
         try:
             # 先发布本轮取消信号，供轮前准备期间到达的 abort_stream() 使用。
             turn_cancel: threading.Event = threading.Event()
@@ -406,6 +414,7 @@ class TaskAgent:
                 raise
             checkpoint = len(self.session.messages)
             user_appended = True
+
             with self._steer_lock:
                 self._steer_queue.clear()
                 self._remaining_steer_budget = max(0, self.profile.max_iterations - 1)
@@ -478,7 +487,7 @@ class TaskAgent:
                 assistant_msg: Message = _step_to_message(step)
                 self.session.messages.append(assistant_msg)
                 self.current_step = None
-                self.tracer.on_llm_end(assistant_msg)
+                self.tracer.on_llm_end(assistant_msg.model_copy(deep=True))
 
                 # Action: 按实际的工具调用进入调度，兼容误标 STOP 的网关。
                 has_tools = bool(step.tool_calls)
@@ -486,36 +495,33 @@ class TaskAgent:
                     event_response_id: str = response_id or str(uuid4())
                     truncated_by_length: bool = step.finish_reason == FinishReason.LENGTH
                     batch_all_protocol_errors: bool = True
+
                     # 即使在首个 TOOL_START 就中止，也要为整批调用补齐结果。
                     pending_tools = _PendingToolBatch(calls=[call.model_copy(deep=True) for call in step.tool_calls])
                     repeat_trip_index: int | None = None
-                    repeat_trip_tool: str = ""
-                    repeat_trip_count: int = 0
-
                     if truncated_by_length:
-                        # 整批截断时跳过审批和执行，预先记录截断结果供中止时使用。
-                        execution_groups: list[list[tuple[int, ToolCall]]] = []
-                        preset_indices: range = range(len(pending_tools.calls))
-                        for index in preset_indices:
-                            pending_tools.results[index] = _build_truncated_tool_result(pending_tools.calls[index])
+                        repeat_key, repeat_count = None, 0
+                        calls_to_group: list[ToolCall] = []
                     else:
-                        # 达到重复上限的调用仍可参与分组，之后的调用全部跳过。
-                        repeat_trip_index, repeat_trip_tool, repeat_trip_count = plan_repeat_limit(
+                        # 只按原始请求判重，保留首次触达上限的调用。
+                        repeat_trip_index, repeat_key, repeat_count = plan_repeat_limit(
                             pending_tools.calls, repeat_key, repeat_count
                         )
-                        calls_to_group: list[ToolCall] = (
-                            pending_tools.calls[: repeat_trip_index + 1]
-                            if repeat_trip_index is not None
-                            else pending_tools.calls
-                        )
-                        preset_indices = range(len(calls_to_group), len(pending_tools.calls))
-                        for index in preset_indices:
-                            pending_tools.results[index] = _build_repeat_skipped_tool_result(
-                                pending_tools.calls[index], repeat_trip_count
-                            )
-                        execution_groups = self._partition_tool_batches(calls_to_group, allowed_tools=allowed_tools)
+                        calls_to_group = pending_tools.calls
+                        if repeat_trip_index is not None:
+                            calls_to_group = calls_to_group[: repeat_trip_index + 1]
 
-                    for execution_group in execution_groups:
+                    # 截断时跳过整批，达到重复上限时仅跳过余下调用。
+                    preset_indices = range(len(calls_to_group), len(pending_tools.calls))
+                    for index in preset_indices:
+                        skipped_call: ToolCall = pending_tools.calls[index]
+                        pending_tools.results[index] = (
+                            _build_truncated_tool_result(skipped_call)
+                            if truncated_by_length
+                            else _build_repeat_skipped_tool_result(skipped_call, repeat_count)
+                        )
+
+                    for execution_group in self._partition_tool_batches(calls_to_group, allowed_tools=allowed_tools):
                         if self._is_turn_aborted(turn_cancel):
                             break
 
@@ -529,7 +535,8 @@ class TaskAgent:
                             if self._is_turn_aborted(turn_cancel):
                                 break
 
-                            self._record_tool_start(pending_tools, index, tool_call)
+                            self._record_tool_start(pending_tools, index)
+
                             # 审批和执行共享本轮快照，向宿主 yield 前恢复外层上下文。
                             with tool_scope():
                                 policy_denied, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
@@ -539,6 +546,7 @@ class TaskAgent:
                                 batch_all_protocol_errors = False
                             if self._is_turn_aborted(turn_cancel):
                                 break
+
                             if denied is not None:
                                 pending_tools.results[index] = denied
                             else:
@@ -549,9 +557,11 @@ class TaskAgent:
 
                         with tool_scope():
                             self._execute_tool_batch(calls_to_run, pending_tools, allowed_tools=allowed_tools)
+
                         if self._is_turn_aborted(turn_cancel):
                             break
 
+                        # 并发完成顺序不影响向宿主交付结果的顺序。
                         for index, tool_call in execution_group:
                             settled_result: ToolResult | None = pending_tools.results[index]
                             if settled_result is None:
@@ -566,11 +576,13 @@ class TaskAgent:
                     for index in preset_indices:
                         if self._is_turn_aborted(turn_cancel):
                             break
+
                         preset_call: ToolCall = pending_tools.calls[index]
                         yield _tool_start_delta(event_response_id, preset_call)
                         if self._is_turn_aborted(turn_cancel):
                             break
-                        self._record_tool_start(pending_tools, index, preset_call)
+
+                        self._record_tool_start(pending_tools, index)
                         if (preset_result := pending_tools.results[index]) is not None:
                             self._record_tool_end(pending_tools, index, preset_result)
                         yield _tool_end_delta(event_response_id, preset_call, success=False)
@@ -578,16 +590,9 @@ class TaskAgent:
                     if self._is_turn_aborted(turn_cancel):
                         break
 
-                    # Observation: 按调用顺序回填结果。整批截断时重置重复计数。
-                    if truncated_by_length:
-                        completed_results: list[ToolResult] = [r for r in pending_tools.results if r is not None]
-                        repeat_key, repeat_count = None, 0
-                    else:
-                        completed_results, repeat_key, repeat_count = collect_tool_results(
-                            pending_tools.calls, pending_tools.results, repeat_key, repeat_count
-                        )
-
-                    self.session.messages.append(Message(role=Role.USER, tool_results=completed_results))
+                    # Observation: 按调用顺序回填结果。
+                    results: list[ToolResult] = [result for result in pending_tools.results if result is not None]
+                    self.session.messages.append(Message(role=Role.USER, tool_results=results))
                     pending_tools = None
                     checkpoint = len(self.session.messages)  # 调用与结果已在内存成对，随后再保存
                     self.save_session()
@@ -601,16 +606,14 @@ class TaskAgent:
                             code=WarningCode.PROTOCOL_ERROR_LIMIT,
                         )
                         break
-                    if repeat_trip_index is not None or repeat_count >= MAX_REPEAT_TOOL_CALLS:
-                        hit_tool: str = repeat_trip_tool or (repeat_key[0] if repeat_key else "")
-                        hit_count: int = repeat_trip_count if repeat_trip_index is not None else repeat_count
-                        tool_label: str = sanitize_diagnostic(hit_tool, max_len=MAX_TOOL_NAME_HINT_CHARS)
+                    if repeat_trip_index is not None and repeat_key is not None:
+                        tool_label: str = sanitize_diagnostic(repeat_key[0], max_len=MAX_TOOL_NAME_HINT_CHARS)
                         yield _warning_delta(
                             response_id,
-                            f"连续 {hit_count} 次重复调用相同工具 [{tool_label}] 且参数未变化，已中止本轮执行",
+                            f"连续 {repeat_count} 次重复调用相同工具 [{tool_label}] 且参数未变化，已中止本轮执行",
                             code=WarningCode.REPEAT_CALL_LIMIT,
                             tool=tool_label,
-                            count=hit_count,
+                            count=repeat_count,
                         )
                         break
 
@@ -1760,15 +1763,15 @@ class TaskAgent:
             return None
         return ToolResult(id=tool_call.id, name=tool_call.name, content=error_content, is_error=True)
 
-    def _record_tool_start(self, batch: _PendingToolBatch, index: int, tool_call: ToolCall) -> None:
-        """记录单个工具调用进入追踪开始态，确保与 on_tool_end 成对闭合。"""
-        batch.traced_start_indices.add(index)
-        self.tracer.on_tool_start(tool_call)
+    def _record_tool_start(self, batch: _PendingToolBatch, index: int) -> None:
+        """先登记再通知追踪器，回调抛错时仍能在收尾阶段补发结束通知。"""
+        batch.open_trace_indices.add(index)
+        self.tracer.on_tool_start(batch.calls[index].model_copy(deep=True))
 
     def _record_tool_end(self, batch: _PendingToolBatch, index: int, result: ToolResult) -> None:
-        """确保单个工具调用下标仅触发一次 LogTracer.on_tool_end()。"""
-        if index not in batch.traced_end_indices:
-            batch.traced_end_indices.add(index)
+        """在回调前移除下标，避免回调抛错后重复通知。"""
+        if index in batch.open_trace_indices:
+            batch.open_trace_indices.remove(index)
             self.tracer.on_tool_end(result)
 
     def _execute_tool_batch(
@@ -1778,17 +1781,17 @@ class TaskAgent:
         """执行本批次已放行的工具调用：单项直接串行执行，多项经有界线程池并发执行。"""
         if not items:
             return
+
         if len(items) == 1:
             index, tool_call = items[0]
             pending_tools.in_flight_indices.add(index)
-            pending_tools.results[index] = self._execute_tool(
-                tool_call, allowed_tools=allowed_tools, cancel_event=self._cancel_event
-            )
-            pending_tools.in_flight_indices.discard(index)
+            result = self._execute_tool(tool_call, allowed_tools=allowed_tools, cancel_event=self._cancel_event)
+            pending_tools.settle(index, result)
             return
+
         self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
 
-    def _run_concurrent_tools(  # noqa: C901
+    def _run_concurrent_tools(
         self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
         *, allowed_tools: tuple[str, ...] | None = None,
     ) -> None:
@@ -1796,55 +1799,55 @@ class TaskAgent:
         turn_cancel: threading.Event = self._cancel_event
         executor = ThreadPoolExecutor(max_workers=min(len(items), MAX_TOOL_CONCURRENCY), thread_name_prefix="vnag-tool")
         future_to_index: dict[Future[ToolResult | None], int] = {}
-        aborted_or_failed: bool = False
+        completed: bool = False
 
         def _run_if_active(call: ToolCall) -> ToolResult | None:
             if (cancelled := get_cancel_check()) is not None and cancelled():
                 return None
+
             return self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=turn_cancel)
 
         try:
             for index, tool_call in items:
                 if self._is_turn_aborted(turn_cancel):
-                    aborted_or_failed = True
-                    break
-                context: contextvars.Context = contextvars.copy_context()  # 为每个工作线程复制独立 ContextVar 快照
+                    return
+
+                # 每项调用独占一份上下文，工作线程不改写共享结果槽。
+                context: contextvars.Context = contextvars.copy_context()
                 pending_tools.in_flight_indices.add(index)
                 future_to_index[executor.submit(context.run, _run_if_active, tool_call)] = index
 
-            pending: set[Future[ToolResult | None]] = set(future_to_index.keys())
-            while pending and not aborted_or_failed:
+            pending: set[Future[ToolResult | None]] = set(future_to_index)
+            while pending:
                 if self._is_turn_aborted(turn_cancel):
-                    aborted_or_failed = True
-                    break
-                done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)  # 短超时轮询以便及时响应外部中止
+                    return
+
+                # 短轮询让中止信号不必等到任一阻塞调用返回。
+                done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
                 for future in done:
-                    index = future_to_index[future]
-                    result: ToolResult | None = future.result()
-                    pending_tools.in_flight_indices.discard(index)
-                    if result is not None:
-                        pending_tools.results[index] = result
+                    pending_tools.settle(future_to_index[future], future.result())
+
+            completed = True
         except BaseException:
-            aborted_or_failed = True
             turn_cancel.set()
             raise
         finally:
-            if aborted_or_failed:
+            if not completed:
+                # 已取消的排队项可判定为未执行。保留仍在运行或抛错的下标，收尾时报告结果未知。
                 for future, index in future_to_index.items():
                     if index not in pending_tools.in_flight_indices:
                         continue
+
                     if future.cancel():
-                        pending_tools.in_flight_indices.discard(index)
+                        pending_tools.settle(index, None)
                     elif future.done() and not future.cancelled() and future.exception() is None:
-                        settled: ToolResult | None = future.result()
-                        pending_tools.in_flight_indices.discard(index)
-                        if settled is not None:
-                            pending_tools.results[index] = settled
+                        pending_tools.settle(index, future.result())
 
-            executor.shutdown(wait=not aborted_or_failed, cancel_futures=aborted_or_failed)  # 中止时不阻塞等待卡住的后台线程
+            executor.shutdown(wait=completed, cancel_futures=not completed)
 
-    def _close_pending_tools(self, batch: _PendingToolBatch) -> None:
-        """按原调用序为中止时未结算工具补齐闭合错误结果，仅对已启动项补写 on_tool_end。"""
+    @staticmethod
+    def _close_pending_tools(batch: _PendingToolBatch) -> list[ToolResult]:
+        """按原序保留已知结果，并区分尚未执行与执行结果未知的调用。"""
         closed_results: list[ToolResult] = []
         for index, tool_call in enumerate(batch.calls):
             result: ToolResult | None = batch.results[index]
@@ -1855,37 +1858,35 @@ class TaskAgent:
                     else f"工具 [{tool_call.name}] 已中止，未执行"
                 )
                 result = ToolResult(id=tool_call.id, name=tool_call.name, content=content, is_error=True)
-            if index in batch.traced_start_indices:
-                self._record_tool_end(batch, index, result)
             closed_results.append(result)
-
-        self.session.messages.append(Message(role=Role.USER, tool_results=closed_results))
+        return closed_results
 
     def _finalize_stream(
         self, checkpoint: int, pending_tools: _PendingToolBatch | None, *, skip_save: bool = False
     ) -> None:
-        """
-        流式结束后的清理：闭合未结算工具或回滚未完成响应，并原子持久化会话。
-
-        当工具调用已入历史并在执行阶段中止时，保留该轮助手消息与已完成工具结果，
-        按原调用序补齐未结算工具的闭合错误结果；当流式生成尚未入历史即中止时，
-        回滚 checkpoint 之后的残留消息并仅保留可展示的正文与思考。
-        """
+        """中止时补齐工具结果或回滚到最近一次完整交互，最后按需保存会话。"""
+        closed_results: list[ToolResult] = []
         if self.aborted:
             if pending_tools is not None:
-                self._close_pending_tools(pending_tools)
+                closed_results = self._close_pending_tools(pending_tools)
             else:
-                if len(self.session.messages) > checkpoint:
-                    del self.session.messages[checkpoint:]
-
+                del self.session.messages[checkpoint:]
                 step: StepResult | None = self.current_step
                 if step and (step.content or step.thinking):
                     self.session.messages.append(_step_to_message(step, complete=False))
                 self._clamp_watermarks(len(self.session.messages))
 
-        self.current_step = None
-        if not skip_save:
-            self.save_session()
+        # 追踪器仍在结果入历史前收到通知。即使通知失败，也要保存完整的调用与结果。
+        try:
+            if pending_tools is not None:
+                for index, result in enumerate(closed_results):
+                    self._record_tool_end(pending_tools, index, result)
+        finally:
+            if closed_results:
+                self.session.messages.append(Message(role=Role.USER, tool_results=closed_results))
+            self.current_step = None
+            if not skip_save:
+                self.save_session()
 
 
 # --- AgentTool：将 Profile 封装为单入参子智能体工具 ---

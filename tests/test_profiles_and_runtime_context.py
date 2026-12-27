@@ -1,5 +1,4 @@
 from collections.abc import Generator
-import ctypes
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,6 @@ from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
 from vnag.policy import PathPolicy, use_path_policy
-from vnag import profile as profile_mod
 from vnag.profile import (
     AGENTIC_SYSTEM_PROMPT,
     AGENTIC_TOOLS,
@@ -27,8 +25,6 @@ from vnag.profile import (
     CODING_SYSTEM_PROMPT,
     CORE_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
-    _detect_resources,
-    _format_resources,
     agentic_profile,
     build_agentic_profile,
     build_coding_profile,
@@ -41,6 +37,7 @@ from vnag.profile import (
     is_builtin_profile,
     is_dynamic_prompt_profile,
     resolve_session_prompt,
+    sync_runtime_context,
 )
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -588,202 +585,19 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
         reloaded_b2.close()
 
 
-def test_cgroup_v2_v1_permission_error_subcore_and_cross_platform(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    meminfo: Path = tmp_path / "meminfo"
-    meminfo.write_text(
-        "MemTotal:       16777216 kB\n"
-        "MemFree:         1024000 kB\n"
-        "MemAvailable:    8192000 kB\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(os, "cpu_count", lambda: 16)
-    monkeypatch.setattr(profile_mod, "_PROC_MEMINFO", meminfo)
+@pytest.mark.parametrize("include_date", [False, True])
+def test_runtime_context_preserves_legacy_block_until_workspace_changes(tmp_path: Path, *, include_date: bool) -> None:
+    current = build_runtime_context(tmp_path, include_date=include_date)
+    fields = [line.partition(":")[0] for line in current.splitlines()[1:]]
+    expected = ["- cwd", "- os", "- shell", "- python"]
+    assert fields == (expected + ["- date"] if include_date else expected)
 
-    # 1. cgroup v2 根配额
-    cg_v2: Path = tmp_path / "cg_v2"
-    cg_v2.mkdir()
-    proc_v2: Path = tmp_path / "proc_v2"
-    proc_v2.write_text("0::/\n", encoding="utf-8")
-    (cg_v2 / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
-    (cg_v2 / "memory.max").write_text(str(4 * 1024 ** 3), encoding="utf-8")
-    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_v2)
-    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_v2)
-    cpus, mem = _detect_resources()
-    assert (cpus, mem) == (2.0, 4 * 1024 ** 3)
-    assert _format_resources(cpus, mem) == "2 CPU, 4 GiB RAM"
-
-    # 2. 小数核与极小核绝不格式化成 0 CPU
-    assert _format_resources(4.0, None) == "4 CPU"
-    assert _format_resources(0.5, None) == "0.5 CPU"
-    assert _format_resources(0.001, None) == "0.001 CPU"
-    (cg_v2 / "cpu.max").write_text("100 100000\n", encoding="utf-8")
-    cpus_tiny, _ = _detect_resources()
-    assert cpus_tiny == pytest.approx(0.001)
-    assert _format_resources(cpus_tiny, None) == "0.001 CPU"
-
-    # 3. cgroup v2 嵌套回溯取祖先上限
-    nested_root: Path = tmp_path / "cg_v2_nested"
-    leaf_dir: Path = nested_root / "user.slice" / "app.scope"
-    leaf_dir.mkdir(parents=True)
-    proc_nested: Path = tmp_path / "proc_nested"
-    proc_nested.write_text("0::/user.slice/app.scope\n", encoding="utf-8")
-    (leaf_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
-    (leaf_dir / "memory.max").write_text("max\n", encoding="utf-8")
-    (nested_root / "user.slice" / "cpu.max").write_text("150000 100000\n", encoding="utf-8")
-    (nested_root / "user.slice" / "memory.max").write_text(str(512 * 1024 ** 2), encoding="utf-8")
-    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", nested_root)
-    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_nested)
-    cpus, mem = _detect_resources()
-    assert (cpus, mem) == (1.5, 512 * 1024 ** 2)
-    assert _format_resources(cpus, mem) == "1.5 CPU, 512 MiB RAM"
-
-    # 4. cgroup v1（含 cpu 目录 PermissionError 回退到 cpu,cpuacct）
-    cg_v1: Path = tmp_path / "cg_v1"
-    denied_cpu: Path = cg_v1 / "cpu"
-    denied_cpu.mkdir(parents=True)
-    cpuacct_dir: Path = cg_v1 / "cpu,cpuacct" / "docker" / "cid1"
-    mem_dir: Path = cg_v1 / "memory" / "docker" / "cid1"
-    cpuacct_dir.mkdir(parents=True)
-    mem_dir.mkdir(parents=True)
-    proc_v1: Path = tmp_path / "proc_v1"
-    proc_v1.write_text("4:cpu,cpuacct:/docker/cid1\n5:memory:/docker/cid1\n", encoding="utf-8")
-    (cpuacct_dir / "cpu.cfs_quota_us").write_text("300000\n", encoding="utf-8")
-    (cpuacct_dir / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
-    (mem_dir / "memory.limit_in_bytes").write_text(str(2 * 1024 ** 3), encoding="utf-8")
-    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_v1)
-    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_v1)
-
-    orig_path_read = Path.read_text
-    orig_is_dir = Path.is_dir
-
-    def _deny_v1_cpu_read(self: Path, *args: Any, **kwargs: Any) -> str:
-        if denied_cpu in self.parents or self == denied_cpu:
-            raise PermissionError(f"denied: {self}")
-        return orig_path_read(self, *args, **kwargs)
-
-    def _forbid_cgroup_is_dir(self: Path, *args: Any, **kwargs: Any) -> bool:
-        if cg_v1 in self.parents or self == cg_v1:
-            raise PermissionError(f"is_dir denied: {self}")
-        return orig_is_dir(self, *args, **kwargs)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Path, "read_text", _deny_v1_cpu_read)
-        mp.setattr(Path, "is_dir", _forbid_cgroup_is_dir)
-        cpus, mem = _detect_resources()
-        assert (cpus, mem) == (3.0, 2 * 1024 ** 3)
-
-    # 5. cgroup v1 无限哨兵：宿主机可读时回退宿主机；宿主机未知时返回 None
-    (cpuacct_dir / "cpu.cfs_quota_us").write_text("-1\n", encoding="utf-8")
-    (mem_dir / "memory.limit_in_bytes").write_text("9223372036854771712\n", encoding="utf-8")
-    assert _detect_resources() == (16.0, 16 * 1024 ** 3)
-    with monkeypatch.context() as mp:
-        mp.setattr(profile_mod, "_PROC_MEMINFO", tmp_path / "missing_meminfo")
-        assert _detect_resources() == (16.0, None)
-
-    # 6. 越界 .. 路径严格被拦截，实际读取路径全部落在 cgroup 根目录内
-    cg_bad: Path = tmp_path / "cg_bad"
-    cg_bad.mkdir()
-    proc_bad: Path = tmp_path / "proc_bad"
-    proc_bad.write_text("0::/../../etc\n", encoding="utf-8")
-    (cg_bad / "cpu.max").write_text("200000 0\n", encoding="utf-8")
-    (cg_bad / "memory.max").write_text("corrupt\n", encoding="utf-8")
-    bad_meminfo: Path = tmp_path / "bad_meminfo"
-    bad_meminfo.write_text("MemTotal: invalid kB\n", encoding="utf-8")
-    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_bad)
-    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_bad)
-    monkeypatch.setattr(profile_mod, "_PROC_MEMINFO", bad_meminfo)
-    monkeypatch.setattr(os, "cpu_count", lambda: None)
-
-    accessed_paths: list[Path] = []
-    orig_read_text = profile_mod._read_text
-
-    def _recording_read(path: Path) -> str:
-        accessed_paths.append(path)
-        return orig_read_text(path)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(profile_mod, "_read_text", _recording_read)
-        assert _detect_resources() == (None, None)
-    cgroup_reads: list[Path] = [p for p in accessed_paths if p not in (proc_bad, bad_meminfo)]
-    assert cgroup_reads
-    for p in cgroup_reads:
-        assert p.resolve().is_relative_to(cg_bad.resolve())
-
-    # 7. macOS 与 Windows（mock GlobalMemoryStatusEx 成功与失败路径）精确断言
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(
-        os,
-        "sysconf",
-        lambda key: 4096 if key == "SC_PAGE_SIZE" else 2 * 1024 * 1024,
-        raising=False,
-    )
-    assert _detect_resources() == (8.0, 8 * 1024 ** 3)
-
-    monkeypatch.setattr(sys, "platform", "win32")
-
-    def _fake_win_mem_ok(buf: Any) -> int:
-        assert ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint32))[0] == 64
-        buf[1] = 16 * 1024 ** 3
-        return 1
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ctypes,
-            "windll",
-            SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=_fake_win_mem_ok)),
-            raising=False,
-        )
-        assert _detect_resources() == (8.0, 16 * 1024 ** 3)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ctypes,
-            "windll",
-            SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=lambda _buf: 0)),
-            raising=False,
-        )
-        assert _detect_resources() == (8.0, None)
-
-    def _fake_win_mem_err(_buf: Any) -> int:
-        raise OSError("GlobalMemoryStatusEx failed")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ctypes,
-            "windll",
-            SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=_fake_win_mem_err)),
-            raising=False,
-        )
-        assert _detect_resources() == (8.0, None)
-
-    # 8. 固定 Linux 平台：瞬时 MemFree/MemAvailable 变动不影响静态环境块，resources 行零易变词
-    ws_cache: Path = (tmp_path / "ws_free_disk_load_name").resolve()
-    ws_cache.mkdir()
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(profile_mod, "_CGROUP_ROOT", cg_v2)
-    monkeypatch.setattr(profile_mod, "_PROC_CGROUP", proc_v2)
-    monkeypatch.setattr(profile_mod, "_PROC_MEMINFO", meminfo)
-    (cg_v2 / "cpu.max").write_text("max 100000\n", encoding="utf-8")
-    (cg_v2 / "memory.max").write_text("max\n", encoding="utf-8")
-
-    snap1: str = build_runtime_context(ws_cache)
-    meminfo.write_text(
-        "MemTotal:       16777216 kB\n"
-        "MemFree:          123456 kB\n"
-        "MemAvailable:     234567 kB\n",
-        encoding="utf-8",
-    )
-    snap2: str = build_runtime_context(ws_cache)
-    assert snap1 == snap2
-    resource_lines: list[str] = [line for line in snap1.splitlines() if line.startswith("- resources:")]
-    assert resource_lines == ["- resources: 8 CPU, 16 GiB RAM"]
-    for volatile_word in ("memfree", "memavailable", "load", "free", "disk"):
-        assert volatile_word not in resource_lines[0].lower()
+    # 旧会话同目录原样复用，换目录时只更新环境块，保留宿主追加的配额说明。
+    legacy = f"原提示词\n\n{current}\n- resources: 2 CPU, 4 GiB RAM\n\n宿主配额为 1 CPU"
+    assert sync_runtime_context(legacy, tmp_path) == legacy
+    other = tmp_path / "other"
+    updated = build_runtime_context(other, include_date=include_date)
+    assert sync_runtime_context(legacy, other) == f"原提示词\n\n{updated}\n\n宿主配额为 1 CPU"
 
 
 def test_zero_import_side_effects_and_late_cwd_binding(
