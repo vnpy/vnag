@@ -5,14 +5,17 @@ from multiprocessing.connection import Connection
 from pathlib import Path
 import sqlite3
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 
 from vnag.agent import TaskAgent
-from vnag.constant import FinishReason
+from vnag.compaction import LENGTH_CONTINUATION_PROMPT
+from vnag.constant import DeltaEvent, FinishReason, Role
+from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
-from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall
+from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, ToolCall
 from vnag.policy import PathPolicy
 from vnag.window import WindowAgent, WindowEngine
 
@@ -55,16 +58,195 @@ def _open(home: Path, gateway: _Gateway) -> Iterator[WindowEngine]:
         yield engine
 
 
-def _create(engine: WindowEngine) -> TaskAgent:
+def _create(engine: AgentEngine) -> TaskAgent:
     profile = Profile(name="会话回归", prompt="离线测试", tools=["apply_change"])
     assert engine.add_profile(profile)
     return engine.create_agent(profile, save=True)
 
 
-def _get(engine: WindowEngine, session_id: str) -> TaskAgent:
+def _get(engine: AgentEngine, session_id: str) -> TaskAgent:
     agent = engine.get_agent(session_id)
     assert agent is not None
     return agent
+
+
+@pytest.mark.parametrize("engine_type", [AgentEngine, WindowEngine])
+def test_failed_compaction_keeps_committed_history(tmp_path: Path, engine_type: type[AgentEngine]) -> None:
+    with closing(engine_type(_Gateway(), home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
+        agent = _create(engine)
+        agent.profile.compaction_turns = 1
+        agent.session.history_epoch = 2
+        for i in range(4):
+            agent.invoke(f"第 {i} 轮")
+
+        # 旧摘要切在首轮内。保留区的签名代际、目标锚点和旧水位必须一起回滚。
+        agent.session.summary = "旧摘要"
+        agent.session.offset = 2
+        anchor = agent._infer_summary_anchor()
+        assert anchor is not None
+        agent._summary_anchor = anchor
+        last = agent.messages[-1]
+        last.thinking = "保留区思考"
+        agent._pruned_until_index = 3
+        agent._pruned_attachments_until_index = 5
+        agent._usage_valid_from = 2
+        agent.save_session()
+        before = engine.export_session(agent.id)
+        revision = agent.storage_revision
+
+        with closing(sqlite3.connect(tmp_path / "sessions.db")) as db:
+            db.execute(
+                "CREATE TRIGGER reject_summary BEFORE UPDATE ON sessions "
+                "BEGIN SELECT RAISE(ABORT, 'summary write failure'); END"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="summary write failure"):
+                agent.compact()
+            db.execute("DROP TRIGGER reject_summary")
+
+        assert agent.storage_revision == revision
+        assert engine.export_session(agent.id) == before
+        assert agent.session == before
+        assert agent._summary_anchor is anchor
+        assert agent.messages[-1] is last
+        assert last.history_epoch == before.history_epoch
+        assert (agent._pruned_until_index, agent._pruned_attachments_until_index, agent._usage_valid_from) == (3, 5, 2)
+        with closing(engine_type(_Gateway(), home_dir=tmp_path, mcp_configs={})) as reader:
+            reader.init()
+            restored = _get(reader, agent.id)
+            assert agent._get_request_messages() == restored._get_request_messages()
+
+        assert agent.compact() == (True, None)
+        assert agent.session.history_epoch == last.history_epoch == before.history_epoch + 1
+        assert engine.export_session(agent.id) == agent.session
+
+
+@pytest.mark.parametrize("engine_type", [AgentEngine, WindowEngine])
+def test_failed_first_write_preserves_continuation(tmp_path: Path, engine_type: type[AgentEngine]) -> None:
+    gateway = _Gateway()
+    with closing(engine_type(gateway, home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
+        agent = _create(engine)
+        agent.invoke("旧问题")
+        tail = Message(role=Role.USER, content=LENGTH_CONTINUATION_PROMPT)
+        agent.messages.append(tail)
+        limit = len(agent.messages)
+        if engine_type is AgentEngine:
+            # 完整 SDK 可持有摘要刚好覆盖旧占位的历史，移除占位时偏移会收缩。
+            agent.session.summary = "旧轮摘要"
+            agent.session.offset = limit
+        agent._pruned_until_index = agent._pruned_attachments_until_index = agent._usage_valid_from = limit
+        agent.save_session()
+        revision = agent.storage_revision
+        previous_round = agent.round_prompt, agent.round_start
+        with closing(sqlite3.connect(tmp_path / "sessions.db")) as db:
+            db.execute(
+                "CREATE TRIGGER reject_first BEFORE UPDATE ON sessions "
+                "BEGIN SELECT RAISE(ABORT, 'first write failure'); END"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="first write failure"):
+                agent.invoke("新问题")
+            db.execute("DROP TRIGGER reject_first")
+
+        assert gateway.requests == 1
+        assert agent.storage_revision == revision
+        assert agent.messages[-1] is tail
+        assert agent.session == engine.export_session(agent.id)
+        assert (agent.round_prompt, agent.round_start) == previous_round
+        assert (agent._pruned_until_index, agent._pruned_attachments_until_index, agent._usage_valid_from) == (limit,) * 3
+        assert agent.invoke("重试").content == "完成"
+        assert [m.content for m in engine.export_session(agent.id).messages[-3:]] == ["完成", "重试", "完成"]
+
+
+@contextmanager
+def _reject_steer(home: Path) -> Iterator[None]:
+    with closing(sqlite3.connect(home / "sessions.db")) as db:
+        db.execute(
+            "CREATE TRIGGER reject_steer BEFORE INSERT ON messages WHEN NEW.body LIKE '%steer-only%' "
+            "BEGIN SELECT RAISE(ABORT, 'steer write failure'); END"
+        )
+        try:
+            yield
+        finally:
+            db.execute("DROP TRIGGER reject_steer")
+
+
+def _receive_steer(stream: Generator[Delta]) -> Delta:
+    for delta in stream:
+        if delta.event == DeltaEvent.STEER:
+            return delta
+    pytest.fail("未收到转向事件")
+
+
+@pytest.mark.parametrize("engine_type", [AgentEngine, WindowEngine])
+@pytest.mark.parametrize("tool_call", [False, True], ids=["stop", "tools"])
+@pytest.mark.parametrize("failure", ["write", "event", "close"])
+def test_steer_commit_boundary(
+    tmp_path: Path, engine_type: type[AgentEngine], tool_call: bool, failure: str,
+) -> None:
+    gateway = _Gateway(tool_call=tool_call)
+    with closing(engine_type(gateway, home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
+        agent = _create(engine)
+        executions: list[str] = []
+
+        def apply_change() -> str:
+            executions.append("已执行")
+            return "应用成功"
+
+        engine.register_tool(LocalTool(apply_change))
+        agent.approve = lambda call: True
+        with closing(agent.stream("当前轮次")) as stream:
+            next(stream)
+            assert agent.steer("steer-only")
+            if failure == "write":
+                with _reject_steer(tmp_path), pytest.raises(sqlite3.IntegrityError, match="steer write failure"):
+                    _receive_steer(stream)
+            elif failure == "event":
+                with patch.object(agent, "_steer_delta", side_effect=ValueError("event failure")), pytest.raises(
+                    ValueError, match="event failure"
+                ):
+                    _receive_steer(stream)
+            else:
+                assert _receive_steer(stream).payload["content"] == "steer-only"
+
+        assert gateway.requests == 1
+        assert agent.pending_steers == 0
+        committed = int(failure != "write")
+        assert sum(m.content == "steer-only" for m in agent.messages) == committed
+        assert sum(m.content == "steer-only" for m in engine.export_session(agent.id).messages) == committed
+        assert agent.invoke("继续").content == "完成"
+        assert sum(m.content == "steer-only" for m in engine.export_session(agent.id).messages) == committed
+        assert executions == (["已执行"] if tool_call else [])
+
+
+def test_window_trim_preserves_unsaved_answer_after_steer_rejection(tmp_path: Path) -> None:
+    with _open(tmp_path, _Gateway()) as engine:
+        agent = _create(engine)
+        assert isinstance(agent, WindowAgent)
+        for i in range(3):
+            agent.invoke(f"旧问题{i}")
+
+        agent.profile.compaction_threshold = 1
+        agent.profile.compaction_turns = 1
+        agent.messages[-1].usage.input_tokens = 10
+        with _reject_steer(tmp_path), closing(agent.stream("压缩后提问")) as stream:
+            next(stream)
+            assert agent.steer("steer-only")
+            with pytest.raises(sqlite3.IntegrityError, match="steer write failure"):
+                _receive_steer(stream)
+
+        saved = engine.export_session(agent.id)
+        assert saved.offset > 1 and saved.messages[-1].content == "压缩后提问"
+        answer = agent.messages[-1]
+        assert answer.role == Role.ASSISTANT and answer.content == "完成"
+        assert agent.invoke("继续").content == "完成"
+        assert agent.messages[-3] is answer
+        assert agent.history_offset == saved.offset
+        updated = engine.export_session(agent.id)
+        assert updated.messages[:-3] == saved.messages
+        assert [m.content for m in updated.messages[-3:]] == ["完成", "继续", "完成"]
+        assert agent.message_count == len(updated.messages) > len(agent.messages)
 
 
 def test_active_turn_blocks_other_writers_until_generator_closes(tmp_path: Path) -> None:
@@ -125,8 +307,13 @@ def test_dispatch_tracks_only_approved_effectful_calls(
         assert result.is_error is not approved
 
 
-def test_result_write_failure_keeps_effectful_call_pending(tmp_path: Path) -> None:
-    with _open(tmp_path, _Gateway(tool_call=True)) as engine:
+@pytest.mark.parametrize("engine_type", [AgentEngine, WindowEngine])
+@pytest.mark.parametrize("fail_first", [False, True], ids=["sqlite_twice", "os_then_sqlite"])
+def test_result_write_failure_keeps_effectful_call_pending(
+    tmp_path: Path, engine_type: type[AgentEngine], fail_first: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with closing(engine_type(_Gateway(tool_call=True), home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
         agent = _create(engine)
         executions: list[str] = []
 
@@ -143,8 +330,29 @@ def test_result_write_failure_keeps_effectful_call_pending(tmp_path: Path) -> No
                 "BEGIN SELECT RAISE(ABORT, 'result write failure'); END"
             )
 
-        with pytest.raises(sqlite3.IntegrityError, match="result write failure"):
+        first_error = OSError("first write failure")
+        if fail_first:
+            save = agent.save_session
+            attempts: list[str] = []
+
+            def reject_first_result() -> None:
+                if agent.messages[-1].tool_results:
+                    attempts.append(agent.messages[-1].tool_results[0].id)
+                    if len(attempts) == 1:
+                        raise first_error
+                save()
+
+            monkeypatch.setattr(agent, "save_session", reject_first_result)
+
+        with pytest.raises(sqlite3.IntegrityError, match="result write failure") as failure:
             agent.invoke("验证工具结果写入失败")
+        first = failure.value.__context__
+        if fail_first:
+            assert attempts == ["call-1", "call-1"]
+            assert first is first_error
+        else:
+            assert isinstance(first, sqlite3.IntegrityError)
+            assert str(first) == "result write failure"
         assert executions == ["已执行"]
         assert engine.pending_calls(agent.id) == [("call-1", "apply_change")]
         assert all(not message.tool_results for message in engine.export_session(agent.id).messages)

@@ -265,6 +265,21 @@ class _SummaryAnchor(NamedTuple):
         return self.summary == summary and self.offset == offset
 
 
+class _ContextCheckpoint:
+    """保存首次写入或摘要提交可能改动的窗口位置，不复制历史消息。"""
+
+    def __init__(self, agent: "TaskAgent") -> None:
+        self.window: tuple[int, _SummaryAnchor | None] = agent.session.offset, agent._summary_anchor
+        self.usage: int = agent._usage_valid_from
+        self.pruning: tuple[int, int] = agent._pruned_until_index, agent._pruned_attachments_until_index
+
+    def restore(self, agent: "TaskAgent") -> None:
+        """写入失败时恢复原实例的请求窗口。"""
+        agent.session.offset, agent._summary_anchor = self.window
+        agent._usage_valid_from = self.usage
+        agent._pruned_until_index, agent._pruned_attachments_until_index = self.pruning
+
+
 class TaskAgent:
     """标准任务智能体：编排单个会话的 ReAct 流式对话、工具调度、上下文压缩与持久化。"""
 
@@ -436,22 +451,9 @@ class TaskAgent:
             if self._is_turn_aborted(turn_cancel):
                 return
 
-            if self.session.messages and is_continuation_message(self.session.messages[-1]):
-                self.session.messages.pop()
-                self._clamp_watermarks(len(self.session.messages))
-                self._normalize_offset()
-
-            # 首次保存失败时撤回本轮用户消息并恢复轮次锚点。
-            prev_round_prompt, prev_round_start = self.round_prompt, self.round_start
+            self._append_user_message(user_message, replace_continuation=True)
             self.round_prompt = prompt
-            self.round_start = len(self.session.messages)
-            self.session.messages.append(user_message)
-            try:
-                self.save_session()
-            except BaseException:
-                self.session.messages.pop()
-                self.round_prompt, self.round_start = prev_round_prompt, prev_round_start
-                raise
+            self.round_start = len(self.session.messages) - 1
             checkpoint = len(self.session.messages)
             user_appended = True
             commit_task_notice(self.id)
@@ -677,6 +679,8 @@ class TaskAgent:
                     try:
                         steer_event = self._commit_next_steer(response_id, close_if_empty=not has_tools)
                     except BaseException:
+                        # 拒写时已撤回转向。若落库后构造事件失败，保留已经提交的消息。
+                        checkpoint = len(self.session.messages)
                         steer_commit_failed = True
                         raise
 
@@ -715,7 +719,7 @@ class TaskAgent:
             try:
                 if user_appended:
                     # 中止时优先补齐待闭合工具结果。没有待闭合批次时才按 checkpoint 回滚。
-                    # 转向保存失败已撤回该条消息，清理时跳过再次保存。
+                    # 转向提交或构帧失败时，清理跳过再次保存。
                     if steer_commit_failed:
                         self._finalize_stream(checkpoint, pending_tools, skip_save=True)
                     else:
@@ -828,12 +832,7 @@ class TaskAgent:
             return None
         steer_msg, remaining = steered
         prefix_len: int = len(self.session.messages)
-        self.session.messages.append(steer_msg)
-        try:
-            self.save_session()
-        except BaseException:
-            self.session.messages.pop()
-            raise
+        self._append_user_message(steer_msg)
         return self._steer_delta(response_id, steer_msg, remaining=remaining, prefix_len=prefix_len)
 
     def _drain_unconsumed_steers_warning(self, response_id: str) -> Delta | None:
@@ -1071,6 +1070,26 @@ class TaskAgent:
             self.log_content = False
             if isinstance(self._tracer, LogTracer):
                 self._tracer.include_content = False
+
+    def _append_user_message(self, message: Message, *, replace_continuation: bool = False) -> None:
+        """提交轮首输入或转向。只有轮首输入可以替换上一轮的续写占位。"""
+        messages = self.session.messages
+        continuation: Message | None = None
+        if replace_continuation and messages and is_continuation_message(messages[-1]):
+            previous = _ContextCheckpoint(self)
+            continuation = messages.pop()
+            self._clamp_watermarks(len(messages))
+            self._normalize_offset()
+
+        messages.append(message)
+        try:
+            self.save_session()
+        except BaseException:
+            messages.pop()
+            if continuation is not None:
+                messages.append(continuation)
+                previous.restore(self)
+            raise
 
     def _init_round(self) -> None:
         """从已有消息逆向推导最后一轮的起始下标与用户提示，并按需恢复步间摘要锚点。"""
@@ -1561,7 +1580,19 @@ class TaskAgent:
         return True, None
 
     def _commit_compaction(self, summary: str, preserve_start: int) -> None:
-        """更新压缩摘要、保留起点、用量有效水位、代际签名与剪枝水位并持久化会话（同一事务提交）。"""
+        """提交摘要与保留区签名。写入失败时原地恢复窗口和消息代际。"""
+        previous = _ContextCheckpoint(self)
+        old_summary, old_epoch = self.session.summary, self.session.history_epoch
+
+        # 只结转活跃轮保留区中同模型、同网关且属于原代际的签名。
+        current_gateway, current_model = self._current_gateway_id(), self.session.model
+        start = max(preserve_start, self.round_start)
+        carried = [
+            msg for msg in self.session.messages[start:]
+            if msg.role == Role.ASSISTANT and (msg.reasoning or msg.thinking)
+            and self._can_replay_reasoning(msg, current_gateway, current_model)
+        ]
+
         self.session.summary = summary
         self.session.offset = preserve_start
         self._summary_anchor = (
@@ -1570,20 +1601,22 @@ class TaskAgent:
             else None
         )
         self._usage_valid_from = len(self.session.messages)
-        next_epoch: int = self.session.history_epoch + 1
-        # 步间主动压缩与溢出自愈期间，仅对保留区间内原代际仍有效的同模型/同网关助手消息结转签名
-        current_gateway, current_model = self._current_gateway_id(), self.session.model
-        for msg in self.session.messages[max(preserve_start, self.round_start) :]:  # 仅扫描保留窗口与活跃轮交集，避免旧轮签名跨代泄漏
-            has_reasoning: bool = msg.role == Role.ASSISTANT and bool(msg.reasoning or msg.thinking)
-            if has_reasoning and self._can_replay_reasoning(msg, current_gateway, current_model):
-                msg.history_epoch = next_epoch
-        self.session.history_epoch = next_epoch
+        self.session.history_epoch += 1
+        for msg in carried:
+            msg.history_epoch = self.session.history_epoch
 
         if self._pruned_until_index <= preserve_start:
             self._pruned_until_index = 0
         if self._pruned_attachments_until_index <= preserve_start:
             self._pruned_attachments_until_index = 0
-        self.save_session()
+        try:
+            self.save_session()
+        except BaseException:
+            previous.restore(self)
+            self.session.summary, self.session.history_epoch = old_summary, old_epoch
+            for msg in carried:
+                msg.history_epoch = old_epoch
+            raise
 
     def _round_upper_bound(self) -> int | None:
         """返回历史轮优先压缩的上界（当前活跃轮起点）；无可压缩历史轮时由活跃轮切点回退推进至本轮内部。"""

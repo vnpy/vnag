@@ -54,10 +54,11 @@ python examples/agent/run_fork_and_effort.py
 
 | 时刻 | 位置 | 意义 |
 | :--- | :--- | :--- |
-| 用户消息写入后 | `stream()` 开头 | 即使模型请求失败，用户输入也不会丢 |
+| 轮首输入 | `_append_user_message()` | 首存成功才请求模型。模型请求失败仍保留用户输入 |
 | 每批工具结果回填后 | `# Observation:` 段 | 工具调用与结果成对落盘 |
-| 转向消息注入后 | `_commit_next_steer()` | 转向消息不会丢 |
-| 本轮结束 | `_finalize_stream()` | 最终状态 |
+| 轮中转向 | `_commit_next_steer()` | 先保存，再交付 `STEER`。拒写时撤回该条转向 |
+| 生成摘要后 | `_commit_compaction()` | 提交摘要、偏移和签名代际，拒写时恢复提交前的窗口 |
+| 本轮结束 | `_finalize_stream()` | 首存成功后按需保存，转向写入或构造事件失败时跳过 |
 | 改名、切模型、切网关、切推理强度 | `rename`、`set_model`、`set_gateway`、`set_reasoning_effort` | 会话属性变化 |
 
 浏览历史时，`engine.list_session_metas()` 仅读取元数据。`engine.get_agent(session_id)` 加载完整可变列表。为了支持 SDK 原地编辑，保存时仍需对照完整列表。只查看最近一页可调用下列接口。
@@ -81,6 +82,8 @@ if latest:
 GUI、CLI、TUI 和 ACP 使用 `vnag.window.WindowEngine`。它的 `get_agent()` 返回活动窗口，`messages` 只含系统消息、必要锚点和摘要后的历史。查看全局位置请用 `agent.message_count` 和 `agent.history_offset`。窗口中的消息由引擎维护。需要任意编辑历史时请先关闭窗口实例，再用普通 `AgentEngine` 加载完整列表。
 
 已有窗口记录通常只读取少量锚点和尾部。JSON 导入或完整列表编辑后的首次恢复需要重建窗口。未纳入摘要的消息超过 1,024 条时会停止恢复，请先在普通 SDK 中加载会话并调用 `agent.compact()`，确认压缩成功后再重开。压缩会调用模型。原文仍可以分页读取。
+
+同一轮中若摘要已经保存，模型回答完成后转向写入被拒，最新回答可能只在内存中。原实例继续对话时，窗口裁剪会保留这条回答，下一次成功保存时一并写入。关闭实例再重开只能恢复已提交的内容。
 
 若进程在工具调用期间退出，工具可能已经生效。宿主会阻止直接续聊，避免重复执行。可用同一运行目录下的引擎查询。
 
@@ -112,7 +115,7 @@ for call_id, name in pending:
 1. 一批工具结果闭合落盘后（`# Observation:` 段末尾）；
 2. 模型准备以 `STOP` 自然结束前（终态收尾段）。
 
-取出的消息作为一条独立的 `Role.USER` 消息写入历史并落盘，同时产出一帧 `DeltaEvent.STEER` 事件，载荷包括 `content`、`attachments`、`remaining` 和 `prefix_len`。宿主据此刷新排队状态。每次取一条，本轮剩余的迭代次数决定最多能排多少条。因熔断等原因提前结束且队列仍有消息时，主循环丢弃剩余消息并发出 `steer_dropped` 告警。主动取消时会清空队列，不发该告警。也可以调用 `clear_steers()` 主动清空队列。
+取出的消息作为一条独立的 `Role.USER` 消息写入历史，按保存开关落盘后才产出一帧 `DeltaEvent.STEER` 事件，载荷包括 `content`、`attachments`、`remaining` 和 `prefix_len`。宿主据此刷新排队状态。每次取一条，本轮剩余的迭代次数决定最多能排多少条。因熔断等原因提前结束且队列仍有消息时，主循环丢弃剩余消息并发出 `steer_dropped` 告警。主动取消时会清空队列，不发该告警。也可以调用 `clear_steers()` 主动清空队列。
 
 ### `abort_stream()`：协作取消
 

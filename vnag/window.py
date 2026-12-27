@@ -193,12 +193,16 @@ class WindowAgent(TaskAgent):
         if not reopening and len(point.prefix) == self.session.offset:
             return
 
-        messages = dict(zip(state.rows, self.messages, strict=True))
+        # 转向拒写时，刚完成的助手回复可能尚未落库。只裁剪有序号的历史，尾部留待下次保存。
+        saved = self.messages if reopening else self.messages[:len(state.rows)]
+        messages = dict(zip(state.rows, saved, strict=True))
+        unsaved = self.messages[len(saved):]
         retained = [*point.prefix, *(key for key in state.rows if key >= point.tail)]
         dropped = len(messages) - len(retained)
         state.omitted += dropped
         state.rows = {key: state.rows[key] for key in retained}
         self.session.messages = [messages[key] for key in retained]
+        self.session.messages.extend(unsaved)
         self.session.offset -= dropped
         if reopening or self.round_start < dropped + self.session.offset:
             self._init_round()

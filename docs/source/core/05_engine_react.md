@@ -70,6 +70,8 @@ except → 用户输入写入成功后标记中止，否则恢复原取消状态
 finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终释放锁
 ```
 
+启用保存时，`_append_user_message()` 先提交本轮输入，随后 `stream()` 更新轮次起点。如果旧会话末尾还有续写占位，首存失败会恢复占位和原有窗口位置，本轮不会向模型发送请求。
+
 ### Thought：发起一步推理
 
 ```{literalinclude} ../../../vnag/agent.py
@@ -125,13 +127,13 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 :dedent:
 ```
 
-工具处理结束后，主循环按原始调用顺序收集结果，把它们作为一条 `Role.USER` 消息追加进历史，清空 `pending_tools`，推进 `checkpoint`，然后才调用 `save_session()`。`checkpoint` 标出中止时应保留的内存历史长度。即使这次保存失败，调用和结果仍成对保留。
+工具处理结束后，主循环按原始调用顺序收集结果，把它们作为一条 `Role.USER` 消息追加进历史，清空 `pending_tools`，推进 `checkpoint`，然后才调用 `save_session()`。`checkpoint` 标出中止时应保留的内存历史长度。即使这次保存失败，调用和结果仍在内存中成对保留。收尾时会再尝试保存一次，工具不会重新执行。
 
 这里有两道熔断：连续 3 批工具调用全部是协议错误（未授权工具、坏 JSON、连续截断）时发出 `protocol_error_limit`；重复调用达到上限时发出 `repeat_call_limit`。两者都会结束本轮。未触发熔断且还有迭代预算时，主循环最多注入一条排队的转向消息。即使队列为空，下一步仍会把工具结果交给模型（第 6 章）。
 
 ### 终态收尾与转向
 
-下面的第一个 `else` 对应 Action 里的 `if has_tools`。工具结果回填且未熔断，或模型以无工具调用的 `STOP` 结束时，主循环都会检查剩余迭代次数和取消信号。还有下一步且未中止时，才调用 `_commit_next_steer()`。成功注入转向后，主循环统一更新回滚点，清零重复调用和协议错误计数。
+下面的第一个 `else` 对应 Action 里的 `if has_tools`。工具结果回填且未熔断，或模型以无工具调用的 `STOP` 结束时，主循环都会检查剩余迭代次数和取消信号。还有下一步且未中止时，才调用 `_commit_next_steer()`。转向写入成功后才构造 `STEER`。保存失败会撤回这条输入。若保存已成功，后续构造事件失败或宿主收到事件就关闭生成器，转向仍保留在历史中。正常交付前，主循环更新回滚点，清零重复调用和协议错误计数。
 
 ```{literalinclude} ../../../vnag/agent.py
 :language: python
@@ -152,7 +154,7 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 | `UNKNOWN`、`None` | 发出 `unexpected_finish_reason` 致命告警 |
 | 循环耗尽 `Profile.max_iterations`（默认 200） | `while ... else` 分支发出 `max_iterations` 致命告警 |
 
-1.0 早期开发快照遇到 `LENGTH` 时会注入一条 `[vnag:continue]` 伪用户消息让模型接着写，这一行为已经移除。旧会话里残留的这类消息只读兼容：历史末尾的那一条在新一轮开始时被移除（见 `stream()` 开头的 `is_continuation_message` 判断），界面回放时不显示，不会再生成新的。
+1.0 早期开发快照遇到 `LENGTH` 时会注入一条 `[vnag:continue]` 续写占位。现在只保留读取兼容，界面回放时隐藏占位。`_append_user_message()` 在轮首用 `is_continuation_message()` 识别旧占位，首存成功时替换它，失败时恢复原消息。
 
 ### 异常与中止：`finally` 兜底
 
@@ -195,7 +197,7 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 | `TaskAgent.stream`、`invoke` | `vnag/agent.py` | 主循环 |
 | `TaskAgent._stream_step`、`_prepare_step`、`_apply_delta` | `vnag/agent.py` | 单步推理、请求构造与帧聚合 |
 | `TaskAgent._partition_tool_batches`、`_check_approval`、`_execute_tool_batch`、`_run_concurrent_tools` | `vnag/agent.py` | 分组、审批与派发 |
-| `TaskAgent._commit_next_steer`、`_finalize_stream` | `vnag/agent.py` | 转向提交与整轮清理 |
+| `TaskAgent._append_user_message`、`_commit_next_steer`、`_finalize_stream` | `vnag/agent.py` | 输入提交、转向与整轮清理 |
 | `plan_repeat_limit`、`MAX_REPEAT_TOOL_CALLS` | `vnag/compaction.py` | 执行前的重复调用判定 |
 | `MAX_TOOL_CONCURRENCY`、`MAX_PROTOCOL_ERROR_STREAK` | `vnag/agent.py` | 并发与熔断阈值 |
 

@@ -1,4 +1,7 @@
 from collections.abc import Generator
+from contextlib import closing
+from pathlib import Path
+import sqlite3
 from typing import Any
 
 from pydantic import ValidationError
@@ -34,6 +37,7 @@ from vnag.compaction import (
     select_compaction_cutoff,
 )
 from vnag.retry import is_context_overflow_error
+from vnag.window import WindowEngine
 
 
 class _CompactionGateway(BaseGateway):
@@ -685,6 +689,76 @@ def _stop_deltas(text: str, *, input_tokens: int = 0) -> list[Delta]:
         )
     deltas.append(Delta(id="resp", finish_reason=FinishReason.STOP))
     return deltas
+
+
+@pytest.mark.parametrize("engine_type", [AgentEngine, WindowEngine])
+@pytest.mark.parametrize("stage", ["before_turn", "between_steps", "overflow"])
+def test_summary_write_failure_during_stream(
+    tmp_path: Path, engine_type: type[AgentEngine], stage: str,
+) -> None:
+    def read_report() -> str:
+        return "报告" * 1500
+
+    steps: list[list[Delta] | BaseException] = []
+    if stage == "between_steps":
+        steps.append([Delta(
+            id="read", tool_calls=[ToolCall(id="call", name="read_report", arguments={})],
+            finish_reason=FinishReason.TOOL_CALLS, usage=Usage(input_tokens=3200),
+        )])
+    elif stage == "overflow":
+        steps.append(RuntimeError("This model's maximum context length is 128000 tokens"))
+    steps.append(_stop_deltas("synthetic-summary"))
+    model = ModelInfo(id="offline", provider="scripted", context_window=3000, max_output_tokens=200)
+    gateway = _ScriptedGateway(steps, models=[model])
+    with closing(engine_type(gateway, home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
+        engine.register_tool(LocalTool(read_report, read_only=True))
+        profile = Profile(
+            name="轮内拒写", prompt="离线测试", tools=["read_report"], compaction_turns=1,
+            compaction_ratio=0.8 if stage == "between_steps" else None,
+            compaction_threshold=1 if stage == "before_turn" else 0,
+        )
+        assert engine.add_profile(profile)
+        agent = engine.create_agent(profile, save=True)
+        agent.set_model(model.id)
+        for i in range(3):
+            agent.messages.extend([
+                Message(role=Role.USER, content=f"问题{i}"),
+                Message(role=Role.ASSISTANT, content=f"回答{i}", usage=Usage(input_tokens=10)),
+            ])
+        epoch = agent.session.history_epoch
+        # 允许首存、结果和收尾写入，只拒绝带新摘要的会话头。
+        with closing(sqlite3.connect(tmp_path / "sessions.db")) as db:
+            db.execute(
+                "CREATE TRIGGER reject_summary BEFORE UPDATE ON sessions "
+                "WHEN NEW.header LIKE '%synthetic-summary%' "
+                "BEGIN SELECT RAISE(ABORT, 'summary write failure'); END"
+            )
+        events: list[DeltaEvent] = []
+        with pytest.raises(sqlite3.IntegrityError, match="summary write failure"):
+            for delta in agent.stream("本轮"):
+                if delta.event is not None:
+                    events.append(delta.event)
+
+        assert len(gateway.requests) == len(steps)
+        assert events == ([DeltaEvent.TOOL_START, DeltaEvent.TOOL_END] if stage == "between_steps" else [])
+        assert (agent.session.summary, agent.session.offset, agent.session.history_epoch) == ("", 1, epoch)
+        assert engine.export_session(agent.id) == agent.session
+        if stage == "between_steps":
+            assert agent.messages[-1].tool_results[0].content == read_report()
+        else:
+            assert agent.messages[-1].content == "本轮"
+
+        # 重开后关闭主动压缩，只比较下一次请求的历史投影。
+        projected = agent._get_request_messages()
+        assert engine.release_agent(agent.id, disable_save=True)
+        restored = engine.get_agent(agent.id)
+        assert restored is not None
+        restored.profile.compaction_threshold = 0
+        restored.profile.compaction_ratio = None
+        gateway.steps.append(_stop_deltas("已恢复"))
+        assert restored.invoke("继续").content == "已恢复"
+        assert gateway.requests[-1].messages[:-1] == projected
 
 
 def test_compute_compaction_budget_guardrails() -> None:
