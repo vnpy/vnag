@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Final
 
 from ... import __version__
-from ...utility import WORKING_DIR, get_file_path
+from ...utility import get_file_path, get_working_dir
 from ..qt import QtCore, QtGui, QtWidgets
 from ..setting import (
     MAX_UI_FONT_PX,
@@ -278,7 +278,7 @@ class GeneralSettingsPage(QtWidgets.QWidget):
         chosen: str = QtWidgets.QFileDialog.getExistingDirectory(
             self,
             "添加项目工作区目录",
-            str(WORKING_DIR),
+            str(get_working_dir()),
         )
         if not chosen:
             return

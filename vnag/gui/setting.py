@@ -4,12 +4,11 @@ import json
 from pathlib import Path
 from typing import Any, Final, cast
 
-from ..utility import get_default_home_dir, get_file_path, write_json_atomic
+from ..utility import get_file_path, write_json_atomic
 
 
-# UI 偏好配置文件名及默认路径（落盘于 .vnag/ui_setting.json）
+# UI 偏好配置文件名（落盘于 .vnag/ui_setting.json）
 SETTING_FILENAME: Final[str] = "ui_setting.json"
-SETTING_FILEPATH: Final[Path] = get_default_home_dir() / SETTING_FILENAME
 
 # 侧边栏展开宽度默认与边界约束
 DEFAULT_SIDEBAR_WIDTH: Final[int] = 280

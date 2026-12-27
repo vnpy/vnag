@@ -744,13 +744,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.add_agent_widget(child)
         self.switch_agent_widget(child.id)
 
-    def fork_current_widget(self) -> None:
-        """分叉当前选中的会话。"""
-        if not self.current_id:
-            QtWidgets.QMessageBox.warning(self, "警告", "没有选中的会话")
-            return
-        self.fork_agent_widget(self.current_id)
-
     # --- 会话重命名、删除与导出 ---
 
     def rename_agent_widget(self, session_id: str) -> None:

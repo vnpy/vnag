@@ -134,12 +134,10 @@ class SettingsCard(QtWidgets.QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        self.group_label: QtWidgets.QLabel | None = None
         if group_title:
             label = QtWidgets.QLabel(group_title)
             label.setObjectName("vnagSettingsGroupTitle")
             root.addWidget(label)
-            self.group_label = label
 
         self.card_frame: QtWidgets.QFrame = QtWidgets.QFrame()
         self.card_frame.setObjectName("vnagSettingsCard")

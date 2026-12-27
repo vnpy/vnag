@@ -821,12 +821,6 @@ class TurnRunner:
         queued: bool = agent.steer(prompt, attachments=attachments)
         return queued, agent.pending_steers
 
-    @property
-    def current_turn_id(self) -> int:
-        """返回当前最新轮次序号。"""
-        with self._lock:
-            return self._turn_seq
-
     def start_chat_turn(
         self,
         agent: TaskAgent,

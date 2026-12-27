@@ -165,11 +165,9 @@ class TodoBar(Static):
     def __init__(self) -> None:
         """初始化默认隐藏的待办进度条。"""
         super().__init__("", markup=False, id="todo-bar")
-        self._items: tuple[tuple[str, str], ...] = ()  # ((content, status), ...)
 
     def set_todos(self, items: tuple[tuple[str, str], ...]) -> None:
         """声明式覆盖待办列表并按完成态决定显隐。"""
-        self._items = items
         if not items:
             self.remove_class("-visible")
             self.update("")

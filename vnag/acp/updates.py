@@ -17,7 +17,7 @@ from typing import Any, Final
 from ..agent import TaskAgent
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
-from ..object import Delta, Message, Request, Session, SubagentProgress, ToolCall, ToolResult, Usage
+from ..object import Delta, Message, Request, SubagentProgress, ToolCall, ToolResult, Usage
 from ..tools.subagent_tools import get_active_subagent_context
 from ..tracer import LogTracer
 from ..window import WindowEngine
@@ -341,14 +341,6 @@ class RecoverySummary:
             self._checks.append(f"`{command}` ({code})")
         elif result.name == "write_todos":
             self._plan = extract_plan_entries(call.arguments)
-
-
-def build_recovery_summary(session: Session, *, cwd: Path) -> str:
-    """从完整会话提炼恢复速览，无需模型调用。"""
-    recovery = RecoverySummary(cwd)
-    for message in session.messages:
-        recovery.add(message)
-    return recovery.render(session.summary)
 
 
 class AcpTurnTracer(LogTracer):

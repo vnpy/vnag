@@ -1309,35 +1309,6 @@
                 scheduleStreamFlush(state);
             }
 
-            window.updateThinking = function(msgId, thinkingContent) {
-                const state = streamStates.get(msgId);
-                if (state) {
-                    const seg = ensureStreamSegment(state, 'thinking');
-                    if (thinkingContent.startsWith(seg.channel.raw)) {
-                        const delta = thinkingContent.slice(seg.channel.raw.length);
-                        if (delta) window.appendThinkingDelta(msgId, delta);
-                        return;
-                    }
-                    seg.channel.raw = thinkingContent;
-                    seg.el.style.display = thinkingContent.trim() ? 'block' : 'none';
-                    seg.body.innerHTML = md.render(thinkingContent);
-                }
-            }
-
-            window.updateAssistantMessage = function(msgId, markdownContent) {
-                const state = streamStates.get(msgId);
-                if (state) {
-                    const seg = ensureStreamSegment(state, 'content');
-                    if (markdownContent.startsWith(seg.channel.raw)) {
-                        const delta = markdownContent.slice(seg.channel.raw.length);
-                        if (delta) window.appendAssistantDelta(msgId, delta);
-                        return;
-                    }
-                    seg.channel.raw = markdownContent;
-                    seg.el.innerHTML = md.render(markdownContent);
-                }
-            }
-
             window.finishAssistantMessage = function(msgId, inputTokens, outputTokens, forkPrefixLen, elapsedSeconds) {
                 const state = streamStates.get(msgId);
                 const messageDiv = state ? state.messageDiv : document.getElementById(msgId);

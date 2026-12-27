@@ -6,7 +6,6 @@ from ...engine import AgentEngine
 from ..qt import QtCore, QtGui, QtWidgets
 from ..style import COLOR_TEXT_SECONDARY, create_vector_icon
 from .ai import AiSettingsPage
-from .card import SettingsCard
 from .gateway import GatewaySettingsPage
 from .general import GeneralSettingsPage, get_config_dir, open_local_directory
 from .model import ModelSettingsPage
@@ -137,7 +136,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.model_page: ModelSettingsPage = self.ai_page.model_page
         self.profile_page: ProfileSettingsPage = ProfileSettingsPage(self.engine, self)
         self.tool_page: ToolBrowserPage = ToolBrowserPage(self.engine, self)
-        self.about_page: SettingsCard = self.general_page.about_card
 
         # 连接各分区变更信号到聚合状态
         self.general_page.projects_changed.connect(self._on_projects_changed)
