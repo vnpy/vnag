@@ -418,8 +418,7 @@ class TaskAgent:
             self.aborted = False
             self._cancel_event = turn_cancel
 
-            user_attachments: list[Attachment] = attachments or []
-            user_message: Message = Message(role=Role.USER, content=prompt, attachments=user_attachments)
+            user_message = Message(role=Role.USER, content=prompt, attachments=attachments or [])
             if self.session.gateway_name:
                 self.engine.get_gateway(self.session.gateway_name)
 
@@ -543,21 +542,22 @@ class TaskAgent:
                         calls=[call.model_copy(deep=True) for call in step.tool_calls],
                         step=iteration, progress=progress,
                     )
-                    repeat_trip_index: int | None = None
                     if truncated_by_length:
-                        repeat_key, repeat_count = None, 0
+                        repeat_trip_index, repeat_key, repeat_count = None, None, 0
                         calls_to_group: list[ToolCall] = []
                     else:
-                        # 只按原始请求判重，保留首次触达上限的调用。
+                        # 按原始请求判重，保留首次触达上限的调用。
                         repeat_trip_index, repeat_key, repeat_count = plan_repeat_limit(
                             pending_tools.calls, repeat_key, repeat_count
                         )
                         pending_tools.calls = [directory.resolve(call) for call in pending_tools.calls]
-                        calls_to_group = pending_tools.calls
-                        if repeat_trip_index is not None:
-                            calls_to_group = calls_to_group[: repeat_trip_index + 1]
+                        calls_to_group = (
+                            pending_tools.calls
+                            if repeat_trip_index is None
+                            else pending_tools.calls[: repeat_trip_index + 1]
+                        )
 
-                    # 截断时跳过整批，达到重复上限时仅跳过余下调用。
+                    # 先记录截断或超限的原因，宿主在首个 TOOL_START 关闭流时也能按项回填。
                     preset_indices = range(len(calls_to_group), len(pending_tools.calls))
                     for index in preset_indices:
                         skipped_call: ToolCall = pending_tools.calls[index]
@@ -571,7 +571,6 @@ class TaskAgent:
                         if self._is_turn_aborted(turn_cancel):
                             break
 
-                        calls_to_run: list[tuple[int, ToolCall]] = []
                         for index, tool_call in execution_group:
                             if self._is_turn_aborted(turn_cancel):
                                 break
@@ -593,14 +592,15 @@ class TaskAgent:
                             if self._is_turn_aborted(turn_cancel):
                                 break
 
-                            if denied is not None:
-                                pending_tools.results[index] = denied
-                            else:
-                                calls_to_run.append((index, tool_call))
+                            pending_tools.results[index] = denied
 
                         if self._is_turn_aborted(turn_cancel):
                             break
 
+                        # 整组检查完毕并复核取消信号后，空槽才代表待派发项，包括参数解析失败的普通工具。
+                        calls_to_run = [
+                            (index, call) for index, call in execution_group if pending_tools.results[index] is None
+                        ]
                         with tool_scope():
                             self._execute_tool_batch(calls_to_run, pending_tools, allowed_tools=allowed_tools)
 
@@ -618,7 +618,7 @@ class TaskAgent:
                             if self._is_turn_aborted(turn_cancel):
                                 break
 
-                    # 截断或超限跳过的调用仍按原序发出工具事件。
+                    # 预填结果已确定。即使追踪器在 on_tool_start 中请求中止，仍发出当前项的失败 TOOL_END。
                     for index in preset_indices:
                         if self._is_turn_aborted(turn_cancel):
                             break
@@ -1124,11 +1124,7 @@ class TaskAgent:
         if self.profile.use_skills and (skill_catalog := self.engine.get_skill_catalog()):
             system_content += "\n\n" + skill_catalog
 
-        system_message: Message = Message(role=Role.SYSTEM, content=system_content)
-        if self.session.messages:
-            self.session.messages.insert(0, system_message)
-        else:
-            self.session.messages.append(system_message)
+        self.session.messages.insert(0, Message(role=Role.SYSTEM, content=system_content))
         self.save_session()
 
     def _append_runtime_context_update_if_changed(self, target_cwd: Path) -> None:

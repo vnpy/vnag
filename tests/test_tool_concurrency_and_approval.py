@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
 from typing import Any, Literal
+from unittest.mock import patch
 import warnings
 
 import pytest
@@ -779,11 +780,13 @@ def test_concurrent_wave_abort_on_tool_start_dispatches_zero_workers(tmp_path: P
     agent.set_model("mock")
     try:
         seen_starts: int = 0
-        for delta in agent.stream("中止在第二条 TOOL_START"):
-            if delta.event == DeltaEvent.TOOL_START:
-                seen_starts += 1
-                if seen_starts == 2:
-                    agent.abort_stream()
+        with patch.object(agent, "_execute_tool_batch", wraps=agent._execute_tool_batch) as execute_batch:
+            for delta in agent.stream("中止在第二条 TOOL_START"):
+                if delta.event == DeltaEvent.TOOL_START:
+                    seen_starts += 1
+                    if seen_starts == 2:
+                        agent.abort_stream()
+        execute_batch.assert_not_called()
     finally:
         remove_file_sink(agent.id, log_dir=engine.log_dir)
 
@@ -914,7 +917,17 @@ def test_sync_approve_callback_order_fail_closed_concurrent_and_fork(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         try:
-            deltas: list[Delta] = list(agent.stream("测试同步审批"))
+            with patch.object(agent, "_execute_tool_batch", wraps=agent._execute_tool_batch) as execute_batch:
+                deltas: list[Delta] = list(agent.stream("测试同步审批"))
+
+            # 拒绝中间项不改变其余调用的下标。四个写组都被拒绝，坏 JSON 仍交给引擎结算。
+            dispatched: list[list[tuple[int, ToolCall]]] = [info.args[0] for info in execute_batch.call_args_list]
+            assert [(index, call.id, call.arguments) for index, call in dispatched[0]] == [
+                (0, "a-ok-1", {"key": "k1"}),
+                (2, "a-ok-2", {"key": "k3"}),
+            ]
+            assert dispatched[1:] == [[], [], [], [], [(7, bad_json_call)]]
+
             forked: TaskAgent = agent.fork(save=False)
             fork_reply: Response = forked.invoke("在分支再试一次写入")
         finally:
@@ -983,6 +996,46 @@ def test_sync_approve_callback_order_fail_closed_concurrent_and_fork(
     assert forked.approve is _approve
     assert gw.requests[3].messages[-1].tool_results[0].is_error is True
     assert "未通过审批" in gw.requests[3].messages[-1].tool_results[0].content
+
+
+def test_fully_denied_readonly_group_dispatches_empty_batch(tmp_path: Path) -> None:
+    executed: list[str] = []
+
+    @tool(name="deny-read", concurrency_safe=True, read_only=True)
+    def deny_read(tag: str) -> str:
+        executed.append(tag)
+        return tag
+
+    calls = [
+        ToolCall(id="d1", name=deny_read.name, arguments={"tag": "a"}),
+        ToolCall(id="d2", name=deny_read.name, arguments={"tag": "b"}),
+        ToolCall(id="d3", name=deny_read.name, arguments={"tag": "c"}),
+    ]
+    gw = _ScriptedGateway(streams=[
+        [Delta(id="deny-1", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="deny-2", content="已全部拒绝。", finish_reason=FinishReason.STOP)],
+    ])
+    engine: AgentEngine = AgentEngine(gw, home_dir=tmp_path)
+    engine.init()
+    engine.register_tool(deny_read)
+    agent: TaskAgent = engine.create_agent(
+        Profile(name="全拒绝", prompt="系统", tools=[deny_read.name]),
+        save=False,
+        approve=lambda _: False,
+    )
+    agent.set_model("mock")
+    try:
+        with patch.object(agent, "_execute_tool_batch", wraps=agent._execute_tool_batch) as execute_batch:
+            agent.invoke("全部拒绝只读组")
+        execute_batch.assert_called_once()
+        assert execute_batch.call_args.args[0] == []
+    finally:
+        engine.close()
+
+    assert executed == []
+    results: list[ToolResult] = gw.requests[1].messages[-1].tool_results
+    assert [r.id for r in results] == ["d1", "d2", "d3"]
+    assert all(r.is_error is True and "未通过审批" in r.content for r in results)
 
 
 def test_engine_execute_tool_validation_error_drives_model_self_correction(

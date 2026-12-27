@@ -99,7 +99,7 @@
       },
       {
         "name": "TaskAgent::stream",
-        "complexity": 185
+        "complexity": 179
       }
     ]
   },

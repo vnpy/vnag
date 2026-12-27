@@ -460,7 +460,10 @@ def test_role_only_grant_rejects_invalid_calls_before_approval(tmp_path: Path, c
     parent = engine.create_agent(Profile(name="root", prompt="系统", tools=[role.name]), approve=approved)
     parent.set_model("main")
     try:
-        assert parent.invoke("校验授权").content == "完成"
+        with patch.object(parent, "_execute_tool_batch", wraps=parent._execute_tool_batch) as execute_batch:
+            assert parent.invoke("校验授权").content == "完成"
+        execute_batch.assert_called_once()
+        assert execute_batch.call_args.args[0] == []
         approved.assert_not_called()
         assert len(gateway.requests) == 2
         schema, = gateway.requests[0].tool_schemas
