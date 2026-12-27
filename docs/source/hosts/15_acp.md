@@ -73,6 +73,12 @@ VNAG 的 ACP v1 服务端拒绝同会话并发 `session/prompt`。上一轮仍�
 
 客户端未声明 `elicitation.form` 能力时，`vnag/acp/config.py` 通常先从会话 Profile 的工具列表中移除 `ask_user`。如果仍然调用到提问回调，回调会报错，提示模型改在正文中提问。
 
+### 后台任务
+
+`vnag acp` 默认开启[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。会话新建、加载或恢复后，服务端通过 `session/update` 的 `available_commands_update` 通知客户端。让模型用 `delegate(background=true)` 提交任务后，在 `session/prompt` 的单个纯文本块里输入 `/tasks`、`/tasks <ID>` 或 `/cancel <ID>`。服务端直接返回 `agent_message_chunk`，不调用模型，也不写入会话历史。带附件或多个块的消息按普通提示处理。
+
+同一会话仍须等上一轮结束才能发送命令。`session/cancel` 只中止当前前台轮，`/cancel <ID>` 单独取消指定后台任务。后台结束时，服务端向原会话发送独立的 `tool_call` 状态卡片，卡片标题含任务编号和状态，正文由用户主动查询。取消和执行失败都使用协议状态 `failed`，标题会区分两者。Plan 模式禁止新委派并拦截后台后续工具操作。关闭或删除会话时撤销订阅并取消该会话的后台任务。
+
 ### `AcpSession`
 
 `AcpServer` 维护多个 `AcpSession`。每个会话持有一个 `TaskAgent`，并为它绑定：

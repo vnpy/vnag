@@ -257,7 +257,7 @@ def test_core_tool_descriptions_and_schemas_are_concise_and_accurate(tmp_path: P
         "web_fetch",
         "write_todos",
         "ask_user",
-        "consult",
+        "delegate",
         "list_models",
     )
     internal_jargon: tuple[str, ...] = ("PathPolicy", "Wave ", "Phase ", "Spill")
@@ -281,7 +281,7 @@ def test_core_tool_descriptions_and_schemas_are_concise_and_accurate(tmp_path: P
     assert "[exit code: N]" in run_shell_desc
     assert "</dev/null" in run_shell_desc
     assert "无系统沙箱" in run_shell_desc
-    assert set(mgr.tools["consult"].parameters["properties"]) == {"task", "gateway", "model", "reasoning_effort"}
+    assert set(mgr.tools["delegate"].parameters["properties"]) == {"task", "gateway", "model", "reasoning_effort"}
     assert set(mgr.tools["list_models"].parameters["properties"]) == {"gateway"}
 
 

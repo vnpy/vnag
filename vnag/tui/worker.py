@@ -17,10 +17,11 @@ from ..cli.bootstrap import (
     is_read_only_tool_call,
     is_workspace_edit_tool_call,
 )
+from ..cli.tasks import background_approval
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..interaction import AskPayload
-from ..object import Attachment, Delta, Message, Request, ToolCall, ToolError, ToolResult, Usage
+from ..object import Attachment, Delta, Message, Request, SubagentProgress, ToolCall, ToolError, ToolResult, Usage
 from ..policy import (
     PermissionDecision,
     PermissionMode,
@@ -28,11 +29,19 @@ from ..policy import (
     matches_workspace_policy,
 )
 from ..tracer import LogTracer
+from .cards import ToolCardFinished as ToolCardFinished, ToolCardProgress, ToolCardStarted as ToolCardStarted
 
 ApproveDecision = Literal["allow_once", "allow_always", "deny", "deny_always"]
 TuiPermissionMode = PermissionMode
 
 type _ToolKey = tuple[str, str]  # (tool_call.id, tool_call.name)
+
+_SUBAGENT_PROGRESS_LABELS: Final[dict[str, str]] = {
+    "started": "子任务运行中",
+    "completed": "子任务已完成",
+    "failed": "子任务失败",
+    "cancelled": "子任务已取消",
+}
 
 # 工具参数脱敏与摘要解析正则
 _SENSITIVE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -65,32 +74,6 @@ class StreamTextChunk:
     turn_id: int
     kind: Literal["thinking", "content"]
     text: str
-
-
-@dataclass(frozen=True, slots=True)
-class ToolCardStarted:
-    """工具开始执行事件，携带脱敏参数或拟议 Diff 预览及增删行统计。"""
-
-    turn_id: int
-    card_id: str
-    name: str
-    summary: str
-    input_preview: str
-    is_diff: bool = False
-    diff_stats: tuple[int, int] | None = None  # (added_lines, removed_lines)
-
-
-@dataclass(frozen=True, slots=True)
-class ToolCardFinished:
-    """工具执行结束事件，与 `ToolCardStarted` 严格按 `card_id` 成对闭合并附耗时。"""
-
-    turn_id: int
-    card_id: str
-    name: str
-    summary_suffix: str
-    output_preview: str
-    success: bool
-    elapsed_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +175,7 @@ type WorkerEvent = (
     StreamTextChunk
     | ToolCardStarted
     | ToolCardFinished
+    | ToolCardProgress
     | TodosUpdated
     | StepUsageReported
     | TurnUsageDelta
@@ -253,9 +237,10 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
             return _preview_one_line(arguments.get("query", ""))
         case "web_fetch":
             return _preview_one_line(arguments.get("url", ""))
-        case "consult":
+        case "delegate":
             return _preview_one_line(
-                f"{arguments.get('model') or arguments.get('gateway') or 'consult'}: {arguments.get('task', '')}"
+                f"{arguments.get('agent') or arguments.get('model') or arguments.get('gateway') or 'delegate'}: "
+                f"{arguments.get('task', '')}"
             )
         case "list_models":
             return _preview_one_line(arguments.get("gateway") or "已注册网关")
@@ -499,6 +484,18 @@ class TuiTurnTracer(LogTracer):
             )
         )
 
+    def on_subagent_progress(self, progress: SubagentProgress) -> None:
+        """按工具调用位置定位卡片，为 UI 线程投递子任务状态摘要。"""
+        with self._lock:
+            turn_id = self._turn_id
+            card_id = f"t{turn_id}-s{self._step_seq}-c{progress.call_index + 1}"
+            key = (progress.call_id, progress.name)
+            if progress.session_id != self.session_id or card_id not in self._active_ids.get(key, ()):
+                return
+
+        summary = _SUBAGENT_PROGRESS_LABELS[progress.status]
+        self._safe_post(ToolCardProgress(turn_id, card_id, summary, progress.elapsed_ms / 1000))
+
     def on_tool_end(self, result: ToolResult) -> None:
         """按 FIFO 弹出对应卡片 ID 并向 UI 投递成对闭合的工具结束事件与耗时。"""
         if tracer := self._ensure_file_tracer():
@@ -617,6 +614,13 @@ class InteractionGate:
         with self._lock:
             self._approved_tools.clear()
             self._denied_tools.clear()
+
+    def snapshot_background_approval(self, agent: TaskAgent) -> Callable[[ToolCall], bool]:
+        """固定提交时的权限模式和拒绝记忆，后台工具无需等待弹窗。"""
+        with self._lock:
+            mode = self.permission_mode
+            denied_tools = frozenset(self._denied_tools)
+        return background_approval(agent, permission_mode=mode, cwd=self._cwd, denied_tools=denied_tools)
 
     def create_approve_callback(self, agent: TaskAgent) -> Callable[[ToolCall], bool]:
         """构造绑定到指定会话引擎的同步 `TaskAgent.approve` 回调。"""

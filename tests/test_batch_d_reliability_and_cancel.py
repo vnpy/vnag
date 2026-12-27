@@ -35,7 +35,7 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.tools.subagent_tools import CONSULT_TOOL_NAME, FATAL_WARNING_CODES, consult
+from vnag.tools.subagent_tools import DELEGATE_TOOL_NAME, FATAL_WARNING_CODES, delegate
 
 
 class _ScriptedGateway(BaseGateway):
@@ -442,23 +442,23 @@ def test_repeat_call_limit_propagates_as_fatal_error_in_subagent_and_agent_tool(
     at = AgentTool(eng_at, Profile(name="sub", prompt="sys", tools=["tick"], max_iterations=30), model="mock", name="looper")
     try:
         with pytest.raises(ToolError, match="连续 12 次重复调用"):
-            at.execute("循环")
+            at.run("循环")
     finally:
         eng_at.close()
 
-    # 2. subagent 工具传播 repeat_call_limit 为 is_error=True
+    # 2. delegate 工具传播 repeat_call_limit 为 is_error=True
     gw_sub = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name=CONSULT_TOOL_NAME, arguments={"task": "跑子任务"})),
+            _tool_deltas(ToolCall(id="p1", name=DELEGATE_TOOL_NAME, arguments={"task": "跑子任务"})),
             *child_steps,
             _stop_deltas("父级收尾"),
         ]
     )
     eng_sub = AgentEngine(gw_sub, home_dir=tmp_path / "sub")
     eng_sub.register_tool(tick)
-    eng_sub.register_tool(consult)
+    eng_sub.register_tool(delegate)
     parent = eng_sub.create_agent(
-        Profile(name="parent", prompt="sys", tools=["tick", CONSULT_TOOL_NAME], max_iterations=30),
+        Profile(name="parent", prompt="sys", tools=["tick", DELEGATE_TOOL_NAME], max_iterations=30),
         save=False,
     )
     parent.set_model("mock")
@@ -868,7 +868,7 @@ def test_agent_tool_inherits_parent_approve_and_fail_closed_on_legacy_engine(tmp
     # 1. 父会话 approve 拒绝子工具 -> AgentTool 子会话写工具被拦截，绝不执行
     gw_deny = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name="agent_worker", arguments={"prompt": "请执行危险操作"})),
+            _tool_deltas(ToolCall(id="p1", name="delegate", arguments={"task": "请执行危险操作", "agent": "agent_worker"})),
             _tool_deltas(ToolCall(id="c1", name="danger", arguments={"action": "drop"})),
             _stop_deltas("子代理报告被拒"),
             _stop_deltas("父代理结束"),
@@ -907,7 +907,7 @@ def test_agent_tool_inherits_parent_approve_and_fail_closed_on_legacy_engine(tmp
     # 2. 父会话 approve 放行子工具 -> 正常执行
     gw_allow = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p2", name="agent_worker", arguments={"prompt": "请执行"})),
+            _tool_deltas(ToolCall(id="p2", name="delegate", arguments={"task": "请执行", "agent": "agent_worker"})),
             _tool_deltas(ToolCall(id="c2", name="danger", arguments={"action": "safe"})),
             _stop_deltas("子代理完成"),
             _stop_deltas("父代理完成"),
@@ -937,7 +937,7 @@ def test_agent_tool_inherits_parent_approve_and_fail_closed_on_legacy_engine(tmp
 
     gw_leg = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p3", name="agent_leg", arguments={"prompt": "hi"})),
+            _tool_deltas(ToolCall(id="p3", name="delegate", arguments={"task": "hi", "agent": "agent_leg"})),
             _stop_deltas("父兜底"),
         ]
     )
@@ -972,7 +972,7 @@ def test_agent_tool_inherits_parent_abort_signal_mid_stream(tmp_path: Path) -> N
 
     gw = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name="agent_slow", arguments={"prompt": "慢子代理"})),
+            _tool_deltas(ToolCall(id="p1", name="delegate", arguments={"task": "慢子代理", "agent": "agent_slow"})),
             _child_stream,
         ]
     )
@@ -1004,8 +1004,8 @@ def test_agent_tool_inherits_parent_abort_signal_mid_stream(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("call", [
-    ToolCall(id="p1", name="agent_worker", arguments={"prompt": "写文件"}),
-    ToolCall(id="p1", name=CONSULT_TOOL_NAME, arguments={"task": "读取数据"}),
+    ToolCall(id="p1", name="delegate", arguments={"task": "写文件", "agent": "agent_worker"}),
+    ToolCall(id="p1", name=DELEGATE_TOOL_NAME, arguments={"task": "读取数据"}),
 ])
 def test_parent_abort_during_child_approve_blocks_tool_execution(tmp_path: Path, call: ToolCall) -> None:
     probe_calls: int = 0
@@ -1015,7 +1015,8 @@ def test_parent_abort_during_child_approve_blocks_tool_execution(tmp_path: Path,
         probe_calls += 1
         return "completed"
 
-    probe_tool = LocalTool(_probe, name="probe", read_only=call.name == CONSULT_TOOL_NAME)
+    grant = "agent_worker" if "agent" in call.arguments else DELEGATE_TOOL_NAME
+    probe_tool = LocalTool(_probe, name="probe", read_only=grant == DELEGATE_TOOL_NAME)
     gw = _ScriptedGateway(
         steps=[
             _tool_deltas(call),
@@ -1026,7 +1027,7 @@ def test_parent_abort_during_child_approve_blocks_tool_execution(tmp_path: Path,
     engine.register_tool(probe_tool)
     at = AgentTool(engine, Profile(name="worker", prompt="sys", tools=["probe"]), model="mock", name="worker")
     engine.register_tool(at)
-    engine.register_tool(consult)
+    engine.register_tool(delegate)
 
     def _approve(tc: ToolCall) -> bool:
         if tc.name == "probe":
@@ -1035,7 +1036,7 @@ def test_parent_abort_during_child_approve_blocks_tool_execution(tmp_path: Path,
         return True
 
     parent = engine.create_agent(
-        Profile(name="parent", prompt="sys", tools=[call.name, "probe"]),
+        Profile(name="parent", prompt="sys", tools=[grant, "probe"]),
         save=False,
         approve=_approve,
     )
@@ -1171,7 +1172,7 @@ def test_parent_abort_stops_child_summary_and_concurrent_wait(tmp_path: Path) ->
 
     gw_sum = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name="agent_worker", arguments={"prompt": "触发摘要"})),
+            _tool_deltas(ToolCall(id="p1", name="delegate", arguments={"task": "触发摘要", "agent": "agent_worker"})),
             RuntimeError("This model's maximum context length is 2000 tokens"),
             _slow_summary,
         ]
@@ -1213,7 +1214,7 @@ def test_parent_abort_stops_child_summary_and_concurrent_wait(tmp_path: Path) ->
 
     gw_conc = _ScriptedGateway(
         steps=[
-            _tool_deltas(ToolCall(id="p1", name="agent_conc", arguments={"prompt": "并发等待"})),
+            _tool_deltas(ToolCall(id="p1", name="delegate", arguments={"task": "并发等待", "agent": "agent_conc"})),
             [
                 Delta(
                     id="c1",

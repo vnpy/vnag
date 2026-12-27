@@ -1137,7 +1137,7 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             Profile(
                 name="含离线工具助手",
                 prompt="原始提示词",
-                tools=["read", "offline_mcp_tool"],
+                tools=["read", "offline_mcp_tool", "list_subagent_models"],
             )
         )
 
@@ -1368,6 +1368,8 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             assert updated_prof is not None
             assert updated_prof.prompt == "更新后的提示词"
             assert "offline_mcp_tool" in updated_prof.tools
+            # 显式授予同名扩展工具的权限也应保留，旧配置已在引擎加载时处理。
+            assert "list_subagent_models" in updated_prof.tools
 
             # 新建重名冲突拦截：不得静默覆盖已有自定义配置
             pp.new_profile()

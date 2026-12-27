@@ -10,7 +10,10 @@
 
 - 纯同步 ReAct 主循环 `TaskAgent.stream()`：只读工具并发执行、写工具串行屏障、审批回调、协作取消与 `finally` 统一回滚
 - 一个引擎注册多个网关，会话级 `reasoning_effort`，一等 `fork()` 分支与轮中转向 `steer()`
-- 内置 `consult` 和 `list_models` 工具，支持并发只读咨询和按需发现模型
+- 内置 `delegate` 和 `list_models` 工具，支持并发只读咨询、固定角色委派和按需发现模型
+- 子任务可通过 `on_subagent_progress` 向宿主报告状态和耗时，并发结果仍按工具调用顺序回填
+- 支持可选的进程内后台委派 `delegate(background=True)`，按会话查询、等待或取消任务，由宿主在会话空闲时投递完成通知
+- TUI 和 ACP 默认开启后台任务，支持 `/tasks [ID]`、`/cancel <ID>` 和会话内状态提示，后台工具按提交时权限执行
 - `PathPolicy` 路径安全边界与 `auto_edits`、`ask`、`read_only`、`full_auto` 四档权限
 - 超长工具输出溢写、单调剪枝水位与滚动摘要，首帧前上下文溢出自愈与瞬态故障重试
 - 统一命令行 `vnag`：无头 CLI、Textual 全屏终端、PySide6 桌面界面与 ACP v1 stdio 服务端
@@ -22,6 +25,7 @@
 - 最低 Python 版本提升至 3.13，厂商 SDK 与界面依赖改为可选安装
 - 桌面界面包由 `ui` 改名为 `gui`，保留 `[ui]` 安装选项、`vnag ui` 命令与 `ui_setting.json`
 - 内置工具改为 14 个扁平名称，工具参数坏 JSON 以 `parse_error` 显式回传
+- 固定角色通过 `delegate(task=..., agent=...)` 派发，Python 直接执行改用 `AgentTool.run()`
 - MCP 客户端改用官方 `mcp` SDK
 - 移除 RAG 套件、DashScope 与 LiteLLM 网关
 

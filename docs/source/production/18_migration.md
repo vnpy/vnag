@@ -47,7 +47,9 @@
 | 开发快照 | `vnag.tools._image`、`_patch`、`_local_search`、`_search` | `vnag.tools.helpers.file_image`、`file_patch`、`file_search`、`web_search` | 内部辅助模块 |
 | 开发快照 | `vnag.cli.bootstrap.discover_gateway_models`、`lookup_model_info`，`vnag.acp.config.find_profile`，`same_directory`，`vnag.gateway.non_neg_int` | `list_gateway_models`、`vnag.compaction.resolve_model_info`、`vnag.acp.config.resolve_profile`、`vnag.policy.is_same_directory`、`vnag.gateway.coerce_non_negative_int` | 按 1.0 命名词典统一动词 |
 
-| 开发快照 | `subagent(task, gateway?, model?, reasoning_effort?, profile?, read_only?, max_depth?)` | `consult(task, gateway?, model?, reasoning_effort?)` | 固定只读，旧参数会触发校验错误 |
+| 0.9.1 | 模型直接调用 `agent_<名称>(prompt=...)` | `delegate(task=..., agent="agent_<名称>")` | 白名单保留获准的角色 ID，角色绑定由宿主配置 |
+| 0.9.1 | `AgentTool.execute(prompt, path_policy=...)` | `AgentTool.run(task, path_policy=...)` | `execute()` 现在使用 `LocalTool` 的参数字典接口 |
+| 开发快照 | 自由咨询 `subagent` 或 `consult` | `delegate(task, gateway?, model?, reasoning_effort?)` | 省略 `agent` 时固定只读，由父会话授权收窄工具 |
 | 开发快照 | `list_subagent_models(gateway?, model?)` | `list_models(gateway?)` | 按网关列出模型及推理档位，从结果中查找所需模型 |
 
 % parity:legacy-names:end
@@ -82,11 +84,11 @@ from ._shared import format_result
 
 ### 自定义 `AgentEngine.create_agent()` 的签名
 
-0.9.1 的 `AgentTool.execute()` 以 `create_agent(profile, save=False)` 调用引擎。1.0 总是额外传入关键字参数 `register=False`，需要时还会传 `gateway_name`、`approve`、`path_policy`。如果你继承 `AgentEngine` 并把 `create_agent` 覆写成只接受 `(profile, save)`，`AgentTool` 调用时会抛出 `TypeError`，并以 `is_error=True` 的工具结果回传给模型。1.0 开发早期曾用 `inspect.signature` 探测签名后静默降级，这一探测已经移除。请让覆写方法接受并转发 `**kwargs`。
+0.9.1 的 `AgentTool.execute()` 以 `create_agent(profile, save=False)` 调用引擎。1.0 的委派会传入 `register=False`，还可能传入 `gateway_name`、`approve` 和 `path_policy`。如果你继承了 `AgentEngine`，请让覆写的 `create_agent()` 接受并转发 `**kwargs`。
 
 ### 固定角色注册与只读工具
 
-`AgentTool.execute(prompt, path_policy=...)` 仍可直接同步调用。使用 `engine.register_tool(role)` 注册后，角色归入本地工具目录，与本地及 MCP 工具共用名称冲突检查。若原 Profile 名称含中文，构造时显式传入 ASCII 名称（如 `name="reviewer"`），并将调用方 Profile 白名单中的名称更新为 `agent_reviewer`。Profile 名称和角色说明仍可使用中文。
+Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角色本身是 `LocalTool`，通过 `engine.register_tool(role)` 注册后与本地及 MCP 工具共用名称冲突检查。若原 Profile 名称含中文，构造角色时显式传入 ASCII 名称（如 `name="reviewer"`），调用方白名单填写 `agent_reviewer`。Profile 名称和角色说明仍可使用中文。
 
 请在角色所属的引擎或其 `with_mcp()` 视图中注册角色。跨独立引擎注册会抛出 `ValueError`。视图创建时复制本地目录，后续注册只对执行注册的引擎或视图生效。
 
@@ -94,11 +96,13 @@ from ._shared import format_result
 
 ### 更新自定义委派流程
 
-在自定义 Profile 的 `tools` 白名单与自定义 Skill 的提示词中，手动将 `subagent` 改为 `consult`，将 `list_subagent_models` 改为 `list_models`。源码自带的 `ask-all` 与 `dev-flow` 已迁移。咨询调用应删除 `profile`、`read_only` 和 `max_depth`，发现调用应删除 `model`。旧工具名和旧参数都会明确报错。
+把自定义 Profile 中用于自由咨询的 `subagent` 或 `consult` 手动改为 `delegate`。把 `list_subagent_models` 改为 `list_models`，并删除发现调用的 `model` 参数。同步修改自定义 Skill 与提示词。源码自带的 `ask-all` 和 `dev-flow` 已使用新协议。
 
-原来通过 `read_only=False` 委派的写操作，应由主会话执行或交给宿主注册并授权的可写固定角色。需要指定独立 Profile 时，可由宿主通过 `AgentTool` 绑定。旧会话 JSON 仍可读取，历史调用和结果保留原始记录。若当前 Profile 仍配置旧工具名，开始新一轮或派发固定角色时会提示更新 Profile，修改后即可继续对话。
+原有固定角色白名单继续填写 `agent_<名称>`。模型调用改成 `delegate(task=..., agent="agent_<名称>")`。自由咨询省略 `agent`，只允许 `task`、`gateway`、`model` 和 `reasoning_effort`。原来通过 `read_only=False` 委派的写操作由主会话执行，或交给宿主注册并授权的可写角色。宿主调用 `engine.execute_tool()` 时，固定角色仍以真实工具名寻址，参数字典改用 `task`。
 
-直接导入工具的 Python 代码改用 `from vnag.tools.subagent_tools import consult, list_models`。原有的 `run_subagent` 和 `list_subagent_models` 不再提供别名。
+直接导入工具的 Python 代码改用 `from vnag.tools.subagent_tools import delegate, list_models`。旧工具名无内置别名，旧会话 JSON 保留原调用名、参数、结果和 ID，可以继续打开。已有对话保留创建时的系统提示。如果模型续聊时仍尝试 `consult`，请在完成重新授权后新建会话，以使用新的工具提示。
+
+引擎加载缺少 `tool_contract` 标记的磁盘 Profile 时，会忽略其中的 `consult`、`subagent`、`list_subagent_models` 和 `delegate`，并通过网关日志提示重新授权。其他权限照常加载，磁盘文件保持原样。请核对实际注册的工具后重新授权并保存 Profile。新 Profile 的 `tool_contract` 默认为 `1`，可显式授权与这三个旧名同名的自定义工具。没有注册同名工具时，新白名单中的旧名会在发出模型请求前报错。
 
 ### 工具参数坏 JSON 不再静默变空字典
 

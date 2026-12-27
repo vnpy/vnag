@@ -36,9 +36,10 @@ from vnag.acp.protocol import (
 from vnag.acp.server import AcpServer
 from vnag.acp.transport import StdioJsonRpcTransport
 from vnag.acp.updates import AcpTurnTracer, sanitize_tool_input
+from vnag.agent import AgentTool
 from vnag.compaction import LENGTH_CONTINUATION_PROMPT
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
-from vnag.engine import AgentEngine
+from vnag.engine import AgentEngine, TaskManager
 from vnag.gateway import BaseGateway
 from vnag.mcp import McpManager
 from vnag.object import (
@@ -46,9 +47,11 @@ from vnag.object import (
     Delta,
     Message,
     ModelInfo,
+    Profile,
     Request,
     Response,
     ToolCall,
+    ToolError,
     ToolResult,
     ToolSchema,
     Usage,
@@ -191,7 +194,9 @@ class _AcpTestHarness:
             frame: dict[str, Any] = json.loads(line.decode("utf-8"))
             if "method" in frame and "id" not in frame:
                 if frame["method"] == "session/update":
-                    self.updates.append(frame["params"])
+                    with self._resp_cond:
+                        self.updates.append(frame["params"])
+                        self._resp_cond.notify_all()
                 continue
             if "method" in frame and "id" in frame:
                 req_id = frame["id"]
@@ -242,13 +247,33 @@ class _AcpTestHarness:
         frame = self.wait_response(req_id, timeout=timeout)
         if "error" in frame:
             raise AssertionError(f"RPC {method} 返回错误: {frame['error']}")
-        return frame["result"]
+
+        result: dict[str, Any] = frame["result"]
+        return result
+
+    def wait_update(
+        self, session_id: str, event: str, *, tool_call_id: str | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + 5.0
+        with self._resp_cond:
+            while True:
+                for params in self.updates:
+                    update: dict[str, Any] = params["update"]
+                    if params["sessionId"] == session_id and update["sessionUpdate"] == event and (
+                        tool_call_id is None or update.get("toolCallId") == tool_call_id
+                    ):
+                        return update
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"等待 session/update 超时: {session_id}, {event}")
+                self._resp_cond.wait(timeout=remaining)
 
     def request_expect_error(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         req_id = self.send_request_async(method, params)
         frame = self.wait_response(req_id)
         assert "error" in frame, f"期望 {method} 报错，实际返回: {frame}"
-        return frame["error"]
+        error: dict[str, Any] = frame["error"]
+        return error
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         self._send_raw({"jsonrpc": "2.0", "method": method, "params": params or {}})
@@ -273,6 +298,8 @@ def _build_engine(
     tmp_path: Path,
     scripts_a: list[Any] | None = None,
     scripts_b: list[Any] | None = None,
+    *,
+    task_manager: TaskManager | None = None,
 ) -> tuple[AgentEngine, _ScriptGateway, _ScriptGateway]:
     gw_a = _ScriptGateway(
         "DeepSeek",
@@ -312,7 +339,9 @@ def _build_engine(
         scripts=scripts_b,
     )
     home_dir = tmp_path / "vnag_home"
-    engine = AgentEngine(gw_a, gateway_name="DeepSeek", home_dir=home_dir, mcp_configs={})
+    engine = AgentEngine(
+        gw_a, gateway_name="DeepSeek", home_dir=home_dir, mcp_configs={}, task_manager=task_manager,
+    )
     engine.add_gateway("Ollama", gw_b)
     engine.init()
     return engine, gw_a, gw_b
@@ -400,6 +429,276 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
         engine.close()
 
 
+def _acp_prompt(session_id: str, text: str) -> dict[str, Any]:
+    return {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}
+
+
+def _call_delta(call_id: str, name: str, **arguments: Any) -> Delta:
+    call = ToolCall(id=call_id, name=name, arguments=arguments)
+    return Delta(id=f"response-{call_id}", tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS)
+
+
+def _last_rpc_text(harness: _AcpTestHarness, session_id: str) -> str:
+    reply = next(
+        params["update"]["content"]["text"]
+        for params in reversed(harness.updates)
+        if params["sessionId"] == session_id and params["update"]["sessionUpdate"] == "agent_message_chunk"
+    )
+    assert isinstance(reply, str)
+    return reply
+
+
+def test_background_commands_and_completion_are_session_scoped(tmp_path: Path) -> None:
+    started, release = threading.Event(), threading.Event()
+    front_started, release_front = threading.Event(), threading.Event()
+    next_started, release_next = threading.Event(), threading.Event()
+    secret_result = "后台分析正文"
+
+    def child(_request: Request) -> Generator[Delta]:
+        started.set()
+        assert release.wait(5)
+        yield Delta(id="child", content=secret_result, finish_reason=FinishReason.STOP)
+
+    def foreground(_request: Request, entered: threading.Event, unblocked: threading.Event) -> Generator[Delta]:
+        entered.set()
+        assert unblocked.wait(5)
+        yield Delta(id="front", content="继续对话", finish_reason=FinishReason.STOP)
+
+    def cancellable(request: Request) -> Generator[Delta]:
+        yield from foreground(request, front_started, release_front)
+
+    def next_prompt(request: Request) -> Generator[Delta]:
+        yield from foreground(request, next_started, release_next)
+
+    submission = _call_delta("analysis", "delegate", task="分析", gateway="Ollama", model="qwen3:32b", background=True)
+    manager = TaskManager()
+    engine, primary, peer = _build_engine(
+        tmp_path, [[submission], [Delta(id="ack", content="已受理", finish_reason=FinishReason.STOP)],
+                   cancellable, next_prompt], [child], task_manager=manager,
+    )
+    harness = _AcpTestHarness(engine)
+    try:
+        sid = harness.request("session/new", {"cwd": str(tmp_path)})["sessionId"]
+        other = harness.request("session/new", {"cwd": str(tmp_path)})["sessionId"]
+        commands = harness.wait_update(sid, "available_commands_update")["availableCommands"]
+        assert {cmd["name"] for cmd in commands} == {"tasks", "cancel"}
+        assert harness.request("session/prompt", _acp_prompt(sid, "/tasks"))["stopReason"] == "end_turn"
+        assert "暂无后台任务" in _last_rpc_text(harness, sid)
+        assert not engine.list_persisted_sessions() and not primary.requests
+
+        assert harness.request("session/prompt", _acp_prompt(sid, "后台分析"))["stopReason"] == "end_turn"
+        assert started.wait(5)
+        task, = manager.list_tasks(sid)
+        snapshot_agent = engine.get_agent(sid)
+        assert snapshot_agent is not None
+        snapshot = snapshot_agent.session.model_dump_json()
+        short_id = task.task_id[:8]
+        assert harness.request("session/prompt", _acp_prompt(sid, "/tasks"))["stopReason"] == "end_turn"
+        assert short_id in _last_rpc_text(harness, sid) and "运行中" in _last_rpc_text(harness, sid)
+        for command in ("/tasks", "/cancel"):
+            harness.request("session/prompt", _acp_prompt(other, f"{command} {short_id}"))
+            assert "不存在" in _last_rpc_text(harness, other)
+        assert len(primary.requests) == 2 and len(peer.requests) == 1
+        assert snapshot_agent.session.model_dump_json() == snapshot
+
+        front = harness.send_request_async("session/prompt", _acp_prompt(sid, "前台轮"))
+        assert front_started.wait(5)
+        harness.notify("session/cancel", {"sessionId": sid})
+        harness.request("session/list")
+        release_front.set()
+        assert harness.wait_response(front)["result"]["stopReason"] == "cancelled"
+        assert manager.status(sid, task.task_id).status == "running"
+
+        next_turn = harness.send_request_async("session/prompt", _acp_prompt(sid, "新的前台轮"))
+        assert next_started.wait(5)
+        release.set()
+        card = harness.wait_update(sid, "tool_call", tool_call_id=f"background-{task.task_id}")
+        assert card["status"] == "completed" and short_id in card["title"]
+        assert secret_result not in json.dumps(card, ensure_ascii=False)
+        assert all(
+            not str(item["update"].get("toolCallId", "")).startswith("background-")
+            for item in harness.updates if item["sessionId"] == other
+        )
+        release_next.set()
+        assert harness.wait_response(next_turn)["result"]["stopReason"] == "end_turn"
+        harness.request("session/prompt", _acp_prompt(sid, f"/tasks {short_id}"))
+        assert secret_result in _last_rpc_text(harness, sid)
+        assert len(primary.requests) == 4 and len(peer.requests) == 1
+    finally:
+        release.set()
+        release_front.set()
+        release_next.set()
+        harness.close()
+        engine.close()
+
+
+@pytest.mark.parametrize("stage", ["role", "background", "submit"])
+def test_cancel_during_background_workspace_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    checking, release = threading.Event(), threading.Event()
+
+    def check_workspace(policy: object, cwd: Path) -> bool:
+        checking.set()
+        assert release.wait(5)
+        return True
+
+    if stage == "role":
+        submission = _call_delta("edit", "delegate", task="编辑", agent="agent_editor", background=True)
+    else:
+        submission = _call_delta("analysis", "delegate", task="分析", gateway="Ollama", model="qwen3:32b", background=True)
+
+    manager = TaskManager()
+    engine, _, peer = _build_engine(tmp_path, [[submission]], task_manager=manager)
+    editor = Profile(name="editor", prompt="编辑", tools=["write"])
+    engine.register_tool(AgentTool(engine, editor, "qwen3:32b", gateway_name="Ollama"))
+    assert engine.add_profile(Profile(name="router", prompt="路由", tools=["delegate", "agent_editor"]))
+    harness = _AcpTestHarness(engine, default_profile="router")
+    try:
+        session_id = harness.request("session/new", {"cwd": str(tmp_path)})["sessionId"]
+        if stage == "submit":
+            agent = engine.get_agent(session_id)
+            assert agent is not None and agent.path_policy is not None
+            workspace = agent.path_policy.cwd
+            resolve = Path.resolve
+
+            def resolve_workspace(path: Path, strict: bool = False) -> Path:
+                if path is workspace:
+                    checking.set()
+                    assert release.wait(5)
+                return resolve(path, strict=strict)
+
+            monkeypatch.setattr(Path, "resolve", resolve_workspace)
+        else:
+            module = "vnag.acp.session" if stage == "role" else "vnag.cli.tasks"
+            monkeypatch.setattr(f"{module}.matches_workspace_policy", check_workspace)
+
+        turn = harness.send_request_async("session/prompt", _acp_prompt(session_id, "后台分析"))
+        assert checking.wait(5)
+
+        # 下一帧能被处理，说明取消通知没有被工作区检查阻塞。
+        harness.notify("session/cancel", {"sessionId": session_id})
+        harness.request("session/list", timeout=2)
+        release.set()
+        assert harness.wait_response(turn)["result"]["stopReason"] == "cancelled"
+        assert not manager.list_tasks(session_id) and not peer.requests and not harness.permission_requests
+    finally:
+        release.set()
+        harness.close()
+        engine.close()
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
+def test_background_lifecycle_on_cancel_command_or_session_close(tmp_path: Path, action: str) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def child(_request: Request) -> Generator[Delta]:
+        started.set()
+        assert release.wait(5)
+        yield Delta(id="late", content="迟到正文", finish_reason=FinishReason.STOP)
+
+    submission = _call_delta("analysis", "delegate", task="分析", gateway="Ollama", model="qwen3:32b", background=True)
+    manager = TaskManager()
+    engine, primary, _ = _build_engine(tmp_path, [[submission]], [child], task_manager=manager)
+    harness = _AcpTestHarness(engine)
+    try:
+        sid = harness.request("session/new", {"cwd": str(tmp_path)})["sessionId"]
+        harness.request("session/prompt", _acp_prompt(sid, "后台分析"))
+        assert started.wait(5)
+        task, = manager.list_tasks(sid)
+        card_id = f"background-{task.task_id}"
+        if action == "cancel":
+            prompt = _acp_prompt(sid, f"/cancel {task.task_id[:8]}")
+            assert harness.request("session/prompt", prompt)["stopReason"] == "end_turn"
+            assert "取消中" in _last_rpc_text(harness, sid)
+            assert manager.status(sid, task.task_id).status == "cancelling"
+            release.set()
+            card = harness.wait_update(sid, "tool_call", tool_call_id=card_id)
+            assert card["status"] == "failed" and "已取消" in card["title"]
+            assert not manager.status(sid, task.task_id).output
+        else:
+            assert harness.request("session/close", {"sessionId": sid}) == {}
+            with pytest.raises(ToolError, match="任务不存在"):
+                manager.status(sid, task.task_id)
+            release.set()
+            manager.close()
+            assert not any(params["update"].get("toolCallId") == card_id for params in harness.updates)
+        assert len(primary.requests) == 2
+    finally:
+        release.set()
+        harness.close()
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    ("permission_mode", "config_id", "value", "prompt_count"),
+    [("auto_edits", "mode", "plan", 2), ("ask", "permission", "full_auto", 1)],
+)
+def test_background_approval_handles_plan_transition_and_permission_snapshot(
+    tmp_path: Path, permission_mode: PermissionMode, config_id: str, value: str, prompt_count: int,
+) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def child(_request: Request) -> Generator[Delta]:
+        started.set()
+        assert release.wait(5)
+        yield _call_delta("write", "write", path="result.txt", content="越权后台写入")
+
+    delegated_role = _call_delta("editor", "delegate", task="写文件", agent="agent_editor", background=True)
+    forged_delegate = _call_delta("plan", "delegate", task="继续写", agent="agent_editor", background=True)
+    completion = Delta(id="ack", content="已处理", finish_reason=FinishReason.STOP)
+    manager = TaskManager()
+    engine, primary, peer = _build_engine(
+        tmp_path, [[delegated_role], [completion], [forged_delegate], [completion]],
+        [child, [completion]], task_manager=manager,
+    )
+    editor = Profile(name="editor", prompt="编辑", tools=["write"])
+    role = AgentTool(engine, editor, "qwen3:32b", gateway_name="Ollama")
+    engine.register_tool(role)
+    assert engine.add_profile(Profile(name="router", prompt="路由", tools=[role.name]))
+    harness = _AcpTestHarness(engine, default_profile="router", permission_mode=permission_mode)
+    try:
+        sid = harness.request("session/new", {"cwd": str(tmp_path)})["sessionId"]
+        assert harness.request("session/prompt", _acp_prompt(sid, "后台编辑"))["stopReason"] == "end_turn"
+        assert started.wait(5)
+        task, = manager.list_tasks(sid)
+        harness.request("session/set_config_option", {"sessionId": sid, "configId": config_id, "value": value})
+        if config_id == "mode":
+            harness.request("session/prompt", _acp_prompt(sid, "Plan 中伪造写任务"))
+            denied, = primary.requests[-1].messages[-1].tool_results
+            assert denied.is_error and "plan" in denied.content
+        release.set()
+        harness.wait_update(sid, "tool_call", tool_call_id=f"background-{task.task_id}")
+        rejected, = peer.requests[-1].messages[-1].tool_results
+        assert rejected.name == "write" and rejected.is_error
+        assert not (tmp_path / "result.txt").exists()
+        assert len(harness.permission_requests) == 1
+        assert len(primary.requests) == prompt_count * 2 and len(manager.list_tasks(sid)) == 1
+    finally:
+        release.set()
+        harness.close()
+        engine.close()
+
+
+def test_task_command_text_with_image_is_a_regular_acp_prompt(tmp_path: Path) -> None:
+    engine, primary, _ = _build_engine(tmp_path, task_manager=TaskManager())
+    harness = _AcpTestHarness(engine, enable_image=True)
+    try:
+        sid = harness.request("session/new", {"cwd": str(tmp_path)})["sessionId"]
+        prompt = _acp_prompt(sid, "/tasks")
+        prompt["prompt"].append({
+            "type": "image", "mimeType": "image/png", "data": base64.b64encode(_make_png_1x1()).decode(),
+        })
+        assert harness.request("session/prompt", prompt)["stopReason"] == "end_turn"
+        request, = primary.requests
+        message = request.messages[-1]
+        assert message.content == "/tasks"
+        assert message.attachments[0].kind == AttachmentKind.IMAGE
+    finally:
+        harness.close()
+        engine.close()
+
+
 # 2. 流式思考/正文、工具审批、空 toolCallId 保护、plan 与用量更新
 def test_prompt_streaming_permissions_plan_and_empty_tool_id(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
@@ -473,6 +772,129 @@ def test_prompt_streaming_permissions_plan_and_empty_tool_id(tmp_path: Path) -> 
         assert "agent_message_chunk" in update_types
         assert "usage_update" in update_types
     finally:
+        harness.close()
+        engine.close()
+
+
+def test_delegate_remembers_approval_per_role_and_pairs_cards(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    scripts: list[list[Delta]] = []
+    for index in range(2):
+        scripts.extend([
+            [Delta(id=f"call-{index}", tool_calls=[
+                ToolCall(id="", name="delegate", arguments={"task": "甲执行", "agent": "agent_a"}),
+                ToolCall(id="", name="delegate", arguments={"task": "乙执行", "agent": "agent_b"}),
+            ], finish_reason=FinishReason.TOOL_CALLS)],
+            [Delta(id=f"role-{index}", content="甲已完成", finish_reason=FinishReason.STOP)],
+            [Delta(id=f"root-{index}", content="完成", finish_reason=FinishReason.STOP)],
+        ])
+    engine, gateway, _ = _build_engine(tmp_path, scripts_a=scripts)
+    role = Profile(name="执行者", prompt="角色", tools=["write"])
+    for name in ("a", "b"):
+        engine.register_tool(AgentTool(engine, role, "plain-chat", name=name))
+    assert engine.add_profile(Profile(name="root", prompt="系统", tools=["agent_a", "agent_b"]))
+    harness = _AcpTestHarness(engine, default_profile="root")
+
+    def decide(params: dict[str, Any]) -> dict[str, Any]:
+        choice = "allow_always" if "agent_a" in params["toolCall"]["title"] else "reject_always"
+        return {"outcome": {"outcome": "selected", "optionId": choice}}
+
+    harness.on_permission = decide
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        for _ in range(2):
+            result = harness.request(
+                "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "执行角色任务"}]},
+            )
+            assert result["stopReason"] == "end_turn"
+
+        assert len(gateway.requests) == 6
+        for request in gateway.requests[2::3]:
+            allowed, denied = request.messages[-1].tool_results
+            assert allowed.name == denied.name == "delegate"
+            assert allowed.content == "甲已完成" and not allowed.is_error
+            assert denied.is_error
+
+        updates = [record["update"] for record in harness.updates]
+        started = [update["toolCallId"] for update in updates if update["sessionUpdate"] == "tool_call"]
+        finished = {
+            update["toolCallId"]: update["status"]
+            for update in updates
+            if update["sessionUpdate"] == "tool_call_update" and update["status"] in {"completed", "failed"}
+        }
+        approvals = [params["toolCall"] for params in harness.permission_requests]
+        assert len(approvals) == 2
+        assert [item["toolCallId"] for item in approvals] == started[:2]
+        assert all(name in item["title"] for item, name in zip(approvals, ("agent_a", "agent_b"), strict=True))
+        assert len(finished) == len(set(started)) == 4
+        assert [finished[call_id] for call_id in started] == ["completed", "failed"] * 2
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_acp_delegate_progress_updates_fast_card_before_batch_settles(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    slow_can_finish = threading.Event()
+
+    def slow_stream(_request: Request) -> Generator[Delta]:
+        assert slow_can_finish.wait(6.0)
+        yield Delta(id="slow", content="慢任务结果", finish_reason=FinishReason.STOP)
+
+    calls = [
+        ToolCall(id="duplicate", name="delegate", arguments={"task": "慢任务", "gateway": "Ollama", "model": "qwen3:32b"}),
+        ToolCall(id="duplicate", name="delegate", arguments={"task": "快任务", "gateway": "Review", "model": "review-model"}),
+    ]
+    engine, gateway, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            [Delta(id="dispatch", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)],
+            [Delta(id="answer", content="汇总完成", finish_reason=FinishReason.STOP)],
+        ],
+        scripts_b=[slow_stream],
+    )
+    engine.add_gateway(
+        "Review",
+        _ScriptGateway("Review", [], [[Delta(id="fast", content="快任务结果", finish_reason=FinishReason.STOP)]]),
+    )
+    assert engine.add_profile(Profile(name="review", prompt="系统", tools=["delegate"]))
+    harness = _AcpTestHarness(engine, default_profile="review")
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        req_id = harness.send_request_async(
+            "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "执行审查"}]},
+        )
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if any("子任务已完成" in record["update"].get("title", "") for record in harness.updates):
+                break
+            time.sleep(0.01)
+
+        updates = [record["update"] for record in harness.updates]
+        cards = [update["toolCallId"] for update in updates if update["sessionUpdate"] == "tool_call"]
+        assert len(cards) == 2 and cards[0] != cards[1]
+        fast, = [update for update in updates if "子任务已完成" in update.get("title", "")]
+        assert fast["toolCallId"] == cards[1] and fast["status"] == "in_progress"
+        assert "Review/review-model" in fast["title"]
+        assert "快任务" not in fast["title"]
+        assert not any(update.get("status") in {"completed", "failed"} for update in updates)
+        assert len(gateway.requests) == 1
+
+        slow_can_finish.set()
+        assert harness.wait_response(req_id)["result"]["stopReason"] == "end_turn"
+        settled = [
+            record["update"]["toolCallId"]
+            for record in harness.updates
+            if record["update"].get("status") == "completed"
+        ]
+        assert settled == cards
+        assert [result.content for result in gateway.requests[1].messages[-1].tool_results] == ["慢任务结果", "快任务结果"]
+    finally:
+        slow_can_finish.set()
         harness.close()
         engine.close()
 
@@ -620,7 +1042,7 @@ def test_ask_user_elicitation_form_and_capability_gating(tmp_path: Path) -> None
         ],
         [Delta(id="n3", content="已处理", finish_reason=FinishReason.STOP)],
     ]
-    replies = [
+    replies: list[dict[str, Any]] = [
         {"action": "decline"},
         {"action": "accept", "content": {"answer": "越界答案"}},
     ]
@@ -662,7 +1084,7 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
                     ),
                     ToolCall(id="c2", name="write", arguments={"path": "hack.txt", "content": "bad"}),
                     ToolCall(id="c-models", name="list_models", arguments={}),
-                    ToolCall(id="c-consult", name="consult", arguments={"task": "分析改动"}),
+                    ToolCall(id="c-delegate", name="delegate", arguments={"task": "分析改动"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -681,7 +1103,7 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         initial_sys = gw.requests[0].messages[0].content
         initial_tools = [s.name for s in gw.requests[0].tool_schemas]
         assert "[Plan 只读规划模式]" not in initial_sys
-        assert {"consult", "list_models"} <= set(initial_tools)
+        assert {"delegate", "list_models"} <= set(initial_tools)
 
         # 对话后切入 plan 模式：messages[0] 与 tool_schemas 保持完全稳定（保护前缀缓存），改为尾部追加模式覆盖消息
         harness.request("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": "plan"})
@@ -697,9 +1119,9 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         assert by_name["read"].is_error is False
         assert by_name["write_todos"].is_error is False
         assert by_name["write"].is_error is True
-        models, consult = by_name["list_models"], by_name["consult"]
+        models, delegate = by_name["list_models"], by_name["delegate"]
         assert not models.is_error and "已注册网关" in models.content
-        assert consult.is_error and "plan 只读规划模式" in consult.content
+        assert delegate.is_error and "plan 只读规划模式" in delegate.content
         assert any(u["update"]["sessionUpdate"] == "plan" for u in harness.updates)
 
         # 切回 default 模式：messages[0] 与 tool_schemas 仍保持不变，尾部追加退出 Plan 模式覆盖消息
@@ -1042,7 +1464,7 @@ def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> Non
         on_transport_error=lambda: None,
     )
     tracer.begin_turn()
-    parent_call = ToolCall(id="parent-1", name="consult", arguments={"task": "分析改动"})
+    parent_call = ToolCall(id="parent-1", name="delegate", arguments={"task": "分析改动"})
     tracer.on_tool_start(parent_call)
     assert updates[-1]["kind"] == "think"
     assert updates[-1]["title"] == "只读咨询: 分析改动"
@@ -1057,7 +1479,7 @@ def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> Non
     # 同名空 ID 咨询在嵌套上下文中也要获得独立 ID。
     from vnag.tools.subagent_tools import SubagentContext, use_subagent_context
 
-    empty_parent = ToolCall(id="", name="consult", arguments={"task": "outer"})
+    empty_parent = ToolCall(id="", name="delegate", arguments={"task": "outer"})
     tracer.on_tool_start(empty_parent)
     empty_parent_id = tracer.current_tool_call_id(empty_parent)
     engine, _, _ = _build_engine(tmp_path / "sub_iso")
@@ -1071,7 +1493,7 @@ def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> Non
             depth=1,
         )
         with use_subagent_context(nested_ctx):
-            empty_child = ToolCall(id="", name="consult", arguments={"task": "inner"})
+            empty_child = ToolCall(id="", name="delegate", arguments={"task": "inner"})
             empty_child_id = tracer.current_tool_call_id(empty_child)
         assert empty_child_id != empty_parent_id
         assert "-sub" in empty_child_id
@@ -1121,6 +1543,8 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 tool_calls=[
                     ToolCall(id="", name="read", arguments={"path": "a.txt"}),
                     ToolCall(id="", name="read", arguments={"path": "b.txt"}),
+                    ToolCall(id="", name="delegate", arguments={"task": "分析"}),
+                    ToolCall(id="", name="delegate", arguments={"task": "修订", "agent": "agent_editor"}),
                     ToolCall(id="legacy", name="subagent", arguments={"task": "旧分析", "read_only": True}),
                 ],
             ),
@@ -1130,6 +1554,8 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
                 tool_results=[
                     ToolResult(id="", name="read", content="content A"),
                     ToolResult(id="", name="read", content="content B"),
+                    ToolResult(id="", name="delegate", content="分析结果"),
+                    ToolResult(id="", name="delegate", content="修订结果"),
                     ToolResult(id="legacy", name="subagent", content="旧分析结果"),
                 ],
             ),
@@ -1162,8 +1588,10 @@ def test_session_load_replay_empty_tool_ids_continuation_and_image_attachments(t
 
         tool_starts = [u["update"] for u in harness2.updates if u["update"]["sessionUpdate"] == "tool_call"]
         tool_ends = [u["update"] for u in harness2.updates if u["update"]["sessionUpdate"] == "tool_call_update"]
-        assert len(tool_starts) == len(tool_ends) == 3
-        assert {e["toolCallId"] for e in tool_ends} == {s["toolCallId"] for s in tool_starts}
+        assert len(tool_starts) == len(tool_ends) == 5
+        assert [e["toolCallId"] for e in tool_ends] == [s["toolCallId"] for s in tool_starts]
+        assert "只读咨询" in tool_starts[2]["title"] and tool_starts[2]["kind"] == "think"
+        assert "agent_editor" in tool_starts[3]["title"] and tool_starts[3]["kind"] == "other"
         assert "subagent" in tool_starts[-1]["title"]
         assert tool_starts[-1]["rawInput"] == {"task": "旧分析", "read_only": True}
         assert tool_ends[-1]["content"][0]["content"]["text"] == "旧分析结果"
@@ -1336,16 +1764,19 @@ def test_mcp_bridge_validation_and_session_isolation(tmp_path: Path, monkeypatch
             )
             self.closed = False
 
-        def wait_until_ready(self, timeout: float = 30.0) -> bool:
+        def wait_until_ready(self, *, timeout: float | None = None) -> bool:
             return True
 
         def list_tools(self) -> list[ToolSchema]:
             return [self._schema]
 
-        def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
+        def execute_tool(
+            self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None,
+            exact_only: bool = False, cancel_check: Callable[[], bool] | None = None,
+        ) -> str:
             return f"ran:{tool_name}"
 
-        def close(self) -> None:
+        def close(self, *, timeout: float | None = None) -> None:
             self.closed = True
 
     engine, gw, _ = _build_engine(
@@ -1481,10 +1912,17 @@ def test_inline_image_validation_and_subprocess_stdout_purity(tmp_path: Path) ->
     stdout_bytes, _stderr_bytes = proc.communicate(payload, timeout=15)
     assert proc.returncode == 0
     lines = [line for line in stdout_bytes.decode("utf-8").splitlines() if line.strip()]
-    assert len(lines) == 2
+    assert len(lines) == 3
     parsed_frames = [json.loads(line) for line in lines]
-    assert parsed_frames[0]["id"] == 1 and parsed_frames[0]["result"]["protocolVersion"] == 1
-    assert parsed_frames[1]["id"] == 2 and "sessionId" in parsed_frames[1]["result"]
+    responses = {frame["id"]: frame["result"] for frame in parsed_frames if "id" in frame}
+    assert responses[1]["protocolVersion"] == 1
+    new_index = next(i for i, frame in enumerate(parsed_frames) if frame.get("id") == 2)
+    notice_index, = (i for i, frame in enumerate(parsed_frames) if frame.get("method") == "session/update")
+    assert new_index < notice_index
+    notice = parsed_frames[notice_index]["params"]
+    assert notice["sessionId"] == responses[2]["sessionId"]
+    assert notice["update"]["sessionUpdate"] == "available_commands_update"
+    assert {cmd["name"] for cmd in notice["update"]["availableCommands"]} == {"tasks", "cancel"}
 
 
 # 17. session/delete 附件目录安全清理：拒绝路径穿越、符号链接别名与 Fail-Loud 删盘报错

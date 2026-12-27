@@ -100,7 +100,7 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 
 用户工具文件里以模块级变量形式定义的 `LocalTool`（包括 `@tool` 装饰后的函数）会被注册。也可以像 Demo 一样直接调用 `engine.register_tool(divide)`。
 
-注册了工具不等于 Agent 能用：`Profile.tools` 是白名单，`TaskAgent` 只把白名单内的工具 Schema 发给模型，模型越权调用白名单外的工具会被拒绝并收到可用工具清单（`TaskAgent._evaluate_tool_access`）。
+`Profile.tools` 决定本会话的授权。对于普通工具，`TaskAgent` 按白名单下发 Schema。对于子代理，它把自由咨询和获准的固定角色合成一份 `delegate` 定义。调用时按实际工具或委派目标检查白名单，越权调用会得到错误结果。
 
 ## 关键帧：一次调用的三种结局
 

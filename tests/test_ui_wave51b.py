@@ -356,6 +356,45 @@ def test_live_and_reloaded_history_match(qtbot: Any, tmp_path: Path, scenario: s
             engine.close()
 
 
+@pytest.mark.parametrize("call_id", ["", "repeated"], ids=["empty", "duplicate"])
+def test_delegation_history_keeps_arguments_for_each_occurrence(
+    qtbot: Any, tmp_path: Path, call_id: str,
+) -> None:
+    engine = AgentEngine(_FakeUiGateway(), home_dir=tmp_path)
+    engine.init()
+    profile = engine.get_profile("聊天助手")
+    assert profile is not None
+    agent = engine.create_agent(profile)
+    arguments = [{"task": "分析"}, {"task": "修订", "agent": "agent_editor"}]
+    agent.messages.extend([
+        Message(role=Role.USER, content="检查"),
+        Message(role=Role.ASSISTANT, tool_calls=[
+            ToolCall(id=call_id, name="delegate", arguments=options) for options in arguments
+        ]),
+        Message(role=Role.USER, tool_results=[
+            ToolResult(id=call_id, name="delegate", content="完成"),
+            ToolResult(id=call_id, name="delegate", content="拒绝", is_error=True),
+        ]),
+    ])
+    widget = AgentWidget(engine, agent, lambda: None)
+    try:
+        history = widget.history_widget
+        qtbot.waitUntil(lambda: history.page_loaded)
+        widget.display_history()
+        captured: list[str] = []
+        history.page().runJavaScript(
+            "JSON.stringify([...document.querySelectorAll('pre.tool-arg-detail')].map(el => JSON.parse(el.textContent)))",
+            captured.append,
+        )
+        qtbot.waitUntil(lambda: bool(captured))
+        assert json.loads(captured[0]) == arguments
+    finally:
+        widget.close()
+        widget.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(widget, QtCore.QEvent.Type.DeferredDelete)
+        engine.close()
+
+
 def test_stream_worker_title_order_error_isolation_and_queued_cancellation(
     qtbot: Any,
     tmp_path: Path,

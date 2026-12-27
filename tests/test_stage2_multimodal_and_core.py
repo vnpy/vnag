@@ -171,7 +171,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
     assert "read_image" in mgr.tools
     assert mgr.tools["read_image"].concurrency_safe is True
 
-    # 直接执行保留中文名称，注册时显式提供 ASCII 工具 ID。
+    # 中文 Profile 使用显式的 ASCII 角色 ID。
     gw: _ScriptedGateway = _ScriptedGateway(
         steps=[
             [Delta(id="direct", content="直接执行", finish_reason=FinishReason.STOP)],
@@ -181,27 +181,27 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
     engine: AgentEngine = AgentEngine(gw, home_dir=tmp_path / "home")
     engine.init()
     sub_profile: Profile = Profile(name="子助手", prompt="你是子助手", tools=[])
-    unnamed = AgentTool(engine, sub_profile, model="mock-model")
-    assert unnamed.name == "agent_子助手"
-    assert unnamed.execute("检查") == "直接执行"
     with pytest.raises(ValueError, match="ASCII"):
-        engine.register_tool(unnamed)
-    assert not engine.has_tool(unnamed.name)
+        AgentTool(engine, sub_profile, model="mock-model")
+    assert not engine.has_tool("agent_子助手")
 
-    sub_tool: AgentTool = AgentTool(engine, sub_profile, model="mock-model", name="helper")
+    sub_tool = AgentTool(engine, sub_profile, model="mock-model", name="helper")
+    assert sub_tool.run("检查") == "直接执行"
     engine.register_tool(sub_tool)
     engine.register_tool(sub_tool)
     with pytest.raises(ValueError, match="工具名称冲突"):
         engine.register_tool(AgentTool(engine, sub_profile, model="mock-model", name="helper"))
 
     local_tool = engine.get_local_tool(sub_tool.name)
-    assert isinstance(local_tool, LocalTool)
-    assert engine.get_local_schemas()[sub_tool.name] == sub_tool.get_schema() == local_tool.get_schema()
+    assert isinstance(local_tool, LocalTool) and local_tool is sub_tool
+    assert engine.get_local_schemas()[sub_tool.name] == sub_tool.get_schema()
     assert "子助手" in local_tool.description
+    assert not engine.is_tool_concurrency_safe(sub_tool.name)
+    local_tool.concurrency_safe = True
     assert not engine.is_tool_concurrency_safe(sub_tool.name)
 
     result: ToolResult = engine.execute_tool(
-        ToolCall(id="c1", name="agent_helper", arguments={"prompt": "检查"})
+        ToolCall(id="c1", name="agent_helper", arguments={"task": "检查"})
     )
     assert result.is_error is False
     assert result.content == "子代理答复"
@@ -227,6 +227,8 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
         "file_image.py",
         "file_patch.py",
         "file_search.py",
+        "subagent_progress.py",
+        "task_manager.py",
         "web_search.py",
     }
 

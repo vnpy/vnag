@@ -1,8 +1,9 @@
 """框架核心数据模型定义（消息、请求/响应、流式块、工具、配置与会话）。"""
 
 
-from collections.abc import Mapping
-from typing import Any, Self
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
@@ -46,6 +47,34 @@ class Usage(BaseModel):
     def total_input_tokens(self) -> int:
         """返回含缓存读写在内的总输入 token 数。"""
         return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    def add(self, incoming: Self) -> None:
+        """将一帧用量按四个互不重叠的分桶累加到当前统计。"""
+        self.input_tokens += incoming.input_tokens
+        self.output_tokens += incoming.output_tokens
+        self.cache_read_tokens += incoming.cache_read_tokens
+        self.cache_write_tokens += incoming.cache_write_tokens
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentProgress:
+    """直接子会话的运行进度。用父轮、推理步和调用下标定位，不包含任务或回答。"""
+
+    session_id: str
+    turn_id: str
+    step: int  # 父轮推理步，从 1 开始
+    call_index: int  # 本步全部工具调用的下标，从 0 开始
+    call_id: str
+    name: str  # 实际执行目标
+    child_id: str
+    gateway: str
+    model: str
+    status: Literal["started", "completed", "failed", "cancelled"]
+    elapsed_ms: int = 0
+    usage: Usage | None = None  # 仅汇总该子会话自身收到的用量帧
+
+
+type SubagentProgressCallback = Callable[[SubagentProgress], None]
 
 
 class Request(BaseModel):
@@ -119,7 +148,7 @@ class ToolCall(BaseModel):
     name: str
     arguments: dict[str, Any]
     raw_arguments: str | None = Field(default=None, exclude=True)  # 仅在进程内保留原始坏 JSON 参数供诊断，不落盘持久化
-    parse_error: str | None = None  # 工具参数 JSON 解析失败原因；非空时引擎跳过执行并回传协议错误
+    parse_error: str | None = None  # 工具参数解析或委派协议错误；非空时引擎跳过执行并回传协议错误
 
 
 class ToolResult(BaseModel):
@@ -145,6 +174,7 @@ class Profile(BaseModel):
     name: str
     prompt: str
     tools: list[str]  # 允许使用的工具名称白名单
+    tool_contract: Literal[1] = 1  # 标识已按统一委派协议授权的工具清单
     use_skills: bool = False  # 是否启用技能系统（注入目录并开放 get_skill 入口）
 
     temperature: float | None = None

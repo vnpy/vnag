@@ -11,6 +11,7 @@ from ..cli.bootstrap import (
     list_gateway_models,
     set_cli_value,
 )
+from ..cli.tasks import handle_task_command
 from ..compaction import resolve_model_info
 from ..gateway import sanitize_diagnostic
 from ..object import ModelInfo, Profile, SessionMeta
@@ -36,27 +37,32 @@ _VALID_PERMISSION_MODES: Final[frozenset[str]] = frozenset(mode for mode, _ in P
 _MAX_RELOAD_SKILL_PREVIEW: Final[int] = 8
 
 
-async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:  # noqa: C901
-    """执行全部 TUI 斜杠命令；忙碌期间除只读视图与退出命令外禁止修改会话状态。"""
-    command, argument = parse_slash_command(raw)
-
-    # 运行中仍放行的只读视图与退出命令
+async def _dispatch_live_command(app: "VnagApp", command: str, argument: str) -> bool:
+    """执行无需等待前台轮次结束的命令。"""
     match command:
         case "/help":
             await app._append_notice(format_help_text(), level="info")
-            return
         case "/clear":
             await app.action_clear_view()
-            return
         case "/copy":
             await _cmd_copy(app, argument)
-            return
         case "/stats":
             await _cmd_stats(app)
-            return
+        case "/tasks" | "/cancel":
+            reply = handle_task_command(app.agent, f"{command} {argument}")
+            await app._append_notice(reply or "当前引擎尚未启用后台任务。")
         case "/exit":
             await app.action_quit_app()
-            return
+        case _:
+            return False
+    return True
+
+
+async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:
+    """将命令分派至在途轮次管理或空闲会话操作。"""
+    command, argument = parse_slash_command(raw)
+    if await _dispatch_live_command(app, command, argument):
+        return
 
     if app._is_busy():
         app.notify("当前轮次正在运行，请先按 Esc/Ctrl+C 中止后再执行该命令", severity="warning")
@@ -512,13 +518,9 @@ async def _apply_profile(app: "VnagApp", profile_name: str) -> None:
 
 
 async def _cmd_fork(app: "VnagApp", arg: str) -> None:
-    """调用 `agent.fork()` 创建分支会话并立即切换过去。"""
+    """创建分支会话并在切换后接管其界面钩子。"""
     try:
-        child: TaskAgent = app.agent.fork(
-            name=arg or None,
-            save=True,
-            path_policy=_build_path_policy(app),
-        )
+        child = app._hooks.fork(name=arg or None, path_policy=_build_path_policy(app))
     except Exception as exc:
         await app._append_notice(sanitize_diagnostic(f"分叉会话失败: {exc}"), level="error")
         return

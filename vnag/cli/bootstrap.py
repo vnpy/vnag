@@ -9,7 +9,7 @@ from typing import Any, Final
 from ..agent import TaskAgent
 from ..catalog import list_static_models
 from ..compaction import resolve_model_info
-from ..engine import AgentEngine
+from ..engine import AgentEngine, TaskManager
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways import get_gateway_class, get_gateway_names
 from ..mcp import McpServerConfig
@@ -321,10 +321,12 @@ def bootstrap_engine(
     mcp_configs: Mapping[str, McpServerConfig] | None = None,
     path_policy: PathPolicy | None = None,
     on_warning: Callable[[str], None] | None = None,
+    background_tasks: bool = False,
 ) -> tuple[AgentEngine, str]:
     """
     以固定可信 `home_dir` 无头初始化 `AgentEngine` 并自动注册所有已配置厂商网关。
 
+    接受跨轮请求的交互宿主可开启后台委派，单次命令默认关闭。
     `mcp_configs=None` 时加载 `home_dir` 下的全局 MCP 配置（CLI/TUI 使用）；
     传 `mcp_configs={}` 时跳过全局 MCP（ACP 按会话挂载客户端 MCP 时使用）。
     """
@@ -350,6 +352,7 @@ def bootstrap_engine(
         home_dir=home_dir,
         path_policy=path_policy,
         mcp_configs=mcp_configs,
+        task_manager=TaskManager() if background_tasks else None,
     )
 
     for candidate in get_gateway_names():

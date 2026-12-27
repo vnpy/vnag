@@ -1,5 +1,5 @@
 """
-演示通过 AgentTool 将子智能体封装为工具并供主智能体调用的 Multi-Agent 协作模式。
+演示宿主注册固定翻译角色，主智能体通过 delegate 派发翻译任务。
 
 运行前请在 .vnag/connect_openai.json 中配置接口参数。
 """
@@ -22,7 +22,7 @@ def _stream_print(agent: TaskAgent, prompt: str) -> None:
 
 
 def main() -> None:
-    """初始化引擎并演示通过 AgentTool 实现主从多智能体协作。"""
+    """注册固定翻译角色并引导主智能体通过 delegate 调用。"""
     setting: dict[str, Any] = load_json("connect_openai.json")
     if not setting:
         print("错误：未找到有效的 connect_openai.json 配置文件。")
@@ -45,7 +45,7 @@ def main() -> None:
 
         model_name: str = "qwen/qwen-max"
 
-        # 创建专职翻译的子智能体并封装为 agent_translator 工具
+        # 注册专职翻译角色，绑定固定 Profile 和模型。
         sub_profile = Profile(
             name="翻译助手",
             prompt="你是一个专业的翻译助手，擅长中英文互译。请根据用户的请求进行翻译，只返回翻译结果，不要添加额外的解释。",
@@ -64,13 +64,13 @@ def main() -> None:
         engine.register_tool(translator_tool)
 
         all_tools: list[ToolSchema] = engine.get_tool_schemas()
-        print(f"\n注册 AgentTool 后可用工具数量: {len(all_tools)}")
+        print(f"\n宿主本地工具目录数量: {len(all_tools)}")
 
-        # 创建主控智能体并授权调用 agent_translator
+        # 只授予固定角色权限，模型通过 delegate 选择该角色。
         main_profile = Profile(
             name="主控智能体",
-            prompt="你是一个智能助手，当用户需要翻译时，请调用翻译助手工具来完成任务。",
-            tools=["agent_translator"],
+            prompt="用户需要翻译时，调用 delegate，指定 agent 为 agent_translator，并在 task 里提供原文和目标语言。",
+            tools=[translator_tool.name],
             temperature=0,
             max_tokens=10000,
             max_iterations=5,

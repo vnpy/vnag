@@ -59,6 +59,17 @@ vnag.engine
    :members:
    :show-inheritance:
 
+后台任务
+~~~~~~~~
+
+通过 ``AgentEngine(task_manager=...)`` 启用。模型通过 ``delegate`` 创建任务，宿主通过完成回调取得 ``TaskReport``。
+
+.. autoclass:: vnag.engine.TaskManager
+   :members: list_tasks, subscribe, status, wait, cancel, request_close, close
+
+.. autoclass:: vnag.engine.TaskReport
+   :members:
+
 vnag.agent
 ~~~~~~~~~~
 

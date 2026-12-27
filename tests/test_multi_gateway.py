@@ -615,7 +615,7 @@ def test_agent_tool_optional_gateway_and_error_isolation(tmp_path: Path) -> None
     engine.register_tool(ds_tool)
     engine.add_gateway("DeepSeek", deepseek)
 
-    # 3. 指定未注册网关：直接 execute 抛 ValueError 且不残留脏智能体；经 execute_tool 转 is_error=True
+    # 3. 指定未注册网关：直接 run 抛 ValueError 且不残留脏智能体；经 execute_tool 转 is_error=True
     bad_tool = AgentTool(
         engine,
         sub_profile,
@@ -626,7 +626,7 @@ def test_agent_tool_optional_gateway_and_error_isolation(tmp_path: Path) -> None
     engine.register_tool(bad_tool)
 
     res_default = engine.execute_tool(
-        ToolCall(id="c1", name=default_tool.name, arguments={"prompt": "查主网关"})
+        ToolCall(id="c1", name=default_tool.name, arguments={"task": "查主网关"})
     )
     assert res_default.is_error is False
     assert res_default.content == "主网关子代理答复"
@@ -634,7 +634,7 @@ def test_agent_tool_optional_gateway_and_error_isolation(tmp_path: Path) -> None
     assert primary.requests[0].model == "claude-sonnet-4-6"
 
     res_ds = engine.execute_tool(
-        ToolCall(id="c2", name=ds_tool.name, arguments={"prompt": "查DS网关"})
+        ToolCall(id="c2", name=ds_tool.name, arguments={"task": "查DS网关"})
     )
     assert res_ds.is_error is False
     assert res_ds.content == "DeepSeek子代理答复"
@@ -643,11 +643,11 @@ def test_agent_tool_optional_gateway_and_error_isolation(tmp_path: Path) -> None
 
     agent_count_before_bad: int = len(engine.get_all_agents())
     with pytest.raises(ValueError, match="未注册"):
-        bad_tool.execute("不应创建子会话")
+        bad_tool.run("不应创建子会话")
     assert len(engine.get_all_agents()) == agent_count_before_bad
 
     res_bad = engine.execute_tool(
-        ToolCall(id="c3", name=bad_tool.name, arguments={"prompt": "查缺失网关"})
+        ToolCall(id="c3", name=bad_tool.name, arguments={"task": "查缺失网关"})
     )
     assert res_bad.is_error is True
     assert "Ghost" in res_bad.content

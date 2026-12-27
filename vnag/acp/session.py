@@ -9,6 +9,7 @@
 import base64
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from functools import partial
 import hashlib
 import ntpath
 import os
@@ -19,6 +20,7 @@ from typing import Any, Final, Self
 
 from ..agent import TaskAgent
 from ..cli.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
+from ..cli.tasks import background_approval
 from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
 from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from ..engine import AgentEngine
@@ -56,13 +58,17 @@ from .protocol import (
     INVALID_PARAMS,
     RESOURCE_NOT_FOUND,
     AcpRpcError,
+    extract_permission_option,
 )
+from .tasks import subscribe_task_notices, task_command_output, task_commands_update
 from .transport import StdioJsonRpcTransport
 from .updates import (
     AcpTurnTracer,
     build_recovery_summary,
+    build_usage_payload,
     classify_tool_kind,
     describe_tool_call,
+    extract_default_title,
     extract_latest_plan,
     extract_tool_locations,
     format_tool_output_text,
@@ -73,15 +79,6 @@ from .updates import (
 # 初筛 base64 字符集与填充格式（拒绝空白与非规范填充），后续由 b64decode 复核
 _CANONICAL_BASE64_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
-)
-# 从宿主封装的首轮 prompt 中剥离 `<t3_code_instructions>` 与提取 `<user_request>`
-_USER_REQUEST_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"<user_request>\s*(.*?)\s*</user_request>",
-    re.DOTALL,
-)
-_HOST_INSTRUCTIONS_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^\s*<t3_code_instructions>.*?</t3_code_instructions>\s*",
-    re.DOTALL,
 )
 
 _IMAGE_MIME_TO_EXT: Final[dict[str, str]] = {
@@ -232,12 +229,22 @@ class AcpSession:
         )
         self.agent.approve = self._approve_tool
         self.agent.ask_handler = self._handle_ask_user
+        self.agent.on_subagent_progress = self._tracer.on_subagent_progress
+        self.agent.background_approval = self._background_approval
         self.agent.tracer = self._tracer
+        self._unsubscribe_tasks: Callable[[], None] | None = subscribe_task_notices(
+            agent, partial(self._emit_update, cancel_on_failure=False),
+        )
 
     @property
     def session_id(self) -> str:
         """返回会话唯一 ID。"""
         return self.agent.id
+
+    def announce_task_commands(self) -> None:
+        """发布当前会话的后台任务命令。"""
+        if self.agent.engine.task_manager is not None:
+            self._emit_update(task_commands_update(), cancel_on_failure=False)
 
     @classmethod
     def create_new(
@@ -492,30 +499,12 @@ class AcpSession:
     ) -> dict[str, Any]:
         """在独立工作线程执行已占位的 prompt 轮次，返回标准 ACP `PromptResponse` 字典。"""
         try:
-            # 阶段 1：前置取消校验与多模态内容块准入（准入后再次复核，防关闭/取消竞态）
-            with self._turn_lock:
-                if self._closed or cancel_event.is_set():
-                    return {"stopReason": "cancelled"}
+            prepared = self._prepare_prompt(prompt_blocks, cancel_event)
+            if prepared is None:
+                return {"stopReason": "cancelled" if cancel_event.is_set() else "end_turn"}
+            prompt_text, attachments = prepared
 
-            prompt_text, attachments = self._admit_prompt_blocks(prompt_blocks)
-
-            with self._turn_lock:
-                if self._closed or cancel_event.is_set():
-                    return {"stopReason": "cancelled"}
-                should_persist: bool = not self._persisted
-                if should_persist:
-                    self._persisted = True
-                    self.agent.save = True
-
-            # 阶段 2：首次真实 prompt 立刻开启持久化并落盘（按首条提问生成默认标题），防首轮崩溃丢会话
-            if should_persist:
-                if (
-                    not self.agent.session.name or self.agent.session.name == "默认会话"
-                ) and (snippet := _extract_default_title(prompt_text)):
-                    self.agent.session.name = snippet
-                self.agent.save_session()
-
-            # 阶段 3：消费 TaskAgent 流式输出，推送文本/思考块并归类停机原因与致命错误
+            # 消费 TaskAgent 流式输出，推送文本和思考块并归类停机原因。
             self._tracer.begin_turn()
             total_usage: Usage = Usage()
             stop_reason: str = "end_turn"
@@ -530,7 +519,7 @@ class AcpSession:
                         break
 
                     if delta.usage is not None:
-                        _accumulate_usage(total_usage, delta.usage)
+                        total_usage.add(delta.usage)
 
                     if delta.thinking:
                         self._emit_update({
@@ -580,14 +569,14 @@ class AcpSession:
                     delta_stream.close()
                 self._tracer.flush_unclosed_as_cancelled()
 
-            # 阶段 4：汇总结果（仅显式取消返回 cancelled，避免把网关异常误报为取消）
+            # 仅显式取消返回 cancelled，避免把网关异常误报为取消。
             if cancel_event.is_set():
                 return {"stopReason": "cancelled"}
             if fatal_error is not None:
                 raise AcpRpcError(INTERNAL_ERROR, fatal_error)
 
             result: dict[str, Any] = {"stopReason": stop_reason}
-            if usage_payload := _build_usage_payload(total_usage):
+            if usage_payload := build_usage_payload(total_usage):
                 result["usage"] = usage_payload
             return result
         except AcpRpcError:
@@ -609,8 +598,44 @@ class AcpSession:
                 self._pending_permissions.clear()
                 self._turn_done.set()
 
+    def _prepare_prompt(
+        self, prompt_blocks: list[dict[str, Any]], cancel_event: threading.Event,
+    ) -> tuple[str, list[Attachment]] | None:
+        """处理本地命令，或校验模型输入并提前保存首轮会话元数据。"""
+        with self._turn_lock:
+            if self._closed or cancel_event.is_set():
+                cancel_event.set()
+                return None
+
+            # 本地命令沿用前台轮的互斥规则，在首次持久化之前返回。
+            reply = task_command_output(self.agent, prompt_blocks)
+
+        if reply is not None:
+            self._emit_update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": format_tool_output_text(reply)},
+            })
+            return None
+
+        prompt_text, attachments = self._admit_prompt_blocks(prompt_blocks)
+
+        with self._turn_lock:
+            if self._closed or cancel_event.is_set():
+                cancel_event.set()
+                return None
+            should_persist = not self._persisted
+            if should_persist:
+                self._persisted = True
+                self.agent.save = True
+
+        if should_persist:
+            if self.agent.session.name in ("", "默认会话") and (snippet := extract_default_title(prompt_text)):
+                self.agent.session.name = snippet
+            self.agent.save_session()
+        return prompt_text, attachments
+
     def close(self, *, wait_timeout: float = 5.0, disable_save: bool = False) -> None:
-        """幂等关闭会话：先中止并等待在途轮次收尾、关闭会话 MCP、仅卸载内存实例保留磁盘历史。"""
+        """停止接收任务通知，等待前台收尾，取消后台后释放本会话的 MCP。"""
         with self._turn_lock:
             if self._closed:
                 return
@@ -622,6 +647,8 @@ class AcpSession:
             if disable_save:
                 self.agent.save = False
 
+        if self._unsubscribe_tasks is not None:
+            self._unsubscribe_tasks()
         self.agent.abort_stream()
 
         finished: bool = self._turn_done.wait(timeout=wait_timeout)
@@ -630,12 +657,11 @@ class AcpSession:
         with self._emit_lock:
             self._silence_updates = True
 
+        self._base_engine.release_agent(self.session_id, disable_save=disable_save or not finished)
         if self._mcp_manager is not None:
             with suppress(Exception):
                 self._mcp_manager.close()
             self._mcp_manager = None
-
-        self._base_engine.release_agent(self.session_id, disable_save=disable_save or not finished)
 
     # --- 配置查询与变更内部实现 ---
 
@@ -844,7 +870,7 @@ class AcpSession:
                 "sessionUpdate": "tool_call",
                 "toolCallId": acp_id,
                 "title": describe_tool_call(call.name, call.arguments, cwd=self.cwd),
-                "kind": classify_tool_kind(call.name),
+                "kind": classify_tool_kind(call),
                 "status": "in_progress",
                 "rawInput": sanitize_tool_input(call.arguments),
             }
@@ -989,6 +1015,16 @@ class AcpSession:
             sha256=digest,
         )
 
+    def _background_approval(self) -> Callable[[ToolCall], bool]:
+        """后台任务沿用受理时的权限，切到 Plan 或关闭后拒绝后续操作。"""
+        with self._turn_lock:
+            mode = self._permission_mode
+            denied_tools = frozenset(self._denied_tools)
+
+        # 工作区匹配会解析真实路径，移到锁外以免阻塞前台取消。
+        approval = background_approval(self.agent, permission_mode=mode, cwd=self.cwd, denied_tools=denied_tools)
+        return lambda call: not self._closed and self._mode != "plan" and approval(call)
+
     def _approve_tool(self, tool_call: ToolCall) -> bool:
         """桥接 `TaskAgent.approve`：执行 Plan 硬守卫、只读/工作区编辑策略或发起 `session/request_permission`。"""
         # ask_user 走独立 elicitation 表单通道，豁免工具审批防二次弹窗
@@ -1009,8 +1045,11 @@ class AcpSession:
 
         parent_aborted = get_cancel_check()
 
+        # 真实路径解析可能阻塞。先完成工作区检查，再持锁复核本轮是否仍能发起审批。
+        is_edit = is_workspace_edit_tool_call(self._session_engine, tool_call)
+        workspace_matched = matches_workspace_policy(self.agent.path_policy, self.cwd)
+
         approval_token: object = object()
-        auto_allowed: bool = False
         with self._turn_lock:
             if (
                 self._closed
@@ -1025,8 +1064,8 @@ class AcpSession:
             decision: PermissionDecision = evaluate_tool_permission(
                 mode,
                 is_read_only=False,
-                is_workspace_edit=is_workspace_edit_tool_call(self._session_engine, tool_call),
-                workspace_matched=matches_workspace_policy(self.agent.path_policy, self.cwd),
+                is_workspace_edit=is_edit,
+                workspace_matched=workspace_matched,
                 tool_name=tool_call.name,
                 approved_tools=self._approved_tools,
                 denied_tools=self._denied_tools,
@@ -1035,13 +1074,11 @@ class AcpSession:
                 if mode == "read_only":
                     raise ToolError("当前处于只读权限模式，禁止执行写文件、命令执行或外部写操作")
                 return False
-            if decision == "allow":
-                auto_allowed = True
-            else:
+            if decision != "allow":
                 cancel_event: threading.Event = self._turn_cancel
                 self._pending_permissions[approval_token] = cancel_event
 
-        if auto_allowed:
+        if decision == "allow":
             self._tracer.mark_in_progress(acp_id)
             return True
 
@@ -1049,7 +1086,7 @@ class AcpSession:
             tool_payload: dict[str, Any] = {
                 "toolCallId": acp_id,
                 "title": describe_tool_call(tool_call.name, tool_call.arguments, cwd=self.cwd),
-                "kind": classify_tool_kind(tool_call.name),
+                "kind": classify_tool_kind(tool_call),
                 "status": "pending",
                 "rawInput": sanitize_tool_input(tool_call.arguments),
             }
@@ -1089,7 +1126,7 @@ class AcpSession:
         sub_aborted: Callable[[], bool] | None = None,
     ) -> bool:
         """在 `_turn_lock` 内按严格 Fail-Closed 语义一次性认领审批结果并更新会话记忆，通知发送留在锁外。"""
-        selected_id: str | None = _extract_permission_option(response)
+        selected_id: str | None = extract_permission_option(response)
         with self._turn_lock:
             expected_cancel: threading.Event | None = self._pending_permissions.pop(token, None)
             if (
@@ -1147,10 +1184,10 @@ class AcpSession:
 
         return _parse_elicitation_response(payload, response)
 
-    def _emit_update(self, update: dict[str, Any]) -> None:
-        """向客户端发送单条 `session/update` 通知；已静默会话跳过发送，传输中断时触发取消。"""
+    def _emit_update(self, update: dict[str, Any], *, cancel_on_failure: bool = True) -> None:
+        """发送会话通知，只有当前轮次的传输失败会触发取消。"""
         with self._emit_lock:
-            if self._silence_updates:
+            if self._silence_updates or (not cancel_on_failure and self._closed):
                 return
             sent: bool = self._transport.send_notification(
                 "session/update",
@@ -1158,7 +1195,7 @@ class AcpSession:
             )
 
         # 务必在释放 _emit_lock 后再调用 cancel()，避免与 _turn_lock 交叉
-        if not sent:
+        if not sent and cancel_on_failure:
             self.cancel()
 
     def _resolve_context_window(self) -> int:
@@ -1176,50 +1213,6 @@ class AcpSession:
 
 
 # --- 私有协议与格式化辅助 ---
-
-
-def _extract_permission_option(response: Any) -> str | None:
-    """从客户端审批响应中提取已选 optionId；格式非法或未选中时返回 None。"""
-    if not isinstance(response, dict):
-        return None
-    outcome: Any = response.get("outcome")
-    if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
-        return None
-    selected_id: Any = outcome.get("optionId")
-    return selected_id if isinstance(selected_id, str) else None
-
-
-def _extract_default_title(prompt_text: str) -> str:
-    """从首轮 prompt 提取默认会话标题（剥离宿主前置指令标签，保留真实用户提问）。"""
-    cleaned: str = prompt_text
-    if match := _USER_REQUEST_PATTERN.search(cleaned):
-        cleaned = match.group(1)
-    else:
-        cleaned = _HOST_INSTRUCTIONS_PATTERN.sub("", cleaned)
-    return " ".join(cleaned.split())[:48]
-
-
-def _accumulate_usage(total: Usage, delta_usage: Usage) -> None:
-    """将单步模型用量累加至整轮总用量。"""
-    total.input_tokens += delta_usage.input_tokens
-    total.output_tokens += delta_usage.output_tokens
-    total.cache_read_tokens += delta_usage.cache_read_tokens
-    total.cache_write_tokens += delta_usage.cache_write_tokens
-
-
-def _build_usage_payload(total_usage: Usage) -> dict[str, int] | None:
-    """将总用量转换为 ACP `PromptResponse.usage` 结构；总量为 0 时返回 None。"""
-    total_tokens: int = total_usage.total_input_tokens + total_usage.output_tokens
-    if total_tokens <= 0:
-        return None
-
-    return {
-        "inputTokens": total_usage.input_tokens,
-        "outputTokens": total_usage.output_tokens,
-        "cachedReadTokens": total_usage.cache_read_tokens,
-        "cachedWriteTokens": total_usage.cache_write_tokens,
-        "totalTokens": total_tokens,
-    }
 
 
 def _build_elicitation_schema(payload: AskPayload) -> dict[str, Any]:

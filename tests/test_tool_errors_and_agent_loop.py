@@ -428,12 +428,12 @@ def test_engine_execute_tool_error_contracts_and_parse_error_short_circuit(
     assert skill_bad_type.is_error is True
     assert "skill_name" in skill_bad_type.content
 
-    # AgentTool 缺失有效字符串 prompt -> is_error=True，不触发子代理请求
+    # AgentTool 缺失有效字符串 task -> is_error=True，不触发子代理请求
     agent_bad_arg = engine.execute_tool(
         ToolCall(id="c-ag", name=agent_tool.name, arguments={})
     )
     assert agent_bad_arg.is_error is True
-    assert "prompt" in agent_bad_arg.content
+    assert "task" in agent_bad_arg.content
     assert gw.requests == []
 
     # 未知工具 -> is_error=True 且错误信息明确

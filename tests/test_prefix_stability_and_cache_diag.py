@@ -602,7 +602,7 @@ def test_f1_wire_mcp_reconnect_key_order_registration_order_and_race(
 
         _assert_wire_prefix_stable(cap1[0], cap1[1], protocol=protocol, context="MCP 重连换序与 inputSchema 键序变化")
         expected_tool_names: list[str] = [
-            "srv_a_a_op", "srv_a_z_op", "srv_b_b_op", "srv_b_m_op", "agent_helper-a", "agent_helper-b",
+            "srv_a_a_op", "srv_a_z_op", "srv_b_b_op", "srv_b_m_op", "delegate",
         ]
         wire_tools_1 = json.loads(cap1[0].decode("utf-8"))["tools"]
         actual_names_1 = [
@@ -610,6 +610,9 @@ def test_f1_wire_mcp_reconnect_key_order_registration_order_and_race(
             for t in wire_tools_1
         ]
         assert actual_names_1 == expected_tool_names
+        final_tool = wire_tools_1[-1]
+        delegation = final_tool["function"]["parameters"] if protocol == "deepseek_completion" else final_tool["input_schema"]
+        assert delegation["properties"]["agent"]["enum"] == ["agent_helper-a", "agent_helper-b"]
         first_params = wire_tools_1[0]["function"]["parameters"] if protocol == "deepseek_completion" else wire_tools_1[0]["input_schema"]
         assert list(first_params["properties"].keys()) == ["alpha", "beta"]
         assert first_params["required"] == ["alpha", "beta"]

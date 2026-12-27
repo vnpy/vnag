@@ -33,7 +33,7 @@ CLI、TUI、ACP 共用 `vnag/cli/bootstrap.py` 的 `bootstrap_engine()`：
 
 - 运行目录取 `--home-dir` 参数，默认**固定为** `~/.vnag`，不受当前目录下 `.vnag/` 影响（`resolve_home_dir_arg()`）。
 - 主网关按“显式 `--gateway` → `cli_setting.json` → `ui_setting.json` → 第一个存在 `connect_*.json` 的网关 → `OpenAI`”的顺序确定（`resolve_primary_gateway_name()`）。
-- 其余所有配置了 `connect_*.json` 的网关一并注册，供 `/gateway` 切换和 `consult` 跨模型使用。
+- 其余所有配置了 `connect_*.json` 的网关一并注册，供 `/gateway` 切换和 `delegate` 跨模型使用。
 
 GUI 走 `vnag/gui/factory.py` 的 `create_gateway()` 与 `register_configured_gateways()`，构造 `AgentEngine(gateway)` 时不传 `home_dir`，因此沿用库层默认规则（当前目录 `.vnag/` 优先，第 18 章）。
 
@@ -48,8 +48,15 @@ GUI 走 `vnag/gui/factory.py` 的 `create_gateway()` 与 `register_configured_ga
 | `approve` | 工具审批（第 8 章） | `create_headless_approve()` | 弹出审批卡片 | 未安装 | 发送 `session/request_permission` |
 | `ask_handler` | `ask_user` 提问 | 拒绝并报错 | `InteractionGate` 模态框 | `AskDialogManager.create_handler()` | 发送 elicitation 请求 |
 | `tracer` | `LogTracer` 子类，拿到完整 `ToolCall` / `ToolResult` | 默认 `LogTracer` | `TuiTurnTracer` | `StreamWorker` 内的追踪器 | `AcpTurnTracer` |
+| `on_subagent_progress` | 接收子任务状态与耗时 | 未安装 | 更新工具卡片 | 未安装 | 更新工具卡片 |
 
-`DeltaEvent.TOOL_START` 的载荷只有工具 ID 和名称。需要展示完整参数、Diff 或输出的宿主，通过覆写 `LogTracer.on_tool_start()` / `on_tool_end()` 拿到完整对象。
+`DeltaEvent.TOOL_START` 的载荷只有工具 ID 和名称。需要展示完整参数、Diff 或输出的宿主，通过覆写 `LogTracer.on_tool_start()` / `on_tool_end()` 拿到完整对象。 固定角色委派的审批和追踪使用实际角色 ID，例如 `agent_reviewer`。模型仍以 `delegate` 接收工具结果。
+
+子任务进度由消费流的线程同步调用。TUI 将进度投递给界面线程，ACP 更新该调用的工具卡片。子任务先完成时可提前更新状态，卡片仍由常规工具结束事件闭合。回调示例见[多 Agent 协作](../extend/10_multi_agent.md)。
+
+`vnag tui` 和 `vnag acp` 启动时创建 `TaskManager`。两者都按会话订阅终态，只显示任务编号、状态和查看方式。用户通过 `/tasks [ID]` 查询，或用 `/cancel <ID>` 请求取消。GUI、单次无头 CLI 和直接构造的 `AgentEngine` 默认仅在当前轮等待委派结果。
+
+Python 宿主可在构造引擎时传入 `TaskManager(on_complete=queue.put)`。回调在工作线程运行。需要模型汇报时，宿主按 `TaskReport.session_id` 找到发起会话，空闲时调用 `agent.report_task(report.task_id)`。退出时可先调用 `manager.request_close()` 拒收新任务并发起取消，再由宿主线程调用 `engine.close()` 等待后台工作退出。详见[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。
 
 ### 4. 消费 `Delta` 流
 

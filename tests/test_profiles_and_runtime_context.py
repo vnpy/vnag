@@ -54,7 +54,7 @@ _EXPECTED_14_TOOLS: tuple[str, ...] = (
     "web_fetch",
     "write_todos",
     "ask_user",
-    "consult",
+    "delegate",
     "list_models",
 )
 _ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_14_TOOLS, "get_skill")
@@ -241,9 +241,9 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
         ("web_fetch",),
         ("web_search", "web_fetch"),
         ("edit", "apply_patch"),
-        ("consult",),
+        ("delegate",),
         ("list_models",),
-        ("consult", "list_models"),
+        ("delegate", "list_models"),
         CODING_CORE_TOOLS,
         (*CODING_CORE_TOOLS, IMAGE_READ_TOOL),
         _EXPECTED_14_TOOLS,
@@ -332,7 +332,7 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
     assert req_c.messages[0].content == "显式覆写提示"
     assert req_m.messages[0].content == "直接赋值覆写提示"
 
-    # 达到默认深度时，请求目录和动态提示词同时隐藏 consult。
+    # 达到默认深度时，请求目录和动态提示词同时隐藏 delegate。
     gw_depth = _MockGateway(
         streams=[
             [
@@ -341,7 +341,7 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-d1",
-                            name="consult",
+                            name="delegate",
                             arguments={"task": "一层只读分析"},
                         )
                     ],
@@ -354,7 +354,7 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-d2",
-                            name="consult",
+                            name="delegate",
                             arguments={"task": "二层只读核验"},
                         )
                     ],
@@ -363,7 +363,7 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
             ],
             [Delta(
                 id="d2",
-                tool_calls=[ToolCall(id="tc-d3", name="consult", arguments={"task": "三层只读核验"})],
+                tool_calls=[ToolCall(id="tc-d3", name="delegate", arguments={"task": "三层只读核验"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )],
             [Delta(id="d3-end", content="三层完成", finish_reason=FinishReason.STOP)],
@@ -386,9 +386,9 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
         schema_names: set[str] = {s.name for s in req.tool_schemas if s.name != "get_skill"}
         assert _mentioned_known_tools(req.messages[0].content) == schema_names
         assert f"- cwd: {ws}" in req.messages[0].content
-        assert ("consult" in schema_names) is (depth < 3)
+        assert ("delegate" in schema_names) is (depth < 3)
 
-    # 可写固定角色使用 consult 时，孙会话仅获得只读工具。
+    # 可写固定角色使用 delegate 时，孙会话仅获得只读工具。
     gw_wr = _MockGateway(
         streams=[
             [
@@ -397,8 +397,8 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-w1",
-                            name="agent_worker",
-                            arguments={"prompt": "可写子任务"},
+                            name="delegate",
+                            arguments={"task": "可写子任务", "agent": "agent_worker"},
                         )
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -410,7 +410,7 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
                     tool_calls=[
                         ToolCall(
                             id="tc-r2",
-                            name="consult",
+                            name="delegate",
                             arguments={"task": "只读孙任务"},
                         )
                     ],
@@ -463,7 +463,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
             [
                 Delta(
                     id="ctx-1",
-                    tool_calls=[ToolCall(id="ctx-sub", name="consult", arguments={"task": "查上下文"})],
+                    tool_calls=[ToolCall(id="ctx-sub", name="delegate", arguments={"task": "查上下文"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],

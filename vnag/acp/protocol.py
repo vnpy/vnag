@@ -92,6 +92,17 @@ class CancelRequestParams(_ProtocolModel):
     id: int | str | None = None
 
 
+def extract_permission_option(response: Any) -> str | None:
+    """提取客户端选中的权限选项，忽略非法响应和未选中的结果。"""
+    if not isinstance(response, dict):
+        return None
+    outcome: Any = response.get("outcome")
+    if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+        return None
+    selected_id: Any = outcome.get("optionId")
+    return selected_id if isinstance(selected_id, str) else None
+
+
 def supports_elicitation_form(client_capabilities: dict[str, Any]) -> bool:
     """判断客户端是否在 `initialize` 中声明对象类型的 `elicitation.form`（`{}` 为有效声明）。"""
     elicitation: Any = client_capabilities.get("elicitation")

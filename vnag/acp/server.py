@@ -276,8 +276,8 @@ class AcpServer:
     def _run_control_request(self, msg_id: int | str, method: str, params: dict[str, Any]) -> None:
         """执行非 prompt 类控制请求并写回 JSON-RPC 响应。"""
         try:
-            result: Any = self._dispatch_control_method(method, params)
-            self._transport.send_response(msg_id, result)
+            result = self._dispatch_control_method(method, params)
+            sent = self._transport.send_response(msg_id, result)
         except ValidationError as exc:
             first_msg: str = str(exc.errors()[0].get("msg") or "invalid params")
             self._transport.send_error(msg_id, INVALID_PARAMS, f"参数校验失败: {first_msg}")
@@ -289,6 +289,22 @@ class AcpServer:
                 INTERNAL_ERROR,
                 sanitize_diagnostic(f"处理 {method} 异常: {type(exc).__name__}: {exc}"),
             )
+        else:
+            if sent:
+                self._announce_session_commands(method, result, params)
+
+    def _announce_session_commands(self, method: str, result: dict[str, Any], params: dict[str, Any]) -> None:
+        """会话请求返回后再发送命令发现通知，确保客户端已识别会话 ID。"""
+        if self._engine.task_manager is None or method not in ("session/new", "session/load", "session/resume"):
+            return
+
+        session_id = result.get("sessionId", params.get("sessionId"))
+        if not isinstance(session_id, str):
+            return
+        with self._sessions_lock:
+            session = self._sessions.get(session_id)
+        if session is not None:
+            session.announce_task_commands()
 
     def _dispatch_control_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """将 ACP 控制方法路由至对应处理器。"""

@@ -884,7 +884,7 @@ def test_invoke_and_agent_tool_fatal_finish_propagation(tmp_path: Path) -> None:
     finally:
         ag_inv.close()
 
-    # 2. AgentTool.execute() 对致命终态抛 ToolError，对 length_truncation 保持非致命兼容
+    # 2. AgentTool.run() 对致命终态抛 ToolError，对 length_truncation 保持非致命兼容
     cases: list[tuple[str, list[StreamStep], int]] = [
         ("length", [[Delta(id="l1", content="可用半文", finish_reason=FinishReason.LENGTH)]], 1),
         ("delta_error", [[Delta(id="e", event=DeltaEvent.ERROR, payload={"message": "boom"}, finish_reason=FinishReason.ERROR)]], 4),
@@ -909,7 +909,7 @@ def test_invoke_and_agent_tool_fatal_finish_propagation(tmp_path: Path) -> None:
         child_profile = Profile(name=f"child_{case_name}", prompt="系统", tools=["noop"], max_iterations=max_iter)
         at = AgentTool(eng_at, child_profile, model="mock", name=case_name)
         eng_at.register_tool(at)
-        res: ToolResult = eng_at.execute_tool(ToolCall(id="tc-at", name=at.name, arguments={"prompt": "run"}))
+        res: ToolResult = eng_at.execute_tool(ToolCall(id="tc-at", name=at.name, arguments={"task": "run"}))
         if case_name == "length":
             assert not res.is_error and res.content == "可用半文"
         else:

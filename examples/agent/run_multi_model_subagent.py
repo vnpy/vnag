@@ -1,17 +1,18 @@
-"""演示多网关模型发现与并发只读 consult，实网模式支持 ask-all 和 dev-flow 技能。"""
+"""演示多网关模型发现与并发只读 delegate，实网模式支持 ask-all 和 dev-flow 技能。"""
 
 import argparse
 from collections.abc import Generator
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import Any
 
 from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
-from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, ToolCall, Usage
+from vnag.object import Delta, Message, ModelInfo, Profile, Request, Response, SubagentProgress, ToolCall, Usage
 from vnag.tracer import setup_logging
 from vnag.utility import load_json
 
@@ -106,8 +107,8 @@ class _OfflineDemoGateway(BaseGateway):
                 content="已查询两个候选网关的模型。\n",
                 tool_calls=[
                     ToolCall(
-                        id="consult-1",
-                        name="consult",
+                        id="delegate-1",
+                        name="delegate",
                         arguments={
                             "task": "从风险控制角度评估 ATR 跟踪止损的利弊",
                             "gateway": "risk_model",
@@ -115,8 +116,8 @@ class _OfflineDemoGateway(BaseGateway):
                         },
                     ),
                     ToolCall(
-                        id="consult-2",
-                        name="consult",
+                        id="delegate-2",
+                        name="delegate",
                         arguments={
                             "task": "从实盘滑点与执行角度评估 ATR 跟踪止损的利弊",
                             "gateway": "exec_model",
@@ -141,7 +142,16 @@ class _OfflineDemoGateway(BaseGateway):
         return [ModelInfo(id=self._model_id, provider=self.gateway_name, name=self._model_id)]
 
 
-def run_offline_demo() -> None:
+def _print_subagent_progress(event: SubagentProgress) -> None:
+    """把子任务状态写到 stderr，便于与主会话输出分别观察。"""
+    print(
+        f"子任务 {event.call_index + 1} {event.gateway}/{event.model} {event.status} {event.elapsed_ms} ms",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def run_offline_demo(*, show_progress: bool = False) -> None:
     """在隔离临时目录运行纯离线多网关咨询演示。"""
     setup_logging(enable_console=False)
     with tempfile.TemporaryDirectory(prefix="vnag_multi_model_", ignore_cleanup_errors=True) as tmp_dir:
@@ -164,15 +174,19 @@ def run_offline_demo() -> None:
 
                 profile = Profile(
                     name="多模型圆桌主控",
-                    prompt="你是多模型协作主控，用 list_models 发现路由，再用 consult 并行收集意见并独立裁决。",
+                    prompt="你是多模型协作主控，用 list_models 发现路由，再用 delegate 并行收集意见并独立裁决。",
                     tools=[
                         "list_models",
-                        "consult",
+                        "delegate",
                     ],
                     use_skills=False,
                     max_iterations=10,
                 )
-                agent = engine.create_agent(profile, save=False)
+                agent = engine.create_agent(
+                    profile,
+                    save=False,
+                    on_subagent_progress=_print_subagent_progress if show_progress else None,
+                )
                 agent.set_model("lead-model")
 
                 for delta in agent.stream("请并行评估 ATR 跟踪止损方案"):
@@ -226,7 +240,7 @@ def run_live_demo(model_name: str) -> None:
             prompt="你是技术架构助手，可使用 ask-all 或 dev-flow 技能编排多模型只读子代理。",
             tools=[
                 "list_models",
-                "consult",
+                "delegate",
                 "read",
                 "glob",
                 "grep",
@@ -247,14 +261,17 @@ def run_live_demo(model_name: str) -> None:
 
 
 def main() -> None:
-    """命令行入口：支持 --offline 离线演示与实网 --model 演示。"""
+    """按参数运行离线演示或实网演示。"""
     parser = argparse.ArgumentParser(description="VNAG 多网关模型发现与并发只读咨询示例")
     parser.add_argument("--offline", action="store_true", help="使用内置离线桩网关直接演示")
+    parser.add_argument("--show-progress", action="store_true", help="在离线演示中向 stderr 输出子任务进度")
     parser.add_argument("--model", default="", help="实网模式下指定支持工具调用的主模型名称")
     args = parser.parse_args()
 
     if args.offline:
-        run_offline_demo()
+        run_offline_demo(show_progress=args.show_progress)
+    elif args.show_progress:
+        parser.error("--show-progress 需要与 --offline 一起使用")
     else:
         run_live_demo(args.model)
 

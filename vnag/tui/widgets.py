@@ -12,6 +12,7 @@ from textual.message import Message
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 from textual.widgets._markdown import MarkdownStream
 
+from .cards import ToolCardFinished, ToolCardProgress
 from .status import format_duration
 
 # 提示块可附加的视觉级别 CSS 类集合
@@ -130,6 +131,12 @@ class ToolCard(Collapsible):
         elif status == "failed":
             self.add_class("-err")
 
+    def mark_subagent_progress(self, summary: str, *, elapsed_seconds: float) -> None:
+        """更新在途子任务状态，收到工具结果后才结束卡片。"""
+        if elapsed_seconds > 0:
+            summary += f" · {format_duration(elapsed_seconds)}"
+        self.title = self._format_title("running", summary, 0.0)
+
     def mark_finished(
         self,
         *,
@@ -174,6 +181,21 @@ class ToolCard(Collapsible):
             return Static(renderable, classes="tool-code-block")
 
         return Static(content or "(无参数)", markup=False, classes="tool-code-block")
+
+
+def update_tool_card(card: ToolCard | None, event: ToolCardFinished | ToolCardProgress) -> None:
+    """把后台状态应用到仍在当前视图中的工具卡片。"""
+    if card is None:
+        return
+    if isinstance(event, ToolCardProgress):
+        card.mark_subagent_progress(event.summary, elapsed_seconds=event.elapsed_seconds)
+        return
+    card.mark_finished(
+        success=event.success,
+        summary_suffix=event.summary_suffix,
+        output_preview=event.output_preview,
+        elapsed_seconds=event.elapsed_seconds,
+    )
 
 
 class AssistantMessageWidget(Vertical):

@@ -1,4 +1,4 @@
-"""提供只读工具 list_models 和 consult，与固定角色共用同步委派流程。"""
+"""提供模型查询和统一委派入口，按授权目标选择只读咨询或固定角色。"""
 
 
 from collections.abc import Callable, Iterator
@@ -6,6 +6,8 @@ from contextlib import AbstractContextManager, closing, contextmanager, nullcont
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
+import inspect
+import json
 from pathlib import Path
 from threading import BoundedSemaphore, Event
 from typing import TYPE_CHECKING, Annotated, Any, Final
@@ -17,20 +19,23 @@ from ..constant import (
     FinishReason,
 )
 from ..gateway import BaseGateway, sanitize_diagnostic
-from ..interaction import ToolContext, active_tool_context, get_cancel_check, use_tool_context
-from ..local import LocalTool, tool
-from ..object import ModelInfo, Profile, ToolError, ToolSchema
+from ..interaction import ToolContext, active_tool_context, get_cancel_check, use_ask_handler, use_tool_context
+from ..local import LocalTool, is_async_callable, tool
+from ..object import ModelInfo, Profile, ToolCall, ToolError, ToolSchema
 from ..policy import PathPolicy, get_active_path_policy, use_path_policy
 from ..profile import build_system_prompt, is_dynamic_prompt_profile, mark_dynamic_profile
 from ..skill import SkillManager
 from ..spill import get_active_spill_dir, use_spill_dir
+from ..utility import use_home_dir
+from .helpers.subagent_progress import SubagentRun
+from .helpers.task_manager import TaskManager, TaskOwner
 
 if TYPE_CHECKING:
     from ..agent import AgentTool, TaskAgent, ToolApproveCallback
     from ..engine import AgentEngine
 
 # 子代理工具注册名
-CONSULT_TOOL_NAME: Final[str] = "consult"
+DELEGATE_TOOL_NAME: Final[str] = "delegate"
 LIST_MODELS_TOOL_NAME: Final[str] = "list_models"
 
 # 整棵委派树共享活动名额，各分支单独计算嵌套层数。
@@ -75,36 +80,148 @@ class SubagentContext:
     # 映射值为 None 表示轮初没有同名本地工具，审批不能转给后来注册的工具。
     bindings: dict[str, LocalTool | None] | None = field(default=None, repr=False, compare=False)
 
+    progress: SubagentRun | None = field(default=None, repr=False, compare=False)
+
+    # 只有顶层会话可以管理任务。后台子树继承独立取消信号，不持有父会话的管理权。
+    owner: TaskOwner | None = None
+    background: bool = False
+    background_approval: Callable[[], "ToolApproveCallback"] | None = None
+
     def permits(self, name: str) -> bool:
         """生成目录与执行前共用授权规则，只读分支要求本地工具显式声明只读。"""
         if self.allowed_tools is not None and name not in self.allowed_tools:
             return False
 
         local = self.engine.get_local_tool(name)
+        if self.depth and local in TASK_TOOLS:
+            return False
         if self.bindings is not None and self.bindings.get(name) is not local:
             return False
 
         if self.force_read_only and name != SkillManager.TOOL_NAME and not (local and local.read_only):
             return False
 
-        return self.depth < self.max_depth or (name != CONSULT_TOOL_NAME and not isinstance(local, RoleTool))
+        return self.depth < self.max_depth or (name != DELEGATE_TOOL_NAME and not _is_role(local))
 
 
-class RoleTool(LocalTool):
-    """固定角色的本地工具绑定，保留单参数协议和串行调度。"""
+def _is_role(local: LocalTool | None) -> bool:
+    # AgentTool 依赖本模块的子会话执行逻辑，运行时再取类型。
+    from ..agent import AgentTool
 
-    def __init__(self, role: "AgentTool") -> None:
-        """注册时沿用角色 Schema，路径策略只从执行上下文获取。"""
-        self.role: AgentTool = role
-        super().__init__(self._dispatch, role.name, role.description, role.parameters, read_only=role.read_only)
+    return isinstance(local, AgentTool)
 
-    def _dispatch(self, **arguments: Any) -> str:
-        prompt = arguments.get("prompt")
-        if not isinstance(prompt, str):
-            raise ToolError(f"工具 [{self.name}] 缺少有效的字符串参数 prompt")
 
-        context = active_tool_context.get()
-        return self.role.execute(prompt, path_policy=context.path_policy if context else None)
+class ToolDirectory:
+    """按轮绑定实际工具，向模型仅展示一个委派入口。"""
+
+    def __init__(
+        self, engine: "AgentEngine", schemas: list[ToolSchema], local_names: frozenset[str],
+    ) -> None:
+        """绑定本轮的工具实例，防止后来注册的本地工具接手同名 MCP 调用。"""
+        local_schemas = engine.get_local_schemas()
+        self.bindings: dict[str, LocalTool | None] = {
+            item.name: engine.get_local_tool(item.name)
+            if item.name in local_names or local_schemas.get(item.name) is item else None
+            for item in schemas
+        }
+
+        # 角色与自由咨询独立授权，模型目录只展示获准的参数。
+        self.roles: dict[str, str] = {
+            item.name: item.description for item in schemas if _is_role(self.bindings[item.name])
+        }
+        self.allow_free: bool = self.bindings.get(DELEGATE_TOOL_NAME) is delegate
+        parent = get_active_subagent_context()
+        self.allow_background: bool = engine.task_manager is not None and not (parent and parent.depth)
+
+        self.schemas: list[ToolSchema] = self._model_schemas(schemas) if self.roles else schemas
+        if self.allow_background and (self.roles or self.allow_free):
+            self.schemas = [
+                _with_background(item) if item.name == DELEGATE_TOOL_NAME else item for item in self.schemas
+            ]
+
+    def resolve(self, call: ToolCall) -> ToolCall:
+        """分批前解析一次，协议错误与坏 JSON 一样在审批前结算。"""
+        if call.parse_error:
+            return call
+
+        if call.name in self.roles:
+            return call.model_copy(update={"parse_error": "请通过 delegate 指定角色"})
+
+        if call.name != DELEGATE_TOOL_NAME:
+            return call
+
+        try:
+            return self._resolve_delegate(call)
+        except ToolError as exc:
+            return call.model_copy(update={"parse_error": str(exc)})
+
+    def _model_schemas(self, schemas: list[ToolSchema]) -> list[ToolSchema]:
+        """将本轮授权的固定角色合并到 delegate 的候选列表中。"""
+        schema = delegate.get_schema()
+        if self.allow_free:
+            schema.description = "省略 agent 时并行只读咨询。指定角色时由宿主绑定权限和路由，前台串行执行。"
+        else:
+            schema.description = "委派独立任务给指定角色，权限和模型由宿主绑定。"
+            schema.parameters["properties"] = {"task": schema.parameters["properties"]["task"]}
+            schema.parameters["required"] = ["task", "agent"]
+
+        names = sorted(self.roles)
+        schema.parameters["properties"]["agent"] = {
+            "type": "string", "enum": names,
+            "description": "；".join(f"{name}：{self.roles[name]}" for name in names),
+        }
+
+        # 在首个委派目标的位置合并目录，保持末尾的技能入口和其他工具顺序。
+        visible: list[ToolSchema] = []
+        inserted = False
+        for item in schemas:
+            if item.name != DELEGATE_TOOL_NAME and item.name not in self.roles:
+                visible.append(item)
+            elif not inserted:
+                visible.append(schema)
+                inserted = True
+
+        return visible
+
+    def _resolve_delegate(self, call: ToolCall) -> ToolCall:
+        arguments = call.arguments.copy()
+        background = arguments.pop("background", False)
+        if not isinstance(background, bool):
+            raise ToolError("background 必须为布尔值")
+        if background and not self.allow_background:
+            raise ToolError("当前会话未启用后台委派")
+
+        task = arguments.get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise ToolError("delegate 需要非空字符串 task")
+
+        # 固定角色的路由由宿主指定，只有自由咨询可由模型传入路由参数。
+        if "agent" in arguments:
+            name = arguments.pop("agent")
+            if not isinstance(name, str) or name not in self.roles:
+                raise ToolError("未授权的委派目标")
+            if arguments.keys() != {"task"}:
+                raise ToolError("固定角色仅接受 agent、task 和可选的 background")
+        else:
+            if not self.allow_free:
+                raise ToolError("当前会话未授权自由咨询")
+            delegate.validate_arguments(arguments)
+            name = DELEGATE_TOOL_NAME
+
+        if background:
+            arguments["background"] = True
+
+        return ToolCall(id=call.id, name=name, arguments=arguments)
+
+
+def _with_background(schema: ToolSchema) -> ToolSchema:
+    """只扩展当前父轮的模型目录，保持引擎注册的本地工具签名不变。"""
+    schema = schema.model_copy(deep=True)
+    schema.parameters["properties"]["background"] = {
+        "type": "boolean", "default": False,
+        "description": "true 表示在后台独立执行，立即返回 task_id。默认等待最终结果。",
+    }
+    return schema
 
 
 @dataclass(slots=True)
@@ -141,6 +258,12 @@ def use_subagent_context(ctx: SubagentContext | None) -> Iterator[None]:
             yield
     finally:
         _active_subagent_context.reset(token)
+
+
+def _progress_scope(run: SubagentRun) -> AbstractContextManager[None]:
+    """只为实际委派的这一次调用附加观察记录，保留父轮的权限与取消信号。"""
+    context = get_active_subagent_context()
+    return use_subagent_context(replace(context, progress=run)) if context else nullcontext()
 
 
 @tool(name=LIST_MODELS_TOOL_NAME, concurrency_safe=True, read_only=True)
@@ -181,8 +304,8 @@ def list_models(
     return "\n".join(lines)
 
 
-@tool(name=CONSULT_TOOL_NAME, concurrency_safe=True, read_only=True)
-def consult(
+@tool(name=DELEGATE_TOOL_NAME, concurrency_safe=True, read_only=True)
+def delegate(
     task: Annotated[
         str,
         "发送给子代理的完整、自包含任务说明（子代理从干净上下文启动，不继承父对话历史）。",
@@ -204,7 +327,7 @@ def consult(
     """向独立的只读子代理咨询，可并行选择不同网关和模型，不继承父会话历史。"""
     ctx = _require_context()
     if not (prompt := task.strip()):
-        raise ToolError("consult 的 task 参数不能为空")
+        raise ToolError("delegate 的 task 参数不能为空")
 
     target = _resolve_child_route(ctx, gateway=gateway, model=model, reasoning_effort=reasoning_effort)
     return _run_child(target, prompt)
@@ -217,6 +340,7 @@ def collect_child_stream(
     aborted_check: Callable[[], bool] | None = None,
     error_fallback: str = "子代理流式响应报错",
     warning_prefix: str = "子代理触发告警",
+    progress: SubagentRun | None = None,
 ) -> ChildStreamResult:
     """消费子智能体流式输出，传播父中止信号并分类收集正文、告警与致命错误。"""
     result = ChildStreamResult(content="", warnings=[], fatal_errors=[], finish_reason=None, aborted=False)
@@ -228,6 +352,8 @@ def collect_child_stream(
             child.abort_stream()
             break
 
+        if progress is not None and delta.usage is not None:
+            progress.add_usage(delta.usage)
         if delta.content:
             content_parts.append(delta.content)
         if delta.finish_reason is not None:
@@ -253,7 +379,7 @@ def collect_child_stream(
 
 def _tool_scope(
     agent: "TaskAgent", policy: PathPolicy | None, cancel: Event, tools: tuple[str, ...] | None,
-    *, schemas: list[ToolSchema] | None = None, local_names: frozenset[str] = frozenset(),
+    *, bindings: dict[str, LocalTool | None] | None = None, owner: TaskOwner | None = None,
 ) -> Callable[[], AbstractContextManager[None]]:
     """每轮固定路由和授权上限，工作线程只引用本轮及祖先的取消信号。"""
     if tools == ():
@@ -272,19 +398,13 @@ def _tool_scope(
     # 子轮沿用祖先的绑定，不能在目录刷新后用同名工具替换它。
     if parent and parent.bindings is not None:
         bindings = parent.bindings
-    elif schemas is None:
+    elif bindings is None:
         bindings = {name: agent.engine.get_local_tool(name) for name in allowed}
-    else:
-        # 已注册的本地实例不能被替换。新名称只有在本轮拿到它的本地 Schema 时才生效。
-        local = agent.engine.get_local_schemas()
-        bindings = dict.fromkeys(allowed)
-        bindings.update(
-            (schema.name, agent.engine.get_local_tool(schema.name))
-            for schema in schemas if schema.name in local_names or local.get(schema.name) is schema
-        )
 
     context = SubagentContext(
         agent.engine, agent.profile, agent.session.gateway_name, agent.model,
+        owner=owner, background=parent.background if parent else False,
+        background_approval=agent.background_approval,
         parent_reasoning_effort=agent.reasoning_effort, parent_approve=agent.approve,
         parent_spill_dir=agent.get_spill_dir(), parent_path_policy=policy, aborted_check=cancelled,
         allowed_tools=allowed, bindings=bindings,
@@ -303,7 +423,7 @@ def _run_role(role: "AgentTool", prompt: str, policy: PathPolicy | None) -> str:
         # 从引擎视图直接调用时，沿用该视图的 MCP 目录。
         context = active_tool_context.get()
         engine = role.engine
-        if context and context.engine.get_local_tool(role.name) is role.local_tool:
+        if context and context.engine.get_local_tool(role.name) is role:
             engine = context.engine
 
         target = SubagentContext(
@@ -311,7 +431,7 @@ def _run_role(role: "AgentTool", prompt: str, policy: PathPolicy | None) -> str:
             parent_spill_dir=get_active_spill_dir(), aborted_check=get_cancel_check(),
         )
     else:
-        if parent.depth and parent.engine.get_local_tool(role.name) is not role.local_tool:
+        if parent.depth and parent.engine.get_local_tool(role.name) is not role:
             raise ToolError(f"子代理未被授权调用角色 [{role.name}]")
 
         target = replace(
@@ -323,21 +443,32 @@ def _run_role(role: "AgentTool", prompt: str, policy: PathPolicy | None) -> str:
 
 
 def _run_child(ctx: SubagentContext, prompt: str, *, role: "AgentTool | None" = None) -> str:
-    """按目标路由和祖先授权收窄子会话，两个入口共用深度、活动名额和回收路径。"""
+    """按目标路由和祖先授权收窄子会话，所有目标共用深度、活动名额和回收路径。"""
     target = _child_context(ctx, role)
-    agent_tool_name = role.name if role else None
+    return _execute_child(target, prompt, role.name if role else None, progress=ctx.progress)
+
+
+def _execute_child(
+    target: SubagentContext, prompt: str, agent_tool_name: str | None, *, progress: SubagentRun | None = None,
+) -> str:
+    """执行已确定权限和路由的临时子会话，后台执行不回传父轮进度。"""
 
     # 保留创建与关闭异常。只有咨询执行阶段的非业务异常才转换为 ToolError。
     with _temporary_child(target, agent_tool_name) as child:
         try:
+            if progress is not None:
+                gateway = target.parent_gateway_name or target.engine.default_gateway_name
+                progress.start(child.id, gateway, target.parent_model)
+                _check_child_cancelled(target, agent_tool_name)
+
             child.set_model(target.parent_model)
             if target.parent_reasoning_effort is not None:
                 child.set_reasoning_effort(target.parent_reasoning_effort)
 
-            prefix = "子智能体" if role else "子代理"
+            prefix = "子智能体" if agent_tool_name else "子代理"
             with use_path_policy(_child_policy(target)), use_spill_dir(None), use_subagent_context(target):
                 result = collect_child_stream(
-                    child, prompt, aborted_check=target.aborted_check,
+                    child, prompt, aborted_check=target.aborted_check, progress=progress,
                     error_fallback=f"{prefix}流式响应报错", warning_prefix=f"{prefix}触发告警",
                 )
                 _check_child_cancelled(target, agent_tool_name, aborted=result.aborted)
@@ -345,7 +476,7 @@ def _run_child(ctx: SubagentContext, prompt: str, *, role: "AgentTool | None" = 
         except ToolError:
             raise
         except Exception as exc:
-            if role:
+            if agent_tool_name:
                 raise
             raise ToolError(sanitize_diagnostic(f"子代理执行失败: {type(exc).__name__}: {exc}")) from exc
 
@@ -359,7 +490,7 @@ def _child_context(ctx: SubagentContext, role: "AgentTool | None") -> SubagentCo
     if ctx.force_read_only and not read_only:
         raise ToolError("当前处于只读子代理隔离环境，禁止派发可写子代理 (read_only=False)")
 
-    entry = role.name if role else CONSULT_TOOL_NAME
+    entry = role.name if role else DELEGATE_TOOL_NAME
     if ctx.depth and not ctx.permits(entry):
         raise ToolError(f"子代理未被授权调用工具 [{entry}]")
 
@@ -371,7 +502,7 @@ def _child_context(ctx: SubagentContext, role: "AgentTool | None") -> SubagentCo
             ceiling &= ctx.allowed_tools
 
     target = replace(
-        ctx, depth=ctx.depth + 1, force_read_only=read_only, allowed_tools=ceiling,
+        ctx, depth=ctx.depth + 1, force_read_only=read_only, allowed_tools=ceiling, progress=None,
         bindings=ctx.bindings if ceiling is not None else None,
         parent_path_policy=ctx.parent_path_policy.with_spill_dir(None) if ctx.parent_path_policy else None,
     )
@@ -472,6 +603,137 @@ def _require_context() -> SubagentContext:
     if ctx is None:
         raise ToolError("当前不在智能体执行上下文中，无法调用子代理工具")
     return ctx
+
+
+def wait_for_tool_cleanup(*, completed: bool) -> bool:
+    """后台子树必须等在途工具实际退出，避免提前释放工作区写入名额。"""
+    ctx = get_active_subagent_context()
+    return completed or (ctx is not None and ctx.background)
+
+
+def _task_owner(ctx: SubagentContext) -> tuple[TaskManager, TaskOwner]:
+    """后台能力只授予启用调度器的顶层会话，归属由当前轮决定。"""
+    manager = ctx.engine.task_manager
+    if manager is None or ctx.depth or ctx.owner is None:
+        raise ToolError("当前会话无权使用后台任务")
+
+    return manager, ctx.owner
+
+
+def _task_status(task_id: str) -> str:
+    """查询本会话的后台任务状态，已结束时同时返回结果。"""
+    manager, owner = _task_owner(_require_context())
+    return manager.status(owner, task_id).as_json()
+
+
+def _task_cancel(task_id: str) -> str:
+    """请求取消本会话的后台任务。任务退出前仍占用名额。"""
+    manager, owner = _task_owner(_require_context())
+    return manager.cancel(owner, task_id).as_json()
+
+
+def _task_wait(task_id: str, *, timeout: float = 30) -> str:
+    """等待本会话的后台任务结束。timeout 为 0 到 60 秒，超时只返回当前状态。"""
+    manager, owner = _task_owner(_require_context())
+    return manager.wait(owner, task_id, timeout=timeout, aborted_check=get_cancel_check()).as_json()
+
+
+# 仅在引擎启用后台任务时注册，具体工具仍需 Profile 逐项授权。
+TASK_TOOLS: Final[tuple[LocalTool, ...]] = (
+    LocalTool(_task_status, name="task_status", read_only=True),
+    LocalTool(_task_wait, name="task_wait", read_only=True),
+    LocalTool(_task_cancel, name="task_cancel"),
+)
+
+
+def submit_background(call: ToolCall, policy: PathPolicy, *, role: "AgentTool | None") -> str:
+    """在受理前确定路由、权限、审批与工作区，任务退出独立于父轮。"""
+    ctx = _require_context()
+    manager, owner = _task_owner(ctx)
+
+    # 调度标志已经由工具目录校验，目标工具只接收自己的参数。
+    arguments = call.arguments.copy()
+    del arguments["background"]
+    if role is None:
+        route = delegate.validate_arguments(arguments)
+        prompt = route.pop("task").strip()
+        ctx = _resolve_child_route(ctx, **route)
+    else:
+        prompt = role.validate_arguments(arguments)["task"]
+        ctx = replace(
+            ctx, parent_gateway_name=role.gateway_name, parent_model=role.model, parent_reasoning_effort=None,
+        )
+
+    ctx = replace(ctx, parent_path_policy=policy.with_spill_dir(None), parent_spill_dir=None)
+    target = _child_context(ctx, role)
+    role_name = role.name if role else None
+
+    # 交互宿主可在提交时固定后台审批策略。构造回调期间父轮仍可能被取消。
+    approval = target.parent_approve
+    if ctx.background_approval is not None:
+        approval = ctx.background_approval()
+        if inspect.iscoroutine(approval):
+            approval.close()
+        if not callable(approval) or is_async_callable(approval):
+            raise ToolError("后台审批工厂必须返回同步回调")
+
+    _check_child_cancelled(ctx, role_name)
+    target = replace(
+        target, parent_approve=approval, aborted_check=None, owner=None, background=True, background_approval=None,
+    )
+
+    def run(cancelled: Event) -> str:
+        child = replace(target, aborted_check=cancelled.is_set)
+        with use_home_dir(child.engine.home_dir), use_path_policy(child.parent_path_policy), use_ask_handler(None):
+            return _execute_child(child, prompt, role_name)
+
+    gateway = target.parent_gateway_name or target.engine.default_gateway_name
+    return manager.submit(
+        owner, run, workspace=policy.cwd, writable=not target.force_read_only,
+        target=role_name or f"{gateway}/{target.parent_model}",
+    ).as_json()
+
+
+@dataclass(slots=True)
+class _TaskNotice:
+    """记录通知是否已作为新一轮输入提交，避免异常重试重复写入。"""
+
+    session_id: str
+    committed: bool = False
+
+
+_notice: ContextVar[_TaskNotice | None] = ContextVar("vnag_task_notice", default=None)
+
+
+def is_task_notice(session_id: str) -> bool:
+    """通知轮仅用于汇报，不允许任务输出触发工具调用。"""
+    notice = _notice.get()
+    return notice is not None and notice.session_id == session_id
+
+
+def commit_task_notice(session_id: str) -> None:
+    """首次保存成功后通知已消费，后续模型调用失败也不重新投递。"""
+    notice = _notice.get()
+    if notice is not None and notice.session_id == session_id:
+        notice.committed = True
+
+
+@contextmanager
+def task_notice(manager: TaskManager | None, owner: TaskOwner, task_id: str) -> Iterator[str]:
+    """原子领取通知，父会话忙或输入未能保存时允许宿主稍后重试。"""
+    if manager is None:
+        raise ToolError("当前会话未启用后台任务")
+    report = manager.claim_report(owner, task_id)
+    notice = _TaskNotice(owner.session_id)
+    token = _notice.set(notice)
+    try:
+        yield json.dumps({
+            "source": "host", "task_id": report.task_id, "status": report.status, "output": report.output,
+        }, ensure_ascii=False)
+    finally:
+        _notice.reset(token)
+        if not notice.committed:
+            manager.release_report(owner, task_id)
 
 
 def _resolve_child_route(

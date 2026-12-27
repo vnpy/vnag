@@ -933,8 +933,9 @@ def test_retired_delegation_tools_preserve_history_and_reject_replay(tmp_path: P
     old_calls = [
         ToolCall(id="old-write", name="subagent", arguments={"task": "修改", "read_only": False}),
         ToolCall(id="old-list", name="list_subagent_models", arguments={"gateway": "main"}),
+        ToolCall(id="old-consult", name="consult", arguments={"task": "检查"}),
     ]
-    removed = ToolCall(id="removed", name="consult", arguments={"task": "修改", "read_only": False})
+    removed = ToolCall(id="removed", name="delegate", arguments={"task": "修改", "read_only": False})
     calls = [*old_calls, removed]
     gateway = _ScriptedGateway([[Delta(id="new", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)], _stop("结束")])
     engine = AgentEngine(gateway, home_dir=tmp_path)
@@ -955,21 +956,101 @@ def test_retired_delegation_tools_preserve_history_and_reject_replay(tmp_path: P
     try:
         restored = engine.get_agent(agent.id)
         assert restored is not None and restored.messages[-4:] == history
-        with pytest.raises(ValueError, match="consult"):
+        with pytest.raises(ValueError, match="delegate"):
             restored.invoke("尚未迁移")
         assert restored.messages[-4:] == history and not gateway.requests
 
-        restored.profile.tools = ["consult", "list_models"]
+        restored.profile.tools = ["delegate", "list_models"]
         assert restored.invoke("拒绝旧调用").content == "结束"
         results = gateway.requests[-1].messages[-1].tool_results
         assert [(result.id, result.is_error) for result in results] == [(call.id, True) for call in calls]
-        assert "consult" in results[0].content and "list_models" in results[1].content
-        assert "read_only" in results[2].content and len(gateway.requests) == 2
+        assert [result.name for result in results] == [call.name for call in calls]
+        assert "read_only" in results[-1].content and len(gateway.requests) == 2
         for call in old_calls:
-            with pytest.raises(ValueError, match=call.name):
-                engine.register_tool(tool(name=call.name)(lambda: "不应执行"))
+            engine.register_tool(tool(name=call.name)(lambda: "独立工具"))
+            assert engine.has_tool(call.name)
     finally:
         engine.close()
+
+
+def test_old_disk_profile_cannot_authorize_new_delegation_or_same_named_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_names = ("consult", "subagent", "list_subagent_models")
+    model_calls = [
+        ToolCall(id=name, name=name, arguments={}) for name in old_names
+    ] + [
+        ToolCall(id="delegation", name="delegate", arguments={"task": "未经再次授权"}),
+        ToolCall(id="audit", name="audit", arguments={}),
+    ]
+    gateway = _ScriptedGateway([
+        [Delta(id="step", tool_calls=model_calls, finish_reason=FinishReason.TOOL_CALLS)],
+        _stop("结束"),
+        [Delta(id="new", tool_calls=[model_calls[0]], finish_reason=FinishReason.TOOL_CALLS)],
+        _stop("重新授权后结束"),
+    ])
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+    engine.profile_dir.mkdir(parents=True, exist_ok=True)
+    path = engine.profile_dir / "旧配置.json"
+    old_json = '{"name":"旧配置","prompt":"系统","tools":["consult","subagent","list_subagent_models","delegate","audit"]}'
+    path.write_text(old_json, encoding="utf-8")
+    logs: list[str] = []
+    monkeypatch.setattr(gateway, "write_log", logs.append)
+    engine.init()
+    assert path.read_text(encoding="utf-8") == old_json
+    assert any("重新授权" in log and "旧配置" in log for log in logs)
+    approvals: list[str] = []
+    executed: list[str] = []
+
+    for name in old_names:
+        engine.register_tool(tool(name=name)(lambda: "同名新工具"))
+
+    @tool
+    def audit() -> str:
+        executed.append("audit")
+        return "审计完成"
+
+    def approve(call: ToolCall) -> bool:
+        approvals.append(call.name)
+        return True
+
+    engine.register_tool(audit)
+    profile = engine.get_profile("旧配置")
+    assert profile is not None
+    agent = engine.create_agent(profile, approve=approve)
+    agent.set_model("mock")
+    try:
+        assert agent.invoke("检查迁移").content == "结束"
+        assert len(gateway.requests) == 2
+        assert [schema.name for schema in gateway.requests[0].tool_schemas] == ["audit"]
+        assert approvals == executed == ["audit"]
+        results = gateway.requests[-1].messages[-1].tool_results
+        assert [(result.id, result.is_error) for result in results] == [
+            (call.id, call.name != "audit") for call in model_calls
+        ]
+        assert results[-1].content == "审计完成"
+        profile.tools.extend([*old_names, "delegate"])
+        assert engine.update_profile(profile)
+    finally:
+        engine.close()
+
+    reloaded = AgentEngine(gateway, home_dir=tmp_path)
+    try:
+        reloaded.init()
+        fresh = reloaded.get_profile(profile.name)
+        assert fresh is not None
+        assert fresh.tools == ["audit", *old_names, "delegate"]
+        for name in old_names:
+            reloaded.register_tool(tool(name=name)(lambda: "同名新工具"))
+        reloaded.register_tool(audit)
+        agent = reloaded.create_agent(fresh, approve=approve)
+        agent.set_model("mock")
+        assert agent.invoke("检查重授权").content == "重新授权后结束"
+        assert approvals == ["audit", "consult"]
+        result, = gateway.requests[-1].messages[-1].tool_results
+        assert (result.name, result.content, result.is_error) == ("consult", "同名新工具", False)
+    finally:
+        reloaded.close()
 
 
 def test_agent_tool_shared_stream_collection_and_ephemeral_cleanup(
@@ -1002,15 +1083,15 @@ def test_agent_tool_shared_stream_collection_and_ephemeral_cleanup(
     sub_profile = Profile(name="子助手", prompt="系统", tools=[])
     agent_tool = AgentTool(engine, sub_profile, model="mock", name="helper")
 
-    assert agent_tool.execute("正常调用") == "  保留首尾空白  "
+    assert agent_tool.run("正常调用") == "  保留首尾空白  "
     assert engine.get_all_agents() == []
 
     with pytest.raises(ToolError, match="子流失败"):
-        agent_tool.execute("错误事件")
+        agent_tool.run("错误事件")
     with pytest.raises(ToolError, match="非预期结束原因"):
-        agent_tool.execute("未知终态")
+        agent_tool.run("未知终态")
     with pytest.raises(ToolError, match="达到迭代上限"):
-        agent_tool.execute("致命告警")
+        agent_tool.run("致命告警")
     with pytest.raises(ToolError, match="4096"):
-        agent_tool.execute("非字符串告警载荷")
+        agent_tool.run("非字符串告警载荷")
     assert engine.get_all_agents() == []

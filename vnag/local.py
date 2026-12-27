@@ -25,12 +25,7 @@ from .object import ToolError, ToolOutput, ToolSchema
 from .utility import get_working_dir
 
 
-# 保留旧名用于迁移诊断，避免历史调用被新注册的同名工具接管。
-RETIRED_TOOLS: Final[dict[str, str]] = {
-    "subagent": "已移除，只读咨询请用 consult，写入请交给主会话或已授权的固定角色",
-    "list_subagent_models": "已移除，请用 list_models 查询网关的模型列表",
-}
-RESERVED_TOOL_NAMES: Final[frozenset[str]] = frozenset({"get_skill", *RETIRED_TOOLS})
+RESERVED_TOOL_NAMES: Final[frozenset[str]] = frozenset({"get_skill"})
 
 _SENSITIVE_PARAM_PATTERN: Final[re.Pattern[str]] = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE)", re.IGNORECASE)  # 导出 Schema 时剥离其默认值防凭据泄露
 _TOOL_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")  # 兼容各厂商函数调用接口的扁平工具名字符集

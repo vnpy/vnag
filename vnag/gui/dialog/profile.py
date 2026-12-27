@@ -2,7 +2,7 @@
 
 from typing import Any, Final
 
-from ...agent import Profile
+from ...agent import AgentTool, Profile
 from ...engine import AgentEngine
 from ...object import ToolSchema
 from ...profile import (
@@ -474,6 +474,13 @@ class ProfileSettingsPage(QtWidgets.QWidget):
             tool_item.setFlags(tool_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
             tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
             tool_item.setData(0, QtCore.Qt.ItemDataRole.UserRole, tool_name)
+            local = self.engine.get_local_tool(tool_name)
+            if tool_name == "delegate":
+                tool_item.setText(0, "delegate（只读咨询）")
+            elif isinstance(local, AgentTool):
+                access = "只读" if local.read_only else "按角色权限执行"
+                tool_item.setText(0, f"{tool_name}（固定角色，{access}）")
+                tool_item.setToolTip(0, local.description)
 
         local_tools: dict[str, ToolSchema] = self.engine.get_local_schemas()
         if local_tools:

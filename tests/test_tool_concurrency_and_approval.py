@@ -266,7 +266,7 @@ def test_write_unknown_mcp_and_agent_tool_act_as_serial_barriers(tmp_path: Path)
                         ToolCall(id="c5", name=safe_read.name, arguments={"wave": 2, "label": "r4"}),
                         ToolCall(id="c6", name="no_such_tool", arguments={}),
                         ToolCall(id="c7", name=safe_read.name, arguments={"wave": 3, "label": "r5"}),
-                        ToolCall(id="c8", name="agent_sub-helper", arguments={"prompt": "hi"}),
+                        ToolCall(id="c8", name="delegate", arguments={"task": "hi", "agent": "agent_sub-helper"}),
                         ToolCall(id="c9", name=safe_read.name, arguments={"wave": 4, "label": "r6"}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,

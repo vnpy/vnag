@@ -7,7 +7,6 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 import contextvars
 from dataclasses import dataclass, field
-from functools import cached_property
 import inspect
 from pathlib import Path
 import threading
@@ -37,10 +36,10 @@ from .compaction import (
 from .constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role, WarningCode
 from .gateway import sanitize_diagnostic
 from .interaction import AskHandler, active_tool_context, get_cancel_check, use_ask_handler
-from .local import RETIRED_TOOLS, is_async_callable
+from .local import LocalTool, is_async_callable
 from .object import (
     Attachment, Delta, Message, ModelInfo, Profile, Request, Response,
-    Session, ToolCall, ToolError, ToolResult, ToolSchema, Usage,
+    Session, SubagentProgressCallback, ToolCall, ToolError, ToolResult, ToolSchema, Usage,
 )
 from .policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .profile import (
@@ -52,7 +51,13 @@ from .profile import (
 from .retry import MAX_TRANSIENT_RETRIES, compute_retry_delay, is_context_overflow_error, is_transient_error
 from .skill import SkillManager, parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
-from .tools.subagent_tools import RoleTool, _run_role, _tool_scope, collect_child_stream as collect_child_stream
+from .tools.helpers.subagent_progress import SubagentReporter, SubagentRun
+from .tools.helpers.task_manager import TaskOwner
+from .tools.subagent_tools import (
+    DELEGATE_TOOL_NAME, ToolDirectory, _progress_scope, _run_role, _tool_scope,
+    collect_child_stream as collect_child_stream,
+    commit_task_notice, is_task_notice, task_notice, wait_for_tool_cleanup,
+)
 from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
@@ -123,13 +128,30 @@ class _PendingToolBatch:
     """保存已入历史的单步全部工具调用及其结算与追踪状态。"""
 
     calls: list[ToolCall]
+    step: int
+    progress: SubagentReporter
+    model_names: list[str] = field(init=False)
     results: list[ToolResult | None] = field(init=False)  # 与 calls 下标对齐的结果槽，None 表示尚未结算
     in_flight_indices: set[int] = field(default_factory=set, init=False)  # 已派发未返回的工具下标，中止时标为结果未知
     open_trace_indices: set[int] = field(default_factory=set, init=False)  # 已开始追踪、尚未通知结束的下标
 
     def __post_init__(self) -> None:
         """为本步每个工具调用预留结果槽位。"""
+        self.model_names = [call.name for call in self.calls]
         self.results = [None] * len(self.calls)
+
+    def subagent_run(self, index: int, *, concurrent: bool) -> SubagentRun | None:
+        """只给已放行的直接委派创建进度记录，工作线程无需持有整批调用。"""
+        if self.model_names[index] != DELEGATE_TOOL_NAME or self.progress.callback is None:
+            return None
+        return self.progress.run(self.step, index, self.calls[index], concurrent=concurrent)
+
+    def model_results(self) -> list[ToolResult]:
+        """按位置恢复模型调用名，空 ID 或重复 ID 均不影响配对。"""
+        return [
+            result if result.name == name else result.model_copy(update={"name": name})
+            for name, result in zip(self.model_names, self.results, strict=True) if result is not None
+        ]
 
     def settle(self, index: int, result: ToolResult | None) -> None:
         """由派发线程回填已返回的结果，派发后未执行的调用留待中止时补齐。"""
@@ -219,14 +241,6 @@ def _compaction_deltas(response_id: str, usage: Usage, warning: str | None) -> l
     return deltas
 
 
-def _add_usage(target: Usage, incoming: Usage) -> None:
-    """将单次增量用量累加到聚合 Usage 对象。"""
-    target.input_tokens += incoming.input_tokens
-    target.output_tokens += incoming.output_tokens
-    target.cache_read_tokens += incoming.cache_read_tokens
-    target.cache_write_tokens += incoming.cache_write_tokens
-
-
 def _validate_callback(callback: object, name: str) -> None:
     """校验可选同步回调为同步可调用对象，拒绝非可调用或 async 协程/异步生成器。"""
     if callback is None:
@@ -255,22 +269,27 @@ class TaskAgent:
     def __init__(
         self, engine: "AgentEngine", profile: Profile, session: Session, save: bool = False,
         *, approve: ToolApproveCallback | None = None, ask_handler: AskHandler | None = None,
+        on_subagent_progress: SubagentProgressCallback | None = None,
         path_policy: PathPolicy | None = None,
     ) -> None:
         """初始化任务智能体，可选通过 approve / ask_handler / path_policy 绑定会话级回调与路径策略。"""
         _validate_callback(approve, "approve")
         _validate_callback(ask_handler, "ask_handler")
+        _validate_callback(on_subagent_progress, "on_subagent_progress")
         validate_path_policy(path_policy)
 
         # 核心依赖与持久化配置
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
         self.session: Session = session
+        self._task_owner: TaskOwner = TaskOwner(session.id)
         self.save: bool = save  # 是否在关键状态节点将 session 原子落盘
 
         # 会话级回调、路径边界与日志追踪
         self.approve: ToolApproveCallback | None = approve
+        self.background_approval: Callable[[], ToolApproveCallback] | None = None  # 提交时固定后台审批策略
         self.ask_handler: AskHandler | None = ask_handler
+        self.on_subagent_progress: SubagentProgressCallback | None = on_subagent_progress
         self._path_policy: PathPolicy | None = path_policy  # 会话显式路径边界，None 时回退引擎默认策略
         self._tracer: LogTracer | None = None  # 延迟创建，避免仅浏览历史会话时打开日志文件
 
@@ -386,11 +405,15 @@ class TaskAgent:
             if self.session.gateway_name:
                 self.engine.get_gateway(self.session.gateway_name)
 
+            _validate_callback(self.on_subagent_progress, "on_subagent_progress")
+            progress = SubagentReporter(self.id, self.on_subagent_progress)
             local_names = frozenset(self.engine.get_local_schemas())
-            tool_schemas = self._get_tool_schemas()
-            allowed_tools = tuple(dict.fromkeys(schema.name for schema in tool_schemas))
+            directory = ToolDirectory(self.engine, self._get_tool_schemas(), local_names)
+            tool_schemas = directory.schemas
+            allowed_tools = tuple(directory.bindings)
             tool_scope = _tool_scope(
-                self, self._path_policy, turn_cancel, allowed_tools, schemas=tool_schemas, local_names=local_names,
+                self, self._path_policy, turn_cancel, allowed_tools,
+                bindings=directory.bindings, owner=self._task_owner,
             )
 
             if self._is_turn_aborted(turn_cancel):
@@ -414,6 +437,7 @@ class TaskAgent:
                 raise
             checkpoint = len(self.session.messages)
             user_appended = True
+            commit_task_notice(self.id)
 
             with self._steer_lock:
                 self._steer_queue.clear()
@@ -497,7 +521,10 @@ class TaskAgent:
                     batch_all_protocol_errors: bool = True
 
                     # 即使在首个 TOOL_START 就中止，也要为整批调用补齐结果。
-                    pending_tools = _PendingToolBatch(calls=[call.model_copy(deep=True) for call in step.tool_calls])
+                    pending_tools = _PendingToolBatch(
+                        calls=[call.model_copy(deep=True) for call in step.tool_calls],
+                        step=iteration, progress=progress,
+                    )
                     repeat_trip_index: int | None = None
                     if truncated_by_length:
                         repeat_key, repeat_count = None, 0
@@ -507,6 +534,7 @@ class TaskAgent:
                         repeat_trip_index, repeat_key, repeat_count = plan_repeat_limit(
                             pending_tools.calls, repeat_key, repeat_count
                         )
+                        pending_tools.calls = [directory.resolve(call) for call in pending_tools.calls]
                         calls_to_group = pending_tools.calls
                         if repeat_trip_index is not None:
                             calls_to_group = calls_to_group[: repeat_trip_index + 1]
@@ -591,7 +619,7 @@ class TaskAgent:
                         break
 
                     # Observation: 按调用顺序回填结果。
-                    results: list[ToolResult] = [result for result in pending_tools.results if result is not None]
+                    results = pending_tools.model_results()
                     self.session.messages.append(Message(role=Role.USER, tool_results=results))
                     pending_tools = None
                     checkpoint = len(self.session.messages)  # 调用与结果已在内存成对，随后再保存
@@ -698,7 +726,7 @@ class TaskAgent:
             if delta.content:
                 full_content += delta.content
             if delta.usage:
-                _add_usage(total_usage, delta.usage)
+                total_usage.add(delta.usage)
             if delta.finish_reason is not None:
                 last_finish_reason = delta.finish_reason
             if delta.event == DeltaEvent.ERROR or (
@@ -709,6 +737,11 @@ class TaskAgent:
         response_id = response_id or fallback_id
         finish_reason: FinishReason | None = FinishReason.ERROR if has_fatal_error else last_finish_reason
         return Response(id=response_id, content=full_content, usage=total_usage, finish_reason=finish_reason)
+
+    def report_task(self, task_id: str) -> Response:
+        """会话空闲时汇报已结束的后台任务。通知单独开轮、禁用工具且只消费一次。"""
+        with task_notice(self.engine.task_manager, self._task_owner, task_id) as prompt:
+            return self.invoke(prompt)
 
     @property
     def pending_steers(self) -> int:
@@ -842,7 +875,9 @@ class TaskAgent:
         return True
 
     def close(self) -> None:
-        """显式幂等释放当前智能体关联的日志文件 sink 资源与免注册标记。"""
+        """撤销所属后台任务并幂等释放当前会话的日志和临时标记。"""
+        if self.engine.task_manager is not None:
+            self.engine.task_manager.discard_session(self._task_owner)
         self._tracer = None
         remove_file_sink(self.session.id, log_dir=self.engine.log_dir)
         self.engine._clear_ephemeral_session(self.session.id)
@@ -931,7 +966,9 @@ class TaskAgent:
         child: TaskAgent = TaskAgent(
             self.engine, self.profile, new_session,
             save=effective_save, approve=self.approve, ask_handler=self.ask_handler, path_policy=effective_path_policy,
+            on_subagent_progress=self.on_subagent_progress,
         )
+        child.background_approval = self.background_approval
         if not reset_watermarks:
             child._pruned_until_index = min(self._pruned_until_index, prefix_len)
             child._pruned_attachments_until_index = min(self._pruned_attachments_until_index, prefix_len)
@@ -1409,7 +1446,7 @@ class TaskAgent:
                 if self._is_turn_aborted():
                     return None, None
                 if delta.usage and usage is not None:
-                    _add_usage(usage, delta.usage)
+                    usage.add(delta.usage)
                 if delta.event == DeltaEvent.ERROR:
                     raw_msg: Any = delta.payload.get("message")
                     error_message = str(raw_msg) if raw_msg else "摘要流式请求报错"
@@ -1636,7 +1673,7 @@ class TaskAgent:
             step.tool_calls.extend(tool_call.model_copy(deep=True) for tool_call in delta.tool_calls)
         if delta.usage:
             step.has_usage = True
-            _add_usage(step.usage, delta.usage)
+            step.usage.add(delta.usage)
         if delta.finish_reason:
             step.finish_reason = delta.finish_reason
 
@@ -1644,6 +1681,14 @@ class TaskAgent:
         self, tool_call: ToolCall, allowed_tools: tuple[str, ...] | None = None
     ) -> tuple[ToolResult | None, bool]:
         """审批前和执行前复核本轮工具权限与目录状态，区分协议错误和工具下线。"""
+        # 仅授权角色时，外层 delegate 不在实际工具白名单中，仍需返回具体的委派协议错误。
+        if tool_call.parse_error and (
+            tool_call.name == DELEGATE_TOOL_NAME or isinstance(self.engine.get_local_tool(tool_call.name), AgentTool)
+        ):
+            return ToolResult(
+                id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(tool_call.parse_error), is_error=True,
+            ), True
+
         allowed = (
             allowed_tools if allowed_tools is not None
             else tuple(dict.fromkeys(schema.name for schema in self._get_tool_schemas()))
@@ -1663,8 +1708,11 @@ class TaskAgent:
             return None, False
 
         detail = "未被当前会话授权或不存在" if protocol_error else "当前已不可用或已从目录移除"
-        reason = f"工具 [{sanitize_diagnostic(name, max_len=MAX_TOOL_NAME_HINT_CHARS)}] {RETIRED_TOOLS.get(name, detail)}"
-        live = tuple(item for item in allowed if permitted(item) and self.engine.has_tool(item))
+        reason = f"工具 [{sanitize_diagnostic(name, max_len=MAX_TOOL_NAME_HINT_CHARS)}] {detail}"
+        live = tuple(dict.fromkeys(
+            DELEGATE_TOOL_NAME if isinstance(self.engine.get_local_tool(item), AgentTool) else item
+            for item in allowed if permitted(item) and self.engine.has_tool(item)
+        ))
         return ToolResult(
             id=tool_call.id, name=name, content=_format_tool_denied_message(reason, live), is_error=True,
         ), protocol_error
@@ -1706,6 +1754,8 @@ class TaskAgent:
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """查询当前 profile 声明的工具 Schema 列表（启用技能时追加去重后的 get_skill）。"""
+        if is_task_notice(self.id):
+            return []
         schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
         if self.profile.use_skills:
             known: dict[str, str] = (
@@ -1782,14 +1832,29 @@ class TaskAgent:
         if not items:
             return
 
-        if len(items) == 1:
-            index, tool_call = items[0]
-            pending_tools.in_flight_indices.add(index)
-            result = self._execute_tool(tool_call, allowed_tools=allowed_tools, cancel_event=self._cancel_event)
-            pending_tools.settle(index, result)
-            return
+        try:
+            if len(items) == 1:
+                index, call = items[0]
+                pending_tools.in_flight_indices.add(index)
+                run = pending_tools.subagent_run(index, concurrent=False)
+                result = self._execute_batch_item(call, run, allowed_tools, self._cancel_event)
+                pending_tools.settle(index, result)
+            else:
+                self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
+        finally:
+            pending_tools.progress.close_group()
 
-        self._run_concurrent_tools(items, pending_tools, allowed_tools=allowed_tools)
+    def _execute_batch_item(
+        self, call: ToolCall, run: SubagentRun | None, allowed_tools: tuple[str, ...] | None, cancel: threading.Event,
+    ) -> ToolResult:
+        """只观察经过解析和审批的直接委派，保持工具的实际执行及结算路径一致。"""
+        if run is None:
+            return self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=cancel)
+
+        with _progress_scope(run):
+            result = self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=cancel)
+        run.finish(failed=result.is_error, cancelled=cancel.is_set())
+        return result
 
     def _run_concurrent_tools(
         self, items: list[tuple[int, ToolCall]], pending_tools: _PendingToolBatch,
@@ -1801,21 +1866,22 @@ class TaskAgent:
         future_to_index: dict[Future[ToolResult | None], int] = {}
         completed: bool = False
 
-        def _run_if_active(call: ToolCall) -> ToolResult | None:
+        def _run_if_active(call: ToolCall, run: SubagentRun | None) -> ToolResult | None:
             if (cancelled := get_cancel_check()) is not None and cancelled():
                 return None
 
-            return self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=turn_cancel)
+            return self._execute_batch_item(call, run, allowed_tools, turn_cancel)
 
         try:
-            for index, tool_call in items:
+            for index, call in items:
                 if self._is_turn_aborted(turn_cancel):
                     return
 
                 # 每项调用独占一份上下文，工作线程不改写共享结果槽。
                 context: contextvars.Context = contextvars.copy_context()
                 pending_tools.in_flight_indices.add(index)
-                future_to_index[executor.submit(context.run, _run_if_active, tool_call)] = index
+                run = pending_tools.subagent_run(index, concurrent=True)
+                future_to_index[executor.submit(context.run, _run_if_active, call, run)] = index
 
             pending: set[Future[ToolResult | None]] = set(future_to_index)
             while pending:
@@ -1826,6 +1892,7 @@ class TaskAgent:
                 done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
                 for future in done:
                     pending_tools.settle(future_to_index[future], future.result())
+                pending_tools.progress.drain()
 
             completed = True
         except BaseException:
@@ -1843,7 +1910,7 @@ class TaskAgent:
                     elif future.done() and not future.cancelled() and future.exception() is None:
                         pending_tools.settle(index, future.result())
 
-            executor.shutdown(wait=completed, cancel_futures=not completed)
+            executor.shutdown(wait=wait_for_tool_cleanup(completed=completed), cancel_futures=not completed)
 
     @staticmethod
     def _close_pending_tools(batch: _PendingToolBatch) -> list[ToolResult]:
@@ -1858,6 +1925,7 @@ class TaskAgent:
                     else f"工具 [{tool_call.name}] 已中止，未执行"
                 )
                 result = ToolResult(id=tool_call.id, name=tool_call.name, content=content, is_error=True)
+                batch.results[index] = result
             closed_results.append(result)
         return closed_results
 
@@ -1882,8 +1950,8 @@ class TaskAgent:
                 for index, result in enumerate(closed_results):
                     self._record_tool_end(pending_tools, index, result)
         finally:
-            if closed_results:
-                self.session.messages.append(Message(role=Role.USER, tool_results=closed_results))
+            if closed_results and pending_tools is not None:
+                self.session.messages.append(Message(role=Role.USER, tool_results=pending_tools.model_results()))
             self.current_step = None
             if not skip_save:
                 self.save_session()
@@ -1892,7 +1960,7 @@ class TaskAgent:
 # --- AgentTool：将 Profile 封装为单入参子智能体工具 ---
 
 
-class AgentTool:
+class AgentTool(LocalTool):
     """智能体工具：将 Profile 封装为单入参可调用工具，每次调用使用独立临时会话。"""
 
     def __init__(
@@ -1900,41 +1968,23 @@ class AgentTool:
         name: str = "", description: str = "", *, gateway_name: str | None = None, read_only: bool = False,
     ) -> None:
         """绑定角色、模型和网关，可显式限制为只读角色。"""
-        if not isinstance(read_only, bool):
-            raise TypeError(f"read_only 必须为 bool，实际为 {type(read_only).__name__}")
-
-        # 注册名受本地工具的 ASCII 限制，显示名可以保留中文。
-        resolved_name: str = (name or profile.name).replace("_", "-")
-        self.name: str = f"agent_{resolved_name}"
-        self.description: str = description or f"调用智能体 [{profile.name}] 处理任务"
-
+        resolved_name = (name or profile.name).replace("_", "-")
+        super().__init__(
+            self._dispatch, f"agent_{resolved_name}", description or f"调用智能体 [{profile.name}] 处理任务",
+            read_only=read_only,
+        )
         self.engine: AgentEngine = engine
         self.profile: Profile = profile
-        self._read_only: bool = read_only
         self.model: str = model
         self.gateway_name: str = gateway_name or ""
 
-        self.parameters: dict[str, Any] = {
-            "type": "object",
-            "properties": {"prompt": {"type": "string", "description": "发送给智能体的提示词"}},
-            "required": ["prompt"],
-        }
+    def _dispatch(self, task: str) -> str:
+        context = active_tool_context.get()
+        return self.run(task, path_policy=context.path_policy if context else None)
 
-    @property
-    def read_only(self) -> bool:
-        """角色构造时绑定的只读限制。"""
-        return self._read_only
-
-    @cached_property
-    def local_tool(self) -> RoleTool:
-        """首次访问时校验注册名。脱离工具上下文直接执行角色时无需注册。"""
-        return RoleTool(self)
-
-    def get_schema(self) -> ToolSchema:
-        """获取工具的 Schema。"""
-        return ToolSchema(name=self.name, description=self.description, parameters=self.parameters)
-
-    def execute(self, prompt: str, *, path_policy: PathPolicy | None = None) -> str:
+    def run(self, task: str, *, path_policy: PathPolicy | None = None) -> str:
         """同步执行固定角色，继承父审批和取消信号，原样返回正文并关闭临时会话。"""
         validate_path_policy(path_policy)
-        return _run_role(self, prompt, path_policy)
+        if not isinstance(task, str) or not task.strip():
+            raise ToolError("固定角色需要非空字符串 task")
+        return _run_role(self, task, path_policy)

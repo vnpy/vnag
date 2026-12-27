@@ -19,7 +19,7 @@ vnag是VeighNa团队推出的全新AI Agent开发框架，旨在降低AI Agent�
 
 ### 核心特点
 
-- **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()` 与并发只读咨询 `consult`（源码 `skills/` 目录提供 `ask-all` 与 `dev-flow` 多模型协同技能）。
+- **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()`，可用 `delegate` 并发发起只读咨询或调用宿主授权的固定角色（源码 `skills/` 目录提供 `ask-all` 与 `dev-flow` 多模型协同技能）。
 - **🔧 双核工具体系与路径安全**: 内置 14 个简洁扁平核心本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
 - **🧠 技能系统**: 两级加载机制与 `SkillManager.reload()` 热刷新，源码仓库内置 8 个标准运行时技能（位于 `skills/` 目录），按需加载避免上下文膨胀。
 - **🔌 统一 API 接口**：内置 13 家主流大模型网关（支持流式输出、思考/推理签名安全回传与两级上下文压缩自愈）。
@@ -144,8 +144,8 @@ VNAG 自带一个 Profile「全能助手」，作为图形界面、命令行、�
 |---------|---------|------|
 | **Gateway<br/>网关** | `run_completion_gateway.py`<br/>`run_anthropic_gateway.py` | 测试与不同大模型提供商的 API 连接 |
 | **Tool<br/>工具** | `run_local_tool.py`<br/>`run_mcp_tool.py` | 本地工具和 MCP 远程工具调用 |
-| **Agent<br/>智能体** | `run_task_agent.py`<br/>`run_agent_tool.py`<br/>`run_multi_model_subagent.py`<br/>`run_fork_and_effort.py` | 创建配置 `TaskAgent`、主从 `AgentTool`、多网关并发只读咨询 `consult` 与一等 `fork()` / `reasoning_effort` |
-| **宿主调度** | `examples/agent/run_background_tasks_offline.py` | 离线演示后台任务的受理、只读咨询与跨轮汇报 |
+| **Agent<br/>智能体** | `run_task_agent.py`<br/>`run_agent_tool.py`<br/>`run_multi_model_subagent.py`<br/>`run_fork_and_effort.py` | 创建配置 `TaskAgent`、主从 `AgentTool`、多网关并发只读咨询 `delegate` 与一等 `fork()` / `reasoning_effort` |
+| **宿主调度** | `examples/agent/run_background_tasks_offline.py` | 离线演示 `delegate(background=True)`、后台写入互斥与跨轮汇报 |
 | **UI<br/>界面** | `examples/gui/run_chat_gui.py` | 图形化智能体管理和调试界面 |
 
 运行示例：
@@ -225,7 +225,7 @@ vnag/
 │   ├── mcp.py           # MCP 客户端桥接管理器
 │   ├── skill.py         # 技能系统
 │   ├── gateways/        # 大模型网关（13 种）
-│   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 consult）
+│   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 delegate）
 │   ├── cli/             # 统一命令入口与无头 CLI
 │   ├── tui/             # Textual 全屏终端界面
 │   ├── gui/             # PySide6 桌面图形界面
@@ -239,7 +239,11 @@ vnag/
 
 ### 内置工具
 
-vnag 内置了 14 个简洁扁平核心本地工具，覆盖文件与代码检索（`read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`）、终端执行（`run_shell`）、联网检索与抓取（`web_search`/`web_fetch`）、待办与交互（`write_todos`/`ask_user`）以及异构多模型咨询与发现（`consult`/`list_models`），开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与 `rg` 优先搜索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。工具定义与使用示例见 `vnag/tools/` 与 `examples/tool/run_local_tool.py`。
+vnag 内置了 14 个简洁扁平核心本地工具，覆盖文件与代码检索（`read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`）、终端执行（`run_shell`）、联网检索与抓取（`web_search`/`web_fetch`）、待办与交互（`write_todos`/`ask_user`）以及子代理委派与模型发现（`delegate`/`list_models`），开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与 `rg` 优先搜索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。工具定义与使用示例见 `vnag/tools/` 与 `examples/tool/run_local_tool.py`。
+
+`vnag tui` 和 `vnag acp` 默认启用进程内后台任务。可以告诉全能助手“在后台审查配置，先返回任务编号”，然后继续当前对话。用 `/tasks` 查看任务列表，`/tasks <ID>` 查看结果，`/cancel <ID>` 请求取消。完成提示只显示状态，不会自动调用模型。
+
+Python 宿主可在构造 `AgentEngine` 时传入 `task_manager=TaskManager()`。后台派发仍使用 `delegate`，默认等待结果，指定 `background=true` 时立即返回任务编号。自定义 Profile 需要分别授权管理工具。详见[多 Agent 协作](docs/source/extend/10_multi_agent.md#跨轮后台委派)。
 
 ## 功能概览
 

@@ -9,17 +9,20 @@ import pytest
 
 from vnag.agent import AgentTool
 from vnag.constant import AttachmentKind, FinishReason, Role
-from vnag.engine import AgentEngine
+from vnag.engine import AgentEngine, TaskManager
 from vnag.gateway import BaseGateway
 from vnag.object import (
     Attachment,
     Delta,
     Message,
     ModelInfo,
+    Profile,
     Request,
     Response,
     Session,
+    SubagentProgress,
     ToolCall,
+    ToolError,
     ToolResult,
     Usage,
 )
@@ -30,6 +33,7 @@ from vnag.tui.commands import (
     extract_at_path_partial,
     format_help_text,
     match_slash_commands,
+    match_slash_commands_ranked,
     match_workspace_paths,
     parse_slash_command,
 )
@@ -143,6 +147,8 @@ def test_slash_commands_match_parse_and_help() -> None:
     help_text = format_help_text()
     for cmd in ("/new", "/sessions", "/model", "/gateway", "/reasoning", "/profile", "/fork", "/compact", "/clear", "/copy"):
         assert cmd in help_text
+    for cmd in ("/tasks", "/cancel"):
+        assert cmd in help_text and match_slash_commands_ranked(cmd, busy=True)[0][1]
 
 
 def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp_path: Path) -> None:
@@ -169,7 +175,9 @@ def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp
     assert safe["headers"][0]["password"] == "***"
     assert safe["headers"][0]["ok"] == "v"
 
-    assert summarize_tool_call("consult", {"task": "检查边界", "model": "mock"}, cwd=tmp_path) == "mock: 检查边界"
+    assert summarize_tool_call("delegate", {"task": "检查边界", "model": "mock"}, cwd=tmp_path) == "mock: 检查边界"
+    fixed = {"task": "检查边界", "agent": "agent_reviewer"}
+    assert summarize_tool_call("delegate", fixed, cwd=tmp_path) == "agent_reviewer: 检查边界"
     assert summarize_tool_call("list_models", {}, cwd=tmp_path) == "已注册网关"
 
     # edit 拟议 Diff 且明确提示 replace_all=True
@@ -454,6 +462,325 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
         asyncio.run(_scenario())
     finally:
         engine.close()
+
+
+def test_tui_delegate_progress_updates_own_card_and_restores_callback(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp, _WorkerEventMessage
+    from vnag.tui.cards import ToolCardProgress
+    from vnag.tui.widgets import ComposerArea, ToolCard
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    slow_can_finish = threading.Event()
+    calls = [
+        ToolCall(id="", name="delegate", arguments={"task": "慢任务", "gateway": "Slow", "model": "fake-model-a"}),
+        ToolCall(id="", name="delegate", arguments={"task": "快任务", "gateway": "Fast", "model": "fake-model-a"}),
+    ]
+    gateway = _TuiFakeGateway([
+        [Delta(id="dispatch", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="answer", content="汇总完成", finish_reason=FinishReason.STOP)],
+    ])
+    slow = _TuiFakeGateway(
+        [[Delta(id="slow", content="慢任务结果", finish_reason=FinishReason.STOP)]],
+        gateway_name="Slow", step_gate=slow_can_finish,
+    )
+    fast = _TuiFakeGateway(
+        [[Delta(id="fast", content="快任务结果", finish_reason=FinishReason.STOP)]], gateway_name="Fast",
+    )
+    engine = AgentEngine(gateway, home_dir=home, mcp_configs={})
+    engine.add_gateway("Slow", slow)
+    engine.add_gateway("Fast", fast)
+    engine.init()
+    agent = engine.create_agent(Profile(name="review", prompt="系统", tools=["delegate"]))
+    agent.set_model("fake-model-a")
+    previous_events: list[SubagentProgress] = []
+    previous_callback = previous_events.append
+    agent.on_subagent_progress = previous_callback
+
+    async def scenario() -> None:
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.query_one(ComposerArea).load_text("执行审查")
+            await pilot.press("enter")
+            try:
+                await _wait_for(
+                    lambda: any("子任务已完成" in str(item.title) for item in app.query(ToolCard)), pilot,
+                )
+                slow_card, fast_card = app.query(ToolCard)
+                assert "慢任务" in str(slow_card.title) and "子任务已完成" not in str(slow_card.title)
+                assert "快任务" in str(fast_card.title) and "子任务已完成" in str(fast_card.title)
+                assert "⟡" in str(fast_card.title) and len(gateway.requests) == 1
+                app.post_message(_WorkerEventMessage(ToolCardProgress(0, fast_card.card_id, "迟到状态", 0.0)))
+                await pilot.pause()
+                assert "迟到状态" not in str(fast_card.title)
+            finally:
+                slow_can_finish.set()
+
+            await _wait_for(lambda: not app._runner.is_running and "✓" in str(fast_card.title), pilot)
+        assert agent.on_subagent_progress is previous_callback
+        assert [result.content for result in gateway.requests[1].messages[-1].tool_results] == ["慢任务结果", "快任务结果"]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        slow_can_finish.set()
+        engine.close()
+
+
+def test_tui_background_tasks_are_manageable_during_foreground_turn(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import ComposerArea, NoticeWidget
+
+    release_first = threading.Event()
+    release_second = threading.Event()
+    release_foreground = threading.Event()
+    foreground_started = threading.Event()
+    calls = [
+        ToolCall(
+            id=name, name="delegate",
+            arguments={"task": name, "gateway": name, "model": "fake-model-a", "background": True},
+        )
+        for name in ("First", "Second")
+    ]
+
+    class _ForegroundGateway(_TuiFakeGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            if request.messages[-1].content == "继续前台":
+                foreground_started.set()
+                assert release_foreground.wait(10)
+            yield from super().stream(request)
+
+    gateway = _ForegroundGateway([
+        [Delta(id="dispatch", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="accepted", content="均已受理", finish_reason=FinishReason.STOP)],
+        [Delta(id="foreground", content="前台完成", finish_reason=FinishReason.STOP)],
+    ])
+    first = _TuiFakeGateway(
+        [[Delta(id="first", content="[bold]后台正文[/]", finish_reason=FinishReason.STOP)]],
+        gateway_name="First",
+        step_gate=release_first,
+    )
+    second = _TuiFakeGateway(
+        [[Delta(id="second", content="已迟到的结果", finish_reason=FinishReason.STOP)]],
+        gateway_name="Second",
+        step_gate=release_second,
+    )
+    manager = TaskManager()
+    engine = AgentEngine(gateway, home_dir=tmp_path / "home", mcp_configs={}, task_manager=manager)
+    engine.add_gateway("First", first)
+    engine.add_gateway("Second", second)
+    engine.init()
+    agent = engine.create_agent(Profile(name="review", prompt="系统", tools=["delegate"]))
+    agent.set_model("fake-model-a")
+    agent.rename("后台任务测试")
+
+    async def scenario() -> None:
+        app = VnagApp(engine=engine, agent=agent, home_dir=engine.home_dir, cwd=tmp_path)
+
+        def notices() -> str:
+            return "\n".join(str(widget.render()) for widget in app.query(NoticeWidget))
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await app._dispatch_user_input("后台任务")
+            await _wait_for(lambda: not app._is_busy() and bool(first.requests and second.requests), pilot)
+            reports = {report.target: report for report in manager.list_tasks(agent.id)}
+            first_id = reports["First/fake-model-a"].task_id
+            second_id = reports["Second/fake-model-a"].task_id
+            assert all(report.status == "running" for report in reports.values())
+            tool, = gateway.requests[0].tool_schemas
+            assert tool.parameters["properties"]["background"]["type"] == "boolean"
+
+            await app._dispatch_user_input("继续前台")
+            await _wait_for(foreground_started.is_set, pilot)
+            release_first.set()
+            await _wait_for(lambda: first_id[:8] in notices() and "已完成" in notices(), pilot)
+            assert "[bold]后台正文[/]" not in notices()
+            assert app._runner.is_chat_running
+
+            await app._dispatch_user_input(f"/Tasks {first_id[:8]}")
+            assert "[bold]后台正文[/]" in notices()
+            composer = app.query_one(ComposerArea)
+            composer.load_text("/cancel ")
+            await _wait_for(lambda: app._arg_cmd == "/cancel", pilot)
+            assert [value for value, _ in app._arg_matches] == [second_id]
+
+            await pilot.press("enter")
+            await _wait_for(lambda: manager.status(agent.id, second_id).status == "cancelling", pilot)
+            release_second.set()
+            await _wait_for(lambda: manager.status(agent.id, second_id).status == "cancelled", pilot)
+            await _wait_for(lambda: "已取消" in notices(), pilot)
+            assert app._runner.is_chat_running
+            assert "已迟到的结果" not in notices()
+
+            release_foreground.set()
+            await _wait_for(lambda: not app._is_busy(), pilot)
+            assert len(gateway.requests) == 3
+            assert [message.content for message in agent.messages if message.role == Role.USER and not message.tool_results] == [
+                "后台任务",
+                "继续前台",
+            ]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release_first.set()
+        release_second.set()
+        release_foreground.set()
+        engine.close()
+
+
+def test_tui_background_notices_match_current_session_binding(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.session import BackgroundTaskFinished
+    from vnag.tui.widgets import NoticeWidget
+
+    release = threading.Event()
+
+    def run(cancelled: threading.Event) -> str:
+        assert release.wait(5)
+        assert not cancelled.is_set()
+        return "旧会话的结果"
+
+    manager = TaskManager()
+    engine = AgentEngine(_TuiFakeGateway(), home_dir=tmp_path / "home", mcp_configs={}, task_manager=manager)
+    engine.init()
+    profile = Profile(name="review", prompt="系统", tools=["delegate"])
+    assert engine.add_profile(profile)
+    agent = engine.create_agent(
+        profile, path_policy=PathPolicy(cwd=tmp_path, home_dir=engine.home_dir),
+    )
+    agent.set_model("fake-model-a")
+    original_approval = agent.background_approval
+
+    async def scenario() -> None:
+        app = VnagApp(engine=engine, agent=agent, home_dir=engine.home_dir, cwd=tmp_path)
+
+        def notices() -> str:
+            return "\n".join(str(widget.render()) for widget in app.query(NoticeWidget))
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            hooks = app._hooks
+            task = manager.submit(agent.id, run, workspace=tmp_path, writable=False)
+            await app._dispatch_user_input("/new")
+            assert app.agent.id != agent.id and agent.background_approval is original_approval
+
+            await app._dispatch_user_input(f"/cancel {task.task_id[:8]}")
+            assert manager.status(agent.id, task.task_id).status == "running"
+            release.set()
+            report = await asyncio.to_thread(manager.wait, agent.id, task.task_id, timeout=5)
+            await pilot.pause()
+            assert report.status == "completed"
+            await app._dispatch_user_input("/tasks")
+            assert "暂无后台任务" in notices()
+            assert "旧会话的结果" not in notices()
+
+            await app._dispatch_user_input(f"/sessions {agent.id}")
+            assert app.agent is agent
+            app.post_message(BackgroundTaskFinished(hooks, report))
+            await pilot.pause()
+            assert task.task_id[:8] not in notices()
+
+            await app._dispatch_user_input(f"/tasks {task.task_id[:8]}")
+            assert "旧会话的结果" in notices()
+
+            await app._dispatch_user_input("/fork 分支")
+            branch = app.agent
+            assert branch.parent_id == agent.id
+            await app._dispatch_user_input(f"/sessions {agent.id}")
+            assert branch.background_approval is original_approval
+        assert agent.background_approval is original_approval
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    ("owns_engine", "idle"), [(True, False), (True, True), (False, False)],
+    ids=["launcher-busy", "launcher-idle", "embedded"],
+)
+def test_tui_background_teardown_respects_engine_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, owns_engine: bool, idle: bool,
+) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui import app as tui_app
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def background(_cancelled: threading.Event) -> str:
+        started.set()
+        assert release.wait(5)
+        return "后台结果"
+
+    manager = TaskManager()
+    gateway = _TuiFakeGateway()
+    home = tmp_path / "home"
+    engine = AgentEngine(gateway, home_dir=home, mcp_configs={}, task_manager=manager)
+    engine.init()
+    task = manager.submit("owner", background, workspace=tmp_path, writable=False)
+    expected_status = "cancelling" if owns_engine else "running"
+    waits: list[str] = []
+    closes: list[bool] = []
+    terminal_released = threading.Event()
+    close_engine = engine.close
+
+    def observe_close() -> None:
+        closes.append(terminal_released.is_set())
+        release.set()
+        close_engine()
+
+    def wait_idle(timeout: float) -> bool:
+        waits.append(manager.status("owner", task.task_id).status)
+        return idle
+
+    def run_app(app: tui_app.VnagApp) -> None:
+        async def scenario() -> None:
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                monkeypatch.setattr(app._runner, "wait_idle", wait_idle)
+                with monkeypatch.context() as patch:
+                    patch.setattr(type(app._runner), "is_running", property(lambda _: True))
+                    await app.action_quit_app()
+                    assert app._quit_timer is not None
+                    assert manager.status("owner", task.task_id).status == expected_status
+
+        asyncio.run(scenario())
+        terminal_released.set()
+
+    def bootstrap(*, background_tasks: bool, **_kwargs: Any) -> tuple[AgentEngine, str]:
+        assert background_tasks
+        return engine, engine.default_gateway_name
+
+    monkeypatch.setattr(engine, "close", observe_close)
+    try:
+        assert started.wait(5)
+        if owns_engine:
+            monkeypatch.setattr(tui_app.VnagApp, "run", run_app)
+            monkeypatch.setattr(tui_app, "setup_logging", lambda **_kwargs: None)
+            monkeypatch.setattr(tui_app, "bootstrap_engine", bootstrap)
+            tui_app.run_tui(home_dir=str(home), cwd=tmp_path, model="fake-model-a")
+            with pytest.raises(ToolError, match="调度器已关闭"):
+                manager.submit("other", background, workspace=tmp_path, writable=False)
+        else:
+            agent = engine.create_agent(Profile(name="review", prompt="系统", tools=["delegate"]))
+            agent.set_model("fake-model-a")
+            run_app(tui_app.VnagApp(engine=engine, agent=agent, home_dir=home, cwd=tmp_path))
+
+        assert waits == [expected_status]
+        assert closes == ([True] if idle else [])
+        release.set()
+        report = manager.wait("owner", task.task_id, timeout=5)
+        assert report.status == ("cancelled" if owns_engine else "completed")
+    finally:
+        release.set()
+        close_engine()
 
 
 def test_tui_app_approve_cancel_isolation_ask_result_and_retry_attachments(tmp_path: Path) -> None:
@@ -1472,12 +1799,12 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         assert approve(ToolCall(id="e1", name="edit", arguments={"path": "a.txt", "old_string": "x", "new_string": "y"})) is True
         assert approve(ToolCall(id="p1", name="apply_patch", arguments={"patch": ""})) is True
         assert approve(ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "demo"})) is True
-        assert approve(ToolCall(id="consult", name="consult", arguments={"task": "inspect"})) is True
+        assert approve(ToolCall(id="delegate", name="delegate", arguments={"task": "inspect"})) is True
         assert events == []
 
         # 命令与可写固定角色要经过审批。
         assert approve(ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"})) is False
-        assert approve(ToolCall(id="role", name=worker.name, arguments={"prompt": "edit"})) is False
+        assert approve(ToolCall(id="role", name=worker.name, arguments={"task": "edit"})) is False
         assert len(events) == 2
         assert isinstance(events[0], ApproveRequested) and events[0].tool_name == "run_shell"
         assert isinstance(events[1], ApproveRequested) and events[1].tool_name == worker.name

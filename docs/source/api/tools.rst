@@ -1,9 +1,11 @@
 内置工具
 ========
 
-``LocalManager`` 自动发现 ``vnag/tools/`` 下的 14 个内置工具。其中 12 个显式构造 ``LocalTool``，模型咨询工具 ``consult`` 和模型发现工具 ``list_models`` 使用 ``@tool`` 装饰器。
-工具函数的 docstring 与参数注解就是发给模型的 JSON Schema，因此这里只列出模块说明与辅助符号，
-每个工具的用途、并发标记与路径约束见第 18 章的内置工具表。
+``LocalManager`` 自动发现 ``vnag/tools/`` 下的 14 个内置工具。其中 12 个显式构造 ``LocalTool``，子代理入口 ``delegate`` 和模型发现工具 ``list_models`` 使用 ``@tool`` 装饰器。
+本地工具的文档字符串和参数注解用于生成 JSON Schema。TaskAgent 按当前会话的授权生成
+``delegate`` 的模型可见定义和角色候选。工具用途、调度与路径约束见第 18 章。
+
+引擎启用 ``TaskManager`` 后额外注册 ``task_status``、``task_wait`` 和 ``task_cancel``，三者分别按 ``Profile.tools`` 授权。
 
 vnag.tools
 ----------

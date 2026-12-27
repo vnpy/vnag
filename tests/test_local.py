@@ -506,7 +506,7 @@ def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_pa
         "web_fetch",
         # 只读咨询与模型发现
         "list_models",
-        "consult",
+        "delegate",
     }
 
     expected_unsafe: set[str] = {
@@ -636,7 +636,7 @@ def test_ui_tool_tree_helpers_support_flat_local_and_grouped_mcp_tools(tmp_path:
     assert "read" in names
     assert "run_shell" in names
     assert "apply_patch" in names
-    assert {"consult", "list_models"} <= set(names)
+    assert {"delegate", "list_models"} <= set(names)
 
     mcp_map: dict[str, ToolSchema] = {
         "github_search_code": ToolSchema(name="github_search_code", description="search"),
@@ -707,7 +707,11 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     browser_local_root = tool_dialog.tree_widget.topLevelItem(0)
     assert browser_local_root is not None
     browser_names = [browser_local_root.child(i).text(0) for i in range(browser_local_root.childCount())]
-    assert browser_names == local_labels
+    profile_names = [
+        local_root.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole) for i in range(local_root.childCount())
+    ]
+    assert browser_names == profile_names
+    assert "delegate（只读咨询）" in local_labels
 
     role = AgentTool(engine, Profile(name="代码审查员", prompt="审查代码", tools=[]), model="mock", name="reviewer")
     engine.register_tool(role)
@@ -743,6 +747,13 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
                 checked_tools.append(name_data)
         iterator += 1
     assert set(checked_tools) == set(enabled_tools)
+    profiles_role_items = profile_dialog.tool_tree.findItems(
+        "agent_reviewer（固定角色，按角色权限执行）",
+        QtCore.Qt.MatchFlag.MatchExactly | QtCore.Qt.MatchFlag.MatchRecursive,
+    )
+    role_checkbox, = profiles_role_items
+    assert role_checkbox.data(0, QtCore.Qt.ItemDataRole.UserRole) == role.name
+    assert role_checkbox.checkState(0) == QtCore.Qt.CheckState.Checked
 
     profile_dialog.close()
     tool_dialog.close()

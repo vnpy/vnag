@@ -33,7 +33,7 @@
 
 ## 内置工具
 
-`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool`，模型咨询工具 `consult` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约。`run_shell` 在 Windows 上调用 PowerShell，工具 ID 同样为 `run_shell`。
+`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool`，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约。`run_shell` 在 Windows 上调用 PowerShell，工具 ID 同样为 `run_shell`。
 
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -49,8 +49,16 @@
 | `web_fetch` | `vnag/tools/web_tools.py` | 是 | 无 | 经 Jina Reader 抓取网页并转为 Markdown |
 | `write_todos` | `vnag/tools/todo_tools.py` | 否 | 无 | 声明式覆盖当前任务的待办列表 |
 | `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问，需要宿主提供 `ask_handler` |
-| `consult` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 用临时子会话并发收集只读咨询意见 |
+| `delegate` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 自由咨询可并发，固定角色按实际目标串行执行 |
 | `list_models` | `vnag/tools/subagent_tools.py` | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
+
+表中的并发标记描述前台执行。`delegate` 选中固定角色时沿用角色的串行声明。配置 `TaskManager` 后，顶层会话可以传 `background=true` 提交独立任务，同一工作区的后台写任务互斥。
+
+后台管理工具仅在启用 `TaskManager` 的引擎中注册。TUI 和 ACP 默认启用，内置全能助手自动获得这三项工具。自定义 Profile 仍按名称分别授权，子代理不能使用。三者仅接受本会话的任务编号，返回 JSON 状态和可用的结果。详见[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。
+
+- `task_status(task_id)` 立即查询任务状态。
+- `task_wait(task_id, timeout=30)` 等待最多 60 秒，超时后任务继续运行。
+- `task_cancel(task_id)` 请求协作取消，任务退出后才释放名额。
 
 `Profile.use_skills=True` 时引擎还会追加保留工具 `get_skill`（第 9 章），它不在上表中。
 
@@ -119,7 +127,7 @@ apply_patch(f"""*** Begin Patch
 
 ## 告警码
 
-`vnag.constant.WarningCode` 的全部 9 个成员，即 `DeltaEvent.WARNING` 载荷中的 `payload["code"]`。“致命”列为“是”的成员组成 `FATAL_WARNING_CODES`：出现即判定本轮未正常完成，`TaskAgent.invoke()` 记为错误，无头 CLI 返回退出码 1，`consult` 与 `AgentTool` 以 `is_error=True` 回传。ACP 对 `max_iterations` 单独处理，返回 `stopReason="max_turn_requests"`。
+`vnag.constant.WarningCode` 的全部 9 个成员，即 `DeltaEvent.WARNING` 载荷中的 `payload["code"]`。“致命”列为“是”的成员组成 `FATAL_WARNING_CODES`：出现即判定本轮未正常完成，`TaskAgent.invoke()` 记为错误，无头 CLI 返回退出码 1，`delegate` 以 `is_error=True` 回传。ACP 对 `max_iterations` 单独处理，返回 `stopReason="max_turn_requests"`。
 
 | 告警码 | 成员 | 致命 | 触发场景 |
 | :--- | :--- | :--- | :--- |

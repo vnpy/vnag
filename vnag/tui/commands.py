@@ -1,5 +1,6 @@
 """TUI 斜杠命令注册表、二级参数补全、`@` 工作区路径/图片附件解析与帮助文本构造。"""
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,12 +12,14 @@ from ..gateway import sanitize_diagnostic
 from ..object import Attachment
 from ..policy import PathPolicy
 
-# 生成过程中仍允许执行的只读/视图/退出命令（供补全灰区与提交门禁共享）
+# 生成过程中仍允许执行的视图、后台任务管理和退出命令
 LIVE_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({
     "/help",
     "/clear",
     "/copy",
     "/stats",
+    "/tasks",
+    "/cancel",
     "/exit",
 })
 
@@ -68,6 +71,8 @@ SLASH_COMMANDS: Final[tuple[SlashCommandSpec, ...]] = (
     SlashCommandSpec("/copy", "/copy [n]", "复制最近一条助手回复（传数字复制第 n 个代码块）"),
     SlashCommandSpec("/title", "/title", "基于当前会话内容自动生成标题"),
     SlashCommandSpec("/stats", "/stats", "查看当前会话统计、Token 与上下文窗口占用"),
+    SlashCommandSpec("/tasks", "/tasks [id]", "列出本会话的后台任务或查看结果"),
+    SlashCommandSpec("/cancel", "/cancel <id>", "取消本会话的指定后台任务"),
     SlashCommandSpec("/help", "/help", "显示快捷键与斜杠命令帮助"),
     SlashCommandSpec("/exit", "/exit", "优雅退出 TUI 并释放引擎资源"),
 )
@@ -115,35 +120,22 @@ def match_command_arguments(
     gateways: list[str],
     profiles: list[str],
     reasoning_efforts: list[str],
+    task_options: Callable[[str], list[tuple[str, str]]] | None = None,
+    busy: bool = False,
 ) -> tuple[str, list[tuple[str, str]]] | None:
-    """为 4 个固定枚举参数命令（`/permission` `/reasoning` `/gateway` `/profile`）提供空格后二级补全。"""
+    """为配置参数和后台任务编号提供空格后二级补全。"""
     if "\n" in raw_text or not raw_text.startswith("/") or " " not in raw_text:
         return None
 
     head, rest = raw_text.split(" ", 1)
     command: str = head.lower()
-    if " " in rest.lstrip():
+    if " " in rest.lstrip() or (busy and command not in LIVE_ALLOWED_COMMANDS):
         return None
 
-    needle: str = rest.strip().lower()
-    candidates: list[tuple[str, str]]
-
-    match command:
-        case "/permission":
-            candidates = list(PERMISSION_MODE_OPTIONS)
-        case "/reasoning":
-            efforts: list[str] = reasoning_efforts or list(DEFAULT_REASONING_EFFORTS)
-            candidates = [
-                ("default", "继承网关/Profile 默认"),
-                *((effort, f"推理强度 {effort}") for effort in efforts),
-            ]
-        case "/gateway":
-            candidates = [(gateway_name, "已注册厂商网关") for gateway_name in gateways]
-        case "/profile":
-            candidates = [(profile_name, "可用智能体 Profile") for profile_name in profiles]
-        case _:
-            return None
-
+    candidates = _command_options(
+        command, gateways=gateways, profiles=profiles, reasoning_efforts=reasoning_efforts, task_options=task_options,
+    )
+    needle = rest.strip().lower()
     filtered: list[tuple[str, str]] = [
         (value, description)
         for value, description in candidates
@@ -158,6 +150,33 @@ def match_command_arguments(
         )
 
     return (command, filtered) if filtered else None
+
+
+def _command_options(
+    command: str,
+    *,
+    gateways: list[str],
+    profiles: list[str],
+    reasoning_efforts: list[str],
+    task_options: Callable[[str], list[tuple[str, str]]] | None,
+) -> list[tuple[str, str]]:
+    match command:
+        case "/permission":
+            return list(PERMISSION_MODE_OPTIONS)
+        case "/reasoning":
+            efforts = reasoning_efforts or list(DEFAULT_REASONING_EFFORTS)
+            return [
+                ("default", "继承网关/Profile 默认"),
+                *((effort, f"推理强度 {effort}") for effort in efforts),
+            ]
+        case "/gateway":
+            return [(gateway_name, "已注册厂商网关") for gateway_name in gateways]
+        case "/profile":
+            return [(profile_name, "可用智能体 Profile") for profile_name in profiles]
+        case "/tasks" | "/cancel" if task_options is not None:
+            return task_options(command)
+        case _:
+            return []
 
 
 def extract_image_attachments(

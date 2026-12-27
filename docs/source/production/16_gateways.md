@@ -47,7 +47,7 @@ agent = engine.create_agent(profile, gateway_name="deep_gw")
 agent.set_gateway("fast_gw")                # 切回，持久化到 Session.gateway_name
 ```
 
-`Session.gateway_name` 为空表示跟随引擎的默认主网关。CLI、TUI、ACP 启动时会把所有存在 `connect_*.json` 的网关都注册上，名称就是网关名（如 `DeepSeek`）。`AgentTool` 可以用 `gateway_name=` 固定子智能体的网关，`consult` 工具可以在调用参数里临时指定（第 10 章）。
+`Session.gateway_name` 为空表示跟随引擎的默认主网关。CLI、TUI、ACP 启动时会把所有存在 `connect_*.json` 的网关都注册上，名称就是网关名（如 `DeepSeek`）。`AgentTool` 可以用 `gateway_name=` 固定子智能体的网关，自由咨询可通过不带 `agent` 的 `delegate` 调用临时指定网关，而固定角色始终使用宿主绑定的路由（第 10 章）。
 
 `engine.get_cached_models()` 只读缓存。`engine.list_models(gateway_name)` 先查该网关的缓存，未命中才调用网关，且只缓存非空列表。即使你要找的模型不在表中，已有的非空缓存也会直接返回。
 

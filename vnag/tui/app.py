@@ -2,11 +2,10 @@
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 import sys
 import time
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
 from rich.text import Text
 from textual import events, on
@@ -62,6 +61,7 @@ from .modals import (
     PickerOption,
 )
 from .handlers import dispatch_slash_command
+from .session import BackgroundTaskFinished, SessionHooks
 from .status import ActivityBar, StatusBar, TodoBar
 from .widgets import (
     AssistantMessageWidget,
@@ -70,6 +70,7 @@ from .widgets import (
     ThinkingCard,
     ToolCard,
     UserMessageWidget,
+    update_tool_card,
 )
 from .worker import (
     ApproveRequested,
@@ -82,9 +83,9 @@ from .worker import (
     TitleFinished,
     TodosUpdated,
     ToolCardFinished,
+    ToolCardProgress,
     ToolCardStarted,
     TuiPermissionMode,
-    TuiTurnTracer,
     TurnFinished,
     TurnNotice,
     TurnRunner,
@@ -108,16 +109,6 @@ _NEAR_BOTTOM_TOLERANCE_ROWS: Final[float] = 2.0  # 距底不超过该行数时�
 _QUIT_WAIT_TIMEOUT_SECONDS: Final[float] = 3.0  # 单次等待后台线程排空的超时上限（秒；轮询、卸载与收尾各自适用）
 _QUIT_POLL_INTERVAL_SECONDS: Final[float] = 0.05  # 非阻塞检查后台线程退出的轮询间隔（秒）
 _MAX_HISTORY_LABEL_CHARS: Final[int] = 72  # Ctrl+R 历史检索候选条目的单行最大字符数
-
-
-@dataclass(frozen=True, slots=True)
-class _SavedAgentHooks:
-    """挂载 TUI 回调前保存的外部 `TaskAgent` 原有钩子快照，供切会话或卸载时还原。"""
-
-    agent: TaskAgent
-    tracer: Any
-    approve: Any
-    ask_handler: Any
 
 
 class _WorkerEventMessage(Message):
@@ -189,8 +180,7 @@ class VnagApp(App[None]):
             permission_mode=permission_mode,
             post_event=self._post_worker_event,
         )
-        self._saved_hooks: _SavedAgentHooks | None = None
-        self._tracer: TuiTurnTracer = self._attach_agent_hooks(agent)
+        self._hooks = SessionHooks(agent, self._gate, cwd=self.cwd, post_event=self._post_worker_event)
 
         # 当前轮次流式渲染状态与会话遥测统计
         self._active_turn_id: int = 0
@@ -219,6 +209,9 @@ class VnagApp(App[None]):
         self._auto_follow: bool = True
         self._command_busy: bool = False
         self._shutting_down: bool = False
+        self._teardown_started: bool = False
+        self._foreground_idle_on_unmount: bool = False
+        self._defer_engine_close: bool = False
         self._quit_timer: Timer | None = None
         self._quit_deadline: float = 0.0
 
@@ -255,25 +248,40 @@ class VnagApp(App[None]):
         for warning in self._startup_warnings:
             await self._append_notice(f"⚠ {warning}", level="warning")
 
+        self._hooks.subscribe(self.post_message)
         self.query_one("#composer", ComposerArea).focus()
 
     def on_unmount(self) -> None:
-        """应用卸载前停止活动定时器、无条件取消交互闸门并还原外部 Agent 钩子；仅确认空闲后关闭引擎。"""
+        """卸载时结束任务订阅并收尾引擎。"""
+        self._teardown()
+
+    def _teardown(self) -> None:
+        """只执行一次卸载，持有引擎时先取消后台任务，再等待当前前台轮次。"""
+        if self._teardown_started:
+            return
+        self._teardown_started = True
         self._shutting_down = True
         self._turn_ui_pending = False
         self._stop_quit_timer()
+        self._hooks.unsubscribe()
+        self._request_background_shutdown()
 
         with suppress(Exception):
             self.query_one("#activity-bar", ActivityBar).stop()
 
         self._runner.abort_current()
         self._gate.cancel_all()
-        idle: bool = self._runner.wait_idle(timeout=_QUIT_WAIT_TIMEOUT_SECONDS)
-        if idle:
-            self._restore_agent_hooks()
-            if self._owns_engine:
+        self._foreground_idle_on_unmount = self._runner.wait_idle(timeout=_QUIT_WAIT_TIMEOUT_SECONDS)
+        if self._foreground_idle_on_unmount:
+            self._hooks.restore()
+            if self._owns_engine and not self._defer_engine_close:
                 with suppress(Exception):
                     self.engine.close()
+
+    def _request_background_shutdown(self) -> None:
+        """停止本应用持有的调度器受理任务，并对未完成任务发取消信号。"""
+        if self._owns_engine and (manager := self.engine.task_manager) is not None:
+            manager.request_close()
 
     def submit_slash_command(self, raw: str) -> None:
         """通过统一消息队列提交一条斜杠命令，供选择器弹窗回调串行分派。"""
@@ -437,6 +445,7 @@ class VnagApp(App[None]):
             return
 
         self._shutting_down = True
+        self._request_background_shutdown()
         self._runner.abort_current()
         self._dismiss_interaction_modals()
 
@@ -449,6 +458,12 @@ class VnagApp(App[None]):
         self._quit_timer = self.set_interval(_QUIT_POLL_INTERVAL_SECONDS, self._poll_quit_ready)
 
     # --- 跨线程事件投递与消费 ---
+
+    @on(BackgroundTaskFinished)
+    async def _on_background_task_finished(self, message: BackgroundTaskFinished) -> None:
+        """只显示仍属于活跃会话绑定的后台任务通知。"""
+        if not self._shutting_down and message.hooks is self._hooks:
+            await self._append_notice(message.text)
 
     def _post_worker_event(self, payload: WorkerEvent) -> None:
         """供工作线程调用的线程安全事件投递入口；应用已关闭导致投递失败时立即结算交互 Future。"""
@@ -479,8 +494,8 @@ class VnagApp(App[None]):
                 await self._handle_stream_chunk(payload)
             case ToolCardStarted():
                 await self._handle_tool_started(payload)
-            case ToolCardFinished():
-                self._handle_tool_finished(payload)
+            case ToolCardFinished() | ToolCardProgress():
+                update_tool_card(self._tool_cards.get(payload.card_id), payload)
             case TodosUpdated():
                 self.query_one("#todo-bar", TodoBar).set_todos(payload.items)
             case StepUsageReported():
@@ -562,17 +577,6 @@ class VnagApp(App[None]):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         await scroll.mount(card)
         self._apply_follow_scroll(should_follow)
-
-    def _handle_tool_finished(self, event: ToolCardFinished) -> None:
-        """按 `card_id` 闭合对应 `ToolCard` 并展示脱敏输出预览与耗时。"""
-        card: ToolCard | None = self._tool_cards.get(event.card_id)
-        if card is not None:
-            card.mark_finished(
-                success=event.success,
-                summary_suffix=event.summary_suffix,
-                output_preview=event.output_preview,
-                elapsed_seconds=event.elapsed_seconds,
-            )
 
     async def _handle_steer_injected(self, event: SteerInjected) -> None:
         """轮中转向消息注入历史后，闭合前段思考/正文卡片、追加用户转向消息并按实时队列深度刷新计数。"""
@@ -745,16 +749,14 @@ class VnagApp(App[None]):
                 )
                 return
 
-        # 2. 二级枚举参数补全（忙碌态禁用状态变更命令的参数补全）
-        arg_hit: tuple[str, list[tuple[str, str]]] | None = (
-            None
-            if self._is_busy()
-            else match_command_arguments(
-                text,
-                gateways=self.engine.list_gateways(),
-                profiles=[profile.name for profile in self.engine.get_all_profiles()],
-                reasoning_efforts=self._model_efforts,
-            )
+        # 2. 二级参数补全，生成中仍可补全后台任务编号
+        arg_hit = match_command_arguments(
+            text,
+            gateways=self.engine.list_gateways(),
+            profiles=[profile.name for profile in self.engine.get_all_profiles()],
+            reasoning_efforts=self._model_efforts,
+            task_options=self._hooks.task_options,
+            busy=self._is_busy(),
         )
         if arg_hit is not None:
             arg_cmd, arg_matches = arg_hit
@@ -1177,7 +1179,7 @@ class VnagApp(App[None]):
         self._active_turn_id = self._runner.start_chat_turn(
             self.agent,
             prompt,
-            tracer=self._tracer,
+            tracer=self._hooks.tracer,
             gate=self._gate,
             attachments=resolved_attachments,
         )
@@ -1230,47 +1232,18 @@ class VnagApp(App[None]):
         self._dismiss_interaction_modals()
         self.notify("正在中止当前轮次…", severity="warning", timeout=2.0)
 
-    def _attach_agent_hooks(self, agent: TaskAgent) -> TuiTurnTracer:
-        """记录外部原有回调并为指定 `TaskAgent` 挂载 `TuiTurnTracer`、`approve` 与 `ask_handler`。"""
-        self._saved_hooks = _SavedAgentHooks(
-            agent=agent,
-            tracer=agent.tracer,
-            approve=agent.approve,
-            ask_handler=agent.ask_handler,
-        )
-        tracer = TuiTurnTracer(
-            session_id=agent.id,
-            profile_name=agent.profile.name,
-            cwd=self.cwd,
-            log_dir=agent.engine.log_dir,
-            post_event=self._post_worker_event,
-        )
-        agent.tracer = tracer
-        agent.approve = self._gate.create_approve_callback(agent)
-        agent.ask_handler = self._gate.ask_user
-        return tracer
-
-    def _restore_agent_hooks(self) -> None:
-        """还原最近一次被 TUI 接管的 `TaskAgent` 原有回调，避免卸载后残留指向已关闭应用的引用。"""
-        saved: _SavedAgentHooks | None = self._saved_hooks
-        if saved is None:
-            return
-        saved.agent.tracer = saved.tracer
-        saved.agent.approve = saved.approve
-        saved.agent.ask_handler = saved.ask_handler
-        self._saved_hooks = None
-
     async def _switch_active_agent(self, next_agent: TaskAgent, *, notice: str = "") -> None:
         """切换到新的 `TaskAgent`，失效旧轮事件、清理旧转向队列、还原旧回调、重置审批记忆并回放历史与待办。"""
         self._active_turn_id = 0
         self._turn_ui_pending = False
         self._queued_steer_count = 0
         self.agent.clear_steers()
-        self._restore_agent_hooks()
+        self._hooks.restore()
 
         self.agent = next_agent
         self._gate.reset_session_memory()
-        self._tracer = self._attach_agent_hooks(next_agent)
+        self._hooks = SessionHooks(next_agent, self._gate, cwd=self.cwd, post_event=self._post_worker_event)
+        self._hooks.subscribe(self.post_message)
 
         self._input_tokens, self._output_tokens = self._sum_session_tokens(next_agent)
         self._context_tokens = self._latest_context_tokens(next_agent)
@@ -1472,6 +1445,7 @@ def run_tui(
         gateway_name=gateway,
         path_policy=policy,
         on_warning=startup_warnings.append,
+        background_tasks=True,
     )
 
     app: VnagApp | None = None
@@ -1528,18 +1502,22 @@ def run_tui(
             sys.stderr.write(f"[vnag] {exc}\n")
             raise SystemExit(EXIT_USAGE) from None
 
-        # 3. 启动全屏 Textual 应用（引擎生命周期由外层 finally 统一托管）
+        # 3. 卸载时发送取消信号，退出全屏模式后再等待后台清理。
         app = VnagApp(
             engine=engine,
             agent=agent,
             home_dir=resolved_home,
             cwd=resolved_cwd,
             permission_mode=permission_mode,
-            owns_engine=False,
+            owns_engine=True,
             startup_warnings=startup_warnings,
         )
+        app._defer_engine_close = True
         app.run()
     finally:
-        # 仅在工作线程已退出或确认空闲后关闭引擎，避免与阻塞中的在途线程并发释放资源
-        if app is None or app._runner.wait_idle(timeout=_QUIT_WAIT_TIMEOUT_SECONDS):
+        if app is None:
             engine.close()
+        else:
+            app._teardown()
+            if app._foreground_idle_on_unmount:
+                engine.close()

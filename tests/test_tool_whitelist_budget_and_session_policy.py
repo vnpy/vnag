@@ -49,7 +49,7 @@ from vnag.object import (
 from vnag.policy import PathPolicy, get_active_path_policy, use_path_policy
 from vnag.tools import terminal_tools
 from vnag.tools.helpers import file_image as _image
-from vnag.tools.subagent_tools import CONSULT_TOOL_NAME, SubagentContext, use_subagent_context
+from vnag.tools.subagent_tools import DELEGATE_TOOL_NAME, SubagentContext, use_subagent_context
 
 type StreamSource = Iterable[Delta] | Callable[[Request], Iterable[Delta]]
 
@@ -725,7 +725,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     policy_a = PathPolicy(cwd=ws_a, home_dir=engine_home)
     policy_b = PathPolicy(cwd=ws_b, home_dir=engine_home)
 
-    # 1. 同一引擎上双会话真并发：文件读写/检索/run_shell/read_image/subagent 互不越界、互不串台
+    # 1. 同一引擎上双会话真并发：文件读写/检索/run_shell/read_image/delegate 互不越界、互不串台
     overlap_barrier = threading.Barrier(2, timeout=5.0)
     sub_barrier = threading.Barrier(2, timeout=5.0)
     py_pwd_cmd: str = (
@@ -752,7 +752,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
                     ToolCall(id=f"{name}-shell", name="run_shell", arguments={"command": py_pwd_cmd}),
                     ToolCall(
                         id=f"{name}-sub",
-                        name=CONSULT_TOOL_NAME,
+                        name=DELEGATE_TOOL_NAME,
                         arguments={"task": f"子代理检查 {name}", "gateway": f"sub-{name}", "model": "sub-m"},
                     ),
                 ],
@@ -807,7 +807,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     work_profile = Profile(
         name="多工作区并发",
         prompt="系统",
-        tools=["read", "write", "grep", "read_image", "run_shell", CONSULT_TOOL_NAME],
+        tools=["read", "write", "grep", "read_image", "run_shell", DELEGATE_TOOL_NAME],
     )
     agent_a = engine.create_agent(work_profile, save=False, gateway_name="A", path_policy=policy_a)
     agent_b = engine.create_agent(work_profile, save=False, gateway_name="B", path_policy=policy_b)
@@ -961,7 +961,7 @@ def test_agent_tool_inherits_session_path_policy(tmp_path: Path) -> None:
             [
                 Delta(
                     id="p1",
-                    tool_calls=[ToolCall(id="call-sub", name="agent_reader", arguments={"prompt": "读 note.txt"})],
+                    tool_calls=[ToolCall(id="call-sub", name="delegate", arguments={"task": "读 note.txt", "agent": "agent_reader"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1055,7 +1055,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
                     tool_calls=[
                         ToolCall(
                             id="c-sub",
-                            name=CONSULT_TOOL_NAME,
+                            name=DELEGATE_TOOL_NAME,
                             arguments={"task": "检查溢写隔离"},
                         )
                     ],
@@ -1082,7 +1082,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
                 Delta(
                     id="p-at",
                     tool_calls=[
-                        ToolCall(id="c-at", name="agent_spiller", arguments={"prompt": "子代理溢写"})
+                        ToolCall(id="c-at", name="delegate", arguments={"task": "子代理溢写", "agent": "agent_spiller"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1115,7 +1115,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
     parent_profile = Profile(
         name="溢写父助手",
         prompt="系统",
-        tools=["emit_huge", "read", CONSULT_TOOL_NAME, agent_tool.name],
+        tools=["emit_huge", "read", DELEGATE_TOOL_NAME, agent_tool.name],
     )
     parent = engine.create_agent(
         parent_profile,
@@ -1245,12 +1245,12 @@ def test_agent_tool_explicit_path_policy_fails_loudly_on_narrow_create_agent(
 
     # 不再进行旧版两参数探测：直接传递 register=False 与可选 path_policy，不兼容子类显式抛 TypeError
     with pytest.raises(TypeError, match="register"):
-        narrow_tool.execute("无策略调用")
+        narrow_tool.run("无策略调用")
     with pytest.raises(TypeError):
-        narrow_tool.execute("带策略调用", path_policy=PathPolicy(cwd=ws))
+        narrow_tool.run("带策略调用", path_policy=PathPolicy(cwd=ws))
 
     res = narrow_engine.execute_tool(
-        ToolCall(id="t1", name=narrow_tool.name, arguments={"prompt": "经引擎带策略"}),
+        ToolCall(id="t1", name=narrow_tool.name, arguments={"task": "经引擎带策略"}),
         path_policy=PathPolicy(cwd=ws),
     )
     assert res.is_error is True
@@ -1457,7 +1457,7 @@ def test_max_tokens_rejects_bool_and_uninitialized_anthropic_fails_loudly_first(
     assert uninit_gw.invoke(valid_req).content == "LLM客户端未初始化"
 
 
-def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
+def test_delegate_denial_lists_available_tools_and_omits_delegate_at_max_depth(
     tmp_path: Path,
 ) -> None:
     @tool(name="safe_probe", concurrency_safe=True, read_only=True)
@@ -1471,7 +1471,7 @@ def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
                 Delta(
                     id="r1",
                     tool_calls=[
-                        ToolCall(id="c1", name=CONSULT_TOOL_NAME, arguments={"task": "一层咨询"})
+                        ToolCall(id="c1", name=DELEGATE_TOOL_NAME, arguments={"task": "一层咨询"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1480,7 +1480,7 @@ def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
                 Delta(
                     id="s1-1",
                     tool_calls=[
-                        ToolCall(id="sc1", name="agent_hidden", arguments={"prompt": "绕过"}),
+                        ToolCall(id="sc1", name="delegate", arguments={"task": "绕过", "agent": "agent_hidden"}),
                         ToolCall(id="sc2", name="unknown_sub_tool", arguments={}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -1495,7 +1495,7 @@ def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
                 Delta(
                     id="r2",
                     tool_calls=[
-                        ToolCall(id="c2", name=CONSULT_TOOL_NAME, arguments={"task": "上限咨询"})
+                        ToolCall(id="c2", name=DELEGATE_TOOL_NAME, arguments={"task": "上限咨询"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1504,12 +1504,15 @@ def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
                 Delta(
                     id="s2-1",
                     tool_calls=[
-                        ToolCall(id="sc3", name="agent_hidden", arguments={"prompt": "绕过"}),
+                        ToolCall(id="sc3", name="delegate", arguments={"task": "绕过", "agent": "agent_hidden"}),
+                        ToolCall(id="sc4", name="unknown_sub_tool", arguments={}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
-            lambda req: _stop_deltas(req.messages[-1].tool_results[0].content, rid="s2-2"),
+            lambda req: _stop_deltas(
+                "||".join(result.content for result in req.messages[-1].tool_results), rid="s2-2",
+            ),
             _stop_deltas("上限完成"),
         ]
     )
@@ -1520,7 +1523,7 @@ def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
     engine.register_tool(hidden_tool)
 
     root = engine.create_agent(
-        Profile(name="根", prompt="系统", tools=["safe_probe", CONSULT_TOOL_NAME, hidden_tool.name]),
+        Profile(name="根", prompt="系统", tools=["safe_probe", DELEGATE_TOOL_NAME, hidden_tool.name]),
         save=False,
     )
     root.set_model("m")
@@ -1528,16 +1531,18 @@ def test_consult_denial_lists_available_tools_and_omits_consult_at_max_depth(
         assert root.invoke("测试一层").content == "一层完成"
         msg_depth1: str = gw.requests[3].messages[-1].tool_results[0].content
         part_agent, part_unknown = msg_depth1.split("||", 1)
-        assert "未被当前会话授权或不存在" in part_agent
-        assert "当前可用工具" in part_agent and "safe_probe" in part_agent and CONSULT_TOOL_NAME in part_agent
+        assert "未授权的委派目标" in part_agent
         assert "未被当前会话授权或不存在" in part_unknown and "当前可用工具" in part_unknown
+        assert "safe_probe" in part_unknown and DELEGATE_TOOL_NAME in part_unknown
+        assert "agent_hidden" not in part_unknown
 
         with use_subagent_context(SubagentContext(engine, root.profile, "", "m", max_depth=1)):
             assert root.invoke("测试上限").content == "上限完成"
         msg_max: str = gw.requests[7].messages[-1].tool_results[0].content
-        assert "未被当前会话授权或不存在" in msg_max
-        assert "当前可用工具" in msg_max and "safe_probe" in msg_max
-        assert CONSULT_TOOL_NAME not in msg_max.split("当前可用工具", 1)[-1]
+        max_role, max_unknown = msg_max.split("||", 1)
+        assert "未授权的委派目标" in max_role
+        assert "当前可用工具" in max_unknown and "safe_probe" in max_unknown
+        assert DELEGATE_TOOL_NAME not in max_unknown.split("当前可用工具", 1)[-1]
     finally:
         root.close()
 

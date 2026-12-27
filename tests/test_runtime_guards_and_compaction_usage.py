@@ -38,7 +38,7 @@ from vnag.object import (
 )
 from vnag.policy import PathPolicy, use_path_policy
 from vnag.tools import terminal_tools
-from vnag.tools.subagent_tools import CONSULT_TOOL_NAME
+from vnag.tools.subagent_tools import DELEGATE_TOOL_NAME
 
 type StreamStep = Iterable[Delta] | Callable[[Request], Iterable[Delta]] | BaseException
 
@@ -907,7 +907,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
                 Delta(
                     id="p-sub-max",
                     tool_calls=[
-                        ToolCall(id="s-max", name="agent_limit", arguments={"prompt": "跑满步数"})
+                        ToolCall(id="s-max", name="delegate", arguments={"task": "跑满步数", "agent": "agent_limit"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -917,7 +917,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
                 Delta(
                     id="p-sub-proto",
                     tool_calls=[
-                        ToolCall(id="s-proto", name=CONSULT_TOOL_NAME, arguments={"task": "触发协议熔断"})
+                        ToolCall(id="s-proto", name=DELEGATE_TOOL_NAME, arguments={"task": "触发协议熔断"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -929,7 +929,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
                 Delta(
                     id="p-sub-empty",
                     tool_calls=[
-                        ToolCall(id="s-empty", name=CONSULT_TOOL_NAME, arguments={"task": "空工具终态"})
+                        ToolCall(id="s-empty", name=DELEGATE_TOOL_NAME, arguments={"task": "空工具终态"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -944,7 +944,7 @@ def test_warning_codes_subagent_code_matching_and_incremental_tool_save(
     limited = Profile(name="限步子档", prompt="系统", tools=["ping"], max_iterations=1)
     eng_sub.register_tool(AgentTool(eng_sub, limited, "mock", name="limit", read_only=True))
     parent_ag = eng_sub.create_agent(
-        Profile(name="父档", prompt="系统", tools=["agent_limit", CONSULT_TOOL_NAME, "ping"], max_iterations=6),
+        Profile(name="父档", prompt="系统", tools=["agent_limit", DELEGATE_TOOL_NAME, "ping"], max_iterations=6),
         save=False,
     )
     parent_ag.set_model("mock")

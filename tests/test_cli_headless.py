@@ -707,7 +707,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
         assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="b", name="serial", arguments={}))
         assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="1", name="get_skill", arguments={"skill_name": "cli-demo-skill"})) is True
         assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="2", name="write_todos", arguments={})) is True
-        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="3", name="consult", arguments={"task": "x"}))
+        assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="3", name="delegate", arguments={"task": "x"}))
         assert cli_bootstrap.is_read_only_tool_call(eng_probe, ToolCall(id="models", name="list_models", arguments={}))
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="4", name="write", arguments={})) is True
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="5", name="edit", arguments={})) is True

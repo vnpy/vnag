@@ -89,11 +89,11 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 工具被分成三类（`vnag.cli.bootstrap.is_read_only_tool_call` 与 `is_workspace_edit_tool_call`）：
 
-- **只读工具**：CLI、TUI 和 ACP 按本地工具的 `read_only=True` 声明放行，例如 `consult` 和 `list_models`。这些宿主也把 `write_todos` 和 `get_skill` 归为只读审批。
+- **只读工具**：CLI、TUI 和 ACP 按实际目标的 `read_only=True` 声明放行，例如 `list_models` 和 `delegate` 的自由咨询。固定角色按自身声明审批，各角色的审批记忆彼此独立。这些宿主也把 `write_todos` 和 `get_skill` 归为只读审批。
 - **工作区编辑**：`write`、`edit`、`apply_patch` 这 3 个本地文件工具，且会话的 `PathPolicy` 工作区与宿主当前目录一致。
 - **其他写入与执行**：其余全部，例如 `run_shell`、MCP 工具和默认可写的固定角色。
 
-`ask_user` 无论哪一档都直接放行。ACP 的 Plan 模式另有工具白名单。模型发现 `list_models` 可用，`consult` 和固定角色的派发会被拒绝。
+`ask_user` 无论哪一档都直接放行。ACP 的 Plan 模式另有工具白名单。模型发现 `list_models` 可用，自由咨询和固定角色委派都受 Plan 执行限制。
 
 | 权限模式 | 只读工具 | 工作区编辑 | 其他写入与执行 | 默认用于 |
 | :--- | :--- | :--- | :--- | :--- |

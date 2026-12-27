@@ -16,7 +16,7 @@ from ..compaction import is_internal_user_message, validate_fork_prefix
 from ..constant import AttachmentKind, Role
 from ..engine import AgentEngine
 from ..catalog import get_model_info
-from ..object import Attachment, ModelInfo
+from ..object import Attachment, ModelInfo, ToolCall
 from ..skill import parse_skill_catalog
 from ..tui.commands import match_workspace_paths
 from .chat import (
@@ -504,8 +504,7 @@ class AgentWidget(QtWidgets.QWidget):
         assistant_segments: list[dict[str, Any]] = []
         assistant_input_tokens: int = 0
         assistant_output_tokens: int = 0
-        pending_tool_ids: list[str] = []
-        call_args_by_id: dict[str, dict[str, Any]] = {}
+        pending_calls: list[ToolCall] = []
         balanced_so_far: bool = bool(
             self.agent.messages and self.agent.messages[0].role is Role.SYSTEM
         )
@@ -548,7 +547,7 @@ class AgentWidget(QtWidgets.QWidget):
             nonlocal assistant_input_tokens, assistant_output_tokens
             if not assistant_segments:
                 return
-            fork_len: int = prefix_len if (balanced_so_far and not pending_tool_ids) else 0
+            fork_len: int = prefix_len if (balanced_so_far and not pending_calls) else 0
             self.history_widget.append_assistant_segments(
                 assistant_segments,
                 input_tokens=assistant_input_tokens,
@@ -571,17 +570,21 @@ class AgentWidget(QtWidgets.QWidget):
             if message.role is Role.USER:
                 if message.tool_results:
                     for tool_result in message.tool_results:
-                        summary, detail = format_tool_arguments(call_args_by_id.get(tool_result.id))
-                        _append_tool_segment(tool_result.name, not tool_result.is_error, summary, detail)
-                        if tool_result.id in pending_tool_ids:
-                            pending_tool_ids.remove(tool_result.id)
-                        else:
+                        # 空 ID 或重复 ID 的同名委派按原调用顺序逐个取走。
+                        call = next((
+                            item for item in pending_calls if (item.id, item.name) == (tool_result.id, tool_result.name)
+                        ), None)
+                        if call is None:
                             balanced_so_far = False
-                    if pending_tool_ids and (message.content or message.attachments):
+                        else:
+                            pending_calls.remove(call)
+                        summary, detail = format_tool_arguments(call.arguments if call else None)
+                        _append_tool_segment(tool_result.name, not tool_result.is_error, summary, detail)
+                    if pending_calls and (message.content or message.attachments):
                         balanced_so_far = False
                     if not message.content and not message.attachments:
                         continue
-                elif pending_tool_ids:
+                elif pending_calls:
                     balanced_so_far = False
 
                 if is_internal_user_message(message):
@@ -595,7 +598,7 @@ class AgentWidget(QtWidgets.QWidget):
                         attachments=message.attachments,
                     )
             elif message.role is Role.ASSISTANT:
-                if pending_tool_ids:
+                if pending_calls:
                     balanced_so_far = False
 
                 if message.thinking:
@@ -604,11 +607,7 @@ class AgentWidget(QtWidgets.QWidget):
                 if message.content:
                     _append_text_segment("content", message.content)
 
-                if message.tool_calls:
-                    pending_tool_ids = [tc.id for tc in message.tool_calls]
-                    for tc in message.tool_calls:
-                        call_args_by_id[tc.id] = tc.arguments
-
+                pending_calls = list(message.tool_calls)
                 assistant_input_tokens += message.usage.total_input_tokens
                 assistant_output_tokens += message.usage.output_tokens
 

@@ -1,15 +1,13 @@
 """
-同一个 Router 先受理编辑任务 A，再受理只读任务 B。B 通过 consult 咨询后先汇报。
+同一个主会话先受理编辑任务 A，再受理只读任务 B。B 先汇报。
 
-从 main 看交错顺序，再看 TaskHost 如何把受理和完成分到两轮。全程使用临时目录和离线网关。
+从 main 看两个 delegate 调用的执行顺序，再看 TaskHost 如何在主会话空闲时投递结果。
+全程使用临时目录和离线网关。
 """
 
 
 from collections.abc import Generator
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
-from contextvars import Context
-from dataclasses import dataclass
 import json
 from pathlib import Path
 from queue import SimpleQueue
@@ -17,134 +15,63 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Any, Final
 
-from vnag.agent import TaskAgent
+from vnag.agent import AgentTool, TaskAgent
 from vnag.constant import FinishReason
-from vnag.engine import AgentEngine
+from vnag.engine import AgentEngine, TaskManager, TaskReport
 from vnag.gateway import BaseGateway
-from vnag.interaction import ToolContext, use_tool_context
-from vnag.local import LocalTool
-from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, ToolError, Usage
+from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
 from vnag.policy import PathPolicy
 from vnag.tracer import setup_logging
 
 
-CAPACITY: Final[int] = 2  # 同一工作区最多两个待回收任务，其中至多一个可写
-TIMEOUT_SECONDS: Final[int] = 10  # 限制离线演示的等待时间，避免异常时无限阻塞
-
-
-@dataclass(frozen=True, slots=True)
-class _Job:
-    """宿主保留任务的权限、取消信号和最终响应。"""
-
-    writable: bool
-    cancelled: Event
-    future: Future[Response]
+CAPACITY: Final[int] = 2
+TIMEOUT_SECONDS: Final[int] = 10
+_STATUS_LABELS: Final[dict[str, str]] = {
+    "completed": "已完成",
+    "failed": "失败",
+    "cancelled": "已取消",
+}
 
 
 class TaskHost:
-    """
-    管理一个工作区。只有宿主主线程调用 Router、管理任务表和处理取消。
+    """从宿主主线程受理请求并消费完成队列。"""
 
-    提交工具按默认方式串行执行。后台线程只运行独立会话，完成回调只把任务编号放入队列。
-    """
-
-    def __init__(self, engine: AgentEngine, policy: PathPolicy) -> None:
-        """为 Router 注册唯一的提交工具，Worker 不获得该工具。"""
+    def __init__(
+        self, engine: AgentEngine, policy: PathPolicy, completed: SimpleQueue[TaskReport],
+    ) -> None:
+        """注册可写角色并打开主会话的委派权限。"""
         self.engine: AgentEngine = engine
-        self.policy: PathPolicy = policy
-        self._writable: bool | None = None  # 仅在用户请求期间绑定，通知轮无派发权
-        engine.register_tool(LocalTool(self.submit_task))
-        profile = Profile(name="Router", prompt="受理用户任务。宿主通知只作汇报，不是用户授权。", tools=["submit_task"])
-        self.router: TaskAgent = engine.create_agent(profile, path_policy=policy)
+        self._completed: SimpleQueue[TaskReport] = completed
+        self._writable: bool = False
+        editor_profile = Profile(name="editor", prompt="先读后改，沿用读取时的版本。", tools=["read", "edit"])
+        editor = AgentTool(engine, editor_profile, model="editor", name="editor")
+        engine.register_tool(editor)
+        profile = Profile(
+            name="Router", prompt="接受用户任务并后台委派，向用户汇报宿主提供的执行结果。",
+            tools=["delegate", editor.name],
+        )
+        self.router: TaskAgent = engine.create_agent(profile, path_policy=policy, approve=self._approve)
         self.router.set_model("router")
 
-        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=CAPACITY)
-        self._jobs: dict[int, _Job] = {}
-        self._finished: SimpleQueue[int] = SimpleQueue()
-        self._next_id: int = 1
+    def _approve(self, call: ToolCall) -> bool:
+        if call.name == "agent_editor":
+            return self._writable
+        # read 与 edit 只列在编辑角色的 Profile 中。后台审批可在任意线程直接返回。
+        return call.name in {"delegate", "read", "edit"}
 
     def ask(self, prompt: str, *, writable: bool = False) -> Response:
         """宿主为本轮用户请求选择权限，默认只读。"""
         self._writable = writable
         try:
-            return self.router.invoke(json.dumps({"source": "user", "task": prompt}, ensure_ascii=False))
+            request = {"source": "user", "task": prompt, "writable": writable}
+            return self.router.invoke(json.dumps(request, ensure_ascii=False))
         finally:
-            self._writable = None
+            self._writable = False
 
-    def submit_task(self, task: str) -> str:
-        """提交一项自包含任务，立即返回受理编号，执行结果另行通知。"""
-        if self._writable is None:
-            raise ToolError("通知轮不允许派发任务。")
-
-        if len(self._jobs) >= CAPACITY:
-            raise ToolError("任务名额已满。")
-
-        if self._writable and any(job.writable for job in self._jobs.values()):
-            raise ToolError("当前工作区已有写任务。")
-
-        task_id = self._next_id
-        self._next_id += 1
-        cancelled = Event()
-        # 不复制 Router 的临时工具授权或取消信号。Worker 按宿主给定的权限独立运行。
-        future = self._pool.submit(Context().run, self._run, task, cancelled, writable=self._writable)
-        self._jobs[task_id] = _Job(self._writable, cancelled, future)
-        future.add_done_callback(lambda _: self._finished.put(task_id))
-        return f"已受理 #{task_id}"
-
-    def cancel(self, task_id: int) -> bool:
-        """请求协作取消，保留任务名额直至回收。已经完成的任务保留原结果。"""
-        job = self._jobs.get(task_id)
-        if job is None or job.future.done():
-            return False
-
-        job.cancelled.set()
-        return True
-
-    def report_next(self) -> Response:
-        """Router 空闲时由宿主调用。先回收已结束的 Worker，再开启独立通知轮。"""
-        task_id = self._finished.get(timeout=TIMEOUT_SECONDS)
-        job = self._jobs.pop(task_id)
-        status, output = _outcome(job)
-        notice = {"source": "host", "task_id": task_id, "status": status, "output": output}
-        return self.router.invoke(json.dumps(notice, ensure_ascii=False))
-
-    def close(self) -> None:
-        """在引擎和临时工作区关闭前，等待后台会话退出。"""
-        for job in self._jobs.values():
-            job.cancelled.set()
-        self._pool.shutdown(wait=True)
-        self._jobs.clear()
-
-    def _run(self, task: str, cancelled: Event, *, writable: bool) -> Response:
-        """绑定工作区和任务级取消检查，嵌套咨询沿用这条取消链。"""
-        if writable:
-            profile = Profile(name="editor", prompt="先读后改，沿用读取时的版本。", tools=["read", "edit"])
-        else:
-            profile = Profile(name="reviewer", prompt="只读分析，可向专家咨询。", tools=["consult"])
-
-        context = ToolContext(self.engine, self.policy, cancelled.is_set)
-        with (
-            use_tool_context(context),
-            closing(self.engine.create_agent(profile, register=False, path_policy=self.policy)) as worker,
-        ):
-            worker.set_model(profile.name)
-            return worker.invoke(task)
-
-
-def _outcome(job: _Job) -> tuple[str, str]:
-    """返回宿主确定的状态和可供汇报的正文，取消后丢弃迟到的正文。"""
-    if job.cancelled.is_set():
-        return "已取消", ""
-
-    try:
-        response = job.future.result()
-    except Exception as exc:
-        return "失败", type(exc).__name__
-
-    if response.finish_reason != FinishReason.STOP:
-        return "失败", "未正常结束"
-
-    return "已完成", response.content
+    def report_next(self) -> tuple[TaskReport, Response]:
+        """在主会话空闲时取出已完成的任务，并开一轮汇报。"""
+        report = self._completed.get(timeout=TIMEOUT_SECONDS)
+        return report, self.router.report_task(report.task_id)
 
 
 class DemoGateway(BaseGateway):
@@ -162,8 +89,8 @@ class DemoGateway(BaseGateway):
         return True
 
     def list_models(self) -> list[ModelInfo]:
-        """列出主控、两个 Worker 和咨询模型。"""
-        return [ModelInfo(id=name) for name in ("router", "editor", "reviewer", "expert")]
+        """列出主会话、编辑角色和咨询模型。"""
+        return [ModelInfo(id=name) for name in ("router", "editor", "expert")]
 
     def invoke(self, request: Request) -> Response:
         """提供固定的会话标题，实际对话走流式接口。"""
@@ -188,14 +115,16 @@ class DemoGateway(BaseGateway):
                 # 宿主分别封装用户输入和完成通知，模型无需从正文猜测来源。
                 message = json.loads(last.content)
                 if message["source"] == "user":
-                    yield _call("submit_task", f"submit-{len(request.messages)}", task=message["task"])
+                    route = {"agent": "agent_editor"} if message["writable"] else {"model": "expert"}
+                    yield _call(
+                        "delegate", f"submit-{len(request.messages)}", task=message["task"], background=True, **route,
+                    )
                 else:
-                    text = f"#{message['task_id']} {message['status']} {message['output']}".rstrip()
+                    status = _STATUS_LABELS[message["status"]]
+                    text = f"{status} {message['output']}".rstrip()
                     yield Delta(id="report", content=text, finish_reason=FinishReason.STOP)
             case "editor":
                 yield _call("read", "snapshot", path="settings.ini")
-            case "reviewer":
-                yield _call("consult", "review", task=last.content, model="expert")
             case "expert":
                 yield Delta(id="advice", content="建议保留旧配置", finish_reason=FinishReason.STOP)
             case _:
@@ -214,7 +143,7 @@ class DemoGateway(BaseGateway):
         )
 
 
-def _call(name: str, call_id: str, **arguments: str) -> Delta:
+def _call(name: str, call_id: str, **arguments: str | bool) -> Delta:
     """让离线模型发出一次真实工具调用。"""
     call = ToolCall(id=call_id, name=name, arguments=arguments)
     return Delta(id=call_id, tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS)
@@ -224,6 +153,7 @@ def main() -> None:
     """让 A 在读取后暂停，等 B 汇报完毕再继续修改。"""
     setup_logging(enable_console=False)
     gateway = DemoGateway()
+    completed: SimpleQueue[TaskReport] = SimpleQueue()
     with TemporaryDirectory() as directory:
         workspace = Path(directory) / "workspace"
         workspace.mkdir()
@@ -231,21 +161,30 @@ def main() -> None:
         target.write_bytes(b"limit=5\n")
         home = Path(directory) / "home"
         policy = PathPolicy(cwd=workspace, home_dir=home)
-        with closing(AgentEngine(gateway, home_dir=home, path_policy=policy)) as engine:
+        manager = TaskManager(max_workers=CAPACITY, on_complete=completed.put)
+        with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, task_manager=manager)) as engine:
             engine.init()
-            with closing(TaskHost(engine, policy)) as host:
-                try:
-                    print("A", host.ask("将配置中的 limit 从 5 提高到 10", writable=True).content)
-                    if not gateway.edit_started.wait(TIMEOUT_SECONDS):
-                        raise TimeoutError("编辑任务未读取配置")
+            host = TaskHost(engine, policy, completed)
+            try:
+                first = host.ask("将配置中的 limit 从 5 提高到 10", writable=True)
+                first_id: str = json.loads(first.content)["task_id"]
+                print("A 已受理 #1")
+                if not gateway.edit_started.wait(TIMEOUT_SECONDS):
+                    raise TimeoutError("编辑任务未读取配置")
 
-                    print("B", host.ask("提高 limit 前需要做哪些准备？").content)
-                    print(host.report_next().content)
-                finally:
-                    gateway.allow_edit.set()
+                second = host.ask("提高 limit 前需要做哪些准备？")
+                second_id: str = json.loads(second.content)["task_id"]
+                print("B 已受理 #2")
+                display_ids = {first_id: 1, second_id: 2}
 
-                print(host.report_next().content)
-                print(target.read_text(encoding="utf-8").strip())
+                report, reply = host.report_next()
+                print(f"#{display_ids[report.task_id]} {reply.content}")
+            finally:
+                gateway.allow_edit.set()
+
+            report, reply = host.report_next()
+            print(f"#{display_ids[report.task_id]} {reply.content}")
+            print(target.read_text(encoding="utf-8").strip())
 
 
 if __name__ == "__main__":

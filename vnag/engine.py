@@ -11,14 +11,17 @@ from typing import Any, Self
 from .agent import AgentTool, TaskAgent, ToolApproveCallback, _dispatching_call
 from .gateway import BaseGateway, sanitize_diagnostic
 from .interaction import AskHandler, ToolContext, active_tool_context, get_cancel_check, use_tool_context
-from .local import RESERVED_TOOL_NAMES, RETIRED_TOOLS, LocalManager, LocalTool
+from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
 from .mcp import McpManager, McpServerConfig
 from .object import (
     Attachment, Delta, ModelInfo, Profile, Request, Response, Session, SessionMeta,
-    ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
+    SubagentProgressCallback, ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
 from .policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
-from .profile import BUILTIN_PROFILES, LEGACY_PROFILES, default_profile as default_profile, is_builtin_profile
+from .profile import (
+    BUILTIN_PROFILES, LEGACY_DELEGATION_TOOLS, LEGACY_PROFILES,
+    agentic_profile, background_profile, default_profile as default_profile, is_builtin_profile,
+)
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import (
@@ -27,7 +30,8 @@ from .storage import (
     session_to_meta,
     validate_profile_name,
 )
-from .tools.subagent_tools import RoleTool
+from .tools.helpers.task_manager import TaskManager as TaskManager, TaskReport as TaskReport
+from .tools.subagent_tools import TASK_TOOLS, delegate, submit_background
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
 
@@ -46,8 +50,9 @@ class AgentEngine:
         home_dir: str | Path | None = None,
         path_policy: PathPolicy | None = None,
         mcp_configs: Mapping[str, McpServerConfig] | None = None,
+        task_manager: TaskManager | None = None,
     ) -> None:
-        """初始化引擎、注册默认主网关并配置隔离路径，不在构造期创建目录。"""
+        """注册主网关并配置隔离路径。显式传入的后台任务管理器由引擎负责关闭。"""
         _validate_gateway_instance(gateway)
         validate_path_policy(path_policy)
 
@@ -73,6 +78,10 @@ class AgentEngine:
         skills_dir: Path | None = self.home_dir / "skills" if self._explicit_home_dir else None
 
         self._local_manager: LocalManager = LocalManager(tools_dir=tools_dir)
+        self.task_manager: TaskManager | None = task_manager
+        if task_manager is not None:
+            for control in TASK_TOOLS:
+                self._local_manager.register_tool(control)
         self._mcp_manager: McpManager = McpManager(home_dir=self.home_dir, configs=mcp_configs)
         self._skill_manager: SkillManager = SkillManager(skills_dir=skills_dir)
 
@@ -80,6 +89,9 @@ class AgentEngine:
         self._local_schemas: dict[str, ToolSchema] = {}
         self._mcp_schemas: dict[str, ToolSchema] = {}
 
+        self._builtin_profiles: dict[str, Profile] = {profile.name: profile for profile in BUILTIN_PROFILES}
+        if task_manager is not None:
+            self._builtin_profiles[agentic_profile.name] = background_profile
         self._profiles: dict[str, Profile] = {}
         self._agents: dict[str, TaskAgent] = {}
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
@@ -159,7 +171,9 @@ class AgentEngine:
         self._load_agents()
 
     def close(self) -> None:
-        """显式幂等释放已加载会话的日志句柄与外部 MCP 后台会话资源。"""
+        """先取消并等待后台任务退出，再幂等释放会话和 MCP 资源。"""
+        if self.task_manager is not None:
+            self.task_manager.close()
         with self._session_lock:
             agents: list[TaskAgent] = list(self._agents.values())
         for agent in agents:
@@ -210,23 +224,22 @@ class AgentEngine:
         view._load_mcp_schemas()
         return view
 
-    def register_tool(self, tool: LocalTool | AgentTool) -> None:
+    def register_tool(self, tool: LocalTool) -> None:
         """注册本地工具或智能体工具，阻止与保留名或其他工具来源重名。"""
         with self._mcp_schema_lock:
             if isinstance(tool, AgentTool) and tool.engine._gateways is not self._gateways:
                 raise ValueError(f"智能体工具 [{tool.name}] 已绑定其他引擎")
-            local = tool.local_tool if isinstance(tool, AgentTool) else tool
-            self._check_tool_conflict(local.name, source="local")
-            self._local_manager.register_tool(local)
-            self._local_schemas[local.name] = local.get_schema()
+            self._check_tool_conflict(tool.name, source="local")
+            self._local_manager.register_tool(tool)
+            self._local_schemas[tool.name] = tool.get_schema()
 
     def get_tool_schemas(self, tools: list[str] | None = None) -> list[ToolSchema]:
-        """按既有请求顺序列出本地工具、MCP 和按名称排序的固定角色。"""
+        """按实际授权名列出本地工具、MCP 和固定角色，模型目录由 TaskAgent 统一生成。"""
         schemas: list[ToolSchema] = []
         roles: list[ToolSchema] = []
         with self._mcp_schema_lock:
             for name, schema in self._local_schemas.items():
-                target = roles if isinstance(self._local_manager.get_tool(name), RoleTool) else schemas
+                target = roles if isinstance(self._local_manager.get_tool(name), AgentTool) else schemas
                 target.append(schema)
             schemas.extend(self._mcp_schemas.values())
 
@@ -236,9 +249,10 @@ class AgentEngine:
             return schemas
 
         allowed = set(tools)
-        removed = [f"[{name}] {hint}" for name, hint in RETIRED_TOOLS.items() if name in allowed]
-        if removed:
-            raise ValueError("请更新 Profile，工具 " + "。".join(removed))
+        missing = allowed.intersection(LEGACY_DELEGATION_TOOLS).difference(schema.name for schema in schemas)
+        if missing:
+            hints = [f"[{name}] 未注册，请检查是否应授权 {LEGACY_DELEGATION_TOOLS[name]}" for name in sorted(missing)]
+            raise ValueError("请更新 Profile，工具 " + "。".join(hints))
 
         return [schema for schema in schemas if schema.name in allowed]
 
@@ -247,9 +261,9 @@ class AgentEngine:
         return self._local_manager.get_tool(name) if name in self._local_schemas else None
 
     def is_tool_concurrency_safe(self, tool_name: str) -> bool:
-        """判断已注册的本地工具是否允许并发执行。"""
+        """判断本地工具是否允许并发执行，固定角色始终独占一个执行组。"""
         local = self.get_local_tool(tool_name)
-        return local is not None and local.concurrency_safe
+        return local is not None and not isinstance(local, AgentTool) and local.concurrency_safe
 
     def has_tool(self, tool_name: str) -> bool:
         """判断指定工具当前是否在引擎目录（含启用中的技能入口）中可用。"""
@@ -283,7 +297,7 @@ class AgentEngine:
             return False
 
         self._profile_path(name).unlink(missing_ok=True)
-        builtin: Profile | None = next((preset for preset in BUILTIN_PROFILES if preset.name == name), None)
+        builtin: Profile | None = self._builtin_profiles.get(name)
         if builtin is not None:
             self._profiles[name] = builtin
             return True
@@ -311,10 +325,11 @@ class AgentEngine:
         gateway_name: str | None = None,
         approve: ToolApproveCallback | None = None,
         ask_handler: AskHandler | None = None,
+        on_subagent_progress: SubagentProgressCallback | None = None,
         path_policy: PathPolicy | None = None,
         register: bool = True,
     ) -> TaskAgent:
-        """新建智能体；可通过 gateway_name 路由、approve/ask_handler/path_policy 绑定会话配置、register=False 免常驻注册。"""
+        """创建会话，可绑定网关、审批、提问和子会话进度回调，register=False 时免常驻注册。"""
         validate_path_policy(path_policy)
         target_gateway: str = gateway_name or ""
         if target_gateway:
@@ -329,6 +344,7 @@ class AgentEngine:
             agent: TaskAgent = TaskAgent(
                 self, profile, session, save=save,
                 approve=approve, ask_handler=ask_handler, path_policy=path_policy,
+                on_subagent_progress=on_subagent_progress,
             )
         except BaseException:
             if not register:
@@ -489,8 +505,7 @@ class AgentEngine:
 
                 content = self._skill_manager.execute_tool(skill_name)
             else:
-                detail = RETIRED_TOOLS.get(tool_call.name, "未找到")
-                raise ToolError(f"工具 [{tool_call.name}] {detail}")
+                raise ToolError(f"工具 [{tool_call.name}] 未找到")
         except ToolError as exc:
             error_message = str(exc)
         except Exception as exc:
@@ -555,6 +570,10 @@ class AgentEngine:
             use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext(),
             use_path_policy(policy), use_spill_dir(policy.spill_dir), use_tool_context(context),
         ):
+            if _dispatching_call.get() is call and call.arguments.get("background") is True:
+                local = self.get_local_tool(call.name)
+                if local is delegate or isinstance(local, AgentTool):
+                    return submit_background(call, policy, role=local if isinstance(local, AgentTool) else None)
             return self._local_manager.execute_tool(call.name, call.arguments)
 
     def _resolve_gateway_name(self, name: str | None) -> str:
@@ -609,14 +628,21 @@ class AgentEngine:
 
     def _load_profiles(self) -> None:
         """加载智能体配置（先注册内置预设，再加载用户磁盘配置以允许同名覆盖）。"""
-        for builtin in BUILTIN_PROFILES:
-            self._profiles[builtin.name] = builtin
+        self._profiles.update(self._builtin_profiles)
 
         if not self.profile_dir.is_dir():
             return
 
         for file_path in sorted(self.profile_dir.glob("*.json")):
             profile: Profile = Profile.model_validate_json(file_path.read_bytes())
+            # 旧白名单中的同名授权不能转交给新注册工具或新的内置委派入口。
+            if "tool_contract" not in profile.model_fields_set:
+                stale = set(profile.tools).intersection({*LEGACY_DELEGATION_TOOLS, "delegate"})
+                if stale:
+                    profile.tools = [name for name in profile.tools if name not in stale]
+                    self.gateway.write_log(sanitize_diagnostic(
+                        f"Profile [{profile.name}] 已忽略旧工具 {', '.join(sorted(stale))}，请重新授权",
+                    ))
             self._profiles[profile.name] = profile
 
     def _profile_path(self, name: str) -> Path:

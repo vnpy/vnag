@@ -132,6 +132,7 @@ def bootstrap_engine(
         gateway_name=gateway_name,
         mcp_configs={},
         on_warning=_write_stderr,
+        background_tasks=True,
     )
 
 

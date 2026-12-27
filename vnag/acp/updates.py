@@ -13,11 +13,27 @@ from typing import Any, Final
 
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
-from ..object import Delta, Message, Request, Session, ToolCall, ToolResult
+from ..object import Delta, Message, Request, Session, SubagentProgress, ToolCall, ToolResult, Usage
 from ..tools.subagent_tools import get_active_subagent_context
 from ..tracer import LogTracer
 
 type _ToolCallKey = tuple[str, str]  # (模型侧 call_id, tool_name)
+
+_USER_REQUEST_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"<user_request>\s*(.*?)\s*</user_request>",
+    re.DOTALL,
+)
+_HOST_INSTRUCTIONS_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\s*<t3_code_instructions>.*?</t3_code_instructions>\s*",
+    re.DOTALL,
+)
+
+_SUBAGENT_PROGRESS_LABELS: Final[dict[str, str]] = {
+    "started": "子任务运行中",
+    "completed": "子任务已完成",
+    "failed": "子任务失败",
+    "cancelled": "子任务已取消",
+}
 
 _TOOL_KINDS: Final[dict[str, str]] = {
     "read": "read",
@@ -33,7 +49,7 @@ _TOOL_KINDS: Final[dict[str, str]] = {
     "web_search": "fetch",
     "web_fetch": "fetch",
     "write_todos": "think",
-    "consult": "think",
+    "delegate": "think",
 }
 
 _PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -51,9 +67,11 @@ _MAX_INPUT_STR_CHARS: Final[int] = 4_000  # rawInput 中单个字段字符串展
 _MAX_TITLE_PREVIEW_CHARS: Final[int] = 120  # 工具卡片标题中的单行预览上限
 
 
-def classify_tool_kind(tool_name: str) -> str:
-    """将 VNAG 工具名映射为标准 ACP `ToolKind`（供宿主图标与自动审批策略使用）。"""
-    return _TOOL_KINDS.get(tool_name, "other")
+def classify_tool_kind(call: ToolCall) -> str:
+    """按实际工具或历史委派参数选择 ACP 类型，固定角色可能有写权限。"""
+    if call.name == "delegate" and "agent" in call.arguments:
+        return "other"
+    return _TOOL_KINDS.get(call.name, "other")
 
 
 def extract_tool_locations(
@@ -121,8 +139,9 @@ def describe_tool_call(
             return f"联网搜索: {_preview_text(arguments.get('query', ''))} [副作用: 外部只读请求]"
         case "web_fetch":
             return f"抓取网页: {_preview_text(arguments.get('url', ''))} [副作用: 外部只读请求]"
-        case "consult":
-            return f"只读咨询: {_preview_text(arguments.get('task', ''))}"
+        case "delegate":
+            label = f"委派给 {_preview_text(arguments['agent'])}" if "agent" in arguments else "只读咨询"
+            return f"{label}: {_preview_text(arguments.get('task', ''))}"
         case "list_models":
             target = _preview_text(arguments.get("gateway") or "已注册网关")
             return f"查询模型目录: {target}"
@@ -136,6 +155,28 @@ def sanitize_tool_input(arguments: Mapping[str, Any]) -> dict[str, Any]:
     """返回适合放入 ACP `rawInput` 的脱敏限长参数字典。"""
     sanitized: Any = _sanitize_value(arguments, depth=0)
     return sanitized if isinstance(sanitized, dict) else {}
+
+
+def extract_default_title(prompt_text: str) -> str:
+    """从首轮输入提取会话标题，去除宿主前置指令。"""
+    match = _USER_REQUEST_PATTERN.search(prompt_text)
+    cleaned = match.group(1) if match else _HOST_INSTRUCTIONS_PATTERN.sub("", prompt_text)
+    return " ".join(cleaned.split())[:48]
+
+
+def build_usage_payload(total_usage: Usage) -> dict[str, int] | None:
+    """将总用量转换为 ACP PromptResponse 的 usage 字段。"""
+    total_tokens = total_usage.total_input_tokens + total_usage.output_tokens
+    if total_tokens <= 0:
+        return None
+
+    return {
+        "inputTokens": total_usage.input_tokens,
+        "outputTokens": total_usage.output_tokens,
+        "cachedReadTokens": total_usage.cache_read_tokens,
+        "cachedWriteTokens": total_usage.cache_write_tokens,
+        "totalTokens": total_tokens,
+    }
 
 
 def format_tool_output_text(content: str) -> str:
@@ -398,7 +439,7 @@ class AcpTurnTracer(LogTracer):
             "sessionUpdate": "tool_call",
             "toolCallId": acp_id,
             "title": describe_tool_call(tool_call.name, tool_call.arguments, cwd=self._cwd),
-            "kind": classify_tool_kind(tool_call.name),
+            "kind": classify_tool_kind(tool_call),
             "status": "pending",
             "rawInput": sanitize_tool_input(tool_call.arguments),
         }
@@ -409,6 +450,30 @@ class AcpTurnTracer(LogTracer):
             update["locations"] = locations
 
         self._safe_emit(update)
+
+    def on_subagent_progress(self, progress: SubagentProgress) -> None:
+        """更新当前工具卡片的子任务标题，收到工具结果后才闭合卡片。"""
+        with self._lock:
+            acp_id = f"t{self._turn_seq}-s{self._step_seq}-c{progress.call_index + 1}"
+            call = self._started_calls.get(acp_id)
+            if (
+                progress.session_id != self.session_id
+                or call is None
+                or (call.id, call.name) != (progress.call_id, progress.name)
+            ):
+                return
+
+        label = _SUBAGENT_PROGRESS_LABELS[progress.status]
+        route = _preview_text(f"{progress.gateway}/{progress.model}", max_len=48)
+        title = f"{_preview_text(progress.name, max_len=32)} · {route} · {label}"
+        if progress.elapsed_ms > 0:
+            title += f" · {progress.elapsed_ms / 1000:.1f}s"
+        self._safe_emit({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": acp_id,
+            "status": "in_progress",
+            "title": title,
+        })
 
     def on_tool_end(self, result: ToolResult) -> None:
         """工具结算后发送成对闭合的 `tool_call_update`（忽略中止时未曾 start 的孤儿调用）。"""
