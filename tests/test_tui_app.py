@@ -9,10 +9,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from vnag.agent import AgentTool
+from vnag.agent import AgentTool, TaskAgent
 from vnag.constant import AttachmentKind, FinishReason, Role
 from vnag.engine import AgentEngine, TaskManager
 from vnag.gateway import BaseGateway
+from vnag.interaction import AskPayload
 from vnag.object import (
     Attachment,
     Delta,
@@ -46,8 +47,13 @@ from vnag.tui.history import (
     project_session_history,
 )
 from vnag.tui.worker import (
+    AskUserRequested,
+    SteerInjected,
+    StreamTextChunk,
+    TodosUpdated,
     ToolCardFinished,
     ToolCardStarted,
+    TurnFinished,
     TuiTurnTracer,
     format_tool_card_input,
     sanitize_tool_arguments,
@@ -2313,5 +2319,485 @@ def test_tui_gateway_and_model_changes_recheck_persisted_reasoning(tmp_path: Pat
 
     with closing(AgentEngine(primary, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
         engine.add_gateway("Peer", peer)
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def _pilot_agent(
+    engine: AgentEngine, policy: PathPolicy, name: str, profile: Profile | None = None,
+) -> TaskAgent:
+    profile = profile or engine.get_profile("聊天助手")
+    assert profile is not None
+    agent = engine.create_agent(profile, save=True, path_policy=policy)
+    agent.session.cwd = str(policy.cwd)
+    agent.set_model("fake-model-a")
+    agent.rename(name)
+    return agent
+
+
+def test_tui_busy_pilot_steer_live_commands_and_compact_keeps_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.status import ActivityBar
+    from vnag.tui.widgets import ComposerArea, NoticeWidget, UserMessageWidget
+
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    chart = workspace / "chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    chat_entered = threading.Event()
+    chat_release = threading.Event()
+    compact_armed = threading.Event()
+    compact_entered = threading.Event()
+    compact_release = threading.Event()
+
+    class _HoldGateway(_TuiFakeGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            last = request.messages[-1]
+            if last.role == Role.USER and last.content == "首轮问题":
+                chat_entered.set()
+                assert chat_release.wait(8)
+            elif compact_armed.is_set() and not compact_entered.is_set():
+                compact_entered.set()
+                assert compact_release.wait(8)
+            yield from super().stream(request)
+
+    gateway = _HoldGateway([
+        [Delta(id="t1", content="第一段完成", finish_reason=FinishReason.STOP)],
+        [Delta(id="t2", content="已按第一次转向继续", finish_reason=FinishReason.STOP)],
+        [Delta(id="t3", content="已按图片转向继续", finish_reason=FinishReason.STOP)],
+        [Delta(id="sum1", content="前轮已确认转向", finish_reason=FinishReason.STOP)],
+    ])
+
+    async def scenario(engine: AgentEngine) -> None:
+        agent = _pilot_agent(engine, policy, "转向会话")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+        notice = Mock(wraps=app.notify)
+        monkeypatch.setattr(app, "notify", notice)
+
+        def notices() -> str:
+            return "\n".join(str(widget.render()) for widget in app.query(NoticeWidget))
+
+        def user_texts() -> list[str]:
+            return [str(widget.render()) for widget in app.query(UserMessageWidget)]
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            composer = app.query_one(ComposerArea)
+            try:
+                composer.load_text("首轮问题")
+                await pilot.press("enter")
+                await _wait_for(chat_entered.is_set, pilot)
+                assert app._runner.is_chat_running
+
+                # 运行中仍可执行帮助，非实时命令保留草稿且不切会话
+                composer.load_text("/help")
+                await pilot.press("enter")
+                await _wait_for(lambda: "/new" in notices(), pilot)
+                assert composer.text == ""
+                assert app.agent is agent
+
+                composer.load_text("/new 仍忙")
+                await pilot.press("enter")
+                await _wait_for(
+                    lambda: any("输入草稿已保留" in str(call.args[0]) for call in notice.call_args_list),
+                    pilot,
+                )
+                assert composer.text == "/new 仍忙"
+                assert app.agent is agent
+
+                # 键盘提交转向后清空输入，并把图片附件排入同一轮
+                composer.load_text("改做模块B")
+                await pilot.press("enter")
+                await _wait_for(lambda: agent.pending_steers == 1 and composer.text == "", pilot)
+                assert "排队转向 1" in str(app.query_one(ActivityBar).render())
+
+                composer.load_text("再看 @chart.png")
+                await pilot.press("enter")
+                await _wait_for(lambda: agent.pending_steers == 2, pilot)
+                chat_release.set()
+                await _wait_for(lambda: not app._is_busy(), pilot, timeout=6.0)
+
+                assert agent.pending_steers == 0
+                assert [message.content for message in agent.messages if message.role == Role.USER] == [
+                    "首轮问题",
+                    "改做模块B",
+                    "再看 @chart.png",
+                ]
+                assert any("改做模块B" in text for text in user_texts())
+                assert any("再看 @chart.png" in text for text in user_texts())
+                assert len(gateway.requests) == 3
+                first_steer = gateway.requests[1].messages[-1]
+                second_steer = gateway.requests[2].messages[-1]
+                assert first_steer.content == "改做模块B"
+                assert second_steer.content == "再看 @chart.png"
+                assert len(second_steer.attachments) == 1
+                assert second_steer.attachments[0].name == "chart.png"
+
+                # 压缩占用前台时普通输入不能转向，草稿必须留下
+                agent.messages.extend([
+                    Message(role=Role.USER, content="请压缩旧上下文"),
+                    Message(role=Role.ASSISTANT, content="旧答复"),
+                    Message(role=Role.USER, content="保留最近一轮"),
+                    Message(role=Role.ASSISTANT, content="最近答复"),
+                    Message(role=Role.USER, content="再保留一轮"),
+                    Message(role=Role.ASSISTANT, content="最终答复"),
+                ])
+                agent.save_session()
+                compact_armed.set()
+                await app._dispatch_user_input("/compact")
+                await _wait_for(compact_entered.is_set, pilot)
+                assert app._is_busy() and not app._runner.is_chat_running
+
+                notices_before = len(notice.call_args_list)
+                composer.load_text("压缩期间的草稿")
+                await pilot.press("enter")
+                await _wait_for(
+                    lambda: any(
+                        "输入草稿已保留" in str(call.args[0])
+                        for call in notice.call_args_list[notices_before:]
+                    ),
+                    pilot,
+                )
+                assert composer.text == "压缩期间的草稿"
+                assert agent.pending_steers == 0
+                compact_release.set()
+                await _wait_for(lambda: not app._is_busy(), pilot, timeout=6.0)
+                assert "前轮已确认转向" in agent.session.summary
+            finally:
+                chat_release.set()
+                compact_release.set()
+
+        assert not app._runner.is_running
+        assert not app._gate.has_pending
+
+    with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def test_tui_session_switch_keeps_draft_and_drops_late_turn_events(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from textual.widgets import Input, OptionList
+
+    from vnag.tui.app import VnagApp, _WorkerEventMessage
+    from vnag.tui.modals import AskUserModal, PickerModal
+    from vnag.tui.status import TodoBar
+    from vnag.tui.widgets import AssistantMessageWidget, ComposerArea, UserMessageWidget
+
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SwitchGateway(_TuiFakeGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            if request.messages[-1].content == "会话B提问":
+                entered.set()
+                assert release.wait(8)
+            yield from super().stream(request)
+
+    gateway = _SwitchGateway([
+        [Delta(id="a1", content="会话A答复", finish_reason=FinishReason.STOP)],
+        [Delta(id="b1", content="会话B答复", finish_reason=FinishReason.STOP)],
+        [Delta(id="a2", content="回到A后续聊", finish_reason=FinishReason.STOP)],
+    ])
+
+    async def scenario(engine: AgentEngine) -> None:
+        agent_a = _pilot_agent(engine, policy, "会话A")
+        agent_b = _pilot_agent(engine, policy, "会话B")
+        orig_tracer = agent_a.tracer
+        orig_approve = agent_a.approve
+        orig_ask = agent_a.ask_handler
+        orig_ask_b = agent_b.ask_handler
+
+        app = VnagApp(engine=engine, agent=agent_a, home_dir=home, cwd=workspace)
+        async with app.run_test(size=(120, 40)) as pilot:
+            composer = app.query_one(ComposerArea)
+            composer.load_text("会话A提问")
+            await pilot.press("enter")
+            await _wait_for(
+                lambda: not app._is_busy()
+                and any("会话A答复" in widget.raw_text for widget in app.query(AssistantMessageWidget)),
+                pilot,
+            )
+            finished_turn = app._active_turn_id
+            composer.load_text("尚未发送的草稿")
+
+            await app._dispatch_user_input("/sessions")
+            await _wait_for(lambda: isinstance(app.screen, PickerModal), pilot)
+            app.screen.query_one("#picker-filter", Input).value = "会话B"
+            await _wait_for(
+                lambda: app.screen.query_one("#picker-list", OptionList).option_count == 1,
+                pilot,
+            )
+            await pilot.press("enter")
+            await _wait_for(lambda: app.agent is agent_b, pilot)
+            assert composer.text == "尚未发送的草稿"
+            assert agent_a.tracer is orig_tracer
+            assert agent_a.approve is orig_approve
+            assert agent_a.ask_handler is orig_ask
+            assert not any("会话A提问" in str(widget.render()) for widget in app.query(UserMessageWidget))
+
+            # 切走后旧轮迟到事件不得改写当前会话视图与待办
+            app.post_message(_WorkerEventMessage(StreamTextChunk(finished_turn, "content", "旧会话迟到正文")))
+            app.post_message(_WorkerEventMessage(SteerInjected(finished_turn, "旧会话迟到转向")))
+            app.post_message(_WorkerEventMessage(TodosUpdated(finished_turn, (("旧待办", "pending"),))))
+            await pilot.pause()
+            assert app.agent is agent_b
+            assert composer.text == "尚未发送的草稿"
+            assert not isinstance(app.screen, AskUserModal)
+            assert "旧会话迟到正文" not in "".join(
+                widget.raw_text for widget in app.query(AssistantMessageWidget)
+            )
+            assert "旧待办" not in str(app.query_one(TodoBar).render())
+            assert not any("旧会话迟到转向" in str(widget.render()) for widget in app.query(UserMessageWidget))
+
+            # 在新轮真正运行时投递旧事件，排除空闲态本身就不显示提问的影响。
+            try:
+                composer.load_text("会话B提问")
+                await pilot.press("enter")
+                await _wait_for(entered.is_set, pilot)
+                assert finished_turn != app._active_turn_id
+                assert app._turn_ui_pending and not app._gate.is_cancelled
+                app.post_message(_WorkerEventMessage(TurnFinished(finished_turn, aborted=False, failed=False)))
+                app.post_message(_WorkerEventMessage(
+                    AskUserRequested(finished_turn, "ask-late", AskPayload(question="旧会话迟到提问")),
+                ))
+                await pilot.pause()
+                assert app._turn_ui_pending and app._runner.is_chat_running
+                assert not isinstance(app.screen, AskUserModal)
+            finally:
+                release.set()
+            await _wait_for(
+                lambda: not app._is_busy()
+                and any("会话B答复" in widget.raw_text for widget in app.query(AssistantMessageWidget)),
+                pilot,
+            )
+            request_b = gateway.requests[-1]
+            assert request_b.messages[-1].content == "会话B提问"
+            assert all(message.content != "会话A提问" for message in request_b.messages)
+
+            await app._dispatch_user_input(f"/sessions {agent_a.id}")
+            await _wait_for(lambda: app.agent is agent_a, pilot)
+            assert any("会话A提问" in str(widget.render()) for widget in app.query(UserMessageWidget))
+            composer.load_text("回到A继续")
+            await pilot.press("enter")
+            await _wait_for(lambda: not app._is_busy() and len(gateway.requests) >= 3, pilot)
+            request_a = gateway.requests[-1]
+            assert request_a.messages[-1].content == "回到A继续"
+            assert any(message.content == "会话A提问" for message in request_a.messages)
+            assert all(message.content != "会话B提问" for message in request_a.messages)
+
+        assert agent_a.tracer is orig_tracer
+        assert agent_b.ask_handler is orig_ask_b
+
+    with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def test_tui_ask_user_modal_choice_custom_text_cancel_and_abort(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from textual.widgets import Input
+
+    from vnag.tui.app import VnagApp
+    from vnag.tui.modals import AskUserModal
+    from vnag.tui.widgets import AssistantMessageWidget, ComposerArea
+
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+
+    def ask(call_id: str, question: str, **options: object) -> list[Delta]:
+        call = ToolCall(id=call_id, name="ask_user", arguments={"question": question, **options})
+        return [Delta(id=call_id, tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS)]
+
+    def reply(content: str) -> list[Delta]:
+        return [Delta(id="ask-reply", content=content, finish_reason=FinishReason.STOP)]
+
+    gateway = _TuiFakeGateway([
+        ask("ask-choice", "选哪个方案", choices=["方案A", "方案B"]),
+        reply("已采用方案B"),
+        ask("ask-other", "还有别的想法吗", choices=["维持原方案", "改做模块B"], allow_other=True),
+        reply("已记录自定义答复"),
+        ask("ask-free", "请补充说明"),
+        reply("已收到补充说明"),
+        ask("ask-cancel", "是否继续", choices=["继续", "停止"]),
+        reply("用户取消了提问"),
+        # 中止不应带着工具结果续调模型，下一次模型请求来自用户的新一轮提问。
+        ask("ask-abort", "中止前确认", choices=["确认", "放弃"]),
+        ask("ask-again", "下一轮仍可提问", choices=["可以", "不行"]),
+        reply("下一轮提问完成"),
+    ])
+
+    async def scenario(engine: AgentEngine) -> None:
+        profile = Profile(name="提问助手", prompt="需要时向用户确认", tools=["ask_user"])
+        assert engine.add_profile(profile)
+        agent = _pilot_agent(engine, policy, "提问会话", profile)
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            composer = app.query_one(ComposerArea)
+
+            async def open_ask(prompt: str) -> AskUserModal:
+                composer.load_text(prompt)
+                await pilot.press("enter")
+                await _wait_for(lambda: isinstance(app.screen, AskUserModal), pilot)
+                modal = app.screen
+                assert isinstance(modal, AskUserModal)
+                return modal
+
+            async def check_reply(call_id: str, answer: str, text: str) -> None:
+                await _wait_for(
+                    lambda: not app._is_busy()
+                    and any(text in widget.raw_text for widget in app.query(AssistantMessageWidget)),
+                    pilot,
+                )
+
+                result, = gateway.requests[-1].messages[-1].tool_results
+                assert (result.id, result.name, result.content) == (call_id, "ask_user", answer)
+
+            # 方向键改到第二项后回车提交原文
+            await open_ask("请选择方案")
+            await pilot.press("down")
+            await pilot.press("enter")
+            await check_reply("ask-choice", "方案B", "已采用方案B")
+
+            # 允许自定义时，空输入回车不关闭；提交按钮优先采用自定义文本
+            modal = await open_ask("请补充方案")
+            ask_input = modal.query_one("#ask-input", Input)
+            ask_input.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, AskUserModal)
+            ask_input.value = "改做模块C"
+            await pilot.click("#btn-submit")
+            await check_reply("ask-other", "改做模块C", "已记录自定义答复")
+
+            # 无选项时走自由输入；Esc 取消后工具结果为空串，后续提问仍可用
+            modal = await open_ask("请自由说明")
+            free_input = modal.query_one("#ask-input", Input)
+            free_input.value = "按现有接口继续"
+            await pilot.press("enter")
+            await check_reply("ask-free", "按现有接口继续", "已收到补充说明")
+
+            await open_ask("请确认是否继续")
+            await pilot.press("escape")
+            await check_reply("ask-cancel", "", "用户取消了提问")
+            assert not app._gate.has_pending
+
+            await open_ask("请在中止前确认")
+            await pilot.press("ctrl+c")
+            await _wait_for(lambda: not app._is_busy() and not isinstance(app.screen, AskUserModal), pilot)
+            assert not app._gate.has_pending
+            abort_results = [
+                result.content for message in agent.messages for result in message.tool_results
+                if result.id == "ask-abort"
+            ]
+            assert abort_results == [""]
+            assert gateway.requests[-1].messages[-1].content == "请在中止前确认"
+
+            await open_ask("再问一次")
+            await pilot.click("#btn-submit")
+            await check_reply("ask-again", "可以", "下一轮提问完成")
+
+        assert agent.ask_handler is None
+        assert not app._runner.is_running
+
+    with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        asyncio.run(scenario(engine))
+
+
+def test_tui_command_picker_unknown_session_and_busy_clear_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import AssistantMessageWidget, ComposerArea, NoticeWidget, ToolCard
+
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    home = tmp_path / "runtime"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(clipboard_mod, "_try_native_clipboard", lambda _text: (False, ""))
+
+    class _HoldGateway(_TuiFakeGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            if request.messages[-1].content == "第二轮继续":
+                entered.set()
+                assert release.wait(8)
+            yield from super().stream(request)
+
+    gateway = _HoldGateway([
+        [Delta(id="c1", content="```python\nvalue = 2\n```", finish_reason=FinishReason.STOP)],
+        [Delta(id="c2", content="第二轮完成", finish_reason=FinishReason.STOP)],
+        [Delta(id="c3", content="清屏后继续", finish_reason=FinishReason.STOP)],
+    ])
+
+    async def scenario(engine: AgentEngine) -> None:
+        agent = _pilot_agent(engine, policy, "命令会话")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+
+        def notices() -> str:
+            return "\n".join(str(widget.render()) for widget in app.query(NoticeWidget))
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            composer = app.query_one(ComposerArea)
+            composer.load_text("先完成一轮")
+            await pilot.press("enter")
+            await _wait_for(
+                lambda: not app._is_busy()
+                and any("value = 2" in widget.raw_text for widget in app.query(AssistantMessageWidget)),
+                pilot,
+            )
+
+            composer.load_text("/unknown-cmd")
+            await pilot.press("enter")
+            await _wait_for(lambda: "未知命令: /unknown-cmd" in notices(), pilot)
+
+            composer.load_text("/sessions missing-session")
+            await pilot.press("enter")
+            await _wait_for(lambda: "未找到会话: missing-session" in notices(), pilot)
+            assert app.agent is agent
+
+            try:
+                composer.load_text("第二轮继续")
+                await pilot.press("enter")
+                await _wait_for(entered.is_set, pilot)
+
+                # 运行中 /clear 只清视图，/copy 仍复制上一轮代码块，历史留给下一请求
+                composer.load_text("/copy 1")
+                await pilot.press("enter")
+                await _wait_for(lambda: app.clipboard == "value = 2", pilot)
+                composer.load_text("/clear")
+                await pilot.press("enter")
+                await _wait_for(lambda: len(app.query(AssistantMessageWidget)) == 0, pilot)
+                assert app._runner.is_chat_running
+                assert any(message.content == "先完成一轮" for message in agent.messages)
+                release.set()
+                await _wait_for(lambda: not app._is_busy(), pilot, timeout=6.0)
+                composer.load_text("清屏后提问")
+                await pilot.press("enter")
+                await _wait_for(lambda: not app._is_busy() and len(gateway.requests) == 3, pilot)
+                assert [msg.content for msg in gateway.requests[-1].messages if msg.role == Role.USER] == [
+                    "先完成一轮", "第二轮继续", "清屏后提问",
+                ]
+                assert len(app.query(ToolCard)) == 0
+            finally:
+                release.set()
+
+        assert not app._runner.is_running
+
+    with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
         engine.init()
         asyncio.run(scenario(engine))

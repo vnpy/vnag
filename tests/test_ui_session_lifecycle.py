@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from vnag.agent import TaskAgent
-from vnag.constant import Role
+from vnag.constant import AttachmentKind, Role
 from vnag.gateway import BaseGateway
 from vnag.object import Delta, Message, ModelInfo, Request, Response
 from vnag.policy import PathPolicy
@@ -19,13 +19,16 @@ pytest.importorskip("pytestqt")
 
 from pytestqt.qtbot import QtBot
 
+from vnag.gui.chat import HistoryPage, resolve_safe_open_target
+from vnag.gui.composer import AttachmentInputWidget
 from vnag.gui.dialog import gateway as gateway_page
 from vnag.gui.factory import load_gateway_setting, save_gateway_setting
-from vnag.gui.qt import QtWidgets
+from vnag.gui.qt import QtCore, QtGui, QtWebEngineCore, QtWidgets
 from vnag.gui.setting import (
-    load_gateway_type, load_settled_sessions, save_gateway_type,
+    load_gateway_type, load_settled_sessions, save_favorite_models, save_gateway_type,
     save_saved_projects, save_selected_project,
 )
+from vnag.gui.widget import AgentWidget
 from vnag.gui.window import MainWindow
 
 
@@ -264,3 +267,255 @@ def test_deleting_current_sessions_rebinds_window_and_clears_settled_status(
         finally:
             window.cleanup()
             window.close()
+
+
+@pytest.fixture
+def session_widget(qapp: QtWidgets.QApplication, tmp_path: Path) -> Iterator[AgentWidget]:
+    project = tmp_path / "项目"
+    project.mkdir()
+    home = tmp_path / "runtime"
+    with use_home_dir(home), closing(WindowEngine(_OfflineGateway(), home_dir=home, mcp_configs={})) as engine:
+        engine.init()
+        agent = _create_session(engine, project, "输入测试")
+        widget = AgentWidget(engine, agent, lambda: None)
+        try:
+            yield widget
+        finally:
+            # 先销毁视图，避免 WebEngine 默认配置在延迟删除事件之前退出。
+            widget.close()
+            widget.deleteLater()
+            qapp.sendPostedEvents(widget, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_drop_and_paste_keep_only_local_files_and_reindex_preview(session_widget: AgentWidget) -> None:
+    widget = session_widget
+    editor = widget.input_widget
+    root = Path(widget.agent.session.cwd)
+    note = root / "说明 1.txt"
+    note.write_text("合成文本", encoding="utf-8")
+    picture = root / "图.png"
+    image = QtGui.QImage(3, 2, QtGui.QImage.Format.Format_RGB32)
+    image.fill(QtCore.Qt.GlobalColor.red)
+    assert image.save(str(picture))
+
+    # 同一次拖放可能同时声明 URL、文本和图片，优先使用可用的本地文件。
+    data = QtCore.QMimeData()
+    data.setUrls([
+        QtCore.QUrl.fromLocalFile(str(note)), QtCore.QUrl("https://example.invalid/online.png"),
+        QtCore.QUrl.fromLocalFile(str(root)), QtCore.QUrl.fromLocalFile(str(root / "不存在.txt")),
+        QtCore.QUrl.fromLocalFile(str(picture)), QtCore.QUrl.fromLocalFile(str(note)),
+    ])
+    data.setText("文件描述")
+    data.setImageData(image)
+    action = QtCore.Qt.DropAction.CopyAction
+    button = QtCore.Qt.MouseButton.LeftButton
+    modifiers = QtCore.Qt.KeyboardModifier.NoModifier
+    point = QtCore.QPoint(2, 2)
+    enter = QtGui.QDragEnterEvent(point, action, data, button, modifiers)
+    move = QtGui.QDragMoveEvent(point, action, data, button, modifiers)
+    drop = QtGui.QDropEvent(QtCore.QPointF(point), action, data, button, modifiers)
+    editor.dragEnterEvent(enter)
+    editor.dragMoveEvent(move)
+    editor.dropEvent(drop)
+    assert enter.isAccepted() and move.isAccepted() and drop.isAccepted()
+    assert [a.name for a in widget.pending_attachments] == [note.name, picture.name]
+
+    # 粘贴必须补回已移除的图片，同时避免重复添加现有文档。
+    widget.remove_attachment(1)
+    assert [a.name for a in widget.pending_attachments] == [note.name]
+    assert editor.canInsertFromMimeData(data)
+    editor.insertFromMimeData(data)
+    assert editor.toPlainText() == ""
+    assert [(a.kind, Path(a.path)) for a in widget.pending_attachments] == [
+        (AttachmentKind.FILE, note), (AttachmentKind.IMAGE, picture),
+    ]
+    assert not (widget.engine.home_dir / "pasted_attachments").exists()
+    preview = widget.attachment_preview_widget
+    assert not preview.isHidden() and widget.send_button.property("empty") is False
+    # 删除首项后，原第二项的移除按钮必须使用刷新后的下标。
+    for remaining in [[picture.name], []]:
+        item = preview.content_layout.itemAt(0)
+        assert item is not None
+        chip = item.widget()
+        assert chip is not None
+        remove = chip.findChild(QtWidgets.QToolButton, "attachmentRemoveButton")
+        assert remove is not None
+        remove.click()
+        assert [a.name for a in widget.pending_attachments] == remaining
+    assert preview.isHidden() and widget.send_button.property("empty") is True
+    assert note.is_file() and picture.is_file()
+
+
+@pytest.mark.parametrize("as_pixmap", [False, True])
+def test_pasted_image_round_trips_in_session_home(qtbot: QtBot, tmp_path: Path, as_pixmap: bool) -> None:
+    editor = AttachmentInputWidget()
+    qtbot.addWidget(editor)
+    image = QtGui.QImage(3, 2, QtGui.QImage.Format.Format_ARGB32)
+    image.fill(QtGui.QColor(32, 96, 128, 180))
+    data = QtCore.QMimeData()
+    data.setImageData(QtGui.QPixmap.fromImage(image) if as_pixmap else image)
+    data.setText("图片说明")
+    added: list[list[str]] = []
+    editor.attachment_paths_added.connect(added.append)
+    with use_home_dir(tmp_path):
+        assert editor.canInsertFromMimeData(data)
+        editor.insertFromMimeData(data)
+    (filename,), = added
+    path = Path(filename)
+    assert path.parent == tmp_path / "pasted_attachments" and path.suffix == ".png"
+    restored = QtGui.QImage(filename)
+    assert restored.size() == image.size()
+    assert restored.pixelColor(0, 0).alpha() == 180
+    assert editor.toPlainText() == ""
+
+
+@pytest.mark.parametrize("source", ["text", "empty-image", "write-failed"])
+def test_plain_text_paste_with_or_without_unusable_image(
+    qtbot: QtBot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    editor = AttachmentInputWidget()
+    qtbot.addWidget(editor)
+    data = QtCore.QMimeData()
+    data.setText("保留普通文本")
+    if source == "empty-image":
+        data.setImageData(QtGui.QImage())
+    elif source == "write-failed":
+        image = QtGui.QImage(1, 1, QtGui.QImage.Format.Format_RGB32)
+        image.fill(QtCore.Qt.GlobalColor.blue)
+        data.setImageData(image)
+        save = Mock(return_value=False)
+        monkeypatch.setattr(QtGui.QImage, "save", save)
+    added: list[list[str]] = []
+    editor.attachment_paths_added.connect(added.append)
+    with use_home_dir(tmp_path):
+        assert editor.canInsertFromMimeData(data)
+        editor.insertFromMimeData(data)
+    if source == "write-failed":
+        save.assert_called_once()
+    assert not added and editor.toPlainText() == "保留普通文本"
+    assert not list(tmp_path.rglob("*.png"))
+
+
+def test_completion_navigation_and_local_command_do_not_send_a_chat_turn(
+    qtbot: QtBot, session_widget: AgentWidget,
+) -> None:
+    widget = session_widget
+    folder = Path(widget.agent.session.cwd) / "docs"
+    folder.mkdir()
+    for filename in ("one.md", "two.md"):
+        (folder / filename).write_text("资料", encoding="utf-8")
+
+    save_favorite_models(["offline-model"])
+    widget.load_favorite_models()
+    assert widget.model_combo.currentText() == "offline-model"
+    widget.show()
+    widget.activateWindow()
+    editor = widget.input_widget
+    editor.setFocus()
+    qtbot.waitUntil(editor.hasFocus, timeout=3000)
+    popup = widget.composer_widget.completion_popup
+    sent: list[str] = []
+    widget.message_sending.connect(sent.append)
+    editor.insertPlainText("请看 @do")
+    assert popup.isVisible() and popup.count() == 1
+    qtbot.keyClick(editor, QtCore.Qt.Key.Key_Tab)
+    assert editor.toPlainText() == "请看 @docs/"
+    assert popup.isVisible() and popup.count() == 2
+    qtbot.keyClick(editor, QtCore.Qt.Key.Key_Up)
+    assert popup.currentRow() == 1
+    qtbot.keyClick(editor, QtCore.Qt.Key.Key_Down)
+    assert popup.currentRow() == 0
+    qtbot.keyClick(editor, QtCore.Qt.Key.Key_Return)
+    assert editor.toPlainText() == "请看 @docs/one.md " and not popup.isVisible()
+    qtbot.keyClick(editor, QtCore.Qt.Key.Key_Return, modifier=QtCore.Qt.KeyboardModifier.ShiftModifier)
+    assert editor.toPlainText().endswith("one.md \n")
+
+    editor.clear()
+    editor.insertPlainText("/new")
+    assert popup.isVisible()
+    qtbot.keyClick(editor, QtCore.Qt.Key.Key_Escape)
+    assert editor.toPlainText() == "/new" and not popup.isVisible()
+    with qtbot.waitSignal(widget.new_session_requested, timeout=1000):
+        qtbot.keyClick(editor, QtCore.Qt.Key.Key_Return)
+    assert not editor.toPlainText()
+    assert not sent and not widget.is_busy
+
+
+def test_model_menu_changes_and_restores_persisted_route(session_widget: AgentWidget) -> None:
+    widget = session_widget
+    composer = widget.composer_widget
+    requests: list[str] = []
+    widget.settings_requested.connect(requests.append)
+    menu = composer.build_model_menu()
+    configure, = [action for action in menu.actions() if action.text().startswith("配置常用模型")]
+    configure.trigger()
+    assert requests == ["model"]
+
+    widget.engine.add_gateway("Backup", _OfflineGateway())
+    save_favorite_models(["offline-model"])
+    widget.refresh_gateways()
+    widget.load_favorite_models()
+
+    def select_gateway(name: str) -> None:
+        menu = composer.build_model_menu()
+        services, = menu.findChildren(QtWidgets.QMenu)
+        current, = [action.text() for action in services.actions() if action.isChecked()]
+        assert current == widget.gateway_combo.currentText()
+        target, = [action for action in services.actions() if action.text() == name]
+        target.trigger()
+        assert widget.gateway_combo.currentText() == name
+        assert name in composer.model_trigger_button.toolTip()
+
+    select_gateway("Backup")
+    saved = widget.engine.export_session(widget.agent.id)
+    assert (saved.gateway_name, saved.model) == ("Backup", "offline-model")
+    select_gateway(widget.engine.default_gateway_name)
+    restored = widget.engine.export_session(widget.agent.id)
+    assert (restored.gateway_name, restored.model) == ("", "offline-model")
+    assert restored.history_epoch == saved.history_epoch + 1
+
+
+def test_history_click_routes_only_allowed_targets(
+    session_widget: AgentWidget, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    widget = session_widget
+    root = Path(widget.agent.session.cwd)
+    document = root / "说明 文件.md"
+    script = root / "示例.py"
+    document.touch()
+    script.touch()
+    page = widget.history_widget.page()
+    assert isinstance(page, HistoryPage)
+    click = QtWebEngineCore.QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+    opened = Mock(return_value=True)
+    monkeypatch.setattr(QtGui.QDesktopServices, "openUrl", opened)
+
+    for target in ("vnag://open", "vnag://open?p=lost.md", "vnag://other", document.as_uri()):
+        assert not page.acceptNavigationRequest(target, click, True)
+    assert "无法打开" in widget.tool_label.text()
+    link = "vnag://open?p=说明%20文件.md%23L10-L14"
+    assert not page.acceptNavigationRequest(link, click, False)
+    opened.assert_not_called()
+    assert not page.acceptNavigationRequest(link, click, True)
+    opened.assert_called_once_with(QtCore.QUrl.fromLocalFile(str(document)))
+    opened.reset_mock()
+    assert not page.acceptNavigationRequest("vnag://open/示例.py", click, True)
+    opened.assert_called_once_with(QtCore.QUrl.fromLocalFile(str(root)))
+    assert "脚本所在目录" in widget.tool_label.text()
+    opened.reset_mock()
+    external = QtCore.QUrl("https://example.invalid/guide")
+    assert not page.acceptNavigationRequest(external, click, True)
+    opened.assert_called_once_with(external)
+
+
+def test_open_target_uses_workspace_when_policy_is_absent(tmp_path: Path) -> None:
+    project = tmp_path / "项目"
+    project.mkdir()
+    document = project / "notes.md"
+    document.touch()
+    outside = tmp_path / "外部.txt"
+    outside.touch()
+    for path in ("", "#L3", "missing.md", str(outside), "../外部.txt"):
+        assert resolve_safe_open_target(path, path_policy=None, workspace_cwd=project) == (None, False)
+    assert resolve_safe_open_target(document.as_uri(), path_policy=None, workspace_cwd=project) == (document, False)
+    assert resolve_safe_open_target("notes.md", path_policy=None, workspace_cwd=None) == (None, False)

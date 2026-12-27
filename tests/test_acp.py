@@ -2,6 +2,7 @@
 
 import base64
 from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import Future, wait
 from contextlib import closing
 from hashlib import sha256
 import io
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 from typing import IO, Any
+from unittest.mock import Mock
 import zlib
 
 import pytest
@@ -30,6 +32,9 @@ from vnag.acp.bridge import normalize_server_name, parse_acp_mcp_servers
 from vnag.acp.protocol import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
     PROTOCOL_VERSION,
     RESOURCE_NOT_FOUND,
     AcpRpcError,
@@ -51,6 +56,7 @@ from vnag.object import (
     Profile,
     Request,
     Response,
+    SessionMeta,
     ToolCall,
     ToolError,
     ToolResult,
@@ -156,6 +162,7 @@ class _AcpTestHarness:
         permission_mode: PermissionMode | None = "ask",
         enable_image: bool = False,
         list_page_size: int = 100,
+        owns_engine: bool = False,
     ) -> None:
         self._c2s = _ByteQueueStream()
         self._s2c = _ByteQueueStream()
@@ -165,6 +172,7 @@ class _AcpTestHarness:
             "default_profile": default_profile,
             "enable_image": enable_image,
             "list_page_size": list_page_size,
+            "owns_engine": owns_engine,
         }
         if permission_mode is not None:
             server_kwargs["permission_mode"] = permission_mode
@@ -180,7 +188,7 @@ class _AcpTestHarness:
             "action": "accept",
             "content": {"answer": "ok"},
         }
-        self._responses: dict[int | str, dict[str, Any]] = {}
+        self._responses: dict[int | str | None, dict[str, Any]] = {}
         self._resp_cond = threading.Condition()
         self._server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -217,25 +225,28 @@ class _AcpTestHarness:
                 if reply is None:
                     continue
                 if "__error__" in reply:
-                    self._send_raw({"jsonrpc": "2.0", "id": req_id, "error": reply["__error__"]})
+                    self.send_raw({"jsonrpc": "2.0", "id": req_id, "error": reply["__error__"]})
                 else:
-                    self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": reply})
+                    self.send_raw({"jsonrpc": "2.0", "id": req_id, "result": reply})
                 continue
             if "id" in frame:
                 with self._resp_cond:
                     self._responses[frame["id"]] = frame
                     self._resp_cond.notify_all()
 
-    def _send_raw(self, payload: dict[str, Any]) -> None:
+    def send_raw(self, payload: dict[str, Any]) -> None:
         self._c2s.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    def send_bytes(self, data: bytes) -> None:
+        self._c2s.write(data)
 
     def send_request_async(self, method: str, params: dict[str, Any] | None = None) -> int:
         self._req_seq += 1
         req_id = self._req_seq
-        self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
+        self.send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
         return req_id
 
-    def wait_response(self, req_id: int, *, timeout: float = 10.0) -> dict[str, Any]:
+    def wait_response(self, req_id: int | str | None, *, timeout: float = 10.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         with self._resp_cond:
             while req_id not in self._responses:
@@ -279,7 +290,14 @@ class _AcpTestHarness:
         return error
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        self._send_raw({"jsonrpc": "2.0", "method": method, "params": params or {}})
+        self.send_raw({"jsonrpc": "2.0", "method": method, "params": params or {}})
+
+    def close_input(self) -> None:
+        self._c2s.close_write()
+
+    def wait_stopped(self, *, timeout: float = 5.0) -> None:
+        self._server_thread.join(timeout=timeout)
+        assert not self._server_thread.is_alive()
 
     def close(self) -> None:
         self._c2s.close_write()
@@ -3218,3 +3236,455 @@ def test_acp_failed_image_write_removes_only_new_files(tmp_path: Path, monkeypat
         assert written == [images[1]]
         assert not fresh.exists() and blocked.is_dir() and old.read_bytes() == images[0]
         assert not gateway.requests and not (engine.home_dir / "sessions.db").exists()
+
+
+def _expect_raw_error(
+    harness: _AcpTestHarness, payload: dict[str, Any], req_id: int | str | None,
+) -> dict[str, Any]:
+    harness.send_raw(payload)
+    frame = harness.wait_response(req_id)
+    assert frame["id"] == req_id
+    assert "error" in frame, f"期望报错，实际返回: {frame}"
+    error: dict[str, Any] = frame["error"]
+    return error
+
+
+def test_acp_dispatch_rejects_malformed_frames_and_keeps_connection(tmp_path: Path) -> None:
+    engine, gateway, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine)
+    try:
+        # 非法 JSON 由主循环回 PARSE_ERROR，随后合法握手仍可继续。
+        harness.send_bytes(b"{not-json\n")
+        parse_error = harness.wait_response(None)
+        assert parse_error["id"] is None
+        assert parse_error["error"]["code"] == PARSE_ERROR
+
+        # 仅有 id、没有 method 的帧会被当成反向响应；无匹配在途请求时直接丢弃。
+        harness.send_raw({"jsonrpc": "2.0", "id": 41, "params": {}})
+        empty_method = _expect_raw_error(
+            harness, {"jsonrpc": "2.0", "id": "empty", "method": "", "params": {}}, "empty",
+        )
+        assert empty_method["code"] == INVALID_REQUEST
+        non_string_method = _expect_raw_error(
+            harness, {"jsonrpc": "2.0", "id": 43, "method": 1, "params": {}}, 43,
+        )
+        assert non_string_method["code"] == INVALID_REQUEST
+        assert 41 not in harness._responses
+        bad_params = _expect_raw_error(
+            harness, {"jsonrpc": "2.0", "id": 42, "method": "initialize", "params": ["x"]}, 42,
+        )
+        assert bad_params["code"] == INVALID_PARAMS
+        bool_id = _expect_raw_error(
+            harness, {"jsonrpc": "2.0", "id": True, "method": "initialize", "params": {}}, None,
+        )
+        assert bool_id["code"] == INVALID_REQUEST
+        float_id = _expect_raw_error(
+            harness, {"jsonrpc": "2.0", "id": 1.5, "method": "initialize", "params": {}}, None,
+        )
+        assert float_id["code"] == INVALID_REQUEST
+
+        # id 为 null 的帧按通知处理，不得占用后续请求的响应槽。
+        harness.send_raw({"jsonrpc": "2.0", "id": None, "method": "initialize", "params": {}})
+        harness.send_raw({"jsonrpc": "2.0", "id": "init-1", "method": "initialize", "params": None})
+        init_frame = harness.wait_response("init-1")
+        assert init_frame["id"] == "init-1"
+        assert init_frame["result"]["protocolVersion"] == PROTOCOL_VERSION
+        assert None not in harness._responses
+
+        unknown = harness.request_expect_error("session/not_a_method", {})
+        assert unknown["code"] == METHOD_NOT_FOUND
+        sid = harness.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        assert harness.request("session/prompt", _acp_prompt(sid, "分发后继续"))["stopReason"] == "end_turn"
+        assert len(gateway.requests) == 1
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_acp_notifications_cancel_only_matching_inflight_prompt(tmp_path: Path) -> None:
+    perm_seen = threading.Event()
+    engine, gateway, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            [_call_delta("hold-write", "write", path="hold.txt", content="不得写入")],
+            [Delta(id="next", content="下一轮", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    harness = _AcpTestHarness(engine, permission_mode="ask")
+    harness.on_permission = lambda _params: perm_seen.set()
+    try:
+        sid_a = _new_config_session(harness, tmp_path)
+        sid_b = harness.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        session = harness.server._require_session(sid_a)
+        prompt_id = harness.send_request_async("session/prompt", _acp_prompt(sid_a, "阻塞轮次"))
+        assert perm_seen.wait(5)
+
+        # 未知通知、缺参取消和指向其他会话的取消都不得打断当前轮。
+        harness.notify("session/unknown_notice", {"sessionId": sid_a})
+        harness.notify("session/cancel", {})
+        harness.send_raw({"jsonrpc": "2.0", "method": "session/cancel", "params": ["bad"]})
+        harness.notify("session/cancel", {"sessionId": sid_b})
+        harness.notify("$/cancel_request", {"requestId": prompt_id + 99})
+        harness.notify("$/cancel_request", {})
+        listed = harness.request("session/list")
+        assert [item["sessionId"] for item in listed["sessions"]] == [sid_a]
+
+        # 带 id 的 session/cancel 会落到未知方法，在途 prompt 继续执行。
+        cancel_as_request = harness.request_expect_error("session/cancel", {"sessionId": sid_a})
+        assert cancel_as_request["code"] == METHOD_NOT_FOUND
+        assert session.matches_inflight_request(prompt_id)
+        assert not session.agent.aborted
+
+        harness.notify("$/cancel_request", {"id": prompt_id})
+        cancelled = harness.wait_response(prompt_id)
+        assert cancelled["id"] == prompt_id
+        assert cancelled["result"]["stopReason"] == "cancelled"
+        assert not (tmp_path / "hold.txt").exists()
+        assert harness.request("session/prompt", _acp_prompt(sid_a, "取消后继续"))["stopReason"] == "end_turn"
+        assert len(gateway.requests) == 2
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_acp_overlapping_prompt_keeps_first_turn_and_allows_retry(tmp_path: Path) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def hold_stream(_request: Request) -> Generator[Delta]:
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("等待测试释放模型请求超时")
+        yield Delta(id="held", content="首轮完成", finish_reason=FinishReason.STOP)
+
+    engine, gateway, _ = _build_engine(
+        tmp_path,
+        scripts_a=[hold_stream, [Delta(id="retry", content="重试完成", finish_reason=FinishReason.STOP)]],
+    )
+    harness = _AcpTestHarness(engine)
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        first_id = harness.send_request_async("session/prompt", _acp_prompt(sid, "首轮"))
+        assert started.wait(5)
+        overlap = harness.request_expect_error("session/prompt", _acp_prompt(sid, "重叠"))
+        assert overlap["code"] == INVALID_PARAMS
+        assert "并发" in overlap["message"]
+        release.set()
+        first = harness.wait_response(first_id)
+        assert first["id"] == first_id
+        assert first["result"]["stopReason"] == "end_turn"
+        assert harness.request("session/prompt", _acp_prompt(sid, "下一轮"))["stopReason"] == "end_turn"
+        assert [request.messages[-1].content for request in gateway.requests] == ["首轮", "下一轮"]
+    finally:
+        release.set()
+        harness.close()
+        engine.close()
+
+
+def test_acp_permission_error_reply_is_fail_closed_and_next_prompt_works(tmp_path: Path) -> None:
+    engine, gateway, _ = _build_engine(
+        tmp_path,
+        scripts_a=[
+            [_call_delta("deny-write", "write", path="denied.txt", content="不得写入")],
+            [Delta(id="after-deny", content="已拒绝", finish_reason=FinishReason.STOP)],
+            [Delta(id="next", content="下一轮", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    harness = _AcpTestHarness(engine, permission_mode="ask")
+    harness.on_permission = lambda _params: {
+        "__error__": {"code": -32000, "message": "客户端拒绝审批"},
+    }
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        prompt_id = harness.send_request_async("session/prompt", _acp_prompt(sid, "写文件"))
+        prompt = harness.wait_response(prompt_id)
+        assert prompt["id"] == prompt_id
+        assert prompt["result"]["stopReason"] == "end_turn"
+        assert len(harness.permission_requests) == 1
+        assert not (tmp_path / "denied.txt").exists()
+        history = engine.export_session(sid)
+        tool_result, = [result for message in history.messages for result in message.tool_results]
+        assert tool_result.is_error
+        assert harness.request("session/prompt", _acp_prompt(sid, "继续"))["stopReason"] == "end_turn"
+        assert len(gateway.requests) == 3
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_acp_eof_cancels_blocked_prompt_and_releases_session(tmp_path: Path) -> None:
+    perm_seen = threading.Event()
+    engine, _, _ = _build_engine(
+        tmp_path,
+        scripts_a=[[_call_delta("eof-write", "write", path="eof.txt", content="不得写入")]],
+    )
+    harness = _AcpTestHarness(engine, permission_mode="ask")
+    harness.on_permission = lambda _params: perm_seen.set()
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        prompt_id = harness.send_request_async("session/prompt", _acp_prompt(sid, "等待审批"))
+        assert perm_seen.wait(5)
+        assert sid in engine._agents
+        harness.close_input()
+        cancelled = harness.wait_response(prompt_id, timeout=5.0)
+        assert cancelled["id"] == prompt_id
+        assert cancelled["result"]["stopReason"] == "cancelled"
+        harness.wait_stopped()
+        assert sid not in engine._agents
+        harness.server.shutdown()
+        assert not (tmp_path / "eof.txt").exists()
+        snapshot = engine.export_session(sid)
+        assert [msg.content for msg in snapshot.messages if msg.role == Role.USER and not msg.tool_results] == ["等待审批"]
+        result, = [result for msg in snapshot.messages for result in msg.tool_results]
+        assert result.id == "eof-write" and result.is_error
+    finally:
+        harness.close()
+        engine.close()
+
+    restored, gateway, _ = _build_engine(tmp_path)
+    reload = _AcpTestHarness(restored)
+    try:
+        reload.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        reload.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert reload.request("session/prompt", _acp_prompt(sid, "关停后恢复"))["stopReason"] == "end_turn"
+        messages = gateway.requests[-1].messages
+        assert [msg.content for msg in messages if msg.role == Role.USER and not msg.tool_results] == [
+            "等待审批", "关停后恢复",
+        ]
+        recovered, = [item for msg in messages for item in msg.tool_results]
+        assert recovered.id == "eof-write" and recovered.is_error
+    finally:
+        reload.close()
+        restored.close()
+
+
+def test_acp_eof_during_restore_preserves_history_and_allows_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag.acp.session import AcpSession
+
+    engine, _, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine)
+    replay_entered = threading.Event()
+    replay_release = threading.Event()
+    orig_replay = AcpSession.replay_history
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        harness.request("session/prompt", _acp_prompt(sid, "待恢复历史"))
+        harness.request("session/close", {"sessionId": sid})
+        before = engine.export_session(sid)
+
+        def paused_replay(session: AcpSession) -> None:
+            replay_entered.set()
+            assert replay_release.wait(5)
+            orig_replay(session)
+
+        # 仅在 EOF 触发控制任务排空后放行回放，避免把超时或任意内部错误当成成功。
+        def drain(futures: list[Future[None]], timeout: float) -> None:
+            replay_release.set()
+            wait(futures, timeout=timeout)
+
+        monkeypatch.setattr(AcpSession, "replay_history", paused_replay)
+        monkeypatch.setattr("vnag.acp.server.wait", drain)
+        load_id = harness.send_request_async(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert replay_entered.wait(5)
+        assert sid in engine._agents
+        harness.close_input()
+        assert replay_release.wait(3)
+        load_frame = harness.wait_response(load_id, timeout=5.0)
+        assert load_frame["id"] == load_id
+        harness.wait_stopped(timeout=8.0)
+        assert sid not in engine._agents
+        assert engine.export_session(sid) == before
+        assert "configOptions" in load_frame["result"]
+    finally:
+        replay_release.set()
+        harness.close()
+        engine.close()
+
+    restored, gateway, _ = _build_engine(tmp_path)
+    reload = _AcpTestHarness(restored)
+    try:
+        reload.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        reload.request("session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert reload.request("session/prompt", _acp_prompt(sid, "恢复后继续"))["stopReason"] == "end_turn"
+        assert [msg.content for msg in gateway.requests[-1].messages if msg.role != Role.SYSTEM] == [
+            "待恢复历史", "done", "恢复后继续",
+        ]
+    finally:
+        reload.close()
+        restored.close()
+
+
+def test_acp_shutdown_closes_owned_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine, _, _ = _build_engine(tmp_path)
+    original_close = engine.close
+    close = Mock(wraps=original_close)
+    monkeypatch.setattr(engine, "close", close)
+    harness = _AcpTestHarness(engine, owns_engine=True)
+    try:
+        _new_config_session(harness, tmp_path)
+        harness.close_input()
+        harness.wait_stopped()
+        close.assert_called_once_with()
+        harness.server.shutdown()
+        close.assert_called_once_with()
+    finally:
+        harness.close()
+        original_close()
+
+
+def test_acp_restore_exclusivity_and_failed_load_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag.acp.session import AcpSession
+
+    engine, gateway, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine)
+    replay_entered = threading.Event()
+    replay_release = threading.Event()
+    orig_replay = AcpSession.replay_history
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        harness.request("session/prompt", _acp_prompt(sid, "已保存历史"))
+        active_load = harness.request_expect_error(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert active_load["code"] == INVALID_PARAMS
+        active_resume = harness.request_expect_error(
+            "session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert active_resume["code"] == INVALID_PARAMS
+        assert harness.request("session/prompt", _acp_prompt(sid, "活跃会话仍可对话"))["stopReason"] == "end_turn"
+
+        harness.request("session/close", {"sessionId": sid})
+        before = engine.export_session(sid)
+        missing = harness.request_expect_error(
+            "session/load", {"sessionId": "missing-session", "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert missing["code"] == RESOURCE_NOT_FOUND
+        assert harness.request("session/close", {"sessionId": "missing-session"}) == {}
+        assert harness.request("session/delete", {"sessionId": "missing-session"}) == {}
+
+        def paused_replay(session: AcpSession) -> None:
+            replay_entered.set()
+            assert replay_release.wait(5)
+            orig_replay(session)
+
+        monkeypatch.setattr(AcpSession, "replay_history", paused_replay)
+        load_id = harness.send_request_async(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert replay_entered.wait(5)
+        busy_load = harness.request_expect_error(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        busy_resume = harness.request_expect_error(
+            "session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        busy_close = harness.request_expect_error("session/close", {"sessionId": sid})
+        assert busy_load["code"] == busy_resume["code"] == busy_close["code"] == INVALID_PARAMS
+        replay_release.set()
+        loaded = harness.wait_response(load_id)
+        assert loaded["id"] == load_id and "configOptions" in loaded["result"]
+        harness.request("session/close", {"sessionId": sid})
+
+        def boom_replay(_session: AcpSession) -> None:
+            raise RuntimeError("replay failed")
+
+        monkeypatch.setattr(AcpSession, "replay_history", boom_replay)
+        failed = harness.request_expect_error(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert failed["code"] == INTERNAL_ERROR
+        assert harness.request_expect_error("session/prompt", _acp_prompt(sid, "失败后抢跑"))["code"] == RESOURCE_NOT_FOUND
+        assert engine.export_session(sid).messages == before.messages
+
+        monkeypatch.setattr(AcpSession, "replay_history", orig_replay)
+        harness.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert harness.request("session/prompt", _acp_prompt(sid, "失败后重载"))["stopReason"] == "end_turn"
+        assert [msg.content for msg in gateway.requests[-1].messages if msg.role != Role.SYSTEM] == [
+            "已保存历史", "done", "活跃会话仍可对话", "done", "失败后重载",
+        ]
+    finally:
+        replay_release.set()
+        harness.close()
+        engine.close()
+
+
+def test_acp_restore_releases_busy_when_session_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, gateway, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine)
+    meta_seen = threading.Event()
+    resume_restore = threading.Event()
+    original_meta = engine.get_session_meta
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        harness.request("session/prompt", _acp_prompt(sid, "即将消失"))
+        harness.request("session/close", {"sessionId": sid})
+
+        def paused_meta(session_id: str) -> SessionMeta | None:
+            meta = original_meta(session_id)
+            if session_id == sid:
+                meta_seen.set()
+                assert resume_restore.wait(5)
+            return meta
+
+        monkeypatch.setattr(engine, "get_session_meta", paused_meta)
+        load_id = harness.send_request_async(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert meta_seen.wait(5)
+        assert engine.delete_agent(sid)
+        resume_restore.set()
+        missing = harness.wait_response(load_id)
+        assert missing["id"] == load_id
+        assert missing["error"]["code"] == RESOURCE_NOT_FOUND
+        assert "无法加载会话" in missing["error"]["message"]
+        gone = harness.request_expect_error(
+            "session/resume", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert gone["code"] == RESOURCE_NOT_FOUND
+        fresh = harness.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        assert harness.request("session/prompt", _acp_prompt(fresh, "新会话"))["stopReason"] == "end_turn"
+        assert gateway.requests[-1].messages[-1].content == "新会话"
+    finally:
+        resume_restore.set()
+        harness.close()
+        engine.close()
+
+
+def test_acp_restore_hides_session_after_custom_profile_deleted(tmp_path: Path) -> None:
+    engine, gateway, _ = _build_engine(tmp_path)
+    profile = Profile(name="临时恢复配置", prompt="只用于恢复可见性", tools=["read"])
+    assert engine.add_profile(profile)
+    harness = _AcpTestHarness(engine, default_profile=profile.name)
+    try:
+        sid = _new_config_session(harness, tmp_path)
+        harness.request("session/prompt", _acp_prompt(sid, "自定义配置会话"))
+        harness.request("session/close", {"sessionId": sid})
+        before = engine.export_session(sid)
+        assert [item["sessionId"] for item in harness.request("session/list")["sessions"]] == [sid]
+        assert engine.delete_profile(profile.name)
+        hidden = harness.request_expect_error(
+            "session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []},
+        )
+        assert hidden["code"] == RESOURCE_NOT_FOUND
+        assert harness.request("session/list")["sessions"] == []
+        assert engine.export_session(sid) == before
+    finally:
+        harness.close()
+
+    reload = _AcpTestHarness(engine)
+    try:
+        fresh = _new_config_session(reload, tmp_path)
+        assert fresh != sid
+        assert reload.request("session/prompt", _acp_prompt(fresh, "删除配置后新建"))["stopReason"] == "end_turn"
+        assert gateway.requests[-1].messages[-1].content == "删除配置后新建"
+    finally:
+        reload.close()
+        engine.close()
