@@ -37,8 +37,8 @@ description: 针对需要外部或最新信息的问题，先搜索候选来源�
 
 ## provider 选择建议
 
-- `web_search` 的 `provider` 通常无需显式指定；在 `auto` 模式下会优先尝试 `.vnag/tool_search.json` 中已配置的可用搜索 provider（`serper`、`bocha`、`tavily`、`jina`），并在必要时自动回退；即使未配置任何搜索 API 密钥，也会尝试通过 `jina` 兜底搜索。
-- `web_fetch` 通过 Jina Reader（`https://r.jina.ai/`）转发抓取目标网页正文并转换为 Markdown，适合阅读公开网页，勿将内网地址或含敏感凭据的链接传入 `web_fetch`。
+- `web_search` 的 `provider` 通常无需显式指定；在 `auto` 模式下会优先尝试 `.vnag/tool_search.json` 中已配置的可用搜索 provider（`serper`、`bocha`、`tavily`、`deepseek`、`jina`），并在必要时自动回退；即使未配置任何搜索 API 密钥，也会尝试通过 `jina` 兜底搜索。
+- `web_fetch` 默认在 `auto` 模式下优先使用已配置的 `deepseek`（DeepSeek Fetch API），未配置或抓取失败时自动回退至 Jina Reader（`https://r.jina.ai/`）将网页转为 Markdown；也可显式指定 `provider="deepseek"` 或 `provider="jina"`。勿将内网地址或含敏感凭据的链接传入 `web_fetch`。
 - 只有在以下情况时，才建议显式指定 `provider` 或 `freshness`：
   - 需要时效性过滤：`freshness` 参数仅对 `bocha` 生效（传入后在 `auto` 模式下会优先尝试已配置的 `bocha`）
   - 想比较不同 provider 的结果差异

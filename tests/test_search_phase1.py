@@ -85,6 +85,7 @@ def test_skill_manager_loads_repo_skills_with_flat_tool_names(tmp_path: Path) ->
     assert "r.jina.ai" in skill.content
     assert "jina" in skill.content
     assert "bocha" in skill.content
+    assert "deepseek" in skill.content
     assert "挑选 5 到 10 个高相关" in skill.content
 
     plan_skill = manager.get_skill("plan-and-track")
@@ -124,10 +125,12 @@ def test_web_tool_descriptions_and_surface() -> None:
     assert "web_fetch" in search_desc
     assert "jina" in search_desc
     assert "bocha" in search_desc
+    assert "deepseek" in search_desc
 
     fetch_desc: str = web_tools.web_fetch_tool.get_schema().description
     assert "web_search" in fetch_desc
     assert "r.jina.ai" in fetch_desc
+    assert "deepseek" in fetch_desc
     assert "Markdown" in fetch_desc
 
 
@@ -185,6 +188,21 @@ def test_web_tool_descriptions_and_surface() -> None:
             },
         ),
         (
+            "deepseek",
+            "post",
+            "https://api.deepseek.com/v1/tools/search",
+            30,
+            {
+                "results": [
+                    {
+                        "title": "DeepSeek Doc",
+                        "url": "https://example.com/deepseek",
+                        "snippet": "DeepSeek snippet.",
+                    }
+                ]
+            },
+        ),
+        (
             "jina",
             "get",
             "https://s.jina.ai/vnag%20docs",
@@ -202,7 +220,7 @@ def test_web_tool_descriptions_and_surface() -> None:
         ),
     ],
 )
-def test_web_search_http_wire_contract_for_all_four_providers(
+def test_web_search_http_wire_contract_for_all_providers(
     tmp_path: Path,
     provider: str,
     method: str,
@@ -213,7 +231,7 @@ def test_web_search_http_wire_contract_for_all_four_providers(
     proxy_url: str = "http://127.0.0.1:7890"
     (tmp_path / "tool_search.json").write_text(
         '{"serper_key": "k-serper", "bocha_key": "k-bocha", '
-        '"tavily_key": "k-tavily", "jina_key": "k-jina", '
+        '"tavily_key": "k-tavily", "deepseek_key": "k-deepseek", "jina_key": "k-jina", '
         f'"proxy": "{proxy_url}"}}',
         encoding="utf-8",
     )
@@ -260,6 +278,15 @@ def test_web_search_http_wire_contract_for_all_four_providers(
             "max_results": 3,
             "search_depth": "basic",
         }
+    elif provider == "deepseek":
+        assert call_kwargs["headers"]["Authorization"] == "Bearer k-deepseek"
+        assert call_kwargs["headers"]["Content-Type"] == "application/json"
+        assert call_kwargs["json"] == {
+            "query": "vnag docs",
+            "count": 3,
+            "need_content": False,
+        }
+        assert call_kwargs["allow_redirects"] is False
     else:
         assert call_kwargs["headers"]["Accept"] == "application/json"
         assert call_kwargs["headers"]["Authorization"] == "Bearer k-jina"
@@ -404,6 +431,8 @@ def test_web_search_malformed_payload_fallback_and_legitimate_empty_list(tmp_pat
         ("bocha", "post", {"data": {"webPages": 1}}),
         ("jina", "get", []),
         ("tavily", "post", {"results": None}),
+        ("deepseek", "post", {"results": None}),
+        ("deepseek", "post", {"error_msg": "missing results"}),
         ("jina", "get", {"status": "no data key"}),
     ],
 )
@@ -414,7 +443,7 @@ def test_web_search_explicit_provider_rejects_malformed_payload(
     bad_payload: dict[str, Any] | list[Any],
 ) -> None:
     (tmp_path / "tool_search.json").write_text(
-        '{"serper_key": "k-s", "bocha_key": "k-b", "tavily_key": "k-t", "jina_key": "k-j"}',
+        '{"serper_key": "k-s", "bocha_key": "k-b", "tavily_key": "k-t", "deepseek_key": "k-d", "jina_key": "k-j"}',
         encoding="utf-8",
     )
     with (
@@ -605,7 +634,7 @@ def test_write_todos_stateless_declarative_validation() -> None:
     assert mocked_get_setting.call_count == 1
 
 
-@pytest.mark.parametrize("provider", ["bocha", "tavily", "serper"])
+@pytest.mark.parametrize("provider", ["bocha", "tavily", "serper", "deepseek"])
 def test_explicit_search_provider_missing_configuration_stops_before_request(tmp_path: Path, provider: str) -> None:
     with use_home_dir(tmp_path), pytest.raises(ToolError, match="未配置.*密钥"):
         web_tools.web_search("合成查询", provider=provider)
@@ -676,3 +705,299 @@ def test_search_config_cache_respects_runtime_home_and_memory_overrides(tmp_path
         isolated.write_text('{"proxy": null}', encoding="utf-8")
         assert store.get()["proxy"] == ""
     assert store.get() == {"proxy": "in-memory", "jina_key": ""}
+
+
+def test_deepseek_search_base_url_normalization_count_cap_and_summary_fallback(tmp_path: Path) -> None:
+    assert _search.normalize_deepseek_base_url("") == "https://api.deepseek.com"
+    assert _search.normalize_deepseek_base_url("  https://api.deepseek.com/  ") == "https://api.deepseek.com"
+    assert _search.normalize_deepseek_base_url("https://api.deepseek.com/v1") == "https://api.deepseek.com"
+    assert _search.normalize_deepseek_base_url("https://api.deepseek.com/v1/tools/") == "https://api.deepseek.com"
+    assert _search.normalize_deepseek_base_url("https://api.deepseek.com/anthropic") == "https://api.deepseek.com"
+    assert _search.normalize_deepseek_base_url("https://api.deepseek.com/anthropic/v1") == "https://api.deepseek.com"
+    assert _search.normalize_deepseek_base_url("https://proxy.example.com/ds/v1/") == "https://proxy.example.com/ds"
+
+    (tmp_path / "tool_search.json").write_text(
+        '{"deepseek_key": "  k-ds  ", "deepseek_base_url": "https://proxy.example.com/v1/"}',
+        encoding="utf-8",
+    )
+    resp = _fake_response(
+        json_data={
+            "results": [
+                {"title": "Skip Empty URL", "url": "", "snippet": "ignored"},
+                {"title": "From Summary", "url": "https://example.com/1", "snippet": "", "summary": "Summary text."},
+                {"title": "From Snippet", "url": "https://example.com/2", "snippet": "Snippet text.", "summary": "Alt"},
+            ]
+        }
+    )
+
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "post", return_value=resp) as mocked_post,
+    ):
+        result = web_tools.web_search("cme es specs", count=80, provider="deepseek")
+
+    assert mocked_post.call_args.args[0] == "https://proxy.example.com/v1/tools/search"
+    assert mocked_post.call_args.kwargs["headers"]["Authorization"] == "Bearer k-ds"
+    assert mocked_post.call_args.kwargs["json"] == {
+        "query": "cme es specs",
+        "count": 50,
+        "need_content": False,
+    }
+    assert mocked_post.call_args.kwargs["allow_redirects"] is False
+    assert result["results"] == [
+        {
+            "title": "From Summary",
+            "url": "https://example.com/1",
+            "snippet": "Summary text.",
+            "source": "deepseek",
+            "rank": 1,
+        },
+        {
+            "title": "From Snippet",
+            "url": "https://example.com/2",
+            "snippet": "Snippet text.",
+            "source": "deepseek",
+            "rank": 2,
+        },
+    ]
+
+
+def test_web_search_auto_routing_deepseek_priority_fallback_and_error_redaction(tmp_path: Path) -> None:
+    # 1. 同时配置 deepseek_key 与 jina_key 时优先尝试 deepseek
+    home_ds = tmp_path / "ds_first"
+    home_ds.mkdir()
+    (home_ds / "tool_search.json").write_text(
+        '{"deepseek_key": "k-ds", "jina_key": "k-jina"}',
+        encoding="utf-8",
+    )
+    ds_ok = _fake_response(
+        json_data={
+            "results": [
+                {"title": "DS Hit", "url": "https://example.com/ds", "snippet": "From DeepSeek."}
+            ]
+        }
+    )
+    with (
+        use_home_dir(home_ds),
+        patch.object(requests, "post", return_value=ds_ok) as mocked_post,
+    ):
+        res = web_tools.web_search("es futures", count=3)
+
+    assert res["provider"] == "deepseek"
+    assert res["attempted_providers"] == ["deepseek"]
+    assert mocked_post.call_args.args[0] == "https://api.deepseek.com/v1/tools/search"
+
+    # 2. deepseek 失败时自动回退至 jina，且显式指定 deepseek 出错不泄露密钥或正文
+    secret_body = "deepseek_raw_secret_token_987"
+    http_401 = requests.exceptions.HTTPError(
+        f"401 Client Error: {secret_body}",
+        response=SimpleNamespace(status_code=401, text=secret_body),
+    )
+    jina_ok = _fake_response(
+        json_data={
+            "code": 200,
+            "data": [
+                {"title": "Jina Fallback", "url": "https://example.com/jina", "description": "Recovered."}
+            ],
+        }
+    )
+    with (
+        use_home_dir(home_ds),
+        patch.object(requests, "post", return_value=_fake_response(status_code=401, http_error=http_401)),
+        patch.object(requests, "get", return_value=jina_ok),
+    ):
+        recovered = web_tools.web_search("es futures", count=2)
+    assert recovered["provider"] == "jina"
+    assert recovered["attempted_providers"] == ["deepseek", "jina"]
+
+    with (
+        use_home_dir(home_ds),
+        patch.object(requests, "post", return_value=_fake_response(status_code=401, http_error=http_401)),
+    ):
+        with pytest.raises(ToolError, match="HTTP 401") as exc_info:
+            web_tools.web_search("es futures", provider="deepseek")
+        assert secret_body not in str(exc_info.value)
+
+    # 3. serper 与 deepseek 共存时 serper 优先于 deepseek
+    home_serper = tmp_path / "serper_first"
+    home_serper.mkdir()
+    (home_serper / "tool_search.json").write_text(
+        '{"serper_key": "k-s", "deepseek_key": "k-ds"}',
+        encoding="utf-8",
+    )
+    serper_ok = _fake_response(
+        json_data={
+            "organic": [
+                {"title": "Serper Hit", "link": "https://example.com/s", "snippet": "From Serper."}
+            ]
+        }
+    )
+    with (
+        use_home_dir(home_serper),
+        patch.object(requests, "post", return_value=serper_ok) as mocked_post,
+    ):
+        res_serper = web_tools.web_search("es futures", count=2)
+    assert res_serper["provider"] == "serper"
+    assert res_serper["attempted_providers"] == ["serper"]
+    assert mocked_post.call_args.args[0] == "https://google.serper.dev/search"
+
+
+def test_web_fetch_attaches_jina_key_from_tool_search_or_tool_web(tmp_path: Path) -> None:
+    # 1. tool_web.json 未配 jina_key 时自动复用 tool_search.json 中的 jina_key
+    (tmp_path / "tool_search.json").write_text('{"jina_key": "  k-from-search  "}', encoding="utf-8")
+    (tmp_path / "tool_web.json").write_text('{"proxy": "http://127.0.0.1:7890"}', encoding="utf-8")
+    fake_resp = _fake_response(text="# CME Specs")
+
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "get", return_value=fake_resp) as mocked_get,
+    ):
+        assert web_tools.web_fetch("https://www.cmegroup.com/trading-hours") == "# CME Specs"
+
+    mocked_get.assert_called_once_with(
+        "https://r.jina.ai/https://www.cmegroup.com/trading-hours",
+        timeout=30,
+        proxies={"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+        headers={"Authorization": "Bearer k-from-search"},
+    )
+
+    # 2. tool_web.json 显式配置 jina_key 时优先于 tool_search.json
+    (tmp_path / "tool_web.json").write_text('{"jina_key": "k-from-web", "proxy": ""}', encoding="utf-8")
+    with (
+        use_home_dir(tmp_path),
+        patch.object(requests, "get", return_value=fake_resp) as mocked_get,
+    ):
+        assert web_tools.web_fetch("https://www.cmegroup.com/trading-hours") == "# CME Specs"
+
+    mocked_get.assert_called_once_with(
+        "https://r.jina.ai/https://www.cmegroup.com/trading-hours",
+        timeout=30,
+        proxies=None,
+        headers={"Authorization": "Bearer k-from-web"},
+    )
+
+
+def test_web_fetch_deepseek_wire_contract_fallback_and_validation(tmp_path: Path) -> None:
+    # 1. 复用 tool_search.json 中的 deepseek_key/base_url，同时使用 tool_web.json 独立代理
+    home_shared = tmp_path / "shared"
+    home_shared.mkdir()
+    (home_shared / "tool_search.json").write_text(
+        '{"deepseek_key": "  k-ds  ", "deepseek_base_url": "https://proxy.example.com/v1/", "jina_key": "k-jina"}',
+        encoding="utf-8",
+    )
+    (home_shared / "tool_web.json").write_text(
+        '{"proxy": "http://127.0.0.1:7890"}',
+        encoding="utf-8",
+    )
+    ds_ok = _fake_response(json_data={"title": "Example", "content": "# Example\n\nBody from DeepSeek."})
+
+    with (
+        use_home_dir(home_shared),
+        patch.object(requests, "post", return_value=ds_ok) as mocked_post,
+    ):
+        body = web_tools.web_fetch("https://example.com/doc")
+
+    assert body == "# Example\n\nBody from DeepSeek."
+    mocked_post.assert_called_once_with(
+        "https://proxy.example.com/v1/tools/fetch",
+        timeout=30,
+        proxies={"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+        headers={
+            "Authorization": "Bearer k-ds",
+            "Content-Type": "application/json",
+        },
+        json={"url": "https://example.com/doc"},
+        allow_redirects=False,
+    )
+
+    # 2. auto 模式下 DeepSeek 返回 404/空正文/重定向时自动回退至 Jina Reader
+    http_404 = requests.exceptions.HTTPError(
+        "404 Not Found",
+        response=SimpleNamespace(status_code=404),
+    )
+    jina_ok = _fake_response(text="# Recovered via Jina")
+    for failing_resp in (
+        _fake_response(status_code=404, http_error=http_404),
+        _fake_response(json_data={"content": "   "}),
+        _fake_response(status_code=302, json_data={"content": "redirected"}),
+    ):
+        with (
+            use_home_dir(home_shared),
+            patch.object(requests, "post", return_value=failing_resp),
+            patch.object(requests, "get", return_value=jina_ok) as mocked_get,
+        ):
+            assert web_tools.web_fetch("https://www.cmegroup.com/trading-hours") == "# Recovered via Jina"
+        mocked_get.assert_called_once_with(
+            "https://r.jina.ai/https://www.cmegroup.com/trading-hours",
+            timeout=30,
+            proxies={"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+            headers={"Authorization": "Bearer k-jina"},
+        )
+
+    # 3. 显式 provider="jina" 跳过 DeepSeek，不触发 POST 请求
+    with (
+        use_home_dir(home_shared),
+        patch.object(requests, "get", return_value=jina_ok) as mocked_get,
+    ):
+        assert web_tools.web_fetch("https://www.cmegroup.com/trading-hours", provider="jina") == "# Recovered via Jina"
+    mocked_get.assert_called_once()
+
+    # 4. tool_web.json 显式覆盖 deepseek_key 时，不把独立密钥发往 tool_search.json 的自定义域名
+    (home_shared / "tool_web.json").write_text('{"deepseek_key": "k-web-ds"}', encoding="utf-8")
+    with (
+        use_home_dir(home_shared),
+        patch.object(requests, "post", return_value=ds_ok) as mocked_post,
+    ):
+        assert web_tools.web_fetch("https://example.com/isolated", provider="deepseek") == "# Example\n\nBody from DeepSeek."
+    assert mocked_post.call_args.args[0] == "https://api.deepseek.com/v1/tools/fetch"
+    assert mocked_post.call_args.kwargs["headers"]["Authorization"] == "Bearer k-web-ds"
+
+    # 5. 显式 provider="deepseek" 的缺失密钥、3xx 重定向、畸形载荷、错误脱敏与非法 provider 校验
+    empty_home = tmp_path / "empty_fetch"
+    empty_home.mkdir()
+    with use_home_dir(empty_home):
+        with pytest.raises(ToolError, match="未配置.*密钥"):
+            web_tools.web_fetch("https://example.com/no-key", provider="deepseek")
+        with pytest.raises(ToolError, match="不支持的 provider"):
+            web_tools.web_fetch("https://example.com/bad-provider", provider="unknown")
+    assert not list(empty_home.iterdir())
+
+    secret_body = "deepseek_fetch_secret_456"
+    http_401 = requests.exceptions.HTTPError(
+        f"401 Unauthorized: {secret_body}",
+        response=SimpleNamespace(status_code=401, text=secret_body),
+    )
+    with use_home_dir(home_shared):
+        with patch.object(requests, "post", return_value=_fake_response(status_code=302)):
+            with pytest.raises(ToolError, match="拒绝重定向"):
+                web_tools.web_fetch("https://example.com/redir", provider="deepseek")
+        with patch.object(requests, "post", return_value=_fake_response(json_data=[])):
+            with pytest.raises(ToolError, match="响应格式无效"):
+                web_tools.web_fetch("https://example.com/bad-json", provider="deepseek")
+        with patch.object(requests, "post", return_value=_fake_response(json_data={"content": ""})):
+            with pytest.raises(ToolError, match="未返回有效正文"):
+                web_tools.web_fetch("https://example.com/empty", provider="deepseek")
+        with patch.object(requests, "post", return_value=_fake_response(status_code=401, http_error=http_401)):
+            with pytest.raises(ToolError, match="HTTP 401") as fetch_exc:
+                web_tools.web_fetch("https://example.com/unauth", provider="deepseek")
+            assert secret_body not in str(fetch_exc.value)
+        with patch.object(requests, "post", return_value=_fake_response(status_code=302)):
+            with pytest.raises(ToolError, match="拒绝重定向"):
+                web_tools.web_search("redirect check", provider="deepseek")
+
+    # 6. tool_web.json 已提供当前显式 provider 所需密钥时，不触碰损坏的 tool_search.json；空白密钥在 auto 中跳过
+    home_isolated = tmp_path / "isolated_web_only"
+    home_isolated.mkdir()
+    (home_isolated / "tool_search.json").write_text("{broken-json", encoding="utf-8")
+    (home_isolated / "tool_web.json").write_text('{"deepseek_key": "k-web-only"}', encoding="utf-8")
+    with (
+        use_home_dir(home_isolated),
+        patch.object(requests, "post", return_value=ds_ok),
+    ):
+        assert web_tools.web_fetch("https://example.com/web-only", provider="deepseek") == "# Example\n\nBody from DeepSeek."
+
+    home_blank = tmp_path / "blank_search_key"
+    home_blank.mkdir()
+    (home_blank / "tool_search.json").write_text('{"deepseek_key": "   "}', encoding="utf-8")
+    with use_home_dir(home_blank):
+        assert _search.get_auto_providers("") == ["jina"]

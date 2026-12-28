@@ -1,4 +1,4 @@
-"""联网搜索底层配置加载、受控错误脱敏与多 Provider（Serper / Bocha / Tavily / Jina）路由辅助。"""
+"""联网搜索底层配置加载、受控错误脱敏与多 Provider（Serper / Bocha / Tavily / DeepSeek / Jina）路由辅助。"""
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -13,11 +13,17 @@ from ...utility import get_active_home_dir, load_json
 
 SETTING_NAME: Final[str] = "tool_search.json"
 
+# DeepSeek 搜索默认端点与接口上限
+_DEEPSEEK_DEFAULT_BASE_URL: Final[str] = "https://api.deepseek.com"
+_DEEPSEEK_MAX_COUNT: Final[int] = 50  # DeepSeek Search API 单次最大返回条数上限
+
 # 默认搜索配置与提供方密钥字段映射
 _DEFAULT_SETTING: Final[dict[str, str]] = {
     "bocha_key": "",
     "tavily_key": "",
     "serper_key": "",
+    "deepseek_key": "",
+    "deepseek_base_url": _DEEPSEEK_DEFAULT_BASE_URL,
     "jina_key": "",
     "proxy": "",
 }
@@ -26,12 +32,13 @@ _PROVIDER_KEY_FIELDS: Final[dict[str, str]] = {
     "serper": "serper_key",
     "bocha": "bocha_key",
     "tavily": "tavily_key",
+    "deepseek": "deepseek_key",
     "jina": "",  # 密钥可选，无密钥时 auto 仍会尝试作为兜底提供方
 }
 
 _SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(_PROVIDER_KEY_FIELDS)
 _UNSUPPORTED_PROVIDER_ERROR: Final[str] = (
-    "不支持的 provider，可选值为 auto、serper、tavily、bocha、jina"
+    "不支持的 provider，可选值为 auto、serper、tavily、bocha、deepseek、jina"
 )
 
 # 网络异常脱敏映射：ProxyError / SSLError 继承自 ConnectionError，须置于父类之前匹配；显式保留固定异常类名
@@ -95,6 +102,11 @@ def _get_setting() -> dict[str, str]:
     return _setting_store.get(setting)
 
 
+def get_search_setting() -> dict[str, str]:
+    """返回当前生效的搜索配置快照，供同包网页抓取工具按需复用密钥与端点。"""
+    return _get_setting()
+
+
 def _get_requests_proxies(
     config: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
@@ -106,12 +118,41 @@ def _get_requests_proxies(
     return {"http": proxy, "https": proxy}
 
 
+def normalize_deepseek_base_url(raw_base: str) -> str:
+    """规范化 DeepSeek API 基础地址，兼容误带 /v1、/v1/tools 或 /anthropic 后缀的配置。"""
+    cleaned: str = raw_base.strip().rstrip("/")
+    if not cleaned:
+        return _DEEPSEEK_DEFAULT_BASE_URL
+
+    for suffix in ("/anthropic/v1", "/anthropic", "/v1/tools", "/v1"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+            break
+    return cleaned or _DEEPSEEK_DEFAULT_BASE_URL
+
+
+def _extract_status_code(response: Any) -> int | None:
+    """安全提取响应对象中的整数 HTTP 状态码（排除 bool）。"""
+    status_code: Any = getattr(response, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code
+    return None
+
+
+def format_redirect_error(action: str, response: Any) -> str | None:
+    """在禁用重定向后收到 3xx 响应时返回脱敏错误摘要，否则返回 None。"""
+    status_code: int | None = _extract_status_code(response)
+    if status_code is not None and 300 <= status_code < 400:
+        return f"{action}失败: HTTP {status_code}（拒绝重定向）"
+    return None
+
+
 def format_request_error(action: str, exc: Exception) -> str:
     """生成受控且不含原始异常正文、URL 或代理凭据的网络错误摘要。"""
     # 仅提取状态码或固定异常类别，严禁拼接 str(exc) 以防回显 URL、代理账密或请求密钥
     if isinstance(exc, requests.exceptions.HTTPError):
-        status_code: int | None = getattr(exc.response, "status_code", None)
-        if isinstance(status_code, int) and not isinstance(status_code, bool):
+        status_code: int | None = _extract_status_code(exc.response)
+        if status_code is not None:
             return f"{action}失败: HTTP {status_code}"
         return f"{action}失败: HTTPError"
 
@@ -135,6 +176,7 @@ def _request_search_json(
     timeout: int,
     headers: dict[str, str] | None = None,
     payload: dict[str, Any] | None = None,
+    allow_redirects: bool | None = None,
 ) -> dict[str, Any]:
     """发送搜索 HTTP 请求并校验顶层 JSON 对象，受控脱敏全部网络与解析异常。"""
     request_kwargs: dict[str, Any] = {
@@ -145,10 +187,17 @@ def _request_search_json(
         request_kwargs["headers"] = headers
     if payload is not None:
         request_kwargs["json"] = payload
+    if allow_redirects is not None:
+        request_kwargs["allow_redirects"] = allow_redirects
 
     request_fn = requests.post if method == "post" else requests.get
     try:
         response: requests.Response = request_fn(url, **request_kwargs)
+        if allow_redirects is False:
+            redirect_error: str | None = format_redirect_error(f"{label}请求", response)
+            if redirect_error is not None:
+                return {"error": redirect_error}
+
         response.raise_for_status()
         result: Any = response.json()
         if not isinstance(result, dict):
@@ -246,6 +295,38 @@ def _serper_search(
             "Content-Type": "application/json",
         },
         payload={"q": query, "num": num, "gl": gl},
+    )
+
+
+def _deepseek_search(
+    query: str,
+    count: int = 10,
+    *,
+    config: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """调用 DeepSeek Search API（POST /v1/tools/search）返回原始 JSON 数据。"""
+    current: Mapping[str, str] = config if config is not None else _get_setting()
+    api_key: str = current.get("deepseek_key", "").strip()
+    if not api_key:
+        return {"error": "未配置 DeepSeek 搜索 API 密钥，请在 .vnag/tool_search.json 中配置"}
+
+    base_url: str = normalize_deepseek_base_url(current.get("deepseek_base_url", ""))
+    return _request_search_json(
+        "DeepSeek 搜索",
+        "post",
+        f"{base_url}/v1/tools/search",
+        config=current,
+        timeout=30,  # 单位：秒
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload={
+            "query": query,
+            "count": min(count, _DEEPSEEK_MAX_COUNT),
+            "need_content": False,
+        },
+        allow_redirects=False,  # 禁止跨跳转泄露 Bearer 凭据
     )
 
 
@@ -408,6 +489,22 @@ def _normalize_bocha_results(raw: dict[str, Any], count: int) -> list[dict[str, 
     )
 
 
+def _normalize_deepseek_results(raw: dict[str, Any], count: int) -> list[dict[str, Any]]:
+    """校验并规范化 DeepSeek 搜索响应；缺失或非列表的 results 字段视为响应畸形。"""
+    results: Any = raw.get("results")
+    if not isinstance(results, list):
+        raise ValueError("DeepSeek 搜索响应缺少有效的 results 列表")
+
+    return _collect_results(
+        results,
+        count,
+        source="deepseek",
+        title_keys=("title",),
+        url_keys=("url",),
+        snippet_keys=("snippet", "summary"),
+    )
+
+
 def _normalize_jina_results(raw: dict[str, Any], count: int) -> list[dict[str, Any]]:
     """校验并规范化 Jina 响应；异常状态码或缺失结果列表视为响应畸形。"""
     if "code" in raw and raw["code"] not in (200, "200"):
@@ -440,17 +537,17 @@ def get_auto_providers(
 ) -> list[str]:
     """根据配置快照和时效参数返回 auto 模式下的 provider 尝试顺序。"""
     current_setting: Mapping[str, str] = config if config is not None else _get_setting()
-    # freshness 仅博查支持，非空时优先尝试博查；否则按 serper -> bocha -> tavily -> jina 顺序回退
+    # freshness 仅博查支持，非空时优先尝试博查；否则按 serper -> bocha -> tavily -> deepseek -> jina 顺序回退
     ordered: tuple[str, ...] = (
-        ("bocha", "serper", "tavily", "jina")
+        ("bocha", "serper", "tavily", "deepseek", "jina")
         if freshness.strip()
-        else ("serper", "bocha", "tavily", "jina")
+        else ("serper", "bocha", "tavily", "deepseek", "jina")
     )
     return [
         provider_name
         for provider_name in ordered
         if not _PROVIDER_KEY_FIELDS[provider_name]
-        or current_setting.get(_PROVIDER_KEY_FIELDS[provider_name])
+        or current_setting.get(_PROVIDER_KEY_FIELDS[provider_name], "").strip()
     ]
 
 
@@ -484,6 +581,11 @@ def run_search_provider(
                     config=config,
                 ),
                 _normalize_bocha_results,
+            )
+        case "deepseek":
+            return (
+                _deepseek_search(query=query, count=count, config=config),
+                _normalize_deepseek_results,
             )
         case "jina":
             return (
