@@ -227,6 +227,9 @@ def test_legacy_session_restores_original_tools_without_listing_profile(tmp_path
 
 def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> None:
     assert build_tool_contracts([]) == ""
+    assert "写后版本" not in build_tool_contracts(["read", "apply_patch"])
+    for tool in ("write", "edit"):
+        assert "写后版本" in build_tool_contracts([tool])
     assert build_system_prompt([], include_runtime_context=False) == CORE_SYSTEM_PROMPT
     assert build_system_prompt(["custom_ext"], include_runtime_context=False) == CORE_SYSTEM_PROMPT
     assert _mentioned_known_tools(CORE_SYSTEM_PROMPT) == set()

@@ -30,6 +30,50 @@ def test_read_version_covers_original_bytes(workspace: Path, data: bytes) -> Non
     assert target.read_bytes() == b"ok"
 
 
+@pytest.mark.parametrize("replace_all", [False, True])
+def test_successful_write_and_edit_return_versions_for_follow_up(workspace: Path, replace_all: bool) -> None:
+    target = workspace / "note"
+    count = 2 if replace_all else 1
+    original = "\ufeff" + "旧\r\n" * count
+    created = file_tools.write("note", original)
+    assert target.read_bytes() == original.encode()
+    assert created.split("\n")[-1] == f"version: {sha256(original.encode()).hexdigest()}"
+    assert created.startswith("成功将内容写入")
+    version = created.rsplit("version: ", 1)[1]
+
+    changed = file_tools.edit("note", "旧", "新", expected_version=version, replace_all=replace_all)
+    expected_content = ("\ufeff" + "新\r\n" * count).encode()
+    assert target.read_bytes() == expected_content
+    assert changed.split("\n")[-1] == f"version: {sha256(expected_content).hexdigest()}"
+    assert f"{count} 处匹配" in changed.split("\n")[0]
+    next_version = changed.rsplit("version: ", 1)[1]
+
+    with pytest.raises(ToolError, match="版本.*重新读取") as error:
+        file_tools.write("note", "late", expected_version=version)
+    assert next_version not in str(error.value)
+    assert target.read_bytes() == expected_content
+
+    overwritten = file_tools.write("note", "", expected_version=next_version)
+    assert overwritten.split("\n")[-1] == f"version: {sha256(b'').hexdigest()}"
+    assert target.read_bytes() == b""
+
+
+def test_write_returns_version_of_its_own_publication(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = (workspace / "note").resolve()
+    link = os.link
+
+    def publish_then_modify(temporary: Path, destination: Path) -> None:
+        link(temporary, destination)
+        if destination == target:
+            assert destination.read_bytes() == b"ours"
+            destination.write_bytes(b"theirs")
+
+    monkeypatch.setattr(os, "link", publish_then_modify)
+    result = file_tools.write("note", "ours")
+    assert result.split("\n")[-1] == f"version: {sha256(b'ours').hexdigest()}"
+    assert target.read_bytes() == b"theirs"
+
+
 def test_reject_legacy_overwrite_and_unversioned_edit(workspace: Path) -> None:
     target = workspace / "note"
     target.write_bytes(b"before\n")
@@ -184,10 +228,15 @@ def test_patch_new_files_have_no_baseline_version(workspace: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows 不允许文件名带换行")
-def test_read_version_line_cannot_be_displaced_by_path(workspace: Path) -> None:
-    name = "first\nsecond"
-    (workspace / name).write_bytes(b"content")
-    assert file_tools.read(name).split("\n")[1] == "version: " + sha256(b"content").hexdigest()
+def test_version_line_cannot_be_displaced_by_path(workspace: Path) -> None:
+    name = "first\rsecond\nthird"
+    created = file_tools.write(name, "content")
+    version = sha256(b"content").hexdigest()
+    assert created.splitlines()[1:] == [f"version: {version}"]
+    assert file_tools.read(name).splitlines()[1] == f"version: {version}"
+    changed = file_tools.edit(name, "content", "updated", expected_version=version)
+    assert changed.splitlines()[1:] == [f"version: {sha256(b'updated').hexdigest()}"]
+    assert (workspace / name).read_bytes() == b"updated"
 
 
 @pytest.mark.parametrize(

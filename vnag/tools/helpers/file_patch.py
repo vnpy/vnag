@@ -201,9 +201,11 @@ def atomic_write_text(
     encoding: str = "utf-8",
     mode: int | None = None,
     create_only: bool = False,
-) -> None:
-    """编码文本后按创建或替换语义发布。"""
-    atomic_write_bytes(target, content.encode(encoding), mode=mode, create_only=create_only)
+) -> bytes:
+    """按创建或替换语义发布文本，返回本次写出的原始字节。"""
+    data = content.encode(encoding)
+    atomic_write_bytes(target, data, mode=mode, create_only=create_only)
+    return data
 
 
 def is_terminal_symlink(path: str, cwd: Path) -> bool:

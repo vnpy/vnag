@@ -39,8 +39,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `run_shell` | `vnag/tools/terminal_tools.py` | 否 | 仅校验工作目录 | 在工作区执行 Shell 命令，返回尾部输出与 `[exit code: N]` |
 | `read` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 1-based 行号分页读取 UTF-8 文本并返回内容版本，默认最多 2000 行、50 KiB |
-| `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 创建 UTF-8 文件，或按指定版本整篇覆盖 |
-| `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 核对版本后精确替换字面片段，零命中或意外多处命中时报错 |
+| `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 创建 UTF-8 文件或按指定版本整篇覆盖，成功后返回内容版本 |
+| `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 核对版本后精确替换字面片段，成功后返回内容版本，零命中或意外多处命中时报错 |
 | `apply_patch` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 按 `*** Begin Patch` 格式执行多文件增删改移，核对已有文件的版本后逐文件提交 |
 | `glob` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 glob 模式查找文件 |
 | `grep` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按正则搜索文件内容 |
@@ -75,23 +75,23 @@
 - `write(path, content)` 只创建新文件，`expected_version=None` 同样表示仅创建。整篇覆盖已有文件时，须传入 `expected_version`。
 - `edit(path, old_string, new_string, *, expected_version, replace_all=False)` 校验版本后按字面匹配替换。即使指定 `replace_all=True`，也须提供版本。
 
-`expected_version` 应来自生成修改所依据的那次 `read`。工具在写锁内复算当前版本。冲突时，直接调用 Python 函数会抛出 `ToolError`，经引擎执行会返回 `is_error=True` 的工具结果。请重新读取并根据新内容生成修改。宿主应原样传递调用方提交的版本。写锁只约束同一进程内的这三个工具，Shell、MCP 或外部进程仍可能在校验与提交之间改动文件。版本也不能代替路径权限或审批。
+`write` 和 `edit` 成功后，在原有成功消息末尾追加一行 `version: <摘要>`。摘要取自本次写出的原始字节，格式与 `read` 相同。后续修改使用生成本次改动所依据的版本。若仍掌握写后的内容，可直接复用随该次写入返回的版本。若需要确认当前内容，则先读取。
+
+工具在写锁内复算当前版本。冲突时，直接调用 Python 函数会抛出 `ToolError`，经引擎执行会返回 `is_error=True` 的工具结果。请重新读取并根据新内容生成修改，勿给旧稿换上新版本号。宿主应原样传递调用方提交的版本。写锁只约束同一进程内的这三个工具，Shell、MCP 或外部进程仍可能在校验与提交之间改动文件。版本也不能代替路径权限或审批。
 
 以下示例在 `sample.txt` 尚不存在的工作区运行。
 
 ```python
-from vnag.tools.file_tools import edit, read, write
+from vnag.tools.file_tools import edit, write
 
-write("sample.txt", "mode=off\n")
-snapshot = read("sample.txt")
-print(snapshot)
-version = snapshot.split("\n", 2)[1].removeprefix("version: ")
+result = write("sample.txt", "mode=off\n")
+version = result.rsplit("\nversion: ", 1)[1]
 edit("sample.txt", "mode=off", "mode=on", expected_version=version)
 ```
 
 ### 多文件补丁
 
-`apply_patch` 仍接收单个 `patch` 字符串。更新、删除或移动批次开始时已存在的文件，在对应的 `*** Update File:` 或 `*** Delete File:` 行后紧跟 `*** Expected Version: <摘要>`。移动时，版本行放在 `*** Move to:` 前。同一路径有多条修改时，使用该批次开始前的同一版本，工具核对基线后按顺序推演各操作。任一必需版本缺失、矛盾或过期，预检会拒绝整批修改。
+`apply_patch` 仍接收单个 `patch` 字符串。更新、删除或移动批次开始时已存在的文件，在对应的 `*** Update File:` 或 `*** Delete File:` 行后紧跟 `*** Expected Version: <摘要>`。移动时，版本行放在 `*** Move to:` 前。同一路径有多条修改时，使用该批次开始前的同一版本，工具核对基线后按顺序推演各操作。任一必需版本缺失、矛盾或过期，预检会拒绝整批修改。补丁成功时返回操作摘要。需要修改补丁写出的文件时，先用 `read` 获取内容版本。
 
 假设工作区内的 `settings.ini` 包含一行 `mode=off`，且 `renamed.ini` 尚不存在。以下示例读取设置、更新该行并移动文件。
 

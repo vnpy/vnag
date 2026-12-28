@@ -87,7 +87,10 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
 
     if changes := [_TOOL_CONTRACTS[name] for name in ("write", "edit", "apply_patch") if name in enabled]:
         lines.extend(changes)
-        lines.append("- 用读取时的版本，冲突后重读重做。")
+        if enabled & {"write", "edit"}:
+            lines.append("- 可按写后版本续改，无需例行回读，冲突重读重做。")
+        else:
+            lines.append("- 用读取时的版本，冲突后重读重做。")
 
     if enabled & _FS_TOOLS:
         lines.append("- 路径被拒属安全策略，勿绕过。")

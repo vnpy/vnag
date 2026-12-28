@@ -50,7 +50,8 @@ def write(path: str, content: str, *, expected_version: str | None = None) -> st
     """
     新建 UTF-8 文件或按版本整篇覆盖，自动创建缺失父目录。
 
-    省略 expected_version 仅可新建。覆盖已有文件须原样传入读取时的 version，冲突后重新读取并重做修改。
+    省略 expected_version 仅可新建。覆盖时传入生成本次修改所依据的 version，冲突后重新读取并重做修改。
+    成功时第二行返回写后 version，可用于基于本次内容的后续修改。
     """
     policy = resolve_path_policy()
 
@@ -67,11 +68,11 @@ def write(path: str, content: str, *, expected_version: str | None = None) -> st
                 file_patch.check_version(target, expected_version, version)
 
             check_cancelled()
-            file_patch.atomic_write_text(target, content, create_only=expected_version is None)
+            data = file_patch.atomic_write_text(target, content, create_only=expected_version is None)
         except OSError as exc:
             raise ToolError(f"写入文件 '{path}' 失败: {exc}") from exc
 
-    return f"成功将内容写入到文件 '{path}'。"
+    return _write_result(f"成功将内容写入到文件 '{path}'。", data)
 
 
 def edit(
@@ -86,6 +87,7 @@ def edit(
     精确替换工作区内单个 UTF-8 文本文件中的字面片段并原子写盘。
 
     expected_version 必须是生成本次修改所依据的 version，冲突后重新读取并重做修改。
+    成功时第二行返回写后 version，可用于基于本次内容的后续修改。
     `old_string` 必须与原内容完全一致（含缩进与换行）。
     默认要求唯一匹配，匹配 0 处或未设 `replace_all=True` 出现多处匹配时均会报错；多文件改动请使用 `apply_patch`。
     """
@@ -115,13 +117,18 @@ def edit(
 
         check_cancelled()
         try:
-            file_patch.atomic_write_text(target, after)
+            data = file_patch.atomic_write_text(target, after)
         except OSError as exc:
             raise ToolError(f'写入文件失败 "{target}": {exc}') from exc
 
-    if replace_all:
-        return f"成功更新文件 '{target}'（已替换全部 {count} 处匹配）。"
-    return f"成功更新文件 '{target}'（已唯一替换 1 处匹配）。"
+    summary = f"已替换全部 {count} 处匹配" if replace_all else "已唯一替换 1 处匹配"
+    return _write_result(f"成功更新文件 '{target}'（{summary}）。", data)
+
+
+def _write_result(message: str, data: bytes) -> str:
+    """固定第二行为本次写入的版本，不回读可能已被其他写入者修改的文件。"""
+    first_line = message.replace("\r", r"\r").replace("\n", r"\n")
+    return f"{first_line}\nversion: {hashlib.sha256(data).hexdigest()}"
 
 
 def apply_patch(patch: str) -> str:

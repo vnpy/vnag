@@ -114,7 +114,7 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 文件工具调用携带内容版本
 
-请同步更新手写工具调用和自定义 Skill。`read` 多返回一行 `version: <摘要>`，解析正文的脚本应从第三行起寻找编号行。创建文件继续使用 `write(path, content)`。若之前用它覆盖已有文件，改为 `write(path, content, expected_version=version)`，其中 `version` 取自生成 `content` 所依据的读取结果。`edit` 同样需要 `expected_version=version`。
+请同步更新手写工具调用和自定义 Skill。`read` 多返回一行 `version: <摘要>`，解析正文的脚本应从第三行起寻找编号行。创建文件继续使用 `write(path, content)`。若之前用它覆盖已有文件，改为 `write(path, content, expected_version=version)`，`edit` 同样需要 `expected_version=version`。成功的 `write` 和 `edit` 会在成功消息末尾追加一行 `version: <摘要>`，原先按完整成功消息匹配的脚本需适配这一行。继续修改时使用生成改动所依据的版本，可来自读取结果或自己已掌握内容的成功写入。
 
 补丁中对已有文件执行更新、删除或移动时，在操作头之后添加 `*** Expected Version: <摘要>`。旧会话保留原始历史，若需重做历史里的旧格式操作，请重新读取并生成带版本的新调用。冲突时使用新内容重做修改。工具拒绝省略版本的覆盖，也拒绝新增或移动到已存在的目标。调用示例见[第 18 章参考手册](18_reference.md)。
 
