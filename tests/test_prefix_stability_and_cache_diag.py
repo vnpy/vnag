@@ -3,11 +3,12 @@
 import asyncio
 from collections.abc import Generator
 from contextlib import AsyncExitStack
+from importlib import import_module
 import json
 from pathlib import Path
 import struct
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TYPE_CHECKING
 import zlib
 
 import httpx
@@ -35,6 +36,9 @@ from vnag.object import (
     Usage,
 )
 from vnag.policy import PathPolicy
+
+if TYPE_CHECKING:
+    import httpx2
 
 _DUMMY_SDK: mcp_mod.McpSdk = mcp_mod.McpSdk(None, None, None, None, None)
 
@@ -231,41 +235,44 @@ def _anthropic_sse(
     ).encode("utf-8")
 
 
-def _overflow_http_response(protocol: str) -> httpx.Response:
-    """构造离线 400 上下文溢出响应，用于触发真实溢出恢复路径。"""
+def _overflow_body(protocol: str) -> dict[str, Any]:
+    """构造离线 400 上下文溢出响应体，用于触发真实溢出恢复路径。"""
     if protocol == "deepseek_completion":
-        body = {"error": {"message": "This model's maximum context length is 4000 tokens.", "type": "invalid_request_error"}}
-    else:
-        body = {"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is too long: 5000 tokens > 4000 maximum"}}
-    return httpx.Response(400, headers={"content-type": "application/json"}, json=body)
+        return {"error": {"message": "This model's maximum context length is 4000 tokens.", "type": "invalid_request_error"}}
+    return {"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is too long: 5000 tokens > 4000 maximum"}}
 
 
 def _make_wire_gateway(
     protocol: str,
-    responses: list[bytes | httpx.Response],
+    responses: list[bytes | dict[str, Any]],
     *,
     models: list[ModelInfo] | None = None,
     enable_cache: bool | None = None,
 ) -> tuple[BaseGateway, list[bytes]]:
-    """构造绑定 httpx.MockTransport 的真实 DeepseekGateway / AnthropicGateway，捕获最终出站 HTTP JSON 字节。"""
+    """用 SDK 配套的 MockTransport 捕获最终出站 HTTP JSON 字节。"""
     captured_bodies: list[bytes] = []
-    queue: list[bytes | httpx.Response] = list(responses)
+    queue = list(responses)
+    http = httpx
+    if protocol != "deepseek_completion":
+        from anthropic import DefaultHttpxClient
 
-    def _handler(request: httpx.Request) -> httpx.Response:
+        if not issubclass(DefaultHttpxClient, httpx.Client):
+            http = import_module("httpx2")
+
+    def _handler(request: "httpx.Request | httpx2.Request") -> "httpx.Response | httpx2.Response":
         captured_bodies.append(request.content)
         if not queue:
             raise AssertionError(f"No scripted HTTP SSE response left (captured {len(captured_bodies)} requests)")
-        item: bytes | httpx.Response = queue.pop(0)
-        if isinstance(item, httpx.Response):
-            return item
-        return httpx.Response(
+        item = queue.pop(0)
+        if isinstance(item, dict):
+            return http.Response(400, json=item)
+        return http.Response(
             200,
             headers={"content-type": "text/event-stream; charset=utf-8"},
             content=item,
         )
 
-    transport = httpx.MockTransport(_handler)
-    mock_http_client = httpx.Client(transport=transport)
+    mock_http_client = http.Client(transport=http.MockTransport(_handler), trust_env=False)
     model_list: list[ModelInfo] = models or [
         ModelInfo(id="deepseek-chat", provider="deepseek", name="deepseek-chat", context_window=128_000, max_output_tokens=8192)
     ]
@@ -774,7 +781,7 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
                 usage=Usage(input_tokens=300, output_tokens=20),
                 **{stop_kw: tool_stop},
             ),
-            _overflow_http_response(protocol),
+            _overflow_body(protocol),
             sse(
                 response_id="p2",
                 content="溢出剪枝后完成",
@@ -832,7 +839,7 @@ def test_f1_wire_pruning_attachment_strip_and_compaction_boundaries(
                     usage=Usage(input_tokens=1500, output_tokens=20),
                     stop_reason="tool_use",
                 ),
-                _overflow_http_response(protocol),
+                _overflow_body(protocol),
                 sse(response_id="i3", content="剥离旧图后完成", usage=Usage(input_tokens=1800, output_tokens=20), stop_reason="end_turn"),
             ],
         )

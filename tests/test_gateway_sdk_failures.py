@@ -1,7 +1,9 @@
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing
+from importlib import import_module
 import json
 from pathlib import Path
+from types import ModuleType
 from typing import Any, TYPE_CHECKING
 
 import httpx
@@ -16,10 +18,14 @@ from vnag.local import LocalTool
 from vnag.object import Message, Profile, Request, ToolSchema, Usage
 
 if TYPE_CHECKING:
+    import httpx2
+
     from vnag.gateways.gemini_gateway import GeminiGateway
 
 
 class _SseStream(httpx.SyncByteStream):
+    read_error_type: type[Exception] = httpx.ReadError
+
     def __init__(
         self, events: list[dict[str, Any]], *, disconnect: bool = False, named_events: bool = False,
     ) -> None:
@@ -34,10 +40,22 @@ class _SseStream(httpx.SyncByteStream):
                 yield f"event: {event['type']}\r\n".encode()
             yield f"data: {json.dumps(event)}\r\n\r\n".encode()
         if self.disconnect:
-            raise httpx.ReadError("合成连接中断")
+            raise self.read_error_type("合成连接中断")
 
     def close(self) -> None:
         self.closed = True
+
+
+def _anthropic_transport(anthropic: ModuleType) -> tuple[ModuleType, type[_SseStream]]:
+    if issubclass(anthropic.DefaultHttpxClient, httpx.Client):
+        return httpx, _SseStream
+
+    http = import_module("httpx2")
+
+    class _Httpx2SseStream(_SseStream, http.SyncByteStream):
+        read_error_type = http.ReadError
+
+    return http, _Httpx2SseStream
 
 
 @pytest.mark.parametrize("disposition", [
@@ -254,7 +272,8 @@ def test_anthropic_sdk_usage_and_reasoning_survive_interleaved_blocks() -> None:
     anthropic = pytest.importorskip("anthropic")
     from vnag.gateways.anthropic_gateway import AnthropicGateway
 
-    wire = _SseStream([
+    http, sse_stream = _anthropic_transport(anthropic)
+    wire = sse_stream([
         {"type": "message_start", "message": {
             "type": "message", "id": "test-message", "role": "assistant", "model": "claude-sonnet-4-6",
             "content": [], "stop_reason": None, "stop_sequence": None,
@@ -275,12 +294,12 @@ def test_anthropic_sdk_usage_and_reasoning_survive_interleaved_blocks() -> None:
         {"type": "message_stop"},
     ], named_events=True)
 
-    def serve(outbound: httpx.Request) -> httpx.Response:
+    def serve(outbound: "httpx.Request | httpx2.Request") -> "httpx.Response | httpx2.Response":
         assert outbound.url.host == "vnag.invalid" and outbound.url.path == "/v1/messages"
-        return httpx.Response(200, stream=wire, headers={"content-type": "text/event-stream"})
+        return http.Response(200, stream=wire, headers={"content-type": "text/event-stream"})
 
     gateway = AnthropicGateway()
-    with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as transport:
+    with anthropic.DefaultHttpxClient(transport=http.MockTransport(serve), trust_env=False) as transport:
         gateway.client = anthropic.Anthropic(
             base_url="https://vnag.invalid", api_key="fixture-only", http_client=transport, max_retries=0,
         )
@@ -565,6 +584,8 @@ def test_anthropic_sdk_tool_fragments_preserve_pairing_and_raw_terminal(
     anthropic = pytest.importorskip("anthropic")
     from vnag.gateways.anthropic_gateway import AnthropicGateway
 
+    http, sse_stream = _anthropic_transport(anthropic)
+
     def start(index: int, call_id: str) -> dict[str, Any]:
         return {"type": "content_block_start", "index": index, "content_block": {
             "type": "tool_use", "id": call_id, "name": "store_value", "input": {},
@@ -575,7 +596,7 @@ def test_anthropic_sdk_tool_fragments_preserve_pairing_and_raw_terminal(
             "type": "input_json_delta", "partial_json": chunk,
         }}
 
-    stream = _SseStream([
+    stream = sse_stream([
         {"type": "message_start", "message": {
             "type": "message", "id": "test-message", "role": "assistant", "model": "claude-sonnet-4-6",
             "content": [], "stop_reason": None, "stop_sequence": None,
@@ -594,12 +615,12 @@ def test_anthropic_sdk_tool_fragments_preserve_pairing_and_raw_terminal(
         {"type": "message_stop"},
     ], named_events=True)
 
-    def serve(outbound: httpx.Request) -> httpx.Response:
+    def serve(outbound: "httpx.Request | httpx2.Request") -> "httpx.Response | httpx2.Response":
         assert outbound.url.host == "vnag.invalid" and outbound.url.path == "/v1/messages"
-        return httpx.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
+        return http.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
 
     gateway = AnthropicGateway()
-    with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as transport:
+    with anthropic.DefaultHttpxClient(transport=http.MockTransport(serve), trust_env=False) as transport:
         gateway.client = anthropic.Anthropic(
             base_url="https://vnag.invalid", api_key="fixture-only", http_client=transport, max_retries=0,
         )
@@ -628,6 +649,7 @@ def test_anthropic_cumulative_usage_matches_final_sdk_message(tmp_path: Path, en
     anthropic = pytest.importorskip("anthropic")
     from vnag.gateways.anthropic_gateway import AnthropicGateway
 
+    http, sse_stream = _anthropic_transport(anthropic)
     events: list[dict[str, Any]] = [
         {"type": "message_start", "message": {
             "type": "message", "id": "test-message", "role": "assistant", "model": "claude-sonnet-4-6",
@@ -649,18 +671,18 @@ def test_anthropic_cumulative_usage_matches_final_sdk_message(tmp_path: Path, en
         events.append({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 11}})
         if ending == "single":
             events.append({"type": "message_stop"})
-    requests: list[httpx.Request] = []
+    requests: list[httpx.Request | httpx2.Request] = []
     expected = Usage(input_tokens=13, cache_read_tokens=7, cache_write_tokens=9, output_tokens=11)
 
-    def serve(outbound: httpx.Request) -> httpx.Response:
+    def serve(outbound: "httpx.Request | httpx2.Request") -> "httpx.Response | httpx2.Response":
         assert outbound.url.host == "vnag.invalid" and outbound.url.path == "/v1/messages"
         requests.append(outbound)
         body = json.loads(outbound.content)
         if body.get("stream"):
-            return httpx.Response(
-                200, stream=_SseStream(events, named_events=True), headers={"content-type": "text/event-stream"},
+            return http.Response(
+                200, stream=sse_stream(events, named_events=True), headers={"content-type": "text/event-stream"},
             )
-        return httpx.Response(200, json={
+        return http.Response(200, json={
             "id": "test-message", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
             "content": [{"type": "text", "text": "合成正文"}], "stop_reason": "end_turn", "stop_sequence": None,
             "usage": {"input_tokens": 13, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 9,
@@ -668,7 +690,7 @@ def test_anthropic_cumulative_usage_matches_final_sdk_message(tmp_path: Path, en
         })
 
     gateway = AnthropicGateway()
-    with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as transport:
+    with anthropic.DefaultHttpxClient(transport=http.MockTransport(serve), trust_env=False) as transport:
         client = anthropic.Anthropic(
             base_url="https://vnag.invalid", api_key="fixture-only", http_client=transport, max_retries=0,
         )
@@ -708,6 +730,7 @@ def test_anthropic_cumulative_message_delta_keeps_final_tools() -> None:
     anthropic = pytest.importorskip("anthropic")
     from vnag.gateways.anthropic_gateway import AnthropicGateway
 
+    http, sse_stream = _anthropic_transport(anthropic)
     events: list[dict[str, Any]] = [
         {"type": "message_start", "message": {
             "type": "message", "id": "test-message", "role": "assistant", "model": "claude-sonnet-4-6",
@@ -728,14 +751,14 @@ def test_anthropic_cumulative_message_delta_keeps_final_tools() -> None:
     ]
 
     # 完整终止事件之后的传输层断开不能推翻已完成的响应。
-    wire = _SseStream(events, named_events=True, disconnect=True)
+    wire = sse_stream(events, named_events=True, disconnect=True)
 
-    def serve(outbound: httpx.Request) -> httpx.Response:
+    def serve(outbound: "httpx.Request | httpx2.Request") -> "httpx.Response | httpx2.Response":
         assert outbound.url.host == "vnag.invalid" and outbound.url.path == "/v1/messages"
-        return httpx.Response(200, stream=wire, headers={"content-type": "text/event-stream"})
+        return http.Response(200, stream=wire, headers={"content-type": "text/event-stream"})
 
     gateway = AnthropicGateway()
-    with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as transport:
+    with anthropic.DefaultHttpxClient(transport=http.MockTransport(serve), trust_env=False) as transport:
         gateway.client = anthropic.Anthropic(
             base_url="https://vnag.invalid", api_key="fixture-only", http_client=transport, max_retries=0,
         )

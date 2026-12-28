@@ -723,7 +723,19 @@ def test_anthropic_gateway_settings_47_temperature_and_deepseek_endpoint(
         )
     )
     assert "temperature" not in captured_calls[-1]
+    assert "temperature" not in captured_calls[-1].get("extra_body", {})
     assert "thinking" not in captured_calls[-1]
+
+    gw_claude.invoke(
+        Request(
+            model="claude-sonnet-4-5",
+            messages=[Message(role=Role.USER, content="hi")],
+            max_tokens=1024,
+            temperature=0.0,
+            reasoning_effort="off",
+        )
+    )
+    assert captured_calls[-1]["extra_body"] == {"temperature": 0.0}
 
     # 2. 旧代际 budget 校验与无签名 thinking 跳过
     with pytest.raises(ValueError, match="max_tokens"):
@@ -768,6 +780,7 @@ def test_anthropic_gateway_settings_47_temperature_and_deepseek_endpoint(
     claude_call = captured_calls[-1]
     assert claude_call["thinking"] == {"type": "enabled", "budget_tokens": 2048}
     assert "temperature" not in claude_call
+    assert "temperature" not in claude_call.get("extra_body", {})
     assert claude_call["system"] == "sys"
     assert claude_call["messages"] == [
         {"role": "assistant", "content": "无签名思考回复"},
@@ -796,7 +809,7 @@ def test_anthropic_gateway_settings_47_temperature_and_deepseek_endpoint(
         )
     )
     assert "thinking" not in captured_calls[-1]
-    assert captured_calls[-1]["temperature"] == 0.6
+    assert captured_calls[-1]["extra_body"] == {"temperature": 0.6}
 
     gw_ds.invoke(
         Request(
@@ -816,8 +829,7 @@ def test_anthropic_gateway_settings_47_temperature_and_deepseek_endpoint(
     )
     ds_high = captured_calls[-1]
     assert ds_high["thinking"] == {"type": "enabled"}
-    assert ds_high["extra_body"] == {"output_config": {"effort": "high"}}
-    assert ds_high["temperature"] == 0.7
+    assert ds_high["extra_body"] == {"output_config": {"effort": "high"}, "temperature": 0.7}
     assert ds_high["messages"][0]["content"][0] == {
         "type": "thinking",
         "thinking": "无签名链",

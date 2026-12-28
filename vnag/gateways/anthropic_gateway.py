@@ -7,8 +7,7 @@ import mimetypes
 from pathlib import Path
 from typing import Any, Final
 
-import httpx
-from anthropic import Anthropic, Stream
+from anthropic import Anthropic, DefaultHttpxClient, Stream
 from anthropic.types import Message as AnthropicMessage, MessageStreamEvent
 
 from ..constant import AttachmentKind, FinishReason, Role
@@ -621,7 +620,8 @@ class AnthropicGateway(BaseGateway):
             self._is_deepseek_endpoint()
             or (not thinking_enabled and not self._disallows_temperature(request.model))
         ):
-            create_params["temperature"] = request.temperature
+            # 部分 SDK 已移除 temperature 关键字，通过扩展请求体保留端点支持的采样参数。
+            extra_body = {**(extra_body or {}), "temperature": request.temperature}
 
         if thinking_param is not None:
             create_params["thinking"] = thinking_param
@@ -664,12 +664,10 @@ class AnthropicGateway(BaseGateway):
             is_deepseek=self._is_deepseek_endpoint(),
         )
 
-        http_client: httpx.Client | None = httpx.Client(proxy=proxy) if proxy else None
-
         self.client = Anthropic(
             api_key=api_key,
             base_url=raw_base_url or None,
-            http_client=http_client,
+            http_client=DefaultHttpxClient(proxy=proxy) if proxy else None,
         )
 
         return True
