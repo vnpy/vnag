@@ -19,7 +19,7 @@ from typing import Final, Literal
 
 from ...interaction import get_cancel_check
 from ...object import ToolError
-from ...policy import PathAccessError, PathPolicy
+from ...policy import PathAccessError, PathPolicy, ensure_regular_file
 
 # 三个文件修改工具共用一把锁，避免另一会话在预检和回滚之间插入写入。
 _WRITE_LOCK: Final[Lock] = Lock()
@@ -217,29 +217,6 @@ def is_terminal_symlink(path: str, cwd: Path) -> bool:
 
     parent_real: Path = Path(os.path.realpath(candidate.parent))
     return (parent_real / candidate.name).is_symlink()
-
-
-def ensure_regular_file(
-    target: Path,
-    display_path: str,
-    *,
-    missing_hint: str = "",
-) -> os.stat_result:
-    """校验路径存在且为普通文件，拒绝目录、命名管道、套接字或设备节点。"""
-    try:
-        st: os.stat_result = target.stat()
-    except FileNotFoundError as exc:
-        raise ToolError(f'文件不存在: "{display_path}"{missing_hint}') from exc
-    except OSError as exc:
-        raise ToolError(f'无法访问文件 "{display_path}": {exc}') from exc
-
-    if stat.S_ISDIR(st.st_mode):
-        raise ToolError(f'路径 "{display_path}" 是目录而非文件。')
-
-    if not stat.S_ISREG(st.st_mode):
-        raise ToolError(f'路径 "{display_path}" 不是普通文件。')
-
-    return st
 
 
 def check_not_binary(target: Path, display_path: str) -> None:

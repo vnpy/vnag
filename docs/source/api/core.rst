@@ -1,7 +1,7 @@
 核心模块
 ========
 
-顶层 ``vnag/`` 下的 18 个业务模块，按第一篇到第四篇的阅读顺序排列。
+本页按第一篇到第四篇的阅读顺序介绍 ``vnag`` 的核心接口。后台任务的公开入口见 ``vnag.engine``，进度事件见 ``vnag.object``。
 
 vnag
 ----
@@ -123,6 +123,7 @@ vnag.policy
 
 .. automodule:: vnag.policy
    :members:
+   :exclude-members: ensure_regular_file
    :show-inheritance:
 
 vnag.interaction

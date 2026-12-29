@@ -111,6 +111,13 @@ import sys
 before_path = list(sys.path)
 
 import vnag
+import vnag.image
+import vnag.progress
+import vnag.task
+
+# 单独使用图片、进度和任务管理时，不应加载内置工具包。
+assert "vnag.tools" not in sys.modules
+
 import vnag.constant
 import vnag.object
 import vnag.utility
@@ -140,7 +147,6 @@ has_bedrock = "Bedrock" in vnag.gateways.GATEWAY_CLASSES
 
 # 导入带配置的内置工具也不得读写磁盘或自动落盘默认 JSON
 import vnag.tools
-import vnag.tools.helpers.file_image
 import vnag.tools.helpers.web_search
 import vnag.tools.file_tools
 import vnag.tools.web_tools

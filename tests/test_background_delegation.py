@@ -76,7 +76,7 @@ def test_host_task_commands_require_an_unambiguous_session_local_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ids = iter(UUID(hex="abcd1234" + str(i) * 24) for i in range(3))
-    monkeypatch.setattr("vnag.tools.helpers.task_manager.uuid4", lambda: next(ids))
+    monkeypatch.setattr("vnag.task.uuid4", lambda: next(ids))
     manager = TaskManager()
     release = Event()
 

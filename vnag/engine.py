@@ -26,7 +26,7 @@ from .profile import (
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import SessionLease, SessionStore, session_to_meta, validate_profile_name
-from .tools.helpers.task_manager import TaskManager as TaskManager, TaskReport as TaskReport
+from .task import TaskManager as TaskManager, TaskReport as TaskReport
 from .tools.history_tools import _HistoryTool
 from .tools.subagent_tools import TASK_TOOLS, delegate, submit_background
 from .tracer import remove_file_sink

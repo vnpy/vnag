@@ -11,7 +11,7 @@ from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
-from ...object import SubagentProgress, SubagentProgressCallback, ToolCall, Usage
+from .object import SubagentProgress, SubagentProgressCallback, ToolCall, Usage
 
 
 # 单调时钟的起点只在进程内传递，供父轮取消时计算实际耗时。

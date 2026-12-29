@@ -35,7 +35,7 @@ from ..policy import (
     is_same_directory,
     matches_workspace_policy,
 )
-from ..tools.helpers.file_image import IMAGE_MAX_BYTES, inspect_image_bytes
+from ..image import IMAGE_MAX_BYTES, inspect_image_bytes
 from ..window import WindowEngine
 from .config import (
     _PLAN_READ_ONLY_TOOLS,

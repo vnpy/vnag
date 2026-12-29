@@ -11,10 +11,12 @@ import copy
 from itertools import pairwise
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Final, Literal, Self
 
 from .constant import WINDOWS_RESERVED_NAMES
+from .object import ToolError
 from .utility import DEFAULT_HOME_DIR_NAME, get_default_home_dir, resolve_home_dir
 
 PathMode = Literal["read", "write"]
@@ -203,6 +205,29 @@ def resolve_path_policy(policy: PathPolicy | None = None) -> PathPolicy:
         return active
 
     return PathPolicy(cwd=Path.cwd(), home_dir=resolve_home_dir())
+
+
+def ensure_regular_file(
+    target: Path,
+    display_path: str,
+    *,
+    missing_hint: str = "",
+) -> os.stat_result:
+    """检查已获准访问的路径是否指向普通文件，返回打开前的文件状态。"""
+    try:
+        file_stat: os.stat_result = target.stat()
+    except FileNotFoundError as exc:
+        raise ToolError(f'文件不存在: "{display_path}"{missing_hint}') from exc
+    except OSError as exc:
+        raise ToolError(f'无法访问文件 "{display_path}": {exc}') from exc
+
+    if stat.S_ISDIR(file_stat.st_mode):
+        raise ToolError(f'路径 "{display_path}" 是目录而非文件。')
+
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise ToolError(f'路径 "{display_path}" 不是普通文件。')
+
+    return file_stat
 
 
 def is_same_directory(left: str | Path, right: str | Path) -> bool:

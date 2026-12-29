@@ -216,7 +216,8 @@ limit=10
 | `delegate`、`list_models` | `vnag/tools/subagent_tools.py` | 咨询路由与模型发现 |
 | `SubagentContext`、`collect_child_stream` | `vnag/tools/subagent_tools.py` | 轮次上下文、工具权限复核与子会话结果收集 |
 | `SubagentProgress` | `vnag/object.py` | 子任务进度对象 |
-| `TaskManager`、`TaskReport` | `vnag/tools/helpers/task_manager.py` | 后台任务状态、并发准入、取消及完成通知 |
+| `SubagentRun`、`SubagentReporter` | `vnag/progress.py` | 子会话计时与用量统计，父流按进度到达顺序通知宿主 |
+| `TaskManager`、`TaskReport` | `vnag/task.py` | 后台任务准入、取消及完成通知，宿主仍从 `vnag.engine` 导入 |
 | `AgentEngine.add_gateway`、`list_gateways` | `vnag/engine.py` | 多网关注册 |
 
 ## 断点观察点

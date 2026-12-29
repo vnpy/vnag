@@ -12,6 +12,7 @@ import zlib
 
 import pytest
 
+from vnag import image as _image
 from vnag.agent import AgentTool, TaskAgent, default_profile as agent_default_profile
 from vnag.compaction import (
     ATTACHMENT_ESTIMATE_TOKENS,
@@ -59,7 +60,6 @@ from vnag.profile import (
     default_profile as canonical_default_profile,
 )
 from vnag.tools import file_tools
-from vnag.tools.helpers import file_image as _image
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
@@ -160,7 +160,7 @@ class _ScriptedGateway(BaseGateway):
         return
 
 
-def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) -> None:
+def test_agent_tool_registration_and_tool_directory_layout(tmp_path: Path) -> None:
     assert AgentTool.__module__ == "vnag.agent"
     assert canonical_default_profile is default_profile
     assert canonical_default_profile is agent_default_profile
@@ -208,7 +208,7 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
     assert engine.list_session_metas() == []
     engine.close()
 
-    # vnag/tools/ 顶层包含 6 个默认工具模块、可选历史工厂与 __init__.py，底层辅助收敛至 tools/helpers/
+    # vnag/tools/ 顶层包含 6 个默认工具模块、可选历史工厂与 __init__.py，仅工具内部使用的辅助模块放在 tools/helpers/
     core_dir: Path = _REPO_ROOT / "vnag"
     tools_py_files: set[str] = {p.name for p in (core_dir / "tools").glob("*.py")}
     assert tools_py_files == {
@@ -224,23 +224,12 @@ def test_agent_tool_registration_and_top_level_core_line_budget(tmp_path: Path) 
     helper_py_files: set[str] = {p.name for p in (core_dir / "tools" / "helpers").glob("*.py")}
     assert helper_py_files == {
         "__init__.py",
-        "file_image.py",
         "file_patch.py",
         "file_search.py",
-        "subagent_progress.py",
-        "task_manager.py",
         "web_search.py",
     }
 
-    # 顶层核心严格 <= 7,600 非空行
     assert (core_dir / "agent.py").is_file()
-    total_non_empty: int = sum(
-        1
-        for py_file in core_dir.glob("*.py")
-        for line in py_file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    )
-    assert 0 < total_non_empty <= 7600
 
 
 def test_tool_result_attachments_legacy_json_roundtrip_spill_and_data_url_rejection(

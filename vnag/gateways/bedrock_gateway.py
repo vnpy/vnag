@@ -24,7 +24,7 @@ from ..object import (
     ToolResult,
     Usage,
 )
-from ..tools.helpers.file_image import (
+from ..image import (
     ToolImageSnapshot,
     append_tool_image_notes,
     format_unavailable_tool_image_note,

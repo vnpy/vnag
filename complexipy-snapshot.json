@@ -566,8 +566,8 @@
     ]
   },
   {
-    "path": "vnag/tools/helpers/file_image.py",
-    "file_name": "file_image.py",
+    "path": "vnag/image.py",
+    "file_name": "image.py",
     "functions": [
       {
         "name": "_parse_webp",

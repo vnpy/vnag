@@ -14,10 +14,10 @@ from time import monotonic
 from typing import Final, Literal
 from uuid import uuid4
 
-from ...gateway import sanitize_diagnostic
-from ...interaction import get_cancel_check
-from ...local import is_async_callable
-from ...object import ToolError
+from .gateway import sanitize_diagnostic
+from .interaction import get_cancel_check
+from .local import is_async_callable
+from .object import ToolError
 
 
 # 调度器只保留有限的终态记录，在途任务不参与淘汰。

@@ -11,8 +11,14 @@ from typing import cast
 
 import pytest
 
+from vnag import engine
 from vnag.object import ToolError
-from vnag.tools.helpers.task_manager import TaskManager, TaskReport
+from vnag.task import TaskManager, TaskReport
+
+
+def test_engine_exports_task_types() -> None:
+    assert engine.TaskManager is TaskManager
+    assert engine.TaskReport is TaskReport
 
 
 def test_session_listeners_can_unsubscribe_without_disrupting_other_callbacks(tmp_path: Path) -> None:
@@ -56,7 +62,7 @@ def test_completion_delivery_respects_discard_even_after_eviction(
 ) -> None:
     entered, release = Event(), Event()
     notices: list[TaskReport] = []
-    monkeypatch.setattr("vnag.tools.helpers.task_manager._COMPLETED_CAPACITY", 1)
+    monkeypatch.setattr("vnag.task._COMPLETED_CAPACITY", 1)
 
     def on_complete(report: TaskReport) -> None:
         if report.session_id == "owner":

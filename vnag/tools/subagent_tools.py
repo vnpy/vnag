@@ -24,11 +24,11 @@ from ..local import LocalTool, is_async_callable, tool
 from ..object import ModelInfo, Profile, ToolCall, ToolError, ToolSchema
 from ..policy import PathPolicy, get_active_path_policy, use_path_policy
 from ..profile import build_system_prompt, is_dynamic_prompt_profile, mark_dynamic_profile
+from ..progress import SubagentRun
 from ..skill import SkillManager
 from ..spill import get_active_spill_dir, use_spill_dir
+from ..task import TaskManager, TaskOwner
 from ..utility import use_home_dir
-from .helpers.subagent_progress import SubagentRun
-from .helpers.task_manager import TaskManager, TaskOwner
 
 if TYPE_CHECKING:
     from ..agent import AgentTool, TaskAgent, ToolApproveCallback

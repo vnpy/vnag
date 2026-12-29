@@ -10,10 +10,11 @@ import pytest
 from vnag.constant import FATAL_WARNING_CODES, FinishReason, WarningCode
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
-from vnag.object import Delta, ModelInfo, Request, Response, ToolCall, Usage
+from vnag.object import Delta, ModelInfo, Request, Response, ToolCall, ToolError, Usage
 from vnag.policy import (
     PathAccessError,
     PathPolicy,
+    ensure_regular_file,
     evaluate_tool_permission,
     get_active_path_policy,
     is_same_directory,
@@ -67,6 +68,25 @@ def test_path_policy_allows_cwd_and_blocks_outside(tmp_path: Path) -> None:
         policy.resolve("../outside/secret.txt", "read")
     with pytest.raises(PathAccessError):
         policy.resolve(outside / "new.txt", "write")
+
+
+def test_ensure_regular_file_checks_type_and_preserves_missing_hint(tmp_path: Path) -> None:
+    target = tmp_path / "note"
+    with pytest.raises(ToolError) as error:
+        ensure_regular_file(target, "note", missing_hint="，请重新读取并核对路径。")
+    assert str(error.value) == '文件不存在: "note"，请重新读取并核对路径。'
+
+    target.write_bytes(b"text")
+    assert ensure_regular_file(target, "note").st_size == 4
+    with pytest.raises(ToolError, match="是目录而非文件"):
+        ensure_regular_file(tmp_path, "workspace")
+
+    # 命名管道必须在打开前被拒绝，否则读取会等待写入端。
+    if hasattr(os, "mkfifo"):
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        with pytest.raises(ToolError, match="不是普通文件"):
+            ensure_regular_file(pipe, "pipe")
 
 
 def test_path_policy_spill_dir_readonly_exemption_and_runtime_dirs_hard_deny(

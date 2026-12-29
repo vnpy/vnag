@@ -44,7 +44,9 @@
 | 开发快照 | `AskDialogManager.make_handler()` | `AskDialogManager.create_handler()` | 参数不变 |
 | 开发快照 | `vnag.mcp` 的 `DEFAULT_START_TIMEOUT`、`DEFAULT_CALL_TIMEOUT`、`DEFAULT_CLOSE_TIMEOUT` | `DEFAULT_START_TIMEOUT_SECONDS`、`DEFAULT_CALL_TIMEOUT_SECONDS`、`DEFAULT_CLOSE_TIMEOUT_SECONDS` | 数值不变 |
 | 开发快照 | `vnag.tui.slash_handlers`、`vnag.acp.mcp_bridge` | `vnag.tui.handlers`、`vnag.acp.bridge` | |
-| 开发快照 | `vnag.tools._image`、`_patch`、`_local_search`、`_search` | `vnag.tools.helpers.file_image`、`file_patch`、`file_search`、`web_search` | 内部辅助模块 |
+| 开发快照 | `vnag.tools._image`、`vnag.tools.helpers.file_image` | `vnag.image` | 共享图片校验与回放，工具 `read_image` 仍在 `vnag.tools.file_tools` |
+| 开发快照 | `vnag.tools.helpers.task_manager`、`vnag.tools.helpers.subagent_progress` | `vnag.task`、`vnag.progress` | 宿主继续从 `vnag.engine` 导入 `TaskManager`、`TaskReport`，从 `vnag.object` 导入 `SubagentProgress` |
+| 开发快照 | `vnag.tools._patch`、`_local_search`、`_search` | `vnag.tools.helpers.file_patch`、`file_search`、`web_search` | 内部辅助模块 |
 | 开发快照 | `vnag.cli.bootstrap.discover_gateway_models`、`lookup_model_info`，`vnag.acp.config.find_profile`，`same_directory`，`vnag.gateway.non_neg_int` | `list_gateway_models`、`vnag.compaction.resolve_model_info`、`vnag.acp.config.resolve_profile`、`vnag.policy.is_same_directory`、`vnag.gateway.coerce_non_negative_int` | 按 1.0 命名词典统一动词 |
 
 | 0.9.1 | 模型直接调用 `agent_<名称>(prompt=...)` | `delegate(task=..., agent="agent_<名称>")` | 白名单保留获准的角色 ID，角色绑定由宿主配置 |

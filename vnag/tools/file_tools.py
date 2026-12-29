@@ -6,11 +6,12 @@ import hashlib
 from pathlib import Path
 from typing import Final
 
+from .. import image
 from ..local import LocalTool
 from ..object import ToolError, ToolOutput
-from ..policy import resolve_path_policy
+from ..policy import ensure_regular_file, resolve_path_policy
 from ..spill import slice_utf8_head
-from .helpers import file_image, file_patch, file_search
+from .helpers import file_patch, file_search
 
 # 文本分页读取默认窗口与输出预算
 READ_DEFAULT_OFFSET: Final[int] = 1  # 单位：1-based 行号
@@ -40,7 +41,7 @@ def read(
 
     target: Path = resolve_path_policy().resolve(path, "read")
     display_path = str(target).replace("\r", r"\r").replace("\n", r"\n")
-    file_patch.ensure_regular_file(target, display_path)
+    ensure_regular_file(target, display_path)
 
     page = _read_lines(target, display_path, offset=offset, limit=limit)
     return _format_read(display_path, page, offset=offset)
@@ -62,7 +63,7 @@ def write(path: str, content: str, *, expected_version: str | None = None) -> st
 
         try:
             if expected_version is not None:
-                file_patch.ensure_regular_file(target, str(target), missing_hint="，请重新读取并核对路径。")
+                ensure_regular_file(target, str(target), missing_hint="，请重新读取并核对路径。")
                 with target.open("rb") as stream:
                     version = hashlib.file_digest(stream, "sha256").hexdigest()
                 file_patch.check_version(target, expected_version, version)
@@ -168,7 +169,7 @@ def read_image(path: str) -> ToolOutput:
     适用于查看截图、图表、扫描件、渲染后的 PDF 页面等视觉内容；按文件真实魔数校验格式与尺寸，
     拒绝目录、越界路径、超大文件与非图片文件。读取文本或代码请使用 `read`。
     """
-    return file_image.read_image(path, resolve_path_policy(), max_bytes=file_image.IMAGE_MAX_BYTES)
+    return image.read_image(path, resolve_path_policy(), max_bytes=image.IMAGE_MAX_BYTES)
 
 
 # --- 文本分页与输出预算 ---

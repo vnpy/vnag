@@ -47,11 +47,11 @@ from .profile import (
     extract_runtime_cwd,
     is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context,
 )
+from .progress import SubagentReporter, SubagentRun
 from .retry import MAX_TRANSIENT_RETRIES, compute_retry_delay, is_context_overflow_error, is_transient_error
 from .skill import SkillManager, parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
-from .tools.helpers.subagent_progress import SubagentReporter, SubagentRun
-from .tools.helpers.task_manager import TaskOwner
+from .task import TaskOwner
 from .tools.history_tools import _HistoryTool
 from .tools.subagent_tools import (
     DELEGATE_TOOL_NAME, ToolDirectory, _progress_scope, _run_role, _tool_scope,

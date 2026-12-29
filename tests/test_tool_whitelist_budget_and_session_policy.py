@@ -13,6 +13,7 @@ import zlib
 from pydantic import ValidationError
 import pytest
 
+from vnag import image as _image
 from vnag.agent import (
     MAX_ALLOWED_TOOLS_HINT,
     MAX_DENIED_TOOL_HINT_CHARS,
@@ -48,7 +49,6 @@ from vnag.object import (
 )
 from vnag.policy import PathPolicy, get_active_path_policy, use_path_policy
 from vnag.tools import terminal_tools
-from vnag.tools.helpers import file_image as _image
 from vnag.tools.subagent_tools import DELEGATE_TOOL_NAME, SubagentContext, use_subagent_context
 
 type StreamSource = Iterable[Delta] | Callable[[Request], Iterable[Delta]]

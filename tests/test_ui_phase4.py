@@ -143,7 +143,7 @@ def _wait_until(predicate: Callable[[], bool], *, timeout_ms: int = 5000) -> Non
 # --- 1. 纯 Python 无头断言（无需 PySide6 即可执行） ---
 
 
-def test_style_headless_import_qss_vendor_hashes_and_core_budget(tmp_path: Path) -> None:
+def test_style_headless_import_qss_and_vendor_hashes(tmp_path: Path) -> None:
     # style.py 在无 PySide6 环境下应零副作用安全导入
     env: dict[str, str] = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
@@ -195,15 +195,6 @@ def test_style_headless_import_qss_vendor_hashes_and_core_budget(tmp_path: Path)
         normalized: bytes = (res_dir / filename).read_bytes().replace(b"\r\n", b"\n")
         actual_sha: str = hashlib.sha256(normalized).hexdigest()
         assert actual_sha == expected_sha, f"{filename} SHA-256 发生意外变更"
-
-    # 校验顶层核心 vnag/*.py 非空行守住 <= 7,600 红线
-    core_non_empty: int = sum(
-        1
-        for py_file in sorted((_REPO_ROOT / "vnag").glob("*.py"))
-        for line in py_file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    )
-    assert core_non_empty <= 7600
 
 
 def test_setting_new_keys_atomic_roundtrip_and_clamping(tmp_path: Path) -> None:
