@@ -9,9 +9,12 @@ import hashlib
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from ..agent import TaskAgent
 from ..cli.bootstrap import list_gateway_models
 from ..compaction import resolve_model_info
 from ..engine import AgentEngine
+from ..gateway import sanitize_diagnostic
+from ..instructions import ProjectInstructions
 from ..object import ModelInfo, Profile
 from ..policy import (
     VALID_PERMISSION_MODES as VALID_PERMISSION_MODES,
@@ -25,6 +28,7 @@ from ..profile import (
     resolve_session_prompt,
 )
 from ..skill import SkillManager
+from .protocol import INVALID_PARAMS, AcpRpcError
 
 # ACP configOptions 标准配置项 ID
 MODEL_CONFIG_ID: Final[str] = "model"
@@ -32,6 +36,7 @@ REASONING_CONFIG_ID: Final[str] = "reasoning_effort"
 MODE_CONFIG_ID: Final[str] = "mode"
 PERMISSION_CONFIG_ID: Final[str] = "permission"
 PROFILE_CONFIG_ID: Final[str] = "profile"
+PROJECT_INSTRUCTIONS_CONFIG_ID: Final[str] = "project_instructions"
 
 DEFAULT_REASONING_VALUE: Final[str] = "default"  # 未指定推理强度档位时的哨兵值
 DEFAULT_PROFILE_NAME: Final[str] = agentic_profile.name
@@ -195,6 +200,57 @@ def build_config_options(
         _build_profile_option(engine, current_profile_name, profile_locked=profile_locked)
     )
     return options, choice_map, valid_efforts
+
+
+def build_project_instructions_option(agent: TaskAgent) -> _ConfigOption:
+    """提供工作区 AGENTS.md 的会话授权状态与显式变更操作。"""
+    source = agent.session.project_source
+    gateway = agent.gateway_name or agent.engine.default_gateway_name
+    route = f"{gateway} / {agent.model or '默认模型'}"
+    policy = agent.path_policy
+    root = str(policy.cwd) if policy is not None else ""
+    description = f"{root} · 启用后将 AGENTS.md 正文发送给 {route}"
+
+    variants: list[dict[str, str]] = [
+        {"value": "off", "name": "关闭"},
+        {"value": "on", "name": "启用（恢复时核对原指纹）"},
+    ]
+    current = "off"
+    if source is not None:
+        description += f" · SHA-256 {source.sha256}"
+        variants.append({"value": "replace", "name": "确认采用当前文件版本"})
+        current = "pending" if agent.project_instructions is None else "on"
+        if current == "pending":
+            # 客户端可回传当前选项，待确认不等于已授权。
+            variants.append({"value": "pending", "name": "待确认"})
+
+    return {
+        "id": PROJECT_INSTRUCTIONS_CONFIG_ID,
+        "name": "项目指令（AGENTS.md）",
+        "description": description,
+        "type": "select",
+        "currentValue": current,
+        "options": variants,
+    }
+
+
+def apply_project_instructions_option(agent: TaskAgent, value: str) -> None:
+    """仅响应宿主配置变更，校验已保存的快照或按授权替换。"""
+    if value == "pending" and agent.session.project_source is not None and agent.project_instructions is None:
+        return
+
+    if value not in ("off", "on", "replace"):
+        raise AcpRpcError(INVALID_PARAMS, "未知的项目指令配置")
+
+    # 重复选择已启用的选项时沿用内存快照，只有 replace 可以切换版本。
+    if value == "on" and agent.project_instructions is not None:
+        return
+
+    try:
+        snapshot = None if value == "off" else ProjectInstructions.load(agent)
+        agent.bind_project_instructions(snapshot, replace=value == "replace")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise AcpRpcError(INVALID_PARAMS, sanitize_diagnostic(str(exc))) from exc
 
 
 def resolve_profile(engine: AgentEngine, preferred_name: str = "") -> Profile:

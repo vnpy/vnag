@@ -210,6 +210,15 @@ class SessionMeta(BaseModel):
     cwd: str = ""
 
 
+class ProjectSource(BaseModel, frozen=True):
+    """工作区指令来源，仅用于恢复时比对，不代表用户已授权。"""
+
+    root: str
+    path: Literal["AGENTS.md"] = "AGENTS.md"
+    size: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class Session(BaseModel):
     """聊天交互会话历史。"""
 
@@ -226,6 +235,7 @@ class Session(BaseModel):
     reasoning_effort: str | None = None
     history_epoch: int = 0  # 模型/网关切换、摘要压缩或删轮时递增，阻止跨代回放旧推理签名
     parent_id: str | None = None  # 分叉来源父会话 ID，普通根会话为 None
+    project_source: ProjectSource | None = None
     cwd: str = ""  # 可选绑定的规范工作区目录路径（ACP 等多工作区宿主用于恢复校验与列表过滤）
 
 

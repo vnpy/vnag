@@ -139,6 +139,30 @@ Demo 第 1 轮中，报告甲返回后网关先模拟一次首帧前上下文溢
 
 1.0 早期开发快照中的“按 85% 二次重算”和“确定性跳段降级”两条分支已移除，摘要失败会显式告警，不再静默丢弃历史。
 
+## 给会话绑定工作目录的 AGENTS.md
+
+SDK 默认不主动查找项目指令文件。若希望每次业务推理都能看到项目约定，先确认工作目录和接收模型可信，再绑定快照。下面假设已创建 `engine` 和 `profile`，并选好了模型 `model_id`。
+
+```python
+from pathlib import Path
+
+from vnag.instructions import ProjectInstructions
+from vnag.policy import PathPolicy
+
+agent = engine.create_agent(profile, path_policy=PathPolicy(Path.cwd()))
+agent.set_model(model_id)
+snapshot = ProjectInstructions.load(agent)
+agent.bind_project_instructions(snapshot)
+```
+
+只读显式指定的工作目录根部的普通文件，不向上查找，也不跟随链接。文件必须是非空 UTF-8 文本，可带 BOM。默认上限 32 KiB，可用 `max_bytes` 调整。文件缺失、超限或编码错误时加载失败，原绑定保持不变。每个业务请求都在 SYSTEM 后附带一个标明来源的 USER 块，占用上下文。标题、摘要和直接构造的 `Request` 不额外附带。项目内容不能授予工具权限。
+
+编辑文件后，当前会话仍使用已确认的版本。要换版，先执行 `updated = ProjectInstructions.load(agent)`，核对 `updated.text` 和 `updated.source.sha256`，确认后调用 `agent.bind_project_instructions(updated, replace=True)`。传 `None` 解除绑定。请在会话空闲且后台任务结束后操作。切换接收网关或模型前，SDK 宿主应先解除并重新确认。
+
+持久化会话的 `project_source` 只存根目录、文件名、原始字节数和 SHA-256。重启后用同一目录的 `PathPolicy` 恢复，重新加载并绑定，或明确解除。文件内容变更时须确认换版。同根分支继承快照后独立管理。自动委派只允许同一工作目录、网关和模型，其他目标会返回错误。
+
+启用后，该实例的内置追踪器不再记录消息正文。工具主动读回的内容和模型转述仍可能进入历史与摘要。自定义追踪器和服务端日志由宿主另行管理。
+
 ## 关键帧：Demo 的 4 轮
 
 | 轮次 | 上一步输入 | 动作 | 文本水位覆盖 | `summary` / `offset` | 出站条数 |

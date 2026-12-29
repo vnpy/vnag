@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
 
-from .agent import TaskAgent, _SummaryAnchor
-from .compaction import has_user_input, is_context_update_message
+from .agent import TaskAgent
+from .compaction import SummaryAnchor, has_user_input, is_context_update_message
 from .engine import AgentEngine
 from .object import Delta, Message, Session
 from .policy import PathPolicy, is_same_directory
@@ -93,6 +93,8 @@ class WindowAgent(TaskAgent):
             parent._pruned_until_index = point.text
             parent._pruned_attachments_until_index = point.attachments
 
+        if self.project_instructions:
+            parent.bind_project_instructions(self.project_instructions)
         parent.background_approval = self.background_approval
         return parent.fork(
             message_count=message_count, name=name, save=self.save if save is None else save, path_policy=path_policy,
@@ -210,7 +212,7 @@ class WindowAgent(TaskAgent):
             self.round_start -= dropped
 
         self._summary_anchor = (
-            _SummaryAnchor(self.session.summary, self.session.offset, retained.index(point.goal))
+            SummaryAnchor(self.session.summary, self.session.offset, retained.index(point.goal))
             if point.goal is not None else None
         )
         self._usage_valid_from = max(0, point.usage - state.omitted)

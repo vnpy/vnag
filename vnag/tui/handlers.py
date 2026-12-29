@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from ..agent import TaskAgent
 from ..cli.bootstrap import (
+    configure_project_instructions,
     is_valid_reasoning_effort,
     list_gateway_models,
     matches_session_workspace,
@@ -51,6 +52,8 @@ async def _dispatch_live_command(app: "VnagApp", command: str, argument: str) ->
             await _cmd_copy(app, argument)
         case "/stats":
             await _cmd_stats(app)
+        case "/agents":
+            await _cmd_project_instructions(app, argument)
         case "/tasks" | "/cancel":
             reply = handle_task_command(app.agent, f"{command} {argument}")
             await app._append_notice(reply or "当前引擎尚未启用后台任务。")
@@ -103,6 +106,54 @@ async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:
                     f"未知命令: {command}，输入 /help 查看可用命令",
                     level="warning",
                 )
+    finally:
+        app._command_busy = False
+
+
+async def notify_project_instructions(app: "VnagApp", *, only_bound: bool = False) -> None:
+    """报告当前 AGENTS.md 绑定状态，仅显示来源和指纹。"""
+    source = app.agent.session.project_source
+    if source is None:
+        if not only_bound:
+            await app._append_notice("未启用 AGENTS.md。输入 /agents on 信任并载入当前工作区的文件。")
+        return
+
+    root = sanitize_diagnostic(source.root)
+    if app.agent.project_instructions is None:
+        await app._append_notice(
+            f"待核验 AGENTS.md · {root} · SHA-256 {source.sha256}\n"
+            "输入 /agents on 核验原版，/agents reload 确认换版，或 /agents off 解除绑定。",
+            level="warning",
+        )
+        return
+
+    await app._append_notice(f"已启用 AGENTS.md · {root} · {source.size} 字节 · SHA-256 {source.sha256}")
+
+
+async def _cmd_project_instructions(app: "VnagApp", argument: str) -> None:
+    """由会话所有者显式确认载入、换版或解除项目指令。"""
+    action = argument.lower()
+    if not action:
+        await notify_project_instructions(app)
+        return
+
+    if action not in ("on", "reload", "off"):
+        await app._append_notice("用法 /agents [on|reload|off]", level="warning")
+        return
+
+    if app._is_busy():
+        await app._append_notice("请在当前轮次结束后更改 AGENTS.md 绑定。", level="warning")
+        return
+
+    app._command_busy = True
+    try:
+        await asyncio.to_thread(
+            configure_project_instructions, app.agent, enabled=action != "off", replace=action == "reload",
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        await app._append_notice(sanitize_diagnostic(str(exc)), level="error")
+    else:
+        await notify_project_instructions(app)
     finally:
         app._command_busy = False
 
@@ -239,6 +290,10 @@ async def _cmd_model(app: "VnagApp", arg: str) -> None:
 
 async def _apply_model(app: "VnagApp", model_id: str) -> None:
     """应用新模型、按需重置不兼容推理档位、刷新元数据并持久化到 `cli_setting.json`。"""
+    if model_id != app.agent.model and app.agent.project_instructions is not None:
+        await app._append_notice("请先用 /agents off 解除 AGENTS.md 绑定，再切换模型。", level="warning")
+        return
+
     app.agent.set_model(model_id)
     gateway_name: str = _current_gateway_name(app)
     current_effort: str | None = app.agent.session.reasoning_effort
@@ -280,6 +335,11 @@ async def _cmd_gateway(app: "VnagApp", arg: str) -> None:
 
 async def _apply_gateway(app: "VnagApp", gateway_name: str) -> None:
     """切换会话网关、在后台线程解析兼容默认模型与推理档位并持久化。"""
+    if app.agent.project_instructions is not None:
+        if gateway_name != _current_gateway_name(app):
+            await app._append_notice("请先用 /agents off 解除 AGENTS.md 绑定，再切换网关。", level="warning")
+        return
+
     try:
         app.agent.set_gateway(gateway_name)
     except Exception as exc:

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeGuard
 
 from .constant import Role
 from .object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolResult, ToolSchema
@@ -73,6 +73,18 @@ class CompactionBudget:
     headroom: int  # 触发线在窗口末尾保留的余量（输出预留与安全缓冲取较大值）
     threshold: int  # 触发主动压缩的输入 token 阈值
     retain_tokens: int  # 摘要压缩后希望留在原文窗口中的尾部 token 预算
+
+
+class SummaryAnchor(NamedTuple):
+    """将摘要窗口与原始用户目标绑定在内存中，供后续请求沿用。"""
+
+    summary: str
+    offset: int  # 保留后缀的首条消息下标
+    goal_index: int  # 被摘要覆盖的原始用户输入下标
+
+    def matches(self, summary: str, offset: int) -> bool:
+        """判断摘要正文和保留起点是否仍与记录一致。"""
+        return self.summary == summary and self.offset == offset
 
 
 def merge_reasoning(collected: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> None:
@@ -183,16 +195,14 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
     plaintext_messages: list[Message] = []
     for msg in messages:
         # 展开工具结果为可读文本，并剥离结构化调用与思考载荷
-        plain_msg: Message = msg.model_copy(deep=True)
+        plain_msg = msg.model_copy(
+            deep=True, update={"tool_calls": [], "tool_results": [], "thinking": "", "reasoning": []},
+        )
         tool_result_lines: list[str] = [
             f"[{'工具错误' if result.is_error else '工具结果'}{f':{result.name}' if result.name else ''}] "
             f"{result.content or (_format_attachment_note(result.attachments) if result.attachments else '')}"
-            for result in plain_msg.tool_results
+            for result in msg.tool_results
         ]
-        plain_msg.tool_calls = []
-        plain_msg.tool_results = []
-        plain_msg.thinking = ""
-        plain_msg.reasoning = []
 
         if tool_result_lines:
             extra_text: str = "\n".join(tool_result_lines)
@@ -214,6 +224,43 @@ def build_plaintext_messages(messages: Sequence[Message]) -> list[Message]:
         plaintext_messages.append(plain_msg)
 
     return plaintext_messages
+
+
+def format_summary_window(
+    messages: list[Message], summary: str, offset: int, anchor: SummaryAnchor | None,
+    round_start: int, round_prompt: str,
+) -> str:
+    """在摘要前保留跨过切点的原始目标和最近三条非空转向。"""
+    if anchor is not None and anchor.matches(summary, offset):
+        goal_index: int | None = anchor.goal_index
+    else:
+        goal_index = round_start if round_prompt else None
+
+    # 锚点和当前轮起点都必须落在摘要覆盖的区间内，且切点后仍有原文。
+    if goal_index is None or not (0 < goal_index < offset < len(messages)):
+        return f"{SUMMARY_PREFIX}\n{summary}"
+
+    goal_text: str = messages[goal_index].content
+    if not goal_text:
+        return f"{SUMMARY_PREFIX}\n{summary}"
+
+    sections = [f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{_trim_summary_context(goal_text)}"]
+    skipped_steers: list[str] = [
+        msg.content.strip()
+        for msg in messages[goal_index + 1 : offset]
+        if has_user_input(msg) and msg.content.strip()
+    ]
+    if skipped_steers:
+        steer_block = _trim_summary_context("\n\n".join(skipped_steers[-3:]))
+        sections.append(f"[最新轮中转向要求（优先级高于原始目标）]\n{steer_block}")
+
+    sections.append(f"[历史进展摘要]\n{summary}")
+    return "\n\n".join(sections)
+
+
+def _trim_summary_context(text: str) -> str:
+    """目标和转向各保留最多 4,000 字原文，超长时同时保留开头与末尾。"""
+    return text if len(text) <= 4_000 else f"{text[:3_000]}\n...[已省略]...\n{text[-1_000:]}"
 
 
 def is_positive_int(value: Any) -> TypeGuard[int]:

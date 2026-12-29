@@ -18,6 +18,7 @@ LIVE_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({
     "/clear",
     "/copy",
     "/stats",
+    "/agents",
     "/tasks",
     "/cancel",
     "/exit",
@@ -58,6 +59,7 @@ class SlashCommandSpec:
 SLASH_COMMANDS: Final[tuple[SlashCommandSpec, ...]] = (
     SlashCommandSpec("/new", "/new", "新建对话会话（保留当前 Profile/模型配置）"),
     SlashCommandSpec("/sessions", "/sessions [id]", "浏览并切换历史会话"),
+    SlashCommandSpec("/agents", "/agents [on|reload|off]", "查看、启用、重载或关闭工作区 AGENTS.md"),
     SlashCommandSpec("/model", "/model [id]", "选择或切换当前网关的模型"),
     SlashCommandSpec("/gateway", "/gateway [name]", "选择或切换已注册厂商网关"),
     SlashCommandSpec("/reasoning", "/reasoning [effort|default]", "设置或重置会话推理强度档位"),
@@ -161,6 +163,8 @@ def _command_options(
     task_options: Callable[[str], list[tuple[str, str]]] | None,
 ) -> list[tuple[str, str]]:
     match command:
+        case "/agents":
+            return [("on", "信任并载入"), ("reload", "信任并换版"), ("off", "解除绑定")]
         case "/permission":
             return list(PERMISSION_MODE_OPTIONS)
         case "/reasoning":

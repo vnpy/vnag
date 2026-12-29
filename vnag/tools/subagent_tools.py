@@ -33,6 +33,7 @@ from .helpers.task_manager import TaskManager, TaskOwner
 if TYPE_CHECKING:
     from ..agent import AgentTool, TaskAgent, ToolApproveCallback
     from ..engine import AgentEngine
+    from ..instructions import ProjectInstructions
 
 # 子代理工具注册名
 DELEGATE_TOOL_NAME: Final[str] = "delegate"
@@ -86,6 +87,23 @@ class SubagentContext:
     owner: TaskOwner | None = None
     background: bool = False
     background_approval: Callable[[], "ToolApproveCallback"] | None = None
+
+    # 子任务可改写目标模型。保留父轮授权时的 (网关名, 模型 ID)，委派前与实际目标比对。
+    project: "ProjectInstructions | None" = field(default=None, repr=False)
+    project_route: tuple[str, str] | None = None
+
+    def check_project_target(self) -> None:
+        """工具可指定模型，项目快照只能转给原接收方和同一工作区。"""
+        if not self.project:
+            return
+
+        gateway = self.parent_gateway_name or self.engine.default_gateway_name
+        if (gateway, self.parent_model) != self.project_route:
+            raise ToolError("AGENTS.md 未授权发送到其他网关或模型")
+
+        policy = self.parent_path_policy or self.engine.path_policy
+        if not policy or policy.cwd != Path(self.project.source.root):
+            raise ToolError("AGENTS.md 工作目录不匹配")
 
     def permits(self, name: str) -> bool:
         """生成目录与执行前共用授权规则，只读分支要求本地工具显式声明只读。"""
@@ -405,6 +423,8 @@ def _tool_scope(
         agent.engine, agent.profile, agent.session.gateway_name, agent.model,
         owner=owner, background=parent.background if parent else False,
         background_approval=agent.background_approval,
+        project=agent.project_instructions,
+        project_route=(agent.session.gateway_name or agent.engine.default_gateway_name, agent.model),
         parent_reasoning_effort=agent.reasoning_effort, parent_approve=agent.approve,
         parent_spill_dir=agent.get_spill_dir(), parent_path_policy=policy, aborted_check=cancelled,
         allowed_tools=allowed, bindings=bindings,
@@ -483,6 +503,7 @@ def _execute_child(
 
 def _child_context(ctx: SubagentContext, role: "AgentTool | None") -> SubagentContext:
     """根角色由宿主单独授权，动态委派和更深层的角色都只能收窄。"""
+    ctx.check_project_target()
     if ctx.depth >= ctx.max_depth:
         raise ToolError(f"已达到子代理最大递归深度限制 (depth={ctx.depth}, max_depth={ctx.max_depth})")
 
@@ -552,6 +573,9 @@ def _temporary_child(ctx: SubagentContext, agent_tool_name: str | None) -> Itera
     try:
         _check_child_cancelled(ctx, agent_tool_name)
         with closing(ctx.engine.create_agent(ctx.parent_profile, save=False, register=False, **options)) as child:
+            if ctx.project:
+                child.bind_project_instructions(ctx.project)
+
             yield child
     finally:
         ctx.slots.release()

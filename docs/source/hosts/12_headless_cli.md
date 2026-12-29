@@ -91,6 +91,16 @@ vnag cli --task "..." --output json          # 输出一行 JSON
 
 无头进程没有人可以确认，因此默认 `read_only`：只读工具放行，其余一律拒绝，拒绝信息里会提示该追加哪个参数。`auto_edits` 额外放行工作区内的 `write`、`edit`、`apply_patch`；`full_auto` 放行全部。`ask` 档在无头模式下没有意义，传入时以退出码 2 拒绝启动。`ask_user` 工具在无头模式下以错误结果返回，不会阻塞等待输入。完整矩阵见第 8 章。
 
+## 在可信工作区使用项目指令
+
+```bash
+vnag cli --cwd . --project-instructions --task "列出本项目要求的测试步骤"
+vnag cli --cwd . --continue --project-instructions --task "继续"
+vnag cli --cwd . --continue --no-project-instructions --task "解除绑定后继续"
+```
+
+两个参数互斥。默认不加载工作区文件。`--project-instructions` 表示允许将当前目录的 `AGENTS.md` 随业务请求发送给所选模型。续接曾启用的会话时，必须用上述参数之一核验原版或解除绑定。文件已变更时，无头模式可以另开会话采用新版，或在交互端核对后换版。文件限制、日志和委派边界见[第 7 章](../core/07_context.md)。
+
 ## 关键帧：一次无头运行
 
 | 阶段 | 函数 | 发生了什么 |

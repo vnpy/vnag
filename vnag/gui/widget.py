@@ -39,6 +39,7 @@ from .composer import (
     invoke_slash_completion,
 )
 from .dialog.legacy import ErrorDialog, GatewayDialog, ModelDialog, ProfileDialog, ToolDialog
+from .dialog.project import configure_project_instructions
 from .dialog.settings import SettingsDialog
 from .history import HistoryPager, build_markdown_text, render_history
 from .qt import QtCore, QtGui, QtWidgets
@@ -66,6 +67,7 @@ class SessionHeaderBar(QtWidgets.QFrame):
     fork_clicked: QtCore.Signal = QtCore.Signal()
     settle_clicked: QtCore.Signal = QtCore.Signal()
     export_clicked: QtCore.Signal = QtCore.Signal()
+    project_instructions_clicked: QtCore.Signal = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         """构建紧凑 50px 极简顶栏及响应式溢出菜单。"""
@@ -252,6 +254,9 @@ class SessionHeaderBar(QtWidgets.QFrame):
         export_action = menu.addAction("导出 Markdown")
         export_action.triggered.connect(self.export_clicked.emit)
 
+        project_action = menu.addAction("项目指令（AGENTS.md）")
+        project_action.triggered.connect(self.project_instructions_clicked.emit)
+
         try:
             menu.exec(self.more_button.mapToGlobal(QtCore.QPoint(0, self.more_button.height())))
         finally:
@@ -334,6 +339,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.header_bar.fork_clicked.connect(self._on_fork_button_clicked)
         self.header_bar.settle_clicked.connect(lambda: self.settle_requested.emit(self.agent.id))
         self.header_bar.export_clicked.connect(lambda: self.export_requested.emit(self.agent.id))
+        self.header_bar.project_instructions_clicked.connect(self._configure_project_instructions)
 
         self.compact_button: QtWidgets.QPushButton = self.header_bar.compact_button
         self.fork_button: QtWidgets.QPushButton = self.header_bar.fork_button
@@ -596,6 +602,20 @@ class AgentWidget(QtWidgets.QWidget):
         self._queued_steer_count = self.agent.pending_steers
         self._update_tool_label()
 
+    def _configure_project_instructions(self) -> None:
+        """仅在会话空闲时允许管理项目指令。"""
+        if self.is_busy:
+            self._show_transient_notice("请等待本轮结束后管理项目指令")
+            return
+
+        configure_project_instructions(self, self.agent)
+
+    def _project_instructions_ready(self) -> bool:
+        """保留待确认会话的草稿，显式选择后才能恢复业务推理。"""
+        if self.agent.session.project_source is not None and self.agent.project_instructions is None:
+            self._configure_project_instructions()
+        return self.agent.session.project_source is None or self.agent.project_instructions is not None
+
     def send_message(self) -> None:
         """校验前置配置并启动后台 StreamWorker；流式运行中发送则自动转为轮中插话转向。"""
         if self.compact_worker is not None:
@@ -630,6 +650,8 @@ class AgentWidget(QtWidgets.QWidget):
             return
 
         if not attachments and self._try_execute_gui_slash(text):
+            return
+        if not self._project_instructions_ready():
             return
         if self._history_pager is not None and not self._history_pager.prepare_live():
             return
@@ -679,6 +701,9 @@ class AgentWidget(QtWidgets.QWidget):
 
         if len(self.agent.messages) <= 1:
             self._show_transient_notice("当前没有可压缩的历史消息")
+            return
+
+        if not self._project_instructions_ready():
             return
 
         self._notice_timer.stop()
@@ -1060,6 +1085,13 @@ class AgentWidget(QtWidgets.QWidget):
         effective_target: str | None = (
             None if gateway_name == self.engine.default_gateway_name else gateway_name
         )
+        if self.agent.project_instructions is not None and gateway_name != (
+            self.agent.gateway_name or self.engine.default_gateway_name
+        ):
+            self.refresh_gateways()
+            self._show_transient_notice("请先关闭项目指令（AGENTS.md），再切换网关")
+            return
+
         try:
             self.agent.set_gateway(effective_target)
         except Exception as exc:
@@ -1071,7 +1103,13 @@ class AgentWidget(QtWidgets.QWidget):
 
     def on_model_changed(self, model: str) -> None:
         """处理模型变更并刷新推理强度档位。"""
-        if model:
+        if self.agent.project_instructions is not None and model != self.agent.model:
+            with QtCore.QSignalBlocker(self.model_combo):
+                if self.model_combo.findText(self.agent.model) < 0:
+                    self.model_combo.addItem(self.agent.model)
+                self.model_combo.setCurrentText(self.agent.model)
+            self._show_transient_notice("请先关闭项目指令（AGENTS.md），再切换模型")
+        elif model:
             self.agent.set_model(model)
         self.refresh_reasoning_efforts()
 

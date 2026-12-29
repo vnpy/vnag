@@ -11,7 +11,7 @@ import inspect
 from pathlib import Path
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from .compaction import (
@@ -22,10 +22,9 @@ from .compaction import (
     SUMMARY_PREFIX as SUMMARY_PREFIX,
     TITLE_PROMPT as TITLE_PROMPT,
     TRUNCATED_ASSISTANT_PLACEHOLDER,
-    CompactionBudget, advance_prune_watermarks,
-    build_plaintext_messages,
-    estimate_request_tokens, has_user_input,
-    is_context_update_message,
+    CompactionBudget, SummaryAnchor, advance_prune_watermarks,
+    build_plaintext_messages, estimate_request_tokens, format_summary_window,
+    has_user_input, is_context_update_message,
     is_positive_int, merge_reasoning, plan_repeat_limit,
     prune_tool_results, resolve_compaction_budget, resolve_max_tokens,
     resolve_model_info, resolve_summary_budget, resolve_thinking_budget,
@@ -34,6 +33,7 @@ from .compaction import (
 )
 from .constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role, WarningCode
 from .gateway import sanitize_diagnostic
+from .instructions import ProjectInstructions
 from .interaction import AskHandler, active_tool_context, get_cancel_check, use_ask_handler
 from .local import LocalTool, is_async_callable
 from .object import (
@@ -252,23 +252,11 @@ def _validate_callback(callback: object, name: str) -> None:
         raise TypeError(f"{name} 仅支持同步可调用对象，不支持 async 协程或异步生成器")
 
 
-class _SummaryAnchor(NamedTuple):
-    """将摘要窗口与原始用户目标绑定在内存中，供后续请求沿用。"""
-
-    summary: str
-    offset: int  # 保留后缀的首条消息下标
-    goal_index: int  # 被摘要覆盖的原始用户输入下标
-
-    def matches(self, summary: str, offset: int) -> bool:
-        """判断摘要正文和保留起点是否仍与记录一致。"""
-        return self.summary == summary and self.offset == offset
-
-
 class _ContextCheckpoint:
     """保存摘要提交可能改动的窗口位置，不复制历史消息。"""
 
     def __init__(self, agent: "TaskAgent") -> None:
-        self.window: tuple[int, _SummaryAnchor | None] = agent.session.offset, agent._summary_anchor
+        self.window: tuple[int, SummaryAnchor | None] = agent.session.offset, agent._summary_anchor
         self.usage: int = agent._usage_valid_from
         self.pruning: tuple[int, int] = agent._pruned_until_index, agent._pruned_attachments_until_index
 
@@ -310,6 +298,7 @@ class TaskAgent:
         self.background_approval: Callable[[], ToolApproveCallback] | None = None  # 提交时固定后台审批策略
         self.ask_handler: AskHandler | None = ask_handler
         self.on_subagent_progress: SubagentProgressCallback | None = on_subagent_progress
+        self._project_snapshot: ProjectInstructions | None = None  # 仅保存本次授权的正文，历史中只记录来源
         self._path_policy: PathPolicy | None = path_policy  # 会话显式路径边界，None 时回退引擎默认策略
         self._tracer: LogTracer | None = None  # 延迟创建，避免仅浏览历史会话时打开日志文件
 
@@ -317,7 +306,7 @@ class TaskAgent:
         self.current_step: StepResult | None = None  # 当前流式推理步聚合态，供异常或中止时保留正文
         self.aborted: bool = False
         self._cancel_event: threading.Event = threading.Event()  # 本轮取消信号，透传给并发工具与子代理
-        self._busy_lock: threading.Lock = threading.Lock()  # 覆盖 stream() 与 compact() 全生命周期的会话级互斥锁
+        self._busy_lock: threading.Lock = threading.Lock()  # 串行化推理、手动压缩和项目指令变更，竞争时立即报错
         self._steer_lock: threading.Lock = threading.Lock()  # 保护 _streaming 与内存 _steer_queue 的并发访问
         self._steer_queue: deque[Message] = deque()  # 活跃轮次内存转向队列（不落盘、中止即清空）
         self._streaming: bool = False  # 仅在活跃 stream() 受理窗口内为 True，防止空闲期残留孤立转向消息
@@ -326,10 +315,10 @@ class TaskAgent:
         # 轮次锚点、出站剪枝水位与压缩后用量有效水位
         self.round_prompt: str = ""
         self.round_start: int = 0  # 最后一轮用户输入在 session.messages 中的起始下标
-        self._summary_anchor: _SummaryAnchor | None = None
+        self._summary_anchor: SummaryAnchor | None = None
         self._pruned_until_index: int = 0  # 出站投影已截断长工具文本的消息下标水位
         self._pruned_attachments_until_index: int = 0  # 出站投影已剥离旧工具附件的消息下标水位
-        self._usage_valid_from: int = 0  # 压缩提交时的消息长度水位，屏蔽压缩前旧助手 usage
+        self._usage_valid_from: int = 0  # 压缩或项目指令变更前的用量不再用于判断压缩阈值
 
         self._ensure_system_message()
         self._normalize_offset()
@@ -387,6 +376,11 @@ class TaskAgent:
         if self._path_policy is not None:
             return self._path_policy
         return self.engine.path_policy
+
+    @property
+    def project_instructions(self) -> ProjectInstructions | None:
+        """当前授权的内存快照，冷恢复后须由宿主重新确认。"""
+        return self._project_snapshot
 
     @property
     def messages(self) -> list[Message]:
@@ -447,6 +441,8 @@ class TaskAgent:
                 bindings=directory.bindings, owner=self._task_owner,
             )
 
+            model_info_cache: _ModelInfoCache = {}
+            self._check_project_budget(tool_schemas, model_info_cache)
             if self._is_turn_aborted(turn_cancel):
                 return
 
@@ -470,18 +466,6 @@ class TaskAgent:
             repeat_count: int = 0
             protocol_error_streak: int = 0
             compaction_fail_streak: int = 0
-            model_info_cache: _ModelInfoCache = {}
-
-            compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
-                tool_schemas, in_active_round=False, fail_streak=compaction_fail_streak,
-                model_info_cache=model_info_cache, response_id=response_id,
-            )
-            if self._is_turn_aborted(turn_cancel):
-                return
-            for event_delta in compact_deltas:
-                yield event_delta
-                if self._is_turn_aborted(turn_cancel):
-                    return
 
             while iteration < self.profile.max_iterations:
                 if self._is_turn_aborted(turn_cancel):
@@ -492,18 +476,17 @@ class TaskAgent:
                     self._remaining_steer_budget = max(0, self.profile.max_iterations - iteration)
                     if self._remaining_steer_budget == 0:
                         self._streaming = False
-                # 步间按窗口比例检查；摘要连续失败达到上限后本轮暂停主动压缩。
-                if iteration > 1:
-                    compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
-                        tool_schemas, in_active_round=True, fail_streak=compaction_fail_streak,
-                        model_info_cache=model_info_cache, response_id=response_id,
-                    )
+                # 首步检查轮次阈值，后续步骤仅按窗口比例检查。
+                compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
+                    tool_schemas, in_active_round=iteration > 1, fail_streak=compaction_fail_streak,
+                    model_info_cache=model_info_cache, response_id=response_id,
+                )
+                if self._is_turn_aborted(turn_cancel):
+                    return
+                for event_delta in compact_deltas:
+                    yield event_delta
                     if self._is_turn_aborted(turn_cancel):
                         return
-                    for event_delta in compact_deltas:
-                        yield event_delta
-                        if self._is_turn_aborted(turn_cancel):
-                            return
 
                 checkpoint = len(self.session.messages)
 
@@ -907,6 +890,47 @@ class TaskAgent:
             raise RuntimeError("工具批次尚未结算，无法单独保存")
         self.engine._save_agent_session(self)
 
+    def bind_project_instructions(self, snapshot: ProjectInstructions | None, *, replace: bool = False) -> None:
+        """空闲时绑定同根快照，换版需显式确认，传 None 解除绑定。"""
+        if snapshot is not None and not isinstance(snapshot, ProjectInstructions):
+            raise TypeError("项目快照必须是 ProjectInstructions 或 None")
+
+        if not self._busy_lock.acquire(blocking=False):
+            raise RuntimeError("会话忙，无法变更 AGENTS.md")
+
+        try:
+            # 后台委派可能在前台轮次结束后继续使用原快照。
+            manager = self.engine.task_manager
+            if manager and self._project_snapshot != snapshot and any(
+                job.status in ("running", "cancelling") for job in manager.list_tasks(self.id)
+            ):
+                raise RuntimeError("请等待后台任务结束后再变更 AGENTS.md")
+
+            if snapshot:
+                snapshot.validate(self, replace=replace)
+
+            # 同指纹重新授权不改变历史代际。先保存来源，成功后再发布新的内存快照。
+            source = snapshot.source if snapshot else None
+            previous_source = self.session.project_source
+            if previous_source != source:
+                previous_usage_start = self._usage_valid_from
+                self.session.project_source = source
+                self.session.history_epoch += 1
+                self._usage_valid_from = len(self.messages)
+                try:
+                    self.save_session()
+                except BaseException:
+                    self.session.project_source = previous_source
+                    self.session.history_epoch -= 1
+                    self._usage_valid_from = previous_usage_start
+                    raise
+
+            self._project_snapshot = snapshot
+            if snapshot:
+                self._disable_content_log()
+        finally:
+            self._busy_lock.release()
+
     def get_spill_dir(self) -> Path | None:
         """返回当前会话私有的溢写目录路径（不创建目录，拒绝链接重定向与非法会话名）。"""
         return resolve_session_spill_dir(self.engine.home_dir, self.session.id)
@@ -927,8 +951,7 @@ class TaskAgent:
         old_effective: str = self._current_gateway_id()
 
         self.session.gateway_name = target
-        gateway_changed: bool = old_effective != self._current_gateway_id()
-        if gateway_changed:
+        if old_effective != self._current_gateway_id():
             self.session.history_epoch += 1
 
         try:
@@ -963,8 +986,7 @@ class TaskAgent:
 
         # 分叉点回退到摘要偏移之前时清空旧摘要并重置剪枝水位，避免后置水位误伤前缀历史
         reset_watermarks: bool = bool(self.session.summary and prefix_len < self.session.offset)
-        keep_summary: bool = bool(self.session.summary) and not reset_watermarks
-        new_summary, new_offset = (self.session.summary, self.session.offset) if keep_summary else ("", 1)
+        new_summary, new_offset = ("", 1) if reset_watermarks else (self.session.summary, self.session.offset)
         new_name: str = (name or "").strip() or f"{self.session.name or '默认会话'} (分支)"
         effective_save: bool = self.save if save is None else save
         # 未显式覆写时继承父路径边界，但剥离父 spill_dir 使分支按新会话 ID 绑定独立溢写目录
@@ -982,9 +1004,11 @@ class TaskAgent:
             summary=new_summary, offset=new_offset, reasoning_effort=self.session.reasoning_effort,
             history_epoch=self.session.history_epoch + 1, parent_id=self.session.id, cwd=self.session.cwd,
         )
+        # 带项目来源的分支先确定新根和授权状态，再首次落盘。
         child: TaskAgent = self.engine.agent_class(
             self.engine, self.profile, new_session,
-            save=effective_save, approve=self.approve, ask_handler=self.ask_handler, path_policy=effective_path_policy,
+            save=effective_save and self.session.project_source is None,
+            approve=self.approve, ask_handler=self.ask_handler, path_policy=effective_path_policy,
             on_subagent_progress=self.on_subagent_progress,
         )
         child.background_approval = self.background_approval
@@ -992,7 +1016,7 @@ class TaskAgent:
             child._pruned_until_index = min(self._pruned_until_index, prefix_len)
             child._pruned_attachments_until_index = min(self._pruned_attachments_until_index, prefix_len)
             child._usage_valid_from = min(self._usage_valid_from, prefix_len)
-            anchor: _SummaryAnchor | None = self._summary_anchor
+            anchor: SummaryAnchor | None = self._summary_anchor
             if (
                 anchor is not None
                 and anchor.matches(new_summary, new_offset)
@@ -1004,6 +1028,8 @@ class TaskAgent:
                 child._summary_anchor = child._infer_summary_anchor()
 
         try:
+            self._inherit_project(child)
+            child.save = effective_save
             child.save_session()
         except BaseException:
             child.close()
@@ -1011,6 +1037,21 @@ class TaskAgent:
 
         self.engine._register_agent(child)
         return child
+
+    def _inherit_project(self, child: "TaskAgent") -> None:
+        if (source := self.session.project_source) is None:
+            return
+
+        # 只有明确跨工作区才解除继承。冷分叉缺少路径策略时仍要核验原来源。
+        policy = child.path_policy
+        if policy and policy.cwd != Path(source.root):
+            child._usage_valid_from = len(child.messages)
+            if child.session.cwd:
+                child.session.cwd = str(policy.cwd)
+        else:
+            child.session.project_source = source
+            if self._project_snapshot:
+                child.bind_project_instructions(self._project_snapshot)
 
     def compact(self, *, usage: Usage | None = None) -> tuple[bool, str | None]:
         """空闲态手动触发上下文滚动摘要压缩，返回 `(是否已压缩, 失败告警)`。"""
@@ -1067,6 +1108,11 @@ class TaskAgent:
 
     def _prepare_turn(self) -> None:
         """在首次请求或手动压缩前校验会话版本并独占执行权。"""
+        if self._project_snapshot:
+            self._project_snapshot.validate(self)
+        elif self.session.project_source:
+            raise ValueError("请重新加载 AGENTS.md 或显式关闭项目指令")
+
         if self.save:
             self.lease.start(self.storage_revision)
 
@@ -1074,9 +1120,12 @@ class TaskAgent:
         if "search_history" in self.profile.tools and isinstance(
             self.engine.get_local_tool("search_history"), _HistoryTool
         ):
-            self.log_content = False
-            if isinstance(self._tracer, LogTracer):
-                self._tracer.include_content = False
+            self._disable_content_log()
+
+    def _disable_content_log(self) -> None:
+        self.log_content = False
+        if isinstance(self._tracer, LogTracer):
+            self._tracer.include_content = False
 
     def _append_user_message(self, message: Message) -> None:
         """提交轮首输入或转向消息，保存失败时回滚内存追加。"""
@@ -1107,7 +1156,7 @@ class TaskAgent:
         messages: list[Message] = self.session.messages
         return index > 1 and has_user_input(messages[index]) and bool(messages[index - 1].tool_results)
 
-    def _infer_summary_anchor(self) -> _SummaryAnchor | None:
+    def _infer_summary_anchor(self) -> SummaryAnchor | None:
         """会话加载时若存在切入某轮内部的摘要偏移，跳过工具后轮中转向并推导该轮原始用户起点。"""
         messages: list[Message] = self.session.messages
         offset: int = self.session.offset
@@ -1118,7 +1167,7 @@ class TaskAgent:
             return None
         for index in range(offset - 1, 0, -1):
             if has_user_input(messages[index]) and messages[index].content and not self._is_post_tool_steer(index):
-                return _SummaryAnchor(summary=self.session.summary, offset=offset, goal_index=index)
+                return SummaryAnchor(summary=self.session.summary, offset=offset, goal_index=index)
         return None
 
     def _ensure_system_message(self) -> None:
@@ -1163,18 +1212,16 @@ class TaskAgent:
 
     def _normalize_offset(self) -> None:
         """规范化摘要偏移量，避免请求窗口越界。"""
-        min_offset: int = 1
-        if not self.session.summary:
-            self.session.offset = min_offset
-            return
-        self.session.offset = min(max(self.session.offset, min_offset), len(self.session.messages))
+        self.session.offset = (
+            min(max(self.session.offset, 1), len(self.messages)) if self.session.summary else 1
+        )
 
     def _clamp_watermarks(self, limit: int) -> None:
         """将出站剪枝与压缩用量水位收缩到不超过给定消息长度上限。"""
         self._pruned_until_index = min(self._pruned_until_index, limit)
         self._pruned_attachments_until_index = min(self._pruned_attachments_until_index, limit)
         self._usage_valid_from = min(self._usage_valid_from, limit)
-        anchor: _SummaryAnchor | None = self._summary_anchor
+        anchor: SummaryAnchor | None = self._summary_anchor
         if anchor is not None and (anchor.offset >= limit or anchor.goal_index >= limit):
             self._summary_anchor = None
 
@@ -1184,6 +1231,8 @@ class TaskAgent:
         for index in range(len(self.session.messages) - 1, lower - 1, -1):
             message: Message = self.session.messages[index]
             if message.role == Role.ASSISTANT:
+                if self._project_snapshot and message.history_epoch != self.session.history_epoch:
+                    return 0
                 return message.usage.total_input_tokens
         return 0
 
@@ -1287,7 +1336,7 @@ class TaskAgent:
         request_model, request_epoch = self.session.model, self.session.history_epoch
         request: Request = Request(
             model=request_model,
-            messages=self._get_request_messages(),
+            messages=self._business_messages(),
             tool_schemas=tool_schemas,
             temperature=self.profile.temperature,
             max_tokens=self._resolve_max_tokens(model_info_cache),
@@ -1339,11 +1388,11 @@ class TaskAgent:
 
     def _can_replay_reasoning(self, msg: Message, current_gateway: str, current_model: str) -> bool:
         """判断历史 assistant 消息的原生推理块与思考文本是否可安全回放。"""
-        if msg.history_epoch != self.session.history_epoch:
-            return False
-        if msg.source_gateway and current_gateway and msg.source_gateway != current_gateway:
-            return False
-        return not (msg.source_model and current_model and msg.source_model != current_model)
+        return (
+            msg.history_epoch == self.session.history_epoch
+            and (not msg.source_gateway or not current_gateway or msg.source_gateway == current_gateway)
+            and (not msg.source_model or not current_model or msg.source_model == current_model)
+        )
 
     def _project_messages(self, messages: list[Message], *, start_index: int = 0) -> list[Message]:
         """对出站消息执行跨模型/跨 epoch 推理降级、空截断占位与出站剪枝投影（不改写持久化历史）。"""
@@ -1386,47 +1435,34 @@ class TaskAgent:
 
         return projected
 
-    def _format_summary_window_message(self, summary: str, offset: int) -> str:
-        """拼装摘要窗口首条提示文本，在活跃轮跨偏移时保留原始目标及已被跨过的最新轮中转向约束。"""
-        messages: list[Message] = self.session.messages
-        anchor: _SummaryAnchor | None = self._summary_anchor
-        goal_index: int | None = None
-        if anchor is not None and anchor.matches(summary, offset):
-            goal_index = anchor.goal_index
-        elif self.round_start < offset < len(messages) and self.round_prompt:
-            goal_index = self.round_start
-        if goal_index is None or not (0 < goal_index < offset < len(messages)):
-            return f"{SUMMARY_PREFIX}\n{summary}"
+    def _check_project_budget(self, tools: list[ToolSchema], cache: _ModelInfoCache) -> None:
+        """在提交用户输入前排除压缩历史也无法容纳的项目块。"""
+        if self._project_snapshot and (
+            model_info := self._resolve_model_info(cache, allow_list_models=bool(self.profile.compaction_ratio))
+        ):
+            fixed_tokens = estimate_request_tokens(self._business_messages(fixed_only=True), tools)
+            if (
+                model_info.context_window > 0
+                and fixed_tokens + self._resolve_max_tokens(cache) >= model_info.context_window
+            ):
+                raise ValueError("AGENTS.md 与系统提示、工具和输出预留已占满模型窗口，请精简文件或关闭项目指令")
 
-        goal_text: str = messages[goal_index].content
-        if not goal_text:
-            return f"{SUMMARY_PREFIX}\n{summary}"
-        if len(goal_text) > 4_000:
-            goal_text = f"{goal_text[:3_000]}\n...[已省略]...\n{goal_text[-1_000:]}"
-
-        sections: list[str] = [f"{SUMMARY_PREFIX}\n[当前任务原始目标]\n{goal_text}"]
-        skipped_steers: list[str] = [
-            msg.content.strip()
-            for msg in messages[goal_index + 1 : offset]
-            if has_user_input(msg) and msg.content.strip()
-        ]
-        if skipped_steers:
-            steer_block: str = "\n\n".join(skipped_steers[-3:])
-            if len(steer_block) > 4_000:
-                steer_block = f"{steer_block[:3_000]}\n...[已省略]...\n{steer_block[-1_000:]}"
-            sections.append(f"[最新轮中转向要求（优先级高于原始目标）]\n{steer_block}")
-        sections.append(f"[历史进展摘要]\n{summary}")
-        return "\n\n".join(sections)
+    def _business_messages(self, *, fixed_only: bool = False) -> list[Message]:
+        # 预算检查与实际请求共用项目块。压缩只能缩短历史，不能缩短系统提示和项目指令。
+        messages = [self.messages[0]] if fixed_only else self._get_request_messages()
+        return self._project_snapshot.attach(messages) if self._project_snapshot else messages
 
     def _get_request_messages(self) -> list[Message]:
-        """构造发送给模型的请求消息（含摘要窗口、安全降级与出站剪枝投影）。"""
+        """构造业务请求和标题生成共用的历史窗口，不含项目指令。"""
         messages: list[Message] = self.session.messages
         if not self.session.summary:
             return self._project_messages(messages)
 
         self._normalize_offset()
         offset: int = self.session.offset
-        summary_text: str = self._format_summary_window_message(self.session.summary, offset)
+        summary_text = format_summary_window(
+            messages, self.session.summary, offset, self._summary_anchor, self.round_start, self.round_prompt,
+        )
         summary_msg: Message = Message(role=Role.USER, content=summary_text)
         projected_tail: list[Message] = self._project_messages(messages[offset:], start_index=offset)
         return [messages[0], summary_msg, *projected_tail]
@@ -1586,7 +1622,7 @@ class TaskAgent:
         self.session.summary = summary
         self.session.offset = preserve_start
         self._summary_anchor = (
-            _SummaryAnchor(summary=summary, offset=preserve_start, goal_index=self.round_start)
+            SummaryAnchor(summary=summary, offset=preserve_start, goal_index=self.round_start)
             if self.round_start < preserve_start < len(self.session.messages) and self.round_prompt
             else None
         )
@@ -1635,30 +1671,34 @@ class TaskAgent:
     ) -> tuple[bool, str | None]:
         """按窗口预算或固定阈值执行主动滚动摘要（不改写历史前缀剪枝），返回 `(是否提交摘要, 失败告警)`。"""
         budget: CompactionBudget | None = None
-        if self.profile.compaction_ratio is not None:
-            model_info: ModelInfo | None = self._resolve_model_info(model_info_cache, allow_list_models=True)
-            if model_info is not None and model_info.context_window > 0:
-                budget = resolve_compaction_budget(
-                    self.engine, self.profile, self.session.gateway_name, self.session.model,
-                    model_info=model_info, reasoning_effort=self._resolve_reasoning_effort(),
-                )
-        # 步间主动压缩仅在配置了窗口比例且模型窗口已知时触发，保持纯 fixed_threshold 轮次边界语义
+        if self.profile.compaction_ratio and (
+            model_info := self._resolve_model_info(model_info_cache, allow_list_models=True)
+        ):
+            budget = resolve_compaction_budget(
+                self.engine, self.profile, self.session.gateway_name, self.session.model,
+                model_info=model_info, reasoning_effort=self._resolve_reasoning_effort(),
+            )
+
+        # 仅固定阈值时只在轮首压缩，步间检查需要已知的窗口预算。
         if in_active_round and budget is None:
             return False, None
 
-        fixed_threshold: int = self.profile.compaction_threshold
-        last_input_tokens: int = self._last_input_tokens()
-        if budget is None:
-            if fixed_threshold <= 0 or last_input_tokens <= fixed_threshold:
+        threshold = self.profile.compaction_threshold
+        if budget:
+            threshold = min(budget.threshold, threshold) if threshold > 0 else budget.threshold
+        if self._project_snapshot and 0 < threshold <= estimate_request_tokens(
+            self._business_messages(fixed_only=True), tool_schemas or [],
+        ):
+            return False, "AGENTS.md 与固定提示已达到压缩阈值，请精简文件或调高阈值"
+
+        # 比例预算达到阈值即触发。仅配固定阈值时，上次实际用量必须超过阈值。
+        last_input_tokens = self._last_input_tokens()
+        if budget:
+            estimated_tokens = estimate_request_tokens(self._business_messages(), tool_schemas or [])
+            if max(last_input_tokens, estimated_tokens) < threshold:
                 return False, None
-        else:
-            schemas: list[ToolSchema] = tool_schemas if tool_schemas is not None else []
-            estimated_tokens: int = estimate_request_tokens(self._get_request_messages(), schemas)
-            effective_threshold: int = (
-                min(budget.threshold, fixed_threshold) if fixed_threshold > 0 else budget.threshold
-            )
-            if max(last_input_tokens, estimated_tokens) < effective_threshold:
-                return False, None
+        elif threshold <= 0 or last_input_tokens <= threshold:
+            return False, None
 
         # 在历史用户轮平衡边界生成滚动摘要；单轮长任务步间无更早轮次时回退至本轮早期工具步
         retain_tokens: int | None = budget.retain_tokens if budget is not None else None

@@ -96,6 +96,10 @@ VNAG 的 ACP v1 服务端拒绝同会话并发 `session/prompt`。上一轮仍�
 
 恢复旧会话时，`session/list` 只返回记录了绝对 `cwd` 的会话，0.9.1 创建的会话没有这个字段，不会出现在 ACP 列表里。
 
+## 管理项目指令
+
+客户端通过 `session/set_config_option` 操作会话配置 `project_instructions`。仅在用户信任当前工作目录并同意向所选模型发送根文件 `AGENTS.md` 时选择 `on`。恢复后若状态为 `pending`，用 `on` 核验原版，或用 `off` 解除绑定。核对新版后可选择 `replace` 授权采用当前文件。启用期间切换模型或网关需先关闭。
+
 ## 关键帧：Demo 的三次往返
 
 | 序号 | 客户端发送 | 服务端回复 |

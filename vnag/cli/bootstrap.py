@@ -12,6 +12,7 @@ from ..compaction import resolve_model_info
 from ..engine import AgentEngine, TaskManager
 from ..gateway import BaseGateway, sanitize_diagnostic
 from ..gateways import get_gateway_class, get_gateway_names
+from ..instructions import ProjectInstructions
 from ..mcp import McpServerConfig
 from ..object import ModelInfo, Profile, Session, SessionMeta, ToolCall
 from ..policy import (
@@ -336,6 +337,21 @@ def apply_agent_overrides(
         and not is_valid_reasoning_effort(engine, target_gateway, target_model, agent.session.reasoning_effort)
     ):
         agent.set_reasoning_effort(None)
+
+
+def configure_project_instructions(
+    agent: TaskAgent, enabled: bool | None, *, replace: bool = False,
+) -> None:
+    """按显式选择加载或解除快照。未指定时保留当前状态，不访问工作目录。"""
+    if enabled is None:
+        return
+
+    try:
+        snapshot = ProjectInstructions.load(agent) if enabled else None
+    except OSError as exc:
+        raise ValueError(f"无法载入工作区 AGENTS.md：{exc}") from exc
+
+    agent.bind_project_instructions(snapshot, replace=replace)
 
 
 def bootstrap_engine(

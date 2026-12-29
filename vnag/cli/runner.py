@@ -28,6 +28,7 @@ from ..tracer import setup_logging
 from .bootstrap import (
     apply_agent_overrides,
     bootstrap_engine,
+    configure_project_instructions,
     is_read_only_tool_call,
     is_workspace_edit_tool_call,
     resolve_home_dir_arg,
@@ -348,6 +349,7 @@ def run_headless_cli(
     permission_mode: PermissionMode = "read_only",
     output_format: OutputFormat = "text",
     save: bool = True,
+    project_instructions: bool | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
@@ -404,22 +406,15 @@ def run_headless_cli(
                 agent.save = save
                 agent.approve = approve_fn
                 agent.ask_handler = _reject_headless_ask
-                apply_agent_overrides(
-                    engine,
-                    agent,
-                    home_dir=resolved_home,
-                    explicit_gateway=gateway,
-                    explicit_model=model,
-                    explicit_reasoning=reasoning,
-                    primary_gateway=primary_gateway,
-                )
+                _check_project_resume(agent, project_instructions)
+                selected_model = model
             else:
                 selected_profile: Profile = resolve_initial_profile(
                     engine,
                     home_dir=resolved_home,
                     explicit_profile=profile,
                 )
-                selected_model: str = resolve_initial_model(
+                selected_model = resolve_initial_model(
                     engine,
                     home_dir=resolved_home,
                     explicit_gateway=gateway,
@@ -436,17 +431,20 @@ def run_headless_cli(
                     path_policy=policy,
                 )
                 agent.session.cwd = str(resolved_cwd)
-                apply_agent_overrides(
-                    engine,
-                    agent,
-                    home_dir=resolved_home,
-                    explicit_model=selected_model,
-                    explicit_reasoning=reasoning,
-                    primary_gateway=primary_gateway,
-                )
-                if save:
-                    agent.save = True
-                    agent.save_session()
+
+            configure_project_instructions(agent, project_instructions)
+            apply_agent_overrides(
+                engine,
+                agent,
+                home_dir=resolved_home,
+                explicit_gateway=gateway if resumed_agent is not None else "",
+                explicit_model=selected_model,
+                explicit_reasoning=reasoning,
+                primary_gateway=primary_gateway,
+            )
+            if resumed_agent is None and save:
+                agent.save = True
+                agent.save_session()
 
             result: HeadlessResult = run_headless_agent(
                 agent,
@@ -466,6 +464,12 @@ def run_headless_cli(
             if engine is not None:
                 with suppress(Exception):
                     engine.close()
+
+
+def _check_project_resume(agent: TaskAgent, enabled: bool | None) -> None:
+    """无头续接没有交互确认入口，必须由调用方选择核验或解除绑定。"""
+    if enabled is None and agent.session.project_source is not None and agent.project_instructions is None:
+        raise ValueError("该会话曾启用 AGENTS.md，请使用 --project-instructions 重新核验或 --no-project-instructions 解除绑定")
 
 
 def _write_stderr(stream: TextIO, message: str) -> None:

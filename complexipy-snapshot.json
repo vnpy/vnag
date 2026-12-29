@@ -71,7 +71,7 @@
       },
       {
         "name": "TaskAgent::_maybe_compact_session",
-        "complexity": 21
+        "complexity": 20
       },
       {
         "name": "TaskAgent::invoke",
@@ -91,7 +91,7 @@
       },
       {
         "name": "TaskAgent::stream",
-        "complexity": 176
+        "complexity": 167
       }
     ]
   },

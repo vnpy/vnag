@@ -93,6 +93,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="无头模式下不落盘保存会话文件",
     )
+
+    # 未传参数时保留 None，续接会话时须区分未选择和明确关闭。
+    project_group = parser.add_mutually_exclusive_group()
+    project_group.add_argument(
+        "--project-instructions",
+        action="store_const",
+        const=True,
+        help="信任当前工作区的 AGENTS.md，并将其用于本次会话的模型请求",
+    )
+    project_group.add_argument(
+        "--no-project-instructions",
+        dest="project_instructions",
+        action="store_const",
+        const=False,
+        help="解除本次会话的 AGENTS.md 绑定",
+    )
+
     parser.add_argument(
         "-V",
         "--version",
@@ -170,6 +187,7 @@ def main(argv: list[str] | None = None, *, force_tui: bool = False) -> None:
             permission_mode=effective_headless_mode,
             output_format=cast(OutputFormat, args.output),
             save=not bool(args.no_save),
+            project_instructions=cast(bool | None, args.project_instructions),
         )
         if exit_code != 0:
             raise SystemExit(exit_code)
@@ -198,4 +216,5 @@ def main(argv: list[str] | None = None, *, force_tui: bool = False) -> None:
         session_id=session_id,
         continue_last=continue_last,
         permission_mode=effective_tui_mode,
+        project_instructions=cast(bool | None, args.project_instructions),
     )

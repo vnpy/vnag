@@ -22,6 +22,7 @@ from ..agent import TaskAgent
 from ..cli.bootstrap import (
     apply_agent_overrides,
     bootstrap_engine,
+    configure_project_instructions,
     resolve_home_dir_arg,
     resolve_initial_model,
     resolve_initial_profile,
@@ -60,7 +61,7 @@ from .modals import (
     PickerModal,
     PickerOption,
 )
-from .handlers import dispatch_slash_command
+from .handlers import dispatch_slash_command, notify_project_instructions
 from .session import BackgroundTaskFinished, SessionHooks
 from .status import ActivityBar, StatusBar, TodoBar
 from .widgets import (
@@ -1261,7 +1262,6 @@ class VnagApp(App[None]):
         self.query_one("#todo-bar", TodoBar).set_todos(todos)
         if not entries:
             await self._mount_welcome()
-            return
 
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         for entry in entries:
@@ -1288,6 +1288,7 @@ class VnagApp(App[None]):
                     self._tool_cards[card.card_id] = card
                     await scroll.mount(card)
 
+        await notify_project_instructions(self, only_bound=True)
         self.call_after_refresh(scroll.scroll_end, animate=False)
 
     async def _mount_welcome(self) -> None:
@@ -1429,9 +1430,10 @@ def run_tui(
     session_id: str = "",
     continue_last: bool = False,
     permission_mode: TuiPermissionMode = "auto_edits",
+    project_instructions: bool | None = None,
 ) -> None:
     """无头引导多网关引擎并启动全屏 Textual TUI（支持 `--continue`/`--resume` 续接与安全收尾）。"""
-    # 1. 关闭控制台日志并引导多网关引擎
+    # 关闭控制台日志，避免干扰全屏终端。
     setup_logging(enable_console=False)
     resolved_home: Path = resolve_home_dir_arg(home_dir)
     resolved_cwd: Path = cwd.resolve() if cwd is not None else Path.cwd().resolve()
@@ -1451,7 +1453,7 @@ def run_tui(
 
     app: VnagApp | None = None
     try:
-        # 2. 续接既有会话或按 CLI 参数与默认配置创建新会话
+        # 只为新会话解析默认模型。续接时由显式参数决定是否覆盖原模型。
         try:
             agent = resolve_resumed_agent(
                 engine,
@@ -1463,23 +1465,14 @@ def run_tui(
                 path_policy=policy,
                 cwd=resolved_cwd,
             )
-            if agent is not None:
-                apply_agent_overrides(
-                    engine,
-                    agent,
-                    home_dir=resolved_home,
-                    explicit_gateway=gateway,
-                    explicit_model=model,
-                    explicit_reasoning=reasoning,
-                    primary_gateway=primary_gateway,
-                )
-            else:
+
+            if agent is None:
                 selected_profile: Profile = resolve_initial_profile(
                     engine,
                     home_dir=resolved_home,
                     explicit_profile=profile,
                 )
-                selected_model: str = resolve_initial_model(
+                model = resolve_initial_model(
                     engine,
                     home_dir=resolved_home,
                     explicit_gateway=gateway,
@@ -1493,21 +1486,25 @@ def run_tui(
                     gateway_name=primary_gateway,
                     path_policy=policy,
                 )
-                apply_agent_overrides(
-                    engine,
-                    agent,
-                    home_dir=resolved_home,
-                    explicit_model=selected_model,
-                    explicit_reasoning=reasoning,
-                    primary_gateway=primary_gateway,
-                )
+
+            configure_project_instructions(agent, project_instructions)
+            apply_agent_overrides(
+                engine,
+                agent,
+                home_dir=resolved_home,
+                explicit_gateway=gateway,
+                explicit_model=model,
+                explicit_reasoning=reasoning,
+                primary_gateway=primary_gateway,
+            )
+            if not agent.save:
                 agent.save = True
                 agent.save_session()
         except (RuntimeError, ValueError) as exc:
             sys.stderr.write(f"[vnag] {exc}\n")
             raise SystemExit(EXIT_USAGE) from None
 
-        # 3. 卸载时发送取消信号，退出全屏模式后再等待后台清理。
+        # 卸载时发送取消信号，退出全屏模式后再等待后台清理。
         app = VnagApp(
             engine=engine,
             agent=agent,

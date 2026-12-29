@@ -46,11 +46,14 @@ from .config import (
     PLAN_MODE_EXIT_NOTICE,
     PLAN_MODE_SUFFIX,
     PROFILE_CONFIG_ID,
+    PROJECT_INSTRUCTIONS_CONFIG_ID,
     REASONING_CONFIG_ID,
     VALID_PERMISSION_MODES,
     PermissionMode,
     SessionMode,
+    apply_project_instructions_option,
     build_config_options,
+    build_project_instructions_option,
     derive_session_profile,
 )
 from .bridge import mount_session_mcp
@@ -413,6 +416,8 @@ class AcpSession:
                     self._apply_permission_option_locked(value)
                 elif config_id == PROFILE_CONFIG_ID:
                     self._apply_profile_option_locked(value)
+                elif config_id == PROJECT_INSTRUCTIONS_CONFIG_ID:
+                    apply_project_instructions_option(self.agent, value)
                 else:
                     raise AcpRpcError(INVALID_PARAMS, f"未知的配置项: {config_id}")
 
@@ -621,6 +626,9 @@ class AcpSession:
             })
             return None
 
+        if self.agent.session.project_source is not None and self.agent.project_instructions is None:
+            raise AcpRpcError(INVALID_PARAMS, "请先在会话配置中启用或关闭项目指令（AGENTS.md）")
+
         prompt_text, attachments = self._admit_prompt_blocks(prompt_blocks)
 
         with self._turn_lock:
@@ -695,6 +703,7 @@ class AcpSession:
         )
         self._model_choice_map = choice_map
         self._valid_efforts = valid_efforts
+        options.append(build_project_instructions_option(self.agent))
         return options
 
     # 以下 _apply_*_option_locked 方法须在持有 `_config_lock -> _turn_lock` 且无在途轮次时调用
@@ -706,6 +715,9 @@ class AcpSession:
             raise AcpRpcError(INVALID_PARAMS, f"未知的模型选项: {value}")
 
         target_gateway, target_model = route
+        if self.agent.project_instructions is not None and route != (self._effective_gateway_name(), self.agent.model):
+            raise AcpRpcError(INVALID_PARAMS, "请先关闭项目指令（AGENTS.md），再切换模型或网关")
+
         # 同值重设保持严格幂等，避免重复递增 history_epoch 破坏缓存与推理签名
         if target_gateway != self._effective_gateway_name():
             self.agent.set_gateway(target_gateway)
