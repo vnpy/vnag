@@ -149,7 +149,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         tokens_validator = QtGui.QIntValidator(1, 10_000_000)
         tokens_validator.setLocale(c_locale)
         self.tokens_line.setValidator(tokens_validator)
-        self.tokens_line.setPlaceholderText("留空不限制")
+        self.tokens_line.setPlaceholderText("留空按模型自动设置")
 
         self.iterations_spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
         self.iterations_spin.setRange(1, 1000)

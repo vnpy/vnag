@@ -59,8 +59,8 @@ ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024  # 单个工具结果附件的保�
 # 上下文窗口预算与默认输出上限
 MAX_HEADROOM_TOKENS: Final[int] = 32_768  # 安全余量 token 封顶，避免超长窗口过早压缩
 DEFAULT_RETAIN_RATIO: Final[float] = 0.16  # 压缩后尾部原文默认保留占可用预算比例
-DEFAULT_MAX_TOKENS: Final[int] = 16_384  # 模型未声明输出上限时的保守默认 max_tokens
-DEFAULT_MAX_TOKENS_CAP: Final[int] = 32_768  # 自动推导 max_tokens 的软封顶，防单轮过度预留
+DEFAULT_MAX_TOKENS: Final[int] = 65_536  # 模型未声明输出上限时的默认 max_tokens
+DEFAULT_MAX_TOKENS_CAP: Final[int] = DEFAULT_MAX_TOKENS  # 自动推导输出预算的软上限
 DEFAULT_THINKING_TEXT_HEADROOM: Final[int] = 8_192  # 固定思考预算之上额外为正文预留的最小 token 空间
 
 
@@ -222,17 +222,23 @@ def is_positive_int(value: Any) -> TypeGuard[int]:
 
 
 def resolve_max_tokens(profile: Profile, model_info: ModelInfo | None = None, *, thinking_budget: int | None = None) -> int:
-    """统一解析输出 Token 预算：显式配置优先，自动路径封顶 32768 并为固定思考预算留足正文空间。"""
+    """显式配置优先，自动输出预算兼顾模型限制、固定思考和输入空间。"""
     if is_positive_int(profile.max_tokens):
         return profile.max_tokens
 
-    max_output: int = model_info.max_output_tokens if model_info is not None and model_info.max_output_tokens > 0 else 0
-    base: int = min(max_output, DEFAULT_MAX_TOKENS_CAP) if max_output > 0 else DEFAULT_MAX_TOKENS
+    max_output: int = model_info.max_output_tokens if model_info else 0
+    budget: int = DEFAULT_MAX_TOKENS_CAP if max_output > 0 else DEFAULT_MAX_TOKENS
+    thinking: int = thinking_budget if is_positive_int(thinking_budget) else 0
+    if budget <= thinking:
+        budget = thinking + DEFAULT_THINKING_TEXT_HEADROOM
 
-    if is_positive_int(thinking_budget) and base <= thinking_budget:  # 固定思考预算吃满默认上限时，抬高预算保证正文空间
-        desired: int = thinking_budget + DEFAULT_THINKING_TEXT_HEADROOM
-        return min(max_output, desired) if max_output > 0 else desired
-    return base
+    # 先扣除固定思考，再为输入保留剩余窗口的一半，最多预留 32K。
+    window: int = model_info.context_window if model_info else 0
+    if window > 0:
+        remaining: int = window - thinking if thinking < window else window
+        input_reserve: int = min(remaining, DEFAULT_MAX_TOKENS) // 2
+        budget = min(budget, window - input_reserve)
+    return min(max_output, budget) if max_output > 0 else budget
 
 
 def resolve_thinking_budget(

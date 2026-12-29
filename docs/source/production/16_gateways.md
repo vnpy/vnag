@@ -67,7 +67,13 @@ agent.set_gateway("fast_gw")                # 切回，持久化到 Session.gate
 2. `Profile.reasoning_effort`；
 3. 都为空时传 `None`，由网关使用自己的默认值（如 `connect_*.json` 里的 `reasoning_effort`）。
 
-`max_tokens` 的规则（`resolve_max_tokens`）：`Profile.max_tokens` 为正整数时直接使用；否则取模型声明的 `max_output_tokens` 与 32,768 的较小值，模型未声明时用 16,384；固定思考预算吃满上限时再为正文额外预留空间。Anthropic 协议要求必须给出 `max_tokens`，这条规则保证它总有值。
+`Profile.max_tokens` 留空时，智能体默认给每次请求 **65,536 个输出 token（64K）**。普通回复、工具调用后的下一步、标题和摘要都使用 `resolve_max_tokens()` 计算预算。显式设置正整数时直接使用该值。
+
+- 模型声明的 `max_output_tokens` 更低时，自动预算受该值限制。例如 `deepseek-flash` 默认使用 65,536，`deepseek-chat` 使用 8,192。模型未声明上限时仍按 65,536 计算。如果服务端实际限制更低，请显式设置 `max_tokens`。
+- 固定思考预算达到默认上限时，自动预算会尝试再为正文留出 8,192 个 token，仍受模型上限和上下文窗口约束。
+- 已知窗口时，扣除固定思考预算后，为输入保留剩余空间的一半，最多保留 32,768 个 token。例如窗口为 65,536 且未启用固定思考时，自动输出最多使用 32,768 个 token。
+
+直接调用 `AnthropicGateway` 时，调用方仍须提供正整数 `Request.max_tokens`。
 
 ### 思考文本的来源
 

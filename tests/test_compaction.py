@@ -193,7 +193,8 @@ def test_stream_keeps_original_behavior_when_compaction_disabled() -> None:
     ]
 
 
-def test_compaction_summarizes_old_messages_and_injects_summary() -> None:
+@pytest.mark.parametrize("max_tokens", [None, 2_048])
+def test_compaction_summarizes_old_messages_and_injects_summary(max_tokens: int | None) -> None:
     engine, gw = _create_compaction_engine()
     profile = Profile(
         name="助手",
@@ -201,7 +202,7 @@ def test_compaction_summarizes_old_messages_and_injects_summary() -> None:
         tools=[],
         compaction_threshold=5,
         compaction_turns=1,
-        max_tokens=2048,
+        max_tokens=max_tokens,
     )
     session = Session(
         id="session-2",
@@ -245,7 +246,8 @@ def test_compaction_summarizes_old_messages_and_injects_summary() -> None:
         "最新问题",
     ]
     assert str(COMPACTION_MAX_TOKENS) in gw.requests[0].messages[-1].content
-    assert gw.requests[0].max_tokens == profile.max_tokens
+    expected_max_tokens = 65_536 if max_tokens is None else max_tokens
+    assert [request.max_tokens for request in gw.requests] == [expected_max_tokens, expected_max_tokens]
 
 
 def test_tool_result_message_is_compacted_with_previous_turn() -> None:
@@ -582,7 +584,7 @@ def test_generate_title_uses_lowest_reasoning_effort_and_skips_tool_results() ->
     assert agent.generate_title(max_length=12) == "标题A"
     req_known: Request = gw.requests[0]
     assert req_known.reasoning_effort == "off"
-    assert req_known.max_tokens == 32_768
+    assert req_known.max_tokens == 64_000
     assert all("超大日志" not in msg.content for msg in req_known.messages)
     assert [msg.content for msg in req_known.messages[:-1]] == ["系统提示词", "分析回测收益", "回测年化 18%"]
 

@@ -358,16 +358,39 @@ def test_anthropic_gateway_missing_or_nonpositive_max_tokens_fails_loudly(
     try:
         agent.set_model("claude-sonnet-4-6")
         assert agent.invoke("你好").content == "默认预算成功"
-        assert sdk_calls[-1]["max_tokens"] == 32_768
+        assert sdk_calls[-1]["max_tokens"] == 65_536
 
         assert agent.generate_title() == "默认预算成功"
-        assert sdk_calls[-1]["max_tokens"] == 32_768
+        assert sdk_calls[-1]["max_tokens"] == 65_536
 
         agent.set_model("custom-unlisted-claude")
         assert agent.invoke("未知模型").content == "默认预算成功"
-        assert sdk_calls[-1]["max_tokens"] == 16_384
+        assert sdk_calls[-1]["max_tokens"] == 65_536
     finally:
         agent.close()
+
+
+@pytest.mark.parametrize(
+    ("window", "output_limit", "expected"),
+    [
+        (32_768, 0, 16_384),
+        (65_536, 0, 32_768),
+        (65_537, 65_536, 32_769),
+        (65_536, 8_192, 8_192),
+        (128_000, 0, 65_536),
+    ],
+)
+def test_auto_output_preserves_input_and_compaction_budget(
+    tmp_path: Path, window: int, output_limit: int, expected: int,
+) -> None:
+    profile = Profile(name="自动预算", prompt="系统", tools=[], compaction_ratio=0.8)
+    info = ModelInfo(id="test", context_window=window, max_output_tokens=output_limit)
+    engine = AgentEngine(_ScriptedGateway(streams=[]), home_dir=tmp_path / "home")
+    assert resolve_max_tokens(profile, info) == expected
+    budget = resolve_compaction_budget(engine, profile, "", info.id, model_info=info)
+    assert budget is not None and budget.reserved_output == expected
+    assert 0 < budget.threshold <= window - expected
+    assert resolve_summary_budget(engine, profile, "", info.id, model_info=info) == window - expected
 
 
 def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
@@ -375,7 +398,7 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
 ) -> None:
     profile_none = Profile(name="无显式上限", prompt="系统", tools=[], compaction_ratio=0.8)
     profile_explicit = Profile(
-        name="显式上限", prompt="系统", tools=[], max_tokens=65_536, compaction_ratio=0.8
+        name="显式上限", prompt="系统", tools=[], max_tokens=72_000, compaction_ratio=0.8
     )
     profile_nonpositive = Profile(name="非法零上限", prompt="系统", tools=[], max_tokens=0)
 
@@ -384,15 +407,18 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
     zero_out_info = ModelInfo(id="zero-out", context_window=128_000, max_output_tokens=0)
     out_only_info = ModelInfo(id="out-only", context_window=0, max_output_tokens=6_000)
 
-    assert resolve_max_tokens(profile_explicit, small_info) == 65_536
-    assert resolve_max_tokens(profile_explicit, None) == 65_536
+    assert resolve_max_tokens(profile_explicit, small_info) == 72_000
+    assert resolve_max_tokens(profile_explicit, None) == 72_000
     assert resolve_max_tokens(profile_none, small_info) == 8_192
-    assert resolve_max_tokens(profile_none, large_info) == 32_768
-    assert resolve_max_tokens(profile_none, zero_out_info) == 16_384
+    assert resolve_max_tokens(profile_none, large_info) == 65_536
+    assert resolve_max_tokens(profile_none, zero_out_info) == 65_536
     assert resolve_max_tokens(profile_none, out_only_info) == 6_000
-    assert resolve_max_tokens(profile_none, None) == 16_384
+    assert resolve_max_tokens(profile_none, None) == 65_536
     assert resolve_max_tokens(profile_nonpositive, small_info) == 8_192
-    assert resolve_max_tokens(profile_nonpositive, None) == 16_384
+    assert resolve_max_tokens(profile_nonpositive, None) == 65_536
+    assert resolve_max_tokens(profile_none, large_info, thinking_budget=65_536) == 73_728
+    thinking_info = ModelInfo(id="fixed-thinking", context_window=65_536)
+    assert 32_768 < resolve_max_tokens(profile_none, thinking_info, thinking_budget=32_768) < 65_536
 
     # 验证 TaskAgent 请求构造与 compaction 预算解析使用完全相同的输出预算规则
     gw = _ScriptedGateway(
@@ -413,16 +439,17 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
 
     budget_large = resolve_compaction_budget(engine, profile_none, "", "deepseek-v4-pro")
     assert budget_large is not None
-    assert budget_large.reserved_output == 32_768
+    assert budget_large.reserved_output == 65_536
+    assert budget_large.threshold == 800_000
     assert resolve_summary_budget(engine, profile_none, "", "deepseek-v4-pro") == (
-        1_000_000 - 32_768
+        1_000_000 - 65_536
     )
 
     budget_explicit = resolve_compaction_budget(engine, profile_explicit, "", "deepseek-v4-pro")
     assert budget_explicit is not None
-    assert budget_explicit.reserved_output == 65_536
+    assert budget_explicit.reserved_output == 72_000
     assert resolve_summary_budget(engine, profile_explicit, "", "deepseek-v4-pro") == (
-        1_000_000 - 65_536
+        1_000_000 - 72_000
     )
 
     assert resolve_compaction_budget(engine, profile_none, "", "out-only-model") is None
@@ -441,10 +468,10 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
         agent.close()
 
     assert [req.max_tokens for req in gw.requests] == [
-        32_768,
+        65_536,
         8_192,
         6_000,
-        16_384,
+        65_536,
     ]
 
 
@@ -1307,30 +1334,30 @@ def test_anthropic_legacy_thinking_budget_and_date_suffix_catalog_defaults(
     auto_profile = Profile(name="自动思考", prompt="系统", tools=[], compaction_ratio=0.8)
     agent = engine.create_agent(auto_profile, save=False)
     try:
-        # claude-sonnet-4-5 + max (budget=32768) -> 自动预算 40960 (> 32768, <= 64000)
+        # max 档的思考预算为 32,768，输出预算取目录上限 64,000。
         agent.set_model("claude-sonnet-4-5")
         agent.set_reasoning_effort("max")
         assert agent.invoke("深度推理").content == "思考成功"
-        assert sdk_calls[-1]["max_tokens"] == 40_960
+        assert sdk_calls[-1]["max_tokens"] == 64_000
         assert sdk_calls[-1]["thinking"] == {"type": "enabled", "budget_tokens": 32_768}
 
         budget = resolve_compaction_budget(
             engine, auto_profile, "", "claude-sonnet-4-5", reasoning_effort="max"
         )
-        assert budget is not None and budget.reserved_output == 40_960
+        assert budget is not None and budget.reserved_output == 64_000
 
-        # claude-sonnet-4-5-20250929 + high (budget=16384) -> 命中目录，自动预算 32768 (> 16384)
+        # 带日期的模型沿用目录上限，high 档仍有 16,384 思考预算。
         agent.set_model("claude-sonnet-4-5-20250929")
         agent.set_reasoning_effort("high")
         assert agent.invoke("日期模型高推理").content == "思考成功"
-        assert sdk_calls[-1]["max_tokens"] == 32_768
+        assert sdk_calls[-1]["max_tokens"] == 64_000
         assert sdk_calls[-1]["thinking"] == {"type": "enabled", "budget_tokens": 16_384}
 
-        # 未知旧代际模型 + high (budget=16384) -> 自动留足正文空间 24576 (> 16384)
+        # 未知旧代际模型使用默认 65,536 输出预算，high 档有足够空间生成正文。
         agent.set_model("claude-3-7-sonnet-custom")
         agent.set_reasoning_effort("high")
         assert agent.invoke("未知旧代际").content == "思考成功"
-        assert sdk_calls[-1]["max_tokens"] == 24_576
+        assert sdk_calls[-1]["max_tokens"] == 65_536
         assert sdk_calls[-1]["thinking"] == {"type": "enabled", "budget_tokens": 16_384}
     finally:
         agent.close()
@@ -1388,7 +1415,7 @@ def test_complementary_model_info_merge_anthropic_max_tokens_and_zero_network_no
         assert agent_net.invoke("普通提问").content == "普通回复"
         assert agent_net.generate_title() == "标题"
         assert gw_net.list_models_calls == 0
-        assert [r.max_tokens for r in gw_net.requests] == [16_384, 16_384]
+        assert [r.max_tokens for r in gw_net.requests] == [65_536, 65_536]
 
         # 一旦引擎已主动缓存 list_models()，普通推理零网络复用缓存中的 max_output_tokens
         eng_net.list_models()
@@ -1433,7 +1460,7 @@ def test_max_tokens_rejects_bool_and_uninitialized_anthropic_fails_loudly_first(
 
     # model_construct 绕过构造校验时，resolve_max_tokens 与 AnthropicGateway 同样拒绝 bool
     constructed_profile = Profile.model_construct(name="p", prompt="s", tools=[], max_tokens=True)
-    assert resolve_max_tokens(constructed_profile, None) == 16_384
+    assert resolve_max_tokens(constructed_profile, None) == 65_536
 
     # 2. 未初始化的 AnthropicGateway：非法/缺失 max_tokens 优先抛 ValueError；合法 max_tokens 保留未初始化行为
     uninit_gw = mod.AnthropicGateway()

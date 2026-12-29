@@ -328,13 +328,13 @@ def test_bedrock_gateway_bad_json_length_truncation_sort_and_budget(
         assert gw.resolve_thinking_budget("us.anthropic.claude-opus-4-5", "medium") == 20_000
         gw.thinking_mode = "enabled"
 
-        # 未知输出上限的旧 Claude 在 TaskAgent 中自动抬升 max_tokens（20000 + 8192 = 28192）
+        # 未知输出上限的旧 Claude 使用默认 65,536，覆盖 20,000 思考预算。
         eng_budget = AgentEngine(gw, home_dir=tmp_path / "br_budget")
         eng_budget.init()
         ag_budget = eng_budget.create_agent(Profile(name="br", prompt="系统", tools=[]), save=False)
         ag_budget.set_model("us.anthropic.claude-3-7-custom")
         try:
-            assert ag_budget._resolve_max_tokens() == 28_192
+            assert ag_budget._resolve_max_tokens() == 65_536
         finally:
             ag_budget.close()
 
@@ -730,7 +730,7 @@ def test_gemini_safety_empty_finish_reason_and_thinking_budget(
     ) as gem_mod:
         gw = gem_mod.GeminiGateway()
 
-        # 1. resolve_thinking_budget 与未知新 Gemini 型号 max_tokens 抬升（24576 + 8192 = 32768）
+        # 1. 未知 Gemini 型号使用 65,536 输出预算，high 档有 24,576 思考预算。
         assert gw.resolve_thinking_budget("gemini-3.5-pro-preview", "low") == 1024
         assert gw.resolve_thinking_budget("gemini-3.5-pro-preview", "medium") == 8192
         assert gw.resolve_thinking_budget("gemini-3.5-pro-preview", "high") == 24576
@@ -743,7 +743,7 @@ def test_gemini_safety_empty_finish_reason_and_thinking_budget(
         agent.set_model("gemini-3.5-pro-preview")
         agent.set_reasoning_effort("high")
         try:
-            assert agent._resolve_max_tokens() == 32_768
+            assert agent._resolve_max_tokens() == 65_536
         finally:
             agent.close()
 
