@@ -68,7 +68,7 @@ ToolCall.parse_error: 工具 [read] 参数 JSON 解析失败: Expecting value: l
 :pyobject: build_tool_call
 ```
 
-参数合法时得到正常的 `ToolCall`；不合法时 `arguments={}`，同时 `parse_error` 写明原因，`raw_arguments` 保留脱敏后的原文。`TaskAgent` 看到 `parse_error` 就跳过执行，向模型回传一条 `is_error=True` 的结果让它自纠。如果把空字典当成“无参调用”直接执行，像 `write` 这样的工具可能用默认值写出错误的文件。
+参数合法时得到正常的 `ToolCall`。参数损坏时，`arguments` 暂用空字典，`parse_error` 写明原因，`raw_arguments` 保留脱敏限长的原文。普通工具通过权限检查后，`TaskAgent` 会跳过审批回调。`AgentEngine.execute_tool()` 在查找工具之前就返回 `is_error=True` 的结果。即使函数的所有参数都有默认值，也不会误执行它。
 
 `parse_tool_arguments()` 还会拒绝 `NaN`、`Infinity`、非对象类型和过深嵌套。所有诊断文本都经过 `sanitize_diagnostic()` 脱敏限长，避免把请求头里的 API Key 打进日志。
 
@@ -80,6 +80,8 @@ ToolCall.parse_error: 工具 [read] 参数 JSON 解析失败: Expecting value: l
 :language: python
 :pyobject: CompletionGateway.init
 ```
+
+读 `CompletionGateway.stream()` 时，可以把它和第 1 章的演示网关对照。演示网关一次给出完整的 `ToolCall`。真实模型可能交错返回多个调用的参数片段，`pending_calls` 按 `index` 分开收集。收到结束标志才按下标顺序调用 `to_tool_call()`，把拼好的参数交给 `build_tool_call()`。如果结束原因为 `LENGTH`，主循环会把这批调用标为截断，不执行工具。
 
 配置文件放在运行目录下（第 18 章说明运行目录如何确定），文件名为 `connect_<网关名小写>.json`，例如 `.vnag/connect_completion.json`：
 

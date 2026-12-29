@@ -1,12 +1,16 @@
-"""模型推理网关抽象基类与工具参数解析、错误诊断脱敏辅助。"""
+"""模型推理网关基类和跨协议共用的附件、工具参数与诊断处理。"""
+
 
 from abc import ABC, abstractmethod
+import base64
 from collections.abc import Generator
 import json
+import mimetypes
+from pathlib import Path
 import re
 from typing import Any, Final, Never
 
-from .object import Delta, ModelInfo, Request, Response, ToolCall, ToolError
+from .object import Attachment, Delta, ModelInfo, Request, Response, ToolCall, ToolError
 
 _MAX_DIAGNOSTIC_CHARS: Final[int] = 512  # 错误诊断脱敏后的最大字符数
 _MAX_ARGUMENT_DEPTH: Final[int] = 128  # 工具参数嵌套深度上限（显式限制，不依赖解释器递归栈）
@@ -79,6 +83,47 @@ class BaseGateway(ABC):
         print(text)
 
 
+def resolve_attachment_source(attachment: Attachment) -> tuple[str, str]:
+    """
+    为 Chat Completions 和 Responses 解析附件，返回 (URL 或 data URL, MIME 类型)。
+
+    远程 URL 原样交给服务端，不下载内容。本地文件必须先确定 MIME 类型才能构造 data URL。
+    历史工具图片的鉴权和快照回放由 image 模块处理。
+    """
+    if attachment.url and attachment.path:
+        raise ValueError("附件 url 和 path 不能同时设置")
+
+    if attachment.url:
+        # 查询参数可能带签名，仅在推断类型时去掉。
+        mime = attachment.mime or mimetypes.guess_type(attachment.url.partition("?")[0])[0]
+        return attachment.url, mime or ""
+
+    if not attachment.path:
+        raise ValueError("附件必须设置 url 或 path")
+
+    file_path = Path(attachment.path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"附件文件不存在: {attachment.path}")
+
+    mime = attachment.mime or mimetypes.guess_type(file_path.name)[0]
+    if not mime:
+        raise ValueError(f"无法推断附件 MIME 类型: {attachment.path}")
+
+    encoded_data = base64.b64encode(file_path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded_data}", mime
+
+
+def resolve_attachment_name(attachment: Attachment) -> str:
+    """优先使用显式文件名，否则取本地路径或去掉查询参数的 URL 末段。"""
+    if attachment.name:
+        return attachment.name
+
+    if attachment.path:
+        return Path(attachment.path).name
+
+    return Path(attachment.url.partition("?")[0]).name or "attachment"
+
+
 def coerce_non_negative_int(value: Any) -> int:
     """将厂商 usage 字段规范化为非负整数；缺失、布尔值、非整数或负数一律归零。"""
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -147,19 +192,20 @@ def build_tool_call(call_id: str, name: str, raw_arguments: Any) -> ToolCall:
     """
     根据网关原始工具调用参数构造标准化 ToolCall。
 
-    合法 dict 或合法 JSON 对象字符串按常规参数填充；坏 JSON 或非法载荷
-    写入脱敏限长后的 raw_arguments 与 parse_error，交由引擎以 is_error=True 回传自纠。
+    厂商可能直接提供字典，也可能返回 JSON 文本。参数损坏时保留调用 ID 和解析错误，
+    让引擎能向模型回传对应的失败结果，避免把坏参数当作一次无参调用。
     """
     try:
         if isinstance(raw_arguments, dict):
             _validate_arguments_dict(name, raw_arguments)
-            return ToolCall(id=call_id, name=name, arguments=raw_arguments)
+            arguments = raw_arguments
+        elif isinstance(raw_arguments, str):
+            arguments = parse_tool_arguments(name, raw_arguments)
+        else:
+            detail = f"工具 [{name}] 参数必须是 JSON 对象，实际为 {type(raw_arguments).__name__}"
+            raise ToolError(sanitize_diagnostic(detail))
 
-        if isinstance(raw_arguments, str):
-            arguments: dict[str, Any] = parse_tool_arguments(name, raw_arguments)
-            return ToolCall(id=call_id, name=name, arguments=arguments)
-
-        raise ToolError(sanitize_diagnostic(f"工具 [{name}] 参数必须是 JSON 对象，实际为 {type(raw_arguments).__name__}"))
+        return ToolCall(id=call_id, name=name, arguments=arguments)
     except ToolError as exc:
         raw_text: str = raw_arguments if isinstance(raw_arguments, str) else repr(raw_arguments)
         return ToolCall(

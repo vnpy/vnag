@@ -209,7 +209,7 @@
       },
       {
         "name": "CompletionGateway::stream",
-        "complexity": 38
+        "complexity": 34
       }
     ]
   },
@@ -691,7 +691,7 @@
     "functions": [
       {
         "name": "ProfileSettingsPage::save_profile",
-        "complexity": 33
+        "complexity": 31
       }
     ]
   },

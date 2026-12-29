@@ -274,7 +274,7 @@ def run_headless_agent(  # noqa: C901
             error_message = sanitize_diagnostic(f"{type(exc).__name__}: {exc}")
             _write_stderr(err_stream, f"✗ {error_message}")
 
-    # 使用非 daemon 线程并在主线程短间隔轮询 join，确保信号及时响应且会话原子落盘完整收尾
+    # 主线程接收信号，工作线程消费同步生成器并处理收尾。阻塞中的网关请求未必能立即退出。
     worker: threading.Thread = threading.Thread(target=_worker, name="vnag-cli-headless")
     worker.start()
     try:
@@ -403,6 +403,7 @@ def run_headless_cli(
             )
             if resumed_agent is not None:
                 agent: TaskAgent = resumed_agent
+                # 恢复的会话默认启用保存。先应用 --no-save，再处理可能写入历史的覆盖项。
                 agent.save = save
                 agent.approve = approve_fn
                 agent.ask_handler = _reject_headless_ask

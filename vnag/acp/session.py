@@ -543,18 +543,18 @@ class AcpSession:
 
                     if delta.event == DeltaEvent.WARNING:
                         code: str = str(delta.payload.get("code") or "")
-                        warn_msg: str = sanitize_diagnostic(str(delta.payload.get("message") or ""))
+                        warning_message: str = sanitize_diagnostic(str(delta.payload.get("message") or ""))
                         if code == WarningCode.MAX_ITERATIONS:
                             stop_reason = "max_turn_requests"
                         elif code == WarningCode.LENGTH_TRUNCATION:
                             stop_reason = "max_tokens"
                         elif code in FATAL_WARNING_CODES and fatal_error is None:
-                            fatal_error = warn_msg or f"模型执行异常终止 ({code})"
+                            fatal_error = warning_message or f"模型执行异常终止 ({code})"
 
-                        if warn_msg and fatal_error is None:
+                        if warning_message and fatal_error is None:
                             self._emit_update({
                                 "sessionUpdate": "agent_message_chunk",
-                                "content": {"type": "text", "text": f"\n\n[提示] {warn_msg}"},
+                                "content": {"type": "text", "text": f"\n\n[提示] {warning_message}"},
                             })
                     elif delta.event == DeltaEvent.STEER:
                         steer_text: str = str(delta.payload.get("content") or "")
@@ -574,6 +574,7 @@ class AcpSession:
                         stop_reason = "cancelled"
                         break
             finally:
+                # 先让核心补齐未完成的调用，再把仍未收到结束通知的工具标为取消。
                 with suppress(Exception):
                     delta_stream.close()
                 self._tracer.flush_unclosed_as_cancelled()
@@ -631,6 +632,7 @@ class AcpSession:
 
         prompt_text, attachments = self._admit_prompt_blocks(prompt_blocks)
 
+        # 只有首条有效的模型输入才开启保存。锁内确认状态，写库放在锁外。
         with self._turn_lock:
             if self._closed or cancel_event.is_set():
                 cancel_event.set()

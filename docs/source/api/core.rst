@@ -33,6 +33,7 @@ vnag.gateway
 
 .. automodule:: vnag.gateway
    :members:
+   :exclude-members: resolve_attachment_name, resolve_attachment_source
    :show-inheritance:
 
 vnag.catalog

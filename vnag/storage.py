@@ -231,7 +231,8 @@ class SessionStore:
         key = session.id
         bodies = [msg.model_dump_json(exclude_defaults=True) for msg in session.messages]
         header = session.model_dump_json(exclude={"messages"})
-        updates, removed = self._compare(key, bodies) if revision else ([], None)
+        # SDK 允许直接编辑历史消息。先在读事务中对照正文，写入前再确认版本未变。
+        updates, first_removed_seq = self._compare(key, bodies) if revision else ([], None)
 
         # 每次提交都生成新版本，同 ID 删除重建后也不允许旧实例保存。
         token = uuid4().hex
@@ -240,8 +241,10 @@ class SessionStore:
             if (row[0] if row else None) != revision:
                 raise RuntimeError("会话已变更或删除，请重新加载")
 
+            # count 是旧消息数。删除尾部后不复用已分配的序号，新消息仍从 next_seq 开始。
             next_seq, count = row[1:] if row else (0, 0)
-            values = (header, time_ns(), token, next_seq + max(0, len(bodies) - count), len(bodies))
+            added_count = max(0, len(bodies) - count)
+            values = (header, time_ns(), token, next_seq + added_count, len(bodies))
             if row:
                 db.execute(
                     "UPDATE sessions SET header=?,updated_ns=?,revision=?,next_seq=?,count=? WHERE id=?", (*values, key)
@@ -249,8 +252,8 @@ class SessionStore:
             else:
                 db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)", (key, *values))
 
-            if removed is not None:
-                db.execute("DELETE FROM messages WHERE id=? AND seq>=?", (key, removed))
+            if first_removed_seq is not None:
+                db.execute("DELETE FROM messages WHERE id=? AND seq>=?", (key, first_removed_seq))
             db.executemany("UPDATE messages SET body=? WHERE id=? AND seq=?", updates)
             db.executemany(
                 "INSERT INTO messages VALUES (?,?,?)",

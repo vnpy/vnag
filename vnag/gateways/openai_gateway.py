@@ -3,8 +3,6 @@
 import base64
 from collections.abc import Generator
 import json
-import mimetypes
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,7 +11,10 @@ from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
 from ..constant import AttachmentKind, DeltaEvent, Role
-from ..gateway import BaseGateway, build_tool_call, coerce_non_negative_int, sanitize_diagnostic
+from ..gateway import (
+    BaseGateway, build_tool_call, coerce_non_negative_int,
+    resolve_attachment_name, resolve_attachment_source, sanitize_diagnostic,
+)
 from ..object import (
     Attachment,
     Delta,
@@ -158,43 +159,6 @@ class OpenaiGateway(BaseGateway):
         self._is_deepseek: bool = False  # 标识当前是否指向 DeepSeek /responses 兼容端点
         self.reasoning_effort: str = "medium"  # 网关级默认推理强度档位
 
-    def _resolve_attachment_source(self, attachment: Attachment) -> tuple[str, str]:
-        """将附件转换为 Responses API 可接受的 URL 或 data URL。"""
-        if attachment.url and attachment.path:
-            raise ValueError("附件 url 和 path 不能同时设置")
-
-        if not attachment.url and not attachment.path:
-            raise ValueError("附件必须设置 url 或 path")
-
-        if attachment.url:
-            mime: str = (
-                attachment.mime
-                or mimetypes.guess_type(attachment.url.split("?", maxsplit=1)[0])[0]
-                or ""
-            )
-            return attachment.url, mime
-
-        file_path: Path = Path(attachment.path)
-        if not file_path.is_file():
-            raise FileNotFoundError(f"附件文件不存在: {attachment.path}")
-
-        mime = attachment.mime or mimetypes.guess_type(file_path.name)[0] or ""
-        if not mime:
-            raise ValueError(f"无法推断附件 MIME 类型: {attachment.path}")
-
-        data: str = base64.b64encode(file_path.read_bytes()).decode("ascii")
-        return f"data:{mime};base64,{data}", mime
-
-    def _resolve_attachment_name(self, attachment: Attachment) -> str:
-        """推断文件附件的展示名称。"""
-        if attachment.name:
-            return attachment.name
-        if attachment.path:
-            return Path(attachment.path).name
-        if attachment.url:
-            return Path(attachment.url.split("?", maxsplit=1)[0]).name or "attachment"
-        return "attachment"
-
     def _build_content_parts(
         self,
         text: str,
@@ -222,7 +186,7 @@ class OpenaiGateway(BaseGateway):
                             f"{base64.b64encode(snapshot.data).decode('ascii')}"
                         )
                     else:
-                        source, mime = self._resolve_attachment_source(attachment)
+                        source, mime = resolve_attachment_source(attachment)
                         if mime and not mime.startswith("image/"):
                             raise ValueError(f"不支持的图片 MIME 类型: {mime}")
 
@@ -232,7 +196,7 @@ class OpenaiGateway(BaseGateway):
                     })
 
                 case AttachmentKind.FILE:
-                    source, _ = self._resolve_attachment_source(attachment)
+                    source, _ = resolve_attachment_source(attachment)
                     if attachment.url:
                         attachment_parts.append({
                             "type": "input_file",
@@ -241,7 +205,7 @@ class OpenaiGateway(BaseGateway):
                     else:
                         attachment_parts.append({
                             "type": "input_file",
-                            "filename": self._resolve_attachment_name(attachment),
+                            "filename": resolve_attachment_name(attachment),
                             "file_data": source,
                         })
 

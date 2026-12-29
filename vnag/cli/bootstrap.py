@@ -61,7 +61,7 @@ def load_cli_setting(home_dir: Path | None = None) -> dict[str, str]:
     raw: Any = load_json(CLI_SETTING_FILENAME, home_dir=resolved)
     if not isinstance(raw, dict):
         return {}
-    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+    return {key: value for key, value in raw.items() if isinstance(key, str) and isinstance(value, str)}
 
 
 def save_cli_setting(setting: Mapping[str, str], home_dir: Path | None = None) -> None:
@@ -97,17 +97,16 @@ def resolve_primary_gateway_name(home_dir: Path, explicit_gateway: str = "") -> 
     if explicit_gateway.strip():
         return canonical_gateway_name(explicit_gateway)
 
-    with suppress(Exception):
-        cli_setting = load_json(CLI_SETTING_FILENAME, home_dir=home_dir)
-        gateway_name: Any = cli_setting.get("gateway_name")
-        if isinstance(gateway_name, str) and gateway_name.strip():
-            return canonical_gateway_name(gateway_name)
+    # 偏好文件可能损坏或来自旧版本，一处读不到时继续检查下一处。
+    for filename, key in ((CLI_SETTING_FILENAME, "gateway_name"), ("ui_setting.json", "gateway_type")):
+        with suppress(Exception):
+            setting = load_json(filename, home_dir=home_dir)
+            if not isinstance(setting, dict):
+                continue
 
-    with suppress(Exception):
-        ui_setting = load_json("ui_setting.json", home_dir=home_dir)
-        gateway_type: Any = ui_setting.get("gateway_type")
-        if isinstance(gateway_type, str) and gateway_type.strip():
-            return canonical_gateway_name(gateway_type)
+            name = setting.get(key)
+            if isinstance(name, str) and name.strip():
+                return canonical_gateway_name(name)
 
     for candidate in get_gateway_names():
         with suppress(Exception):
@@ -364,9 +363,9 @@ def bootstrap_engine(
     background_tasks: bool = False,
 ) -> tuple[AgentEngine, str]:
     """
-    以固定可信 `home_dir` 无头初始化 `AgentEngine` 并自动注册所有已配置厂商网关。
+    为 CLI、TUI 和 ACP 创建使用活动窗口的 WindowEngine，返回引擎与实际主网关名。
 
-    接受跨轮请求的交互宿主可开启后台委派，单次命令默认关闭。
+    宿主负责在退出时关闭引擎。需要跨轮接收任务结果时可开启后台委派，单次命令默认关闭。
     `mcp_configs=None` 时加载 `home_dir` 下的全局 MCP 配置（CLI/TUI 使用）；
     传 `mcp_configs={}` 时跳过全局 MCP（ACP 按会话挂载客户端 MCP 时使用）。
     """

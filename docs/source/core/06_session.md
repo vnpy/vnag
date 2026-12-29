@@ -44,9 +44,9 @@ python examples/agent/run_fork_and_effort.py
 
 ### SQLite 会话与事务
 
-`create_agent(profile, save=True)` 把会话写入 `<home_dir>/sessions.db`。只有首次写入才创建数据库。`save=False` 的会话保留在内存中。会话 ID 由 `AgentEngine._generate_session_id()` 按 `年月日_时分秒_微秒` 生成。
+`create_agent(profile, save=True)` 为会话开启保存。新会话在 `create_agent()` 返回前就会提交系统消息，首次写入时创建 `<home_dir>/sessions.db`。默认的 `save=False` 会话只保留在内存中。`AgentEngine._generate_session_id()` 以 `年月日_时分秒_微秒` 生成会话 ID。普通会话遇到重名时追加数字后缀，`register=False` 的临时会话总会追加 `_sub` 和序号。
 
-会话与 Profile 分开保存。重启后，`engine.get_agent()` 还要按名称找到对应的 Profile 才能恢复会话。示例先用 `engine.add_profile(profile)` 持久化自定义 Profile，再创建会话。仅把临时 Profile 传给 `create_agent()` 不会自动保存这份配置。
+会话与 Profile 分开保存。重启后，`engine.get_agent()` 还要按名称找到对应的 Profile 才能恢复会话。示例先用 `engine.add_profile(profile)` 持久化自定义 Profile，再创建会话。仅把临时 Profile 传给 `create_agent()` 不会自动保存这份配置。若引擎找不到对应的自定义 Profile，`read_session_page()` 会返回空列表。此时仍可用 `export_session()` 读取已经提交的快照。
 
 `sessions` 表存放会话头和更新时间，`messages` 按会话和序号保存原文。每次保存都在一个事务内更新会话头、版本和变更的消息。Profile 继续使用独立 JSON 文件。
 
@@ -54,11 +54,12 @@ python examples/agent/run_fork_and_effort.py
 
 | 时刻 | 位置 | 意义 |
 | :--- | :--- | :--- |
-| 轮首输入 | `_append_user_message()` | 首存成功才请求模型。模型请求失败仍保留用户输入 |
+| 新建会话 | `_ensure_system_message()` | 写入系统消息，此时还没有用户输入 |
+| 轮首输入 | `_append_user_message()` | 本轮输入提交成功才请求模型。模型请求失败仍保留用户输入 |
 | 每批工具结果回填后 | `# Observation:` 段 | 工具调用与结果成对落盘 |
 | 轮中转向 | `_commit_next_steer()` | 先保存，再交付 `STEER`。拒写时撤回该条转向 |
 | 生成摘要后 | `_commit_compaction()` | 提交摘要、偏移和签名代际，拒写时恢复提交前的窗口 |
-| 本轮结束 | `_finalize_stream()` | 首存成功后按需保存，转向写入或构造事件失败时跳过 |
+| 本轮结束 | `_finalize_stream()` | 本轮输入提交成功后按需保存，转向写入或构造事件失败时跳过 |
 | 改名、切模型、切网关、切推理强度 | `rename`、`set_model`、`set_gateway`、`set_reasoning_effort` | 会话属性变化 |
 
 浏览历史时，`engine.list_session_metas()` 仅读取元数据。`engine.get_agent(session_id)` 加载完整可变列表。为了支持 SDK 原地编辑，保存时仍需对照完整列表。只查看最近一页可调用下列接口。

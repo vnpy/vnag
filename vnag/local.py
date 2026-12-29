@@ -126,10 +126,11 @@ class LocalTool:
         return {field_name: getattr(validated, field_name) for field_name in self._field_names}
 
     def execute(self, arguments: dict[str, Any]) -> str | ToolOutput:
-        """校验入参并执行底层同步工具函数，透传 ToolOutput，异常与异步返回值均统一转为脱敏 ToolError。"""
-        call_kwargs: dict[str, Any] = self.validate_arguments(arguments)
+        """调用同步工具，原样返回 ToolOutput，其余同步结果转为字符串。"""
+        # 自动推导 Schema 时按函数签名校验和转换参数。显式提供 Schema 时由工具自行校验。
+        validated_arguments = self.validate_arguments(arguments)
         try:
-            result: Any = self.function(**call_kwargs)
+            result: Any = self.function(**validated_arguments)
         except ToolError as exc:
             raise ToolError(sanitize_diagnostic(str(exc))) from exc
         except Exception as exc:

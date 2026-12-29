@@ -33,7 +33,7 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 
 ## 引擎装配：`AgentEngine`
 
-`AgentEngine(gateway, *, gateway_name=None, home_dir=None, path_policy=None, mcp_configs=None)` 是总装配台，构造时不创建任何目录：
+`AgentEngine(gateway)` 将传入的网关设为默认网关。下面这些部件共同为会话提供服务。
 
 | 部件 | 内部对象 | 说明 |
 | :--- | :--- | :--- |
@@ -46,10 +46,11 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 
 `engine.init()` 依次加载本地工具、MCP 工具、技能目录、Profile 并检查已有会话库；`engine.close()` 释放会话日志句柄并关闭 MCP 后台线程。宿主应保证 `close()` 一定被调用，示例里用 `try/finally` 或 `contextlib.closing`。
 
-`create_agent(profile, save=False, *, gateway_name=None, approve=None, ask_handler=None, path_policy=None, register=True)` 创建一个 `TaskAgent`：
+`engine.create_agent(profile)` 先创建 `Session`，再把它交给 `TaskAgent`。默认引擎会登记这个实例，保存开关默认关闭。常用参数如下。
 
 - `save=True` 时每个关键节点都把会话原子写盘（第 6 章）。
 - `approve` 是工具审批回调，签名为 `(ToolCall) -> bool`（第 8 章）。
+- `on_subagent_progress` 接收直接委派的进度通知（第 10 章）。
 - `ask_handler` 处理 `ask_user` 工具的提问（第 8 章）。
 - `path_policy` 为这个会话单独指定路径边界，覆盖引擎级策略。
 - `register=False` 创建不常驻引擎的临时会话。若另设 `save=True`，记录会写入数据库，在本引擎释放临时实例后可见。
@@ -59,18 +60,18 @@ TaskAgent.stream()          # ReAct 多步循环：压缩、工具调度、告�
 读 `TaskAgent.stream()` 时，先分清**一轮对话**和**一步推理**。用户发来一条消息就开始一轮。模型要调用工具时，主循环执行工具，把结果交给模型，再走一步。`_stream_step()` 负责一步中的模型请求、重试和关流。`stream()` 持有整轮的历史回滚点 `checkpoint` 和待结算工具批次 `pending_tools`。
 
 ```text
-占用会话独占锁 → 写入用户消息并按保存开关落盘 → 轮前主动压缩
+占用会话锁 → 准备本轮工具目录 → 追加提问并按保存开关提交
 while iteration < max_iterations:
-    步间主动压缩
+    检查是否需要压缩历史
     Thought      逐帧转发 _stream_step() 的输出，处理本步结果
-    有工具调用    Action 分组审批与执行 → Observation 回填结果，检查熔断
+    有工具调用    Action 分组审批与执行 → Observation 按序回填，检查熔断
     无工具调用    STOP 以外的结束原因在这里收尾
     转向         有预算时最多注入一条。队列为空时，工具步继续，STOP 结束
-except → 用户输入写入成功后标记中止，否则恢复原取消状态
-finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终释放锁
+except → 用户输入提交后标记中止，否则恢复原取消状态
+finally → 用户输入已提交时调用 _finalize_stream()，随后释放会话租约和锁
 ```
 
-启用保存时，`_append_user_message()` 先提交本轮输入，随后 `stream()` 更新轮次起点。首存失败时撤回本轮输入，本轮不会向模型发送请求。
+启用保存时，`_append_user_message()` 先提交本轮输入，随后 `stream()` 更新轮次起点。如果这次提交失败，框架会撤回本轮输入，也不会向模型发送请求。
 
 ### Thought：发起一步推理
 
@@ -103,11 +104,11 @@ finally → 仅在用户输入写入成功后调用 _finalize_stream()，始终�
 
 主循环看 `step.tool_calls` 决定是否调度工具。有调用时，即使网关误标了 `STOP`，主循环仍会处理。读这段代码时，先分清三个范围。
 
-1. **整步调用**。`_PendingToolBatch` 为本次模型回复里的全部调用预留结果槽位。中止时也能按原始下标补齐结果。
+1. **整步调用**。首个 `TOOL_START` 交给宿主时，历史里已经有整条助手消息。宿主可以在这里关闭流，所以 `_PendingToolBatch` 必须提前记下全部调用，才能为尚未开始的每一项补齐结果。
 2. **执行组**。未截断时，主循环按原始请求判重，解析整步的委派目标，再把允许执行的前缀交给 `_partition_tool_batches()` 分组。连续的并发安全调用组成一组。自由咨询可并发，固定角色单独成组。各组依次处理。
 3. **组内待派发项**。主循环逐项发出 `TOOL_START`，检查权限并按需审批。拒绝结果写入原槽位。整组检查完毕并再次确认本轮未中止后，主循环只把结果槽仍为空的调用连同原下标交给 `_execute_tool_batch()`。全部拒绝时传入空列表。单项直接执行，多项交给最多 8 个线程（`MAX_TOOL_CONCURRENCY`）。组内按请求顺序发出 `TOOL_END`，即使后面的工具先完成。固定角色的审批和追踪使用实际目标名，模型收到的结果仍使用原始调用名 `delegate`。
 
-例如，同组有 A、B、C，审批拒绝 B。A 和 C 可以并发，B 保留中间的结果槽位。正常消费时，三项的结束事件仍按 A、B、C 排列。
+例如，同组有 A、B、C，审批拒绝 B。A 和 C 可以并发。即使 C 最早返回，`settle()` 也会把它写到下标 2。正常消费时，宿主按 A、B、C 收到结束事件，模型按同样的顺序收到 A 的结果、B 的拒绝原因和 C 的结果。按位置配对也能处理空 ID 或重复 ID。
 
 普通工具通过权限检查后，即使参数 JSON 解析失败，也会进入派发名单。此时跳过审批回调，由引擎返回解析错误，工具函数不会运行。如果目录解析时发现委派参数错误，或模型绕过 `delegate` 直接调用固定角色，主循环在审批前就写入错误结果。自由咨询的路由在派发后校验，例如切换网关时漏传 `model`。
 
@@ -183,8 +184,8 @@ VNAG 采用协作取消：已经发出的 HTTP 请求和已经执行的工具副
 1. **模型请求在哪里发起？** 从 `# Thought:` 进入 `_stream_step()`。`_prepare_step()` 组装 `Request`，`_stream_request()` 经 `AgentEngine.stream()` 交给网关。
 2. **工具调用在哪里变成执行？** `# Action:` 段：分批、放行后由 `_execute_tool_batch()` 执行，最终落到 `AgentEngine.execute_tool()`。
 3. **执行结果如何回到下一轮？** `# Observation:` 段把带 `tool_results` 的 `Role.USER` 消息追加到历史，下一步 `_get_request_messages()` 带上它。
-4. **正常结束、取消与异常在哪里收尾？** 本轮用户输入成功写入后，正常结束、取消和异常都经 `finally` 里的 `_finalize_stream()` 收尾。若首存完成前抛出异常，外层恢复原取消状态并释放锁。
-5. **哪个对象拥有并保存会话？** `TaskAgent` 持有 `session`，`save_session()` 经引擎原子写盘。
+4. **正常结束、取消与异常在哪里收尾？** 本轮用户输入成功写入后，正常结束、取消和异常都经 `finally` 里的 `_finalize_stream()` 收尾。若在本轮输入提交前抛出异常，外层恢复原取消状态并释放锁。
+5. **哪个对象拥有并保存会话？** `TaskAgent` 持有 `session`。启用保存时，`save_session()` 经引擎的 `_save_agent_session()` 和 `_persist()` 提交变更。普通 SDK 会话进入 `SessionStore.save()`，窗口宿主由 `WindowEngine` 处理活动区。
 
 ## 源码阅读卡片
 

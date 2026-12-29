@@ -932,6 +932,7 @@ class TurnRunner:
             if running:
                 self._explicit_abort = True
 
+        # 核心中止信号不能唤醒正在等待用户答复的线程，审批和提问也要单独解除。
         if agent is not None:
             agent.abort_stream()
         if gate is not None:
@@ -1079,6 +1080,7 @@ class TurnRunner:
                         self._post_event(TurnUsageDelta(turn_id=turn_id, usage=delta.usage))
 
                     if delta.event is not None:
+                        # 先交付已合并的正文或思考，避免后来的工具事件越过它们。
                         _flush_text()
                         if delta.event == DeltaEvent.WARNING:
                             warn_code: str = str(delta.payload.get("code", ""))

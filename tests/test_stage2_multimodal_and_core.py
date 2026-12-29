@@ -2,6 +2,7 @@ import base64
 from collections.abc import Generator
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import struct
@@ -1288,6 +1289,154 @@ def test_completion_family_gateways_reject_tool_result_attachments_explicitly(
         )
     ])
     assert plain_converted == [{"role": "tool", "tool_call_id": "c2", "content": "ok"}]
+
+
+@pytest.fixture
+def builtin_mime_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 使用标准库内置映射，避免系统文件和 Windows 注册表改变扩展名对应的类型。
+    monkeypatch.setattr(mimetypes, "guess_type", mimetypes.MimeTypes().guess_type)
+
+
+@pytest.mark.parametrize("url", ["https://cdn.example.com/photo.png?sig=abc&x=1", "https://cdn.example.com/blob"])
+def test_user_image_url_keeps_query_and_allows_unknown_mime(url: str) -> None:
+    image = Attachment(kind=AttachmentKind.IMAGE, url=url)
+    message = Message(role=Role.USER, content="看图", attachments=[image])
+    assert OpenaiGateway()._build_user_content(message) == [
+        {"type": "input_text", "text": "看图"},
+        {"type": "input_image", "image_url": url},
+    ]
+    assert CompletionGateway()._build_chat_content(message) == [
+        {"type": "text", "text": "看图"},
+        {"type": "image_url", "image_url": {"url": url}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "name", "expected_name"),
+    [
+        ("https://cdn.example.com/docs/spec.pdf?download=1", "", "spec.pdf"),
+        ("https://cdn.example.com/download?x=1", "", "download"),
+        ("https://cdn.example.com/docs/spec.pdf?download=1", "custom.pdf", "custom.pdf"),
+    ],
+)
+def test_user_file_url_uses_protocol_specific_fields(url: str, name: str, expected_name: str) -> None:
+    attachment = Attachment(kind=AttachmentKind.FILE, name=name, url=url)
+    message = Message(role=Role.USER, content="看文件", attachments=[attachment])
+    assert OpenaiGateway()._build_user_content(message) == [
+        {"type": "input_text", "text": "看文件"},
+        {"type": "input_file", "file_url": url},
+    ]
+    assert CompletionGateway()._build_chat_content(message) == [
+        {"type": "text", "text": "看文件"},
+        {"type": "file", "file": {"filename": expected_name, "file_data": url}},
+    ]
+
+
+@pytest.mark.usefixtures("builtin_mime_types")
+@pytest.mark.parametrize(
+    ("kind", "filename", "name", "mime", "expected_mime", "expected_name"),
+    [
+        (AttachmentKind.IMAGE, "chart.png", "", "", "image/png", ""),
+        (AttachmentKind.IMAGE, "chart.png", "", "image/jpeg", "image/jpeg", ""),
+        (AttachmentKind.FILE, "report.pdf", "", "", "application/pdf", "report.pdf"),
+        (AttachmentKind.FILE, "report.pdf", "alias.pdf", "text/plain", "text/plain", "alias.pdf"),
+        (AttachmentKind.FILE, "blob", "", "application/octet-stream", "application/octet-stream", "blob"),
+    ],
+)
+def test_user_local_attachment_name_and_mime(
+    tmp_path: Path,
+    kind: AttachmentKind,
+    filename: str,
+    name: str,
+    mime: str,
+    expected_mime: str,
+    expected_name: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_bytes(b"abc")
+    data_url = f"data:{expected_mime};base64,YWJj"
+    attachment = Attachment(kind=kind, name=name, mime=mime, path=str(path))
+    message = Message(role=Role.USER, content="附件", attachments=[attachment])
+
+    if kind == AttachmentKind.IMAGE:
+        responses_part = {"type": "input_image", "image_url": data_url}
+        chat_part = {"type": "image_url", "image_url": {"url": data_url}}
+    else:
+        responses_part = {"type": "input_file", "filename": expected_name, "file_data": data_url}
+        chat_part = {"type": "file", "file": {"filename": expected_name, "file_data": data_url}}
+
+    assert OpenaiGateway()._build_user_content(message) == [{"type": "input_text", "text": "附件"}, responses_part]
+    assert CompletionGateway()._build_chat_content(message) == [{"type": "text", "text": "附件"}, chat_part]
+
+
+@pytest.mark.usefixtures("builtin_mime_types")
+@pytest.mark.parametrize(
+    ("kind", "url", "filename", "mime", "error", "detail"),
+    [
+        (AttachmentKind.IMAGE, "https://example.com/a.png", "a.png", "", ValueError, "附件 url 和 path 不能同时设置"),
+        (AttachmentKind.FILE, "", "", "", ValueError, "附件必须设置 url 或 path"),
+        (AttachmentKind.FILE, "", "blob", "", ValueError, "无法推断附件 MIME 类型: {path}"),
+        (AttachmentKind.IMAGE, "", "missing.png", "image/png", FileNotFoundError, "附件文件不存在: {path}"),
+        (AttachmentKind.IMAGE, "", "notes.txt", "", ValueError, "不支持的图片 MIME 类型: text/plain"),
+        (AttachmentKind.IMAGE, "", "chart.png", "text/plain", ValueError, "不支持的图片 MIME 类型: text/plain"),
+        (
+            AttachmentKind.IMAGE, "https://example.com/notes.pdf?x=image/png", "", "",
+            ValueError, "不支持的图片 MIME 类型: application/pdf",
+        ),
+        (
+            AttachmentKind.IMAGE, "https://example.com/photo.png", "", "application/pdf",
+            ValueError, "不支持的图片 MIME 类型: application/pdf",
+        ),
+    ],
+)
+def test_user_attachment_errors_match_across_protocols(
+    tmp_path: Path,
+    kind: AttachmentKind,
+    url: str,
+    filename: str,
+    mime: str,
+    error: type[Exception],
+    detail: str,
+) -> None:
+    for existing in ("blob", "notes.txt", "chart.png"):
+        (tmp_path / existing).write_bytes(b"abc")
+
+    path = str(tmp_path / filename) if filename else ""
+    attachment = Attachment(kind=kind, mime=mime, url=url, path=path)
+    message = Message(role=Role.USER, content="附件", attachments=[attachment])
+    for build_content in (OpenaiGateway()._build_user_content, CompletionGateway()._build_chat_content):
+        with pytest.raises(error) as caught:
+            build_content(message)
+        assert str(caught.value) == detail.format(path=path)
+
+
+@pytest.mark.parametrize(
+    ("name", "filename", "expected"),
+    [
+        ("Q1 Report (draft) [v2].pdf", "doc.pdf", "Q1 Report (draft) [v2]-pdf"),
+        ("hello_world.pdf", "doc.pdf", "hello-world-pdf"),
+        ("  spaced   name  ", "doc.pdf", "spaced name"),
+        ("A" * 250, "doc.pdf", "A" * 200),
+        ("A" * 199 + "-TAIL", "doc.pdf", "A" * 199),
+        ("@@@", "doc.pdf", "attachment"),
+        ("", "@@@.pdf", "attachment"),
+        ("", "report.pdf", "report"),
+    ],
+)
+def test_bedrock_document_name(tmp_path: Path, name: str, filename: str, expected: str) -> None:
+    pytest.importorskip("boto3")
+    from vnag.gateways.bedrock_gateway import BedrockGateway
+
+    path = tmp_path / filename
+    path.write_bytes(b"%PDF-1.4 demo")
+    attachment = Attachment(kind=AttachmentKind.FILE, name=name, mime="application/pdf", path=str(path))
+    message = Message(role=Role.USER, content="读文档", attachments=[attachment])
+
+    _, converted = BedrockGateway()._convert_messages([message])
+    assert converted[0]["content"] == [
+        {"text": "读文档"},
+        {"document": {"format": "pdf", "name": expected, "source": {"bytes": b"%PDF-1.4 demo"}}},
+    ]
 
 
 def test_bedrock_gateway_tool_result_image_projection(tmp_path: Path) -> None:

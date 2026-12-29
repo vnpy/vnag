@@ -246,7 +246,7 @@ class Attachment(BaseModel):
     name: str = ""
     mime: str = ""
     url: str = ""  # 远端引用 URL（与 path 互斥，工具附件禁止内联 data: URL）
-    path: str = ""  # 本地文件路径（与 url 互斥，读取受当前 PathPolicy 边界约束）
+    path: str = ""  # 与 url 互斥。用户附件由调用方核验路径，工具图片回放时复核 PathPolicy
     sha256: str = ""
 
 

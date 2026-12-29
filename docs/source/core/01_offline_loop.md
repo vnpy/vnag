@@ -4,7 +4,7 @@
 
 - 不配置任何 API Key，跑通一次“提问 → 模型要求调用工具 → 执行工具 → 回填结果 → 模型作答”的完整 Agent 对话。
 - 看懂这次对话在 `TaskAgent.stream()` 里被拆成的 5 个阶段，以及每个阶段历史消息长什么样。
-- 拿到一张 6 个核心文件的阅读地图，知道后面每一章在读哪一段源码。
+- 拿到一张 6 组源码的阅读地图，知道后面每一章在读哪一段源码。
 
 ## 什么是 Agent
 
@@ -33,7 +33,15 @@ python examples/agent/run_minimal_offline.py
 :pyobject: add_numbers
 ```
 
-第二部分是一个离线演示网关。它不连网，只根据最后一条消息里有没有工具结果，决定是“要求调用工具”还是“给出答案”，相当于一个写死剧本的模型：
+第二部分是演示网关。脚本开头的两个加数同时用于提问和工具参数。网关按预设步骤发出调用，无需联网，也不会解析算式。
+
+```{literalinclude} ../../../examples/agent/run_minimal_offline.py
+:language: python
+:start-at: FIRST_NUMBER: int
+:end-at: SECOND_NUMBER: int
+```
+
+第一次请求时，网关只给出工具名和参数。第二次请求时，它从最后一条消息的 `tool_results` 读取结果。如果工具被拒绝或执行失败，它只返回错误原文。
 
 ```{literalinclude} ../../../examples/agent/run_minimal_offline.py
 :language: python
@@ -47,30 +55,32 @@ python examples/agent/run_minimal_offline.py
 :pyobject: main
 ```
 
-整条链路只有四个对象：`AgentEngine` 是总装配台（持有网关、工具和会话存储），`Profile` 描述 Agent 的提示词和允许使用的工具，`engine.create_agent(profile)` 产出一个 `TaskAgent`，`agent.stream(prompt)` 驱动一轮对话并逐帧产出 `Delta`。
+**动手试一次。** 把 `FIRST_NUMBER` 从 19 改为 20，再运行脚本。工具开始和结束两行保持不变，最后一行应变成“工具 add_numbers 返回 43，所以答案是 43。”在 `add_numbers()` 和 `_DemoGateway.stream()` 的 `result = last_message.tool_results[0]` 两处设断点，观察字符串 `"43"` 如何从函数返回值进入下一次请求。
+
+`engine.register_tool(add_numbers)` 让引擎能找到函数。`Profile.tools` 决定这次会话允许调用哪些工具。`engine.create_agent(profile)` 创建持有会话历史的 `TaskAgent`，迭代 `agent.stream(prompt)` 才开始处理提问。
 
 ## 原理与关键帧：一次对话的 5 个阶段
 
-下表是 `agent.stream("请帮我计算 19 + 23")` 的逐帧轨迹，实测于本仓库当前源码。“历史”指 `agent.messages`（即 `Session.messages`），`current_step` 是正在接收的模型回复缓冲区。
+以下使用默认的 19 和 23。一次提问会发出两次请求，宿主总共收到五帧。表里的“历史”指 `agent.messages`，即这次会话的消息列表。`current_step` 暂存还没写入历史的模型回复。
 
 | 阶段 | 发生了什么 | 本阶段 `yield` 的帧 | `yield` 时的历史 |
 | :--- | :--- | :--- | :--- |
-| 1. 建链 | `create_agent()` 写入系统消息；进入 `stream()` 后追加用户消息并立即 `save_session()`，`checkpoint = 2` | 无 | `[SYSTEM, USER]` |
+| 1. 建链 | 创建会话时准备系统消息，进入 `stream()` 后追加提问，`checkpoint = 2` | 无 | `[SYSTEM, USER]` |
 | 2. 第 1 步 Thought | 组装 `Request`，经 `AgentEngine.stream()` 调到 `_DemoGateway.stream()`；模型返回 `add_numbers(19, 23)` 的工具调用 | `Delta(id="demo-1", tool_calls=[...], finish_reason=TOOL_CALLS)` | 仍是 `[SYSTEM, USER]`，回复只在 `current_step` 里；流结束后才追加 `ASSISTANT(tool_calls)` |
-| 3. Action | `add_numbers` 标了 `concurrency_safe=True`，归入只读批次；本批只有 1 个调用，直接串行执行得到 `"42"` | `TOOL_START` 与 `TOOL_END` 两个事件帧 | `[SYSTEM, USER, ASSISTANT(tool_calls)]` |
-| 4. Observation | 按原调用顺序收集结果，追加一条 `Role.USER` 的 `tool_results` 消息，推进 `checkpoint = 4` 并落盘，进入第 2 步 | 无 | `[SYSTEM, USER, ASSISTANT(tool_calls), USER(tool_results)]` |
-| 5. 第 2 步 Thought 与收尾 | 网关看到工具结果，流式返回答案与 `STOP`；追加 `ASSISTANT(content)` 后循环结束，`finally` 里的 `_finalize_stream()` 做最终保存 | 正文帧与 `finish_reason=STOP` 帧 | `yield` 时正文仍在 `current_step`；退出后历史为 5 条 |
+| 3. Action | `concurrency_safe=True` 允许并发。本组只有一个调用，直接执行 `add_numbers(19, 23)` 得到 `"42"` | `TOOL_START` 与 `TOOL_END` 两个事件帧 | `[SYSTEM, USER, ASSISTANT(tool_calls)]` |
+| 4. Observation | 按原调用顺序收集结果，追加一条 `Role.USER` 的 `tool_results` 消息，更新 `checkpoint = 4`，进入第 2 步 | 无 | `[SYSTEM, USER, ASSISTANT(tool_calls), USER(tool_results)]` |
+| 5. 第 2 步 Thought 与收尾 | 网关看到工具结果，流式返回答案与 `STOP`；消费完这一步后追加 `ASSISTANT(content)`，由 `_finalize_stream()` 收尾 | 正文帧与 `finish_reason=STOP` 帧 | `yield` 时正文仍在 `current_step`；退出后历史为 5 条 |
 
 示例里 `create_agent()` 没有传 `save=True`，所以 `save_session()` 直接返回，不写磁盘。第 6 章会打开持久化。
 
 两条规律值得现在就记住：
 
-1. **模型的增量回复在 `yield` 时还没写进历史。** 只有一步完整结束后，`TaskAgent` 才把它作为一条 `ASSISTANT` 消息提交。中途取消时，`_finalize_stream()` 会把历史回滚到 `checkpoint`。
-2. **工具结果挂在 `Role.USER` 消息上。** VNAG 没有单独的 `Role.TOOL`，第 2 章会解释原因。
+1. **模型的增量回复在 `yield` 时还没写进历史。** 只有一步完整结束后，`TaskAgent` 才把它作为一条 `ASSISTANT` 消息提交。中途关闭生成器时，收尾代码可以保留已收到的部分正文和思考。
+2. **工具结果挂在 `Role.USER` 消息上。** 这条消息要和前一条助手消息里的工具调用配对。在 `TOOL_START` 处关闭流，框架会补上“未执行”的错误结果。在本例的 `TOOL_END` 处关闭流，历史保留真实的 `"42"`。两种情况都不会再发起第二次请求。
 
-## 源码阅读卡片：6 个核心文件
+## 源码阅读地图
 
-按“数据 → 接口 → 装配 → 循环 → 工具 → 真实网关”的顺序读，每个文件都在后面有专门的一章。
+先认清消息和调用接口，再看工具注册、引擎装配和主循环。最后换到真实网关，对照厂商响应如何变成同样的 `Delta`。
 
 | 顺序 | 文件 | 先看的符号 | 详见 |
 | :--- | :--- | :--- | :--- |
@@ -87,9 +97,9 @@ python examples/agent/run_minimal_offline.py
 
 - 在 `_DemoGateway.stream` 的第一行打断点，看 `request.messages` 的条数和最后一条是否带 `tool_results`，这就是模型每一步“看到的全部世界”。
 - 在 `TaskAgent.stream` 里 `# Action:` 注释的下一行打断点，看 `step.tool_calls`。
-- 在 `AgentEngine.execute_tool` 打断点，看 `tool_call.arguments` 如何变成 `add_numbers(a=19, b=23)`。
+- 在 `AgentEngine.execute_tool` 查看 `tool_call.arguments`，跟进 `_execute_local_tool()`，在 `LocalTool.execute()` 的 `self.function(**validated_arguments)` 处单步进入加法函数。
 
 ## 对应离线测试
 
-- `tests/test_minimal_offline_example.py`：运行本章脚本并检查输出。
-- `tests/test_offline_examples.py`：全书 9 个离线入口的冒烟测试。
+- `tests/test_minimal_offline_example.py` 覆盖两组加数、第二次请求的工具结果、审批拒绝和运行目录隔离。
+- `tests/test_offline_examples.py`：其他离线入口的冒烟测试。

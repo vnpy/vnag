@@ -1,5 +1,6 @@
 """设置窗口「智能体」分区：智能体卡片列表与配置编辑区（提示词、生成参数、压缩阈值与工具勾选）。"""
 
+from collections.abc import Iterator
 from typing import Any, Final
 
 from ...agent import AgentTool, Profile
@@ -55,8 +56,21 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         self.load_profiles()
 
     def _init_ui(self) -> None:
-        """构建「双列卡片总览 / 全宽编辑子视图」两层堆栈。"""
-        # --- 子视图 0：双列卡片总览 ---
+        """依次构建总览与编辑区，再组装两层子视图堆栈与主布局。"""
+        self._init_overview()
+        self._init_editor()
+
+        self.sub_stack: QtWidgets.QStackedWidget = QtWidgets.QStackedWidget()
+        self.sub_stack.addWidget(self._overview_view)
+        self.sub_stack.addWidget(self._editor_view)
+
+        main_vbox = QtWidgets.QVBoxLayout(self)
+        main_vbox.setContentsMargins(24, 6, 24, 20)
+        main_vbox.setSpacing(0)
+        main_vbox.addWidget(self.sub_stack, 1)
+
+    def _init_overview(self) -> None:
+        """构建双列卡片总览：页头、配置列表与新建按钮。"""
         self._overview_view: QtWidgets.QWidget = QtWidgets.QWidget()
         overview_vbox = QtWidgets.QVBoxLayout(self._overview_view)
         overview_vbox.setContentsMargins(0, 0, 0, 0)
@@ -82,13 +96,13 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         overview_vbox.addWidget(self.profile_list, 1)
         overview_vbox.addWidget(self.add_button)
 
-        # --- 子视图 1：全宽编辑视图 ---
+    def _init_editor(self) -> None:
+        """构建全宽编辑区：顶部栏、只读横幅、表单滚动区与保存删除按钮。"""
         self._editor_view: QtWidgets.QWidget = QtWidgets.QWidget()
         editor_vbox = QtWidgets.QVBoxLayout(self._editor_view)
         editor_vbox.setContentsMargins(0, 0, 0, 0)
         editor_vbox.setSpacing(12)
 
-        # 顶部返回条 + 编辑标题 + 状态徽标 + 复制为自定义按钮
         editor_bar = QtWidgets.QHBoxLayout()
         editor_bar.setContentsMargins(0, 0, 0, 0)
         editor_bar.setSpacing(8)
@@ -114,21 +128,42 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         editor_bar.addStretch()
         editor_bar.addWidget(self.duplicate_button)
 
-        # 内置只读提示横幅
+        # 内置预设只能复制后再编辑。
         self._builtin_banner: QtWidgets.QFrame = QtWidgets.QFrame()
         self._builtin_banner.setObjectName("vnagBuiltinBanner")
         banner_hbox = QtWidgets.QHBoxLayout(self._builtin_banner)
         banner_hbox.setContentsMargins(14, 10, 14, 10)
         banner_hbox.setSpacing(10)
-        banner_lbl = QtWidgets.QLabel(
+        banner_label = QtWidgets.QLabel(
             "内置智能体为只读预设模板，不可直接修改或删除；点击右上角「复制为自定义」可创建可编辑副本。"
         )
-        banner_lbl.setObjectName("vnagSettingsRowDesc")
-        banner_lbl.setWordWrap(True)
-        banner_hbox.addWidget(banner_lbl, 1)
+        banner_label.setObjectName("vnagSettingsRowDesc")
+        banner_label.setWordWrap(True)
+        banner_hbox.addWidget(banner_label, 1)
         self._builtin_banner.setVisible(False)
 
-        # 表单控件（完整保留旧属性名与校验器）
+        scroll_area: QtWidgets.QScrollArea = self._create_form()
+
+        self.save_button: QtWidgets.QPushButton = QtWidgets.QPushButton("保存")
+        self.save_button.setProperty("vnagPrimaryButton", True)
+        self.save_button.clicked.connect(self.save_profile)
+
+        self.delete_button: QtWidgets.QPushButton = QtWidgets.QPushButton("删除")
+        self.delete_button.setProperty("vnagDangerButton", True)
+        self.delete_button.clicked.connect(self.delete_profile)
+
+        buttons_hbox = QtWidgets.QHBoxLayout()
+        buttons_hbox.addWidget(self.delete_button)
+        buttons_hbox.addStretch()
+        buttons_hbox.addWidget(self.save_button)
+
+        editor_vbox.addLayout(editor_bar)
+        editor_vbox.addWidget(self._builtin_banner)
+        editor_vbox.addWidget(scroll_area, 1)
+        editor_vbox.addLayout(buttons_hbox)
+
+    def _create_form(self) -> QtWidgets.QScrollArea:
+        """创建编辑表单控件、三张分组卡片与滚动区，并填充工具勾选树。"""
         self.name_line: QtWidgets.QLineEdit = QtWidgets.QLineEdit()
         self.name_line.setPlaceholderText("为此配置起个名字，例如：代码助手、翻译助理")
 
@@ -181,7 +216,6 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         self.tool_tree.setMinimumHeight(230)
         self.populate_tree()
 
-        # 用 3 张分组卡片组织全宽编辑区
         form_container = QtWidgets.QWidget()
         form_vbox = QtWidgets.QVBoxLayout(form_container)
         form_vbox.setContentsMargins(0, 2, 6, 12)
@@ -193,14 +227,14 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         basic_layout = QtWidgets.QVBoxLayout(basic_widget)
         basic_layout.setContentsMargins(0, 0, 0, 0)
         basic_layout.setSpacing(8)
-        name_lbl = QtWidgets.QLabel("名称")
-        name_lbl.setObjectName("vnagSettingsRowTitle")
-        prompt_lbl = QtWidgets.QLabel("系统提示词（System Prompt）")
-        prompt_lbl.setObjectName("vnagSettingsRowTitle")
-        basic_layout.addWidget(name_lbl)
+        name_label = QtWidgets.QLabel("名称")
+        name_label.setObjectName("vnagSettingsRowTitle")
+        prompt_label = QtWidgets.QLabel("系统提示词（System Prompt）")
+        prompt_label.setObjectName("vnagSettingsRowTitle")
+        basic_layout.addWidget(name_label)
         basic_layout.addWidget(self.name_line)
         basic_layout.addSpacing(4)
-        basic_layout.addWidget(prompt_lbl)
+        basic_layout.addWidget(prompt_label)
         basic_layout.addWidget(self.prompt_text)
         basic_card.add_widget(basic_widget, margins=(16, 14, 16, 14), with_divider=False)
         form_vbox.addWidget(basic_card)
@@ -214,14 +248,14 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         params_grid.setVerticalSpacing(10)
 
         def _add_grid_field(row: int, col: int, label_text: str, field: QtWidgets.QWidget) -> None:
-            lbl = QtWidgets.QLabel(label_text)
-            lbl.setObjectName("vnagSettingsRowDesc")
-            cell = QtWidgets.QVBoxLayout()
-            cell.setContentsMargins(0, 0, 0, 0)
-            cell.setSpacing(4)
-            cell.addWidget(lbl)
-            cell.addWidget(field)
-            params_grid.addLayout(cell, row, col)
+            field_label = QtWidgets.QLabel(label_text)
+            field_label.setObjectName("vnagSettingsRowDesc")
+            cell_layout = QtWidgets.QVBoxLayout()
+            cell_layout.setContentsMargins(0, 0, 0, 0)
+            cell_layout.setSpacing(4)
+            cell_layout.addWidget(field_label)
+            cell_layout.addWidget(field)
+            params_grid.addLayout(cell_layout, row, col)
 
         _add_grid_field(0, 0, "温度（Temperature）", self.temperature_line)
         _add_grid_field(0, 1, "单次最大 Token", self.tokens_line)
@@ -234,8 +268,8 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         form_vbox.addWidget(params_card)
 
         # 卡片 3：技能与工具权限
-        cap_card = SettingsCard("能力与工具权限")
-        cap_card.add_row(
+        capability_card = SettingsCard("能力与工具权限")
+        capability_card.add_row(
             "技能调用",
             "启用后智能体可自动发现并加载 skills/ 目录中的专业技能",
             self.skills_check,
@@ -244,46 +278,19 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         tools_vbox = QtWidgets.QVBoxLayout(tools_holder)
         tools_vbox.setContentsMargins(0, 0, 0, 0)
         tools_vbox.setSpacing(8)
-        tools_lbl = QtWidgets.QLabel("已授权工具（离线 MCP 工具权限在保存时自动保留）")
-        tools_lbl.setObjectName("vnagSettingsRowDesc")
-        tools_vbox.addWidget(tools_lbl)
+        tools_label = QtWidgets.QLabel("已授权工具（离线 MCP 工具权限在保存时自动保留）")
+        tools_label.setObjectName("vnagSettingsRowDesc")
+        tools_vbox.addWidget(tools_label)
         tools_vbox.addWidget(self.tool_tree)
-        cap_card.add_widget(tools_holder, margins=(16, 12, 16, 14))
-        form_vbox.addWidget(cap_card)
+        capability_card.add_widget(tools_holder, margins=(16, 12, 16, 14))
+        form_vbox.addWidget(capability_card)
         form_vbox.addStretch()
 
         scroll_area = QtWidgets.QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         scroll_area.setWidget(form_container)
-
-        self.save_button: QtWidgets.QPushButton = QtWidgets.QPushButton("保存")
-        self.save_button.setProperty("vnagPrimaryButton", True)
-        self.save_button.clicked.connect(self.save_profile)
-
-        self.delete_button: QtWidgets.QPushButton = QtWidgets.QPushButton("删除")
-        self.delete_button.setProperty("vnagDangerButton", True)
-        self.delete_button.clicked.connect(self.delete_profile)
-
-        buttons_hbox = QtWidgets.QHBoxLayout()
-        buttons_hbox.addWidget(self.delete_button)
-        buttons_hbox.addStretch()
-        buttons_hbox.addWidget(self.save_button)
-
-        editor_vbox.addLayout(editor_bar)
-        editor_vbox.addWidget(self._builtin_banner)
-        editor_vbox.addWidget(scroll_area, 1)
-        editor_vbox.addLayout(buttons_hbox)
-
-        # 顶层子视图堆栈
-        self.sub_stack: QtWidgets.QStackedWidget = QtWidgets.QStackedWidget()
-        self.sub_stack.addWidget(self._overview_view)  # 0: 双列卡片总览
-        self.sub_stack.addWidget(self._editor_view)  # 1: 全宽编辑视图
-
-        main_vbox = QtWidgets.QVBoxLayout(self)
-        main_vbox.setContentsMargins(24, 6, 24, 20)
-        main_vbox.setSpacing(0)
-        main_vbox.addWidget(self.sub_stack, 1)
+        return scroll_area
 
     @staticmethod
     def _profile_summary_text(profile: Profile) -> str:
@@ -296,16 +303,22 @@ class ProfileSettingsPage(QtWidgets.QWidget):
                 return cleaned[:96]
         return "自定义智能体配置"
 
+    def _iter_tool_tree(self) -> Iterator[tuple[QtWidgets.QTreeWidgetItem, str]]:
+        """按显示顺序遍历整棵树。分组没有工具名，新建配置时也要重置其勾选状态。"""
+        iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
+        while (item := iterator.value()) is not None:
+            tool_name = str(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
+            yield item, tool_name
+            iterator += 1
+
     def _capture_form_snapshot(self) -> tuple[Any, ...]:
         """捕获当前编辑表单状态快照，用于判断是否存在未保存修改。"""
         checked_tools: list[str] = []
-        iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
-        while iterator.value():
-            item = iterator.value()
-            tool_name = str(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
+        for item, tool_name in self._iter_tool_tree():
             if tool_name and item.checkState(0) == QtCore.Qt.CheckState.Checked:
                 checked_tools.append(tool_name)
-            iterator += 1
+
+        # 工具勾选按名称排序比较，忽略显示顺序。
         return (
             self.name_line.text(),
             self.prompt_text.toPlainText(),
@@ -578,16 +591,14 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         self.compaction_turns_spin.setValue(profile.compaction_turns)
         self.skills_check.setChecked(profile.use_skills)
 
-        iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
-        while iterator.value():
-            tool_item: QtWidgets.QTreeWidgetItem = iterator.value()
-            tool_name = tool_item.data(0, QtCore.Qt.ItemDataRole.UserRole)
-            if tool_name:
-                if tool_name in profile.tools:
-                    tool_item.setCheckState(0, QtCore.Qt.CheckState.Checked)
-                else:
-                    tool_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-            iterator += 1
+        for item, tool_name in self._iter_tool_tree():
+            if not tool_name:
+                continue
+
+            if tool_name in profile.tools:
+                item.setCheckState(0, QtCore.Qt.CheckState.Checked)
+            else:
+                item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
     def new_profile(self) -> None:
         """清空表单与列表当前选中项，并复位工具勾选树以新建智能体配置。"""
@@ -609,11 +620,8 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         self.compaction_turns_spin.setValue(3)
         self.skills_check.setChecked(False)
 
-        iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
-        while iterator.value():
-            item = iterator.value()
+        for item, _ in self._iter_tool_tree():
             item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
-            iterator += 1
 
         self._apply_editor_mode(
             title="新建自定义智能体",
@@ -666,24 +674,22 @@ class ProfileSettingsPage(QtWidgets.QWidget):
 
         selected_tools: list[str] = []
         visible_tree_tools: set[str] = set()
-        iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
-        while iterator.value():
-            item: QtWidgets.QTreeWidgetItem = iterator.value()
-            tool_name: str = str(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
-            if tool_name:
-                visible_tree_tools.add(tool_name)
-                if item.checkState(0) == QtCore.Qt.CheckState.Checked:
-                    selected_tools.append(tool_name)
-            iterator += 1
+        for item, tool_name in self._iter_tool_tree():
+            if not tool_name:
+                continue
 
-        # 编辑已有配置或基于模板复制时保留暂未出现在当前工具树中的离线 MCP 工具授权
+            visible_tree_tools.add(tool_name)
+            if item.checkState(0) == QtCore.Qt.CheckState.Checked:
+                selected_tools.append(tool_name)
+
+        # 只补回工具树中不可见的授权。可见但被用户取消勾选的工具必须保持未选中。
         source_for_hidden_tools: Profile | None = (
             self._template_profile if self._creating_new else self.profiles.get(name)
         )
         if source_for_hidden_tools is not None:
-            for prev_tool in source_for_hidden_tools.tools:
-                if prev_tool not in visible_tree_tools and prev_tool not in selected_tools:
-                    selected_tools.append(prev_tool)
+            for tool_name in source_for_hidden_tools.tools:
+                if tool_name not in visible_tree_tools and tool_name not in selected_tools:
+                    selected_tools.append(tool_name)
 
         profile_fields: dict[str, Any] = {
             "prompt": prompt,

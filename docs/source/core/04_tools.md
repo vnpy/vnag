@@ -58,9 +58,9 @@ count=0 is_error=True 工具 [divide] 执行失败: ValueError: 份数必须大�
 
 上面截取的是 `@tool` 的实现（文件里它前面还有两个 `@overload` 类型声明）：它只是用参数构造一个 `LocalTool`。真正的推导与校验在 `LocalTool.__init__`、`validate_arguments()` 和 `execute()` 里：
 
-- **调用前校验**：`validate_arguments()` 用同一份 Pydantic 校验器检查模型给的参数，类型不对直接抛 `ToolError`，函数体不会执行。
+- **调用前校验。** 自动推导 Schema 时，`validate_arguments()` 用对应的 Pydantic 校验器处理参数，校验失败会抛出 `ToolError`，函数体不会执行。显式传入 `parameters` 时，这一步只检查输入是否为字典并复制它，字段校验由工具负责。
 - **只支持同步函数**：`async def` 会在注册时被拒绝。每批只有一个调用时，调度器在当前线程直接串行执行。只有同批多个并发安全调用才交给 `ThreadPoolExecutor`。
-- **异常统一收口**：函数里抛出的任何异常都被包装成脱敏后的 `ToolError`，再由引擎转成 `ToolResult(is_error=True)`。
+- **执行失败。** 工具抛出的 `ToolError` 和其他 `Exception` 都会经过脱敏，再由引擎转成 `ToolResult(is_error=True)`。
 
 ### 失败要显式
 
@@ -144,7 +144,7 @@ agent = engine.create_agent(profile, save=True)
 
 ## 断点观察点
 
-- 在 `LocalTool.execute()` 中调用 `validate_arguments()` 后打断点，对比模型给的 `arguments` 与校验后的 `call_kwargs`。
+- 在 `LocalTool.execute()` 的 `self.function(**validated_arguments)` 处打断点，对比模型给出的 `arguments` 和将要传给函数的 `validated_arguments`。
 - 在 `AgentEngine.execute_tool` 的分支判断处打断点，看一次调用落在了哪一路。
 
 ## 对应离线测试

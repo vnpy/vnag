@@ -6,7 +6,7 @@ import copy
 from datetime import datetime
 from pathlib import Path
 import threading
-from typing import Any, Self
+from typing import Self
 from weakref import WeakValueDictionary
 
 from .agent import AgentTool, TaskAgent, ToolApproveCallback, _dispatching_call
@@ -341,7 +341,11 @@ class AgentEngine:
         path_policy: PathPolicy | None = None,
         register: bool = True,
     ) -> TaskAgent:
-        """创建会话，可绑定网关、审批、提问和子会话进度回调，register=False 时免常驻注册。"""
+        """
+        用 Profile 创建会话，绑定网关、审批、提问与子会话进度回调。
+
+        save 决定是否持久化，register 决定引擎是否保留这个实例。默认只在内存中注册。
+        """
         validate_path_policy(path_policy)
         target_gateway: str = gateway_name or ""
         if target_gateway:
@@ -349,6 +353,7 @@ class AgentEngine:
 
         session_id: str = self._generate_session_id(unique_suffix=not register)
         if not register:
+            # 即使临时会话写入数据库，也要等原实例释放后才能从本引擎重新加载。
             self._session_store.ephemeral.add(session_id)
 
         session: Session = Session(id=session_id, profile=profile.name, name="默认会话", gateway_name=target_gateway)
@@ -514,6 +519,7 @@ class AgentEngine:
         attachments: list[Attachment] = []
 
         try:
+            # 坏 JSON 也有一个空参数字典。先处理解析错误，避免误调允许无参执行的工具。
             if tool_call.parse_error:
                 raise ToolError(tool_call.parse_error)
 
@@ -526,6 +532,7 @@ class AgentEngine:
                     attachments, content = list(content.attachments), content.content
 
             elif tool_call.name in mcp_schemas:
+                # 旧版管理器可能只接受前两个参数。工具内部也可能抛出 TypeError，不能据此重试。
                 if type(self._mcp_manager).execute_tool is McpManager.execute_tool:
                     content = self._mcp_manager.execute_tool(
                         tool_call.name, tool_call.arguments, exact_only=True, cancel_check=get_cancel_check()
@@ -549,42 +556,50 @@ class AgentEngine:
             # 仅溢写成功结果的文本。附件保留原始结构，溢写异常仍由调用方处理。
             if policy.spill_dir is not None:
                 content = spill_tool_output(content, spill_dir=policy.spill_dir, tool_name=tool_call.name)
-            return ToolResult(id=tool_call.id, name=tool_call.name, content=content, is_error=False, attachments=attachments)
+            return ToolResult(
+                id=tool_call.id, name=tool_call.name, content=content, is_error=False, attachments=attachments,
+            )
 
-        return ToolResult(id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(error_message), is_error=True)
+        return ToolResult(
+            id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(error_message), is_error=True,
+        )
 
-    def invoke(self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None) -> Response:
+    def invoke(
+        self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None,
+    ) -> Response:
         """按指定网关或默认主网关发起阻塞式对话，并在调用期间绑定生效 PathPolicy。"""
         gateway: BaseGateway = self.get_gateway(gateway_name)
         policy: PathPolicy = self._local_path_policy(path_policy=validate_path_policy(path_policy))
         with use_path_policy(policy):
             return gateway.invoke(request)
 
-    def stream(self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None) -> Generator[Delta]:
-        """按指定网关或默认主网关发起流式对话，仅在推进或关闭底层流时绑定生效 PathPolicy。"""
+    def stream(
+        self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None,
+    ) -> Generator[Delta]:
+        """立即解析网关和路径策略，调用方开始迭代时才请求模型。"""
         gateway: BaseGateway = self.get_gateway(gateway_name)
         policy: PathPolicy = self._local_path_policy(path_policy=validate_path_policy(path_policy))
 
-        def _iter() -> Generator[Delta]:
+        def stream_with_policy() -> Generator[Delta]:
             with use_path_policy(policy):
-                inner: Iterator[Delta] = iter(gateway.stream(request))
+                gateway_stream: Iterator[Delta] = iter(gateway.stream(request))
 
             try:
                 while True:
-                    # 推进底层生成器期间绑定路径策略，在 yield 前退出，避免把策略泄露给上层消费逻辑
+                    # 历史工具图片回放时按本次请求的策略重新鉴权，交付帧前恢复外层策略。
                     with use_path_policy(policy):
                         try:
-                            delta: Delta = next(inner)
+                            delta = next(gateway_stream)
                         except StopIteration:
                             return
                     yield delta
             finally:
-                close_fn: Any = getattr(inner, "close", None)
-                if callable(close_fn):
+                close = getattr(gateway_stream, "close", None)
+                if callable(close):
                     with use_path_policy(policy):
-                        close_fn()
+                        close()
 
-        return _iter()
+        return stream_with_policy()
 
     # --- 内部加载、持久化与锁内辅助 ---
 
@@ -715,12 +730,15 @@ class AgentEngine:
     def _save_agent_session(self, agent: TaskAgent) -> None:
         """与删除串行化，事务提交成功后才推进实例版本。"""
         with self._write_lock(agent.id):
-            if agent.save:
-                with agent.lease.writing(agent.storage_revision):
-                    agent.storage_revision = self._persist(agent)
+            # 等待写锁期间，会话可能已被删除并关闭保存。
+            if not agent.save:
+                return
+
+            with agent.lease.writing(agent.storage_revision):
+                agent.storage_revision = self._persist(agent)
 
     def _persist(self, agent: TaskAgent) -> str:
-        """在同会话独占期间提交完整 SDK 列表。"""
+        """SDK 会话保留完整消息列表，窗口宿主由 WindowEngine 覆写此方法。"""
         return self._session_store.save(agent.session, agent.storage_revision)
 
     def _register_agent(self, agent: TaskAgent) -> None:

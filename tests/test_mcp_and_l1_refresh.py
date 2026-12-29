@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Generator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from itertools import permutations
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import threading
 import traceback
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import call, patch
 
 import pytest
 
@@ -26,6 +27,7 @@ from vnag.object import (
     Response,
     ToolCall,
     ToolError,
+    ToolSchema,
     Usage,
 )
 from vnag.skill import SkillManager, parse_skill_catalog
@@ -74,6 +76,29 @@ class _ScriptedGateway(BaseGateway):
 
     def list_models(self) -> list[ModelInfo]:
         return [ModelInfo(id="scripted-1", provider="scripted", name="scripted-1")]
+
+
+def test_engine_calls_legacy_mcp_override_once(tmp_path: Path) -> None:
+    class LegacyManager(McpManager):
+        def list_tools(self) -> list[ToolSchema]:
+            return [ToolSchema(name="demo_run", description="模拟旧版工具")]
+
+        def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
+            if arguments.get("fail"):
+                raise TypeError("工具内部错误")
+            return "完成"
+
+    engine = AgentEngine(_ScriptedGateway([]), home_dir=tmp_path, mcp_configs={})
+    with closing(engine), LegacyManager(configs={}) as manager:
+        view = engine.with_mcp(manager)
+        # 在参数绑定前记录调用，传入旧签名不支持的关键字再重试也会被发现。
+        with patch.object(manager, "execute_tool", wraps=manager.execute_tool) as execute:
+            result = view.execute_tool(ToolCall(id="1", name="demo_run", arguments={}))
+            assert not result.is_error and result.content == "完成"
+
+            failure = view.execute_tool(ToolCall(id="2", name="demo_run", arguments={"fail": True}))
+            assert failure.is_error and "工具内部错误" in failure.content
+            assert execute.call_args_list == [call("demo_run", {}), call("demo_run", {"fail": True})]
 
 
 def test_parse_mcp_config_transports_formatting_and_validation() -> None:

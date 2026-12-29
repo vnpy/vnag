@@ -1,11 +1,9 @@
 """OpenAI Chat Completions 兼容协议网关基类及模型列表解析辅助。"""
 
-import base64
-from collections.abc import Callable, Generator
+from collections import defaultdict
+from collections.abc import Generator
 from dataclasses import dataclass
 import json
-import mimetypes
-from pathlib import Path
 from typing import Any, Final, TYPE_CHECKING
 
 import httpx
@@ -16,7 +14,10 @@ from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 
 from ..constant import AttachmentKind, Role
-from ..gateway import BaseGateway, build_tool_call, coerce_non_negative_int
+from ..gateway import (
+    BaseGateway, build_tool_call, coerce_non_negative_int,
+    resolve_attachment_name, resolve_attachment_source,
+)
 from ..object import (
     Attachment,
     Delta,
@@ -194,8 +195,8 @@ class CompletionGateway(BaseGateway):
 
         response_id: str = ""
 
-        # 按分片 index 保留未完成的工具调用，等终态到达后再解析参数
-        accumulated_tool_calls: dict[int, _PendingToolCall] = {}
+        # 多个调用的分片可能交错到达，同一 index 的参数要按收到的顺序拼接。
+        pending_calls: defaultdict[int, _PendingToolCall] = defaultdict(_PendingToolCall)
 
         try:
             for chunk in stream:
@@ -205,7 +206,7 @@ class CompletionGateway(BaseGateway):
                 delta: Delta = Delta(id=response_id)
                 should_yield: bool = False
 
-                # 检查用量信息（流式尾事件可能只带 usage、不带 choices）
+                # 尾帧可能只有用量，没有 choices。先保留用量，再检查回复内容。
                 if chunk.usage:
                     delta.usage = _extract_completion_usage(chunk.usage)
                     should_yield = True
@@ -217,62 +218,40 @@ class CompletionGateway(BaseGateway):
 
                 choice: ChunkChoice = chunk.choices[0]
 
-                # 检查 thinking 增量（通过钩子方法，子类可定制）
+                # 兼容厂商分别提供可展示的思考文本和需要回传的协议字段。
                 thinking_delta: str = self._extract_thinking_delta(choice.delta)
                 if thinking_delta:
                     delta.thinking = thinking_delta
                     should_yield = True
 
-                # 检查 reasoning 增量（通过钩子方法，子类可定制）
                 reasoning_data: list[dict[str, Any]] = self._extract_reasoning_delta(choice.delta)
                 if reasoning_data:
                     delta.reasoning = reasoning_data
                     should_yield = True
 
-                # 检查内容增量
                 delta_content: str | None = choice.delta.content
                 if delta_content:
                     delta.content = delta_content
                     should_yield = True
 
-                # 检查 tool_calls 增量
                 if choice.delta.tool_calls:
-                    for tc_chunk in choice.delta.tool_calls:
-                        idx: int = tc_chunk.index
+                    for fragment in choice.delta.tool_calls:
+                        pending_calls[fragment.index].merge_chunk(fragment)
 
-                        pending: _PendingToolCall | None = accumulated_tool_calls.get(idx)
-                        if pending is None:
-                            pending = _PendingToolCall()
-                            accumulated_tool_calls[idx] = pending
-
-                        pending.merge_chunk(tc_chunk)
-
-                # 检查结束原因
-                openai_finish_reason = choice.finish_reason
-                if openai_finish_reason:
-                    vnag_finish_reason: FinishReason = FINISH_REASON_MAP.get(
-                        openai_finish_reason, FinishReason.UNKNOWN
-                    )
-                    delta.finish_reason = vnag_finish_reason
+                # 单个参数片段通常不是完整 JSON，等结束标志到达后才按调用下标解析。
+                finish_reason = choice.finish_reason
+                if finish_reason:
+                    delta.finish_reason = FINISH_REASON_MAP.get(finish_reason, FinishReason.UNKNOWN)
                     should_yield = True
 
-                    # 终态到达时将累积的分片按 index 排序解析为完整 ToolCall 并清空缓冲
-                    if accumulated_tool_calls:
-                        tool_calls: list[ToolCall] = [
-                            accumulated_tool_calls[idx].to_tool_call()
-                            for idx in sorted(accumulated_tool_calls)
+                    if pending_calls:
+                        delta.tool_calls = [
+                            pending_calls[index].to_tool_call() for index in sorted(pending_calls)
                         ]
+                        pending_calls.clear()
 
-                        delta.tool_calls = tool_calls
-
-                        accumulated_tool_calls.clear()
-
-                        # 部分兼容端点产出 tool_calls 时仍上报 stop/unknown，此处统一修正为 TOOL_CALLS；
-                        # 同时必须保留 LENGTH，避免掩盖输出截断导致的残缺参数
-                        if vnag_finish_reason not in {
-                            FinishReason.TOOL_CALLS,
-                            FinishReason.LENGTH,
-                        }:
+                        # 有些端点把工具调用标成 stop。必须保留 LENGTH，避免执行被截断的参数。
+                        if delta.finish_reason not in {FinishReason.TOOL_CALLS, FinishReason.LENGTH}:
                             delta.finish_reason = FinishReason.TOOL_CALLS
 
                 if should_yield:
@@ -466,83 +445,27 @@ class CompletionGateway(BaseGateway):
         return content_parts
 
     def _build_attachment_block(self, attachment: Attachment) -> dict[str, Any]:
-        """按附件类型分发到对应的构建函数。"""
-        builders: dict[AttachmentKind, Callable[[Attachment], dict[str, Any]]] = {
-            AttachmentKind.IMAGE: self._build_image_block,
-            AttachmentKind.FILE: self._build_file_block,
-        }
-        builder: Callable[[Attachment], dict[str, Any]] | None = builders.get(
-            attachment.kind
-        )
+        """按 Chat Completions 的格式组装图片或文件，远程文件也使用 file_data。"""
+        match attachment.kind:
+            case AttachmentKind.IMAGE:
+                source, mime = resolve_attachment_source(attachment)
+                if mime and not mime.startswith("image/"):
+                    raise ValueError(f"不支持的图片 MIME 类型: {mime}")
 
-        if not builder:
-            raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
+                return {"type": "image_url", "image_url": {"url": source}}
 
-        return builder(attachment)
+            case AttachmentKind.FILE:
+                source, _ = resolve_attachment_source(attachment)
+                return {
+                    "type": "file",
+                    "file": {
+                        "filename": resolve_attachment_name(attachment),
+                        "file_data": source,
+                    },
+                }
 
-    def _build_image_block(self, attachment: Attachment) -> dict[str, Any]:
-        """将图片附件转换为 OpenAI-compatible 内容块。"""
-        data_url, mime = self._resolve_attachment_source(attachment)
-
-        if mime and not mime.startswith("image/"):
-            raise ValueError(f"不支持的图片 MIME 类型: {mime}")
-
-        return {
-            "type": "image_url",
-            "image_url": {"url": data_url},
-        }
-
-    def _build_file_block(self, attachment: Attachment) -> dict[str, Any]:
-        """将文件附件转换为 OpenAI-compatible 内容块。"""
-        file_data, _ = self._resolve_attachment_source(attachment)
-        return {
-            "type": "file",
-            "file": {
-                "filename": self._resolve_attachment_name(attachment),
-                "file_data": file_data,
-            },
-        }
-
-    def _resolve_attachment_source(self, attachment: Attachment) -> tuple[str, str]:
-        """将附件来源统一转换为 URL 或 data URL。"""
-        mime: str = ""
-
-        if attachment.url and attachment.path:
-            raise ValueError("附件 url 和 path 不能同时设置")
-
-        if not attachment.url and not attachment.path:
-            raise ValueError("附件必须设置 url 或 path")
-
-        # 阶段 1：远程 URL 直接透传，并尽量从去掉查询串的路径推断 MIME
-        if attachment.url:
-            mime = (
-                attachment.mime
-                or mimetypes.guess_type(attachment.url.split("?", maxsplit=1)[0])[0]
-                or ""
-            )
-            return attachment.url, mime
-
-        # 阶段 2：本地文件校验存在性与 MIME 后编码为 base64 data URL
-        file_path: Path = Path(attachment.path)
-        if not file_path.is_file():
-            raise FileNotFoundError(f"附件文件不存在: {attachment.path}")
-
-        mime = attachment.mime or mimetypes.guess_type(file_path.name)[0] or ""
-        if not mime:
-            raise ValueError(f"无法推断附件 MIME 类型: {attachment.path}")
-
-        data: str = base64.b64encode(file_path.read_bytes()).decode("ascii")
-        return f"data:{mime};base64,{data}", mime
-
-    def _resolve_attachment_name(self, attachment: Attachment) -> str:
-        """推断文件附件的展示名称。"""
-        if attachment.name:
-            return attachment.name
-        if attachment.path:
-            return Path(attachment.path).name
-        if attachment.url:
-            return Path(attachment.url.split("?", maxsplit=1)[0]).name or "attachment"
-        return "attachment"
+            case _:
+                raise ValueError(f"当前网关暂不支持附件类型: {attachment.kind.value}")
 
 
 def parse_openai_model(model: OpenAIModel) -> ModelInfo:

@@ -5,6 +5,7 @@
 适合初学者第一次运行并按断点通读 `object.py → gateway.py → engine.py → agent.py`。
 """
 
+
 from collections.abc import Generator
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +18,10 @@ from vnag.local import tool
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
 from vnag.policy import PathPolicy
 
+# 改动这里的加数，提问和演示网关发出的工具参数会一起变化。
+FIRST_NUMBER: int = 19
+SECOND_NUMBER: int = 23
+
 
 @tool(concurrency_safe=True)
 def add_numbers(a: int, b: int) -> str:
@@ -25,7 +30,7 @@ def add_numbers(a: int, b: int) -> str:
 
 
 class _DemoGateway(BaseGateway):
-    """两步离线演示网关：首轮请求触发一次工具调用，二轮基于工具结果流式作答。"""
+    """在同一轮对话中，第一次请求提出工具调用，第二次请求根据工具结果作答。"""
 
     default_name: str = "Demo"
 
@@ -41,14 +46,23 @@ class _DemoGateway(BaseGateway):
         """根据最后一条消息是否含 tool_results 模拟两步 ReAct 流式响应。"""
         last_message = request.messages[-1]
         if last_message.tool_results:
-            answer = f"工具 add_numbers 返回 {last_message.tool_results[0].content}，所以答案是 42。"
+            # 第二次请求已经带回工具结果。审批拒绝或执行失败时，只显示错误。
+            result = last_message.tool_results[0]
+            if result.is_error:
+                answer = result.content
+            else:
+                answer = f"工具 add_numbers 返回 {result.content}，所以答案是 {result.content}。"
+
             yield Delta(id="demo-2", content=answer)
             yield Delta(id="demo-2", finish_reason=FinishReason.STOP, usage=Usage(input_tokens=30, output_tokens=18))
             return
 
+        # 第一次请求只提出调用，实际执行由 TaskAgent 和引擎负责。
         yield Delta(
             id="demo-1",
-            tool_calls=[ToolCall(id="call-1", name="add_numbers", arguments={"a": 19, "b": 23})],
+            tool_calls=[
+                ToolCall(id="call-1", name="add_numbers", arguments={"a": FIRST_NUMBER, "b": SECOND_NUMBER})
+            ],
             finish_reason=FinishReason.TOOL_CALLS,
             usage=Usage(input_tokens=20, output_tokens=10),
         )
@@ -70,6 +84,7 @@ def main() -> None:
         engine = AgentEngine(gateway, home_dir=home, path_policy=policy)
         try:
             engine.init()
+            # 注册让引擎能找到函数，Profile 再指定本次会话允许调用的工具。
             engine.register_tool(add_numbers)
 
             profile = Profile(
@@ -77,10 +92,11 @@ def main() -> None:
                 prompt="你是一个简洁的演示助手，需要计算时请调用 add_numbers 工具。",
                 tools=["add_numbers"],
             )
+            # 默认只在内存中保留对话，示例结束后无需恢复会话。
             agent = engine.create_agent(profile)
             agent.set_model("demo-model")
 
-            for delta in agent.stream("请帮我计算 19 + 23"):
+            for delta in agent.stream(f"请帮我计算 {FIRST_NUMBER} + {SECOND_NUMBER}"):
                 if delta.event == DeltaEvent.TOOL_START:
                     print(f"[工具开始] {delta.payload.get('name')}")
                 elif delta.event == DeltaEvent.TOOL_END:

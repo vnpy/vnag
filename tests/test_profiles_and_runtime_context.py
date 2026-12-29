@@ -14,7 +14,7 @@ from vnag.agent import AgentTool
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
-from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, Usage
+from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, ToolSchema, Usage
 from vnag.policy import PathPolicy, use_path_policy
 from vnag.profile import (
     AGENTIC_SYSTEM_PROMPT,
@@ -678,6 +678,64 @@ def test_cli_initial_profile_and_reasoning_validation(
         assert is_valid_reasoning_effort(engine, "", "deepseek-chat", "high") is True
         assert is_valid_reasoning_effort(engine, "", "deepseek-chat", "   ") is False
     finally:
+        engine.close()
+
+
+def test_profile_copy_tool_order_and_offline_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("PySide6")
+    from vnag.gui.dialog.profile import ProfileSettingsPage
+    from vnag.gui.qt import QtCore, QtWidgets
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *_: QtWidgets.QMessageBox.StandardButton.Ok)
+
+    engine = AgentEngine(_MockGateway(), home_dir=tmp_path, mcp_configs={})
+    engine.init()
+    remote = ToolSchema(name="abc_live", description="在线工具")
+    monkeypatch.setattr(engine, "get_mcp_schemas", lambda: {remote.name: remote})
+    template = Profile(name="模板", prompt="测试", tools=["offline_hidden", "abc_live", "read"])
+    engine.add_profile(template)
+
+    page = ProfileSettingsPage(engine)
+    try:
+        page._select_profile_by_name(template.name)
+        page.duplicate_current_profile()
+        copy_name = page.name_line.text()
+        assert not page.has_unsaved_changes()
+
+        match = QtCore.Qt.MatchFlag.MatchExactly | QtCore.Qt.MatchFlag.MatchRecursive
+        write_item, = page.tool_tree.findItems("write", match)
+        write_item.setCheckState(0, QtCore.Qt.CheckState.Checked)
+        assert page.has_unsaved_changes()
+
+        # 快照按名称排序。保存时按树顺序写入本地和在线工具，再补回离线授权。
+        checked = ("abc_live", "read", "write")
+        assert page._capture_form_snapshot()[-1] == checked
+        assert page.save_profile()
+        saved = engine.get_profile(copy_name)
+        assert saved is not None and saved.tools == ["read", "write", "abc_live", "offline_hidden"]
+        assert template.tools == ["offline_hidden", "abc_live", "read"]
+        assert not page.has_unsaved_changes()
+
+        mcp_group, = page.tool_tree.findItems("MCP工具", match)
+        mcp_group.setCheckState(0, QtCore.Qt.CheckState.Checked)
+        page.new_profile()
+        assert mcp_group.checkState(0) == QtCore.Qt.CheckState.Unchecked
+        assert page._capture_form_snapshot()[-1] == ()
+        page._select_profile_by_name(copy_name)
+        assert page._capture_form_snapshot()[-1] == checked
+        assert not page.has_unsaved_changes()
+
+        # 主动取消在线工具的勾选后，保存时只补回真正不可见的授权。
+        online_item, = page.tool_tree.findItems("abc_live", match)
+        online_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+        assert page.has_unsaved_changes()
+        assert page.save_profile()
+        edited = engine.get_profile(copy_name)
+        assert edited is not None and edited.tools == ["read", "write", "offline_hidden"]
+    finally:
+        page.close()
         engine.close()
 
 
