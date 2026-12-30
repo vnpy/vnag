@@ -30,6 +30,12 @@ GUI 启动时默认使用 `~/.vnag/` 保存网关配置、界面偏好和 `sessi
 
 长会话先显示最近一页，按“更早”和“更新”向前或向后翻页。分叉位置按完整历史计算，导出 Markdown 包含其他页面的对话。
 
+### 离线查看 Mermaid 图表
+
+桌面界面使用安装包内的 Mermaid 渲染对话中的 `mermaid` 代码块，无需访问 CDN。打开本地历史会话时也可以切换图表与源码、放大查看。图表语法有误时，界面会显示源码和错误提示。
+
+随包提供的 [Mermaid 11.17.2](https://www.npmjs.com/package/mermaid/v/11.17.2) 脚本与 MIT 许可证位于 `vnag/gui/resources/` 下的 `mermaid.min.js` 和 `mermaid.LICENSE.txt`。
+
 ## 原理
 
 ### 文件组织

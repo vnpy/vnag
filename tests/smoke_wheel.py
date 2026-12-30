@@ -11,8 +11,18 @@ from vnag.gateways import get_gateway_class, get_gateway_names, register_gateway
 
 
 def main() -> None:
-    """确认导入来源、懒加载、安装提示和无网络工具调用闭环。"""
-    assert Path(vnag.engine.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+    """确认安装来源、离线资源、懒加载、安装提示和工具调用闭环。"""
+    project = Path(__file__).resolve().parents[1]
+    installed = Path(vnag.engine.__file__).resolve().parent
+    assert installed.is_relative_to(Path(sys.prefix).resolve())
+
+    # 裸装也应保留离线图表资源，检查发布物时无需导入 Qt。
+    resources = installed / "gui" / "resources"
+    assert 'src="mermaid.min.js"' in (resources / "chat.html").read_text(encoding="utf-8")
+    for name in ("mermaid.min.js", "mermaid.LICENSE.txt"):
+        source = project / "vnag" / "gui" / "resources" / name
+        assert (resources / name).read_bytes() == source.read_bytes(), name
+
     assert len(get_gateway_names()) == 13
     assert all(find_spec(name) is None for name in ("PySide6", "textual", "mcp"))
     for gateway in ("Anthropic", "Bedrock", "Gemini", "Ollama"):
@@ -40,7 +50,7 @@ def main() -> None:
         assert result.returncode == 1 and 'pip install "vnag[gui]"' in result.stderr, result
         assert "Traceback" not in result.stderr, result.stderr
 
-    example = Path(__file__).resolve().parents[1] / "examples/agent/run_minimal_offline.py"
+    example = project / "examples/agent/run_minimal_offline.py"
     answer = subprocess.check_output([sys.executable, "-I", str(example)], text=True, timeout=30)
     assert "工具 add_numbers 返回 42" in answer, answer
 
