@@ -1223,3 +1223,399 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
     assert json.loads(out_del_err.getvalue())["session_id"] != ""
     assert "清理失败新建会话" in err_del_err.getvalue()
     assert "sk-deleteSecret123" not in err_del_err.getvalue()
+
+
+def test_entry_module_execution_via_python_m(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["HOME"] = str(tmp_path / "iso_home")
+
+    ver_proc = subprocess.run(
+        [sys.executable, "-m", "vnag.cli.entry", "--version"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert ver_proc.returncode == 0
+    assert ver_proc.stdout.startswith("vnag ")
+    assert ver_proc.stderr == ""
+
+    acp_help = subprocess.run(
+        [sys.executable, "-m", "vnag.cli.entry", "acp", "--help"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert acp_help.returncode == 0
+    assert "--enable-image" in acp_help.stdout
+
+    unknown = subprocess.run(
+        [sys.executable, "-m", "vnag.cli.entry", "no-such-subcommand"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert unknown.returncode == cli_runner.EXIT_USAGE
+    assert "未知命令" in unknown.stderr
+
+
+def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vnag.agent import TaskAgent
+    from vnag.window import WindowAgent
+
+    home_dir: Path = (tmp_path / "home_resume_rollback").resolve()
+    ws: Path = (tmp_path / "ws_resume_rollback").resolve()
+    ws.mkdir()
+    (ws / "seed.txt").write_text("seed", encoding="utf-8")
+
+    seen_requests: list[Request] = []
+    mode: dict[str, str] = {"kind": "ok"}
+
+    class _ResumeGateway(_ScriptGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            seen_requests.append(request)
+            kind = mode["kind"]
+            if kind == "fail_immediately":
+                raise RuntimeError("400 BadRequest: nonexistent model")
+            if kind == "fail_after_tool_turn":
+                if not any(m.tool_calls for m in request.messages):
+                    yield Delta(
+                        id="r-tool",
+                        tool_calls=[ToolCall(id="r1", name="read", arguments={"path": "seed.txt"})],
+                        finish_reason=FinishReason.TOOL_CALLS,
+                    )
+                    return
+                raise RuntimeError("500 upstream error after assistant message")
+            yield Delta(id="ok", content="正常回复", finish_reason=FinishReason.STOP)
+
+    def _init_gateway(_name: str, *, require_init: bool, **_kwargs: Any) -> _ScriptGateway | None:
+        return None if require_init else _ResumeGateway(steps=[])
+
+    monkeypatch.setattr(cli_bootstrap, "_try_init_gateway", _init_gateway)
+
+    # 1. 建立旧会话 A 与更新会话 B（B 应为 --continue 默认目标）
+    out_a = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="会话A首轮",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        profile="聊天助手",
+        model="valid-model",
+        output_format="json",
+        save=True,
+        stdout=out_a,
+        stderr=io.StringIO(),
+    ) == 0
+    sid_a: str = json.loads(out_a.getvalue())["session_id"]
+
+    out_b = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="会话B首轮",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        profile="聊天助手",
+        model="valid-model",
+        output_format="json",
+        save=True,
+        stdout=out_b,
+        stderr=io.StringIO(),
+    ) == 0
+    sid_b: str = json.loads(out_b.getvalue())["session_id"]
+    assert sid_a and sid_b and sid_a != sid_b
+
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as snap_engine:
+        snap_engine.init()
+        orig_a = snap_engine.export_session(sid_a)
+        orig_a_ns = snap_engine.session_store.entries(sid_a)[0][1]
+        orig_a_rev = snap_engine.session_store.version(sid_a)
+        assert orig_a_rev is not None
+        # 乐观锁负例：过期 revision 不得修改 updated_ns
+        assert snap_engine.session_store.restore_updated_ns(sid_a, "stale-revision", 123) is False
+        assert snap_engine.session_store.entries(sid_a)[0][1] == orig_a_ns
+
+    # 2. 对旧会话 A 使用错模型 --resume 连续失败两次：路由、消息与 updated_ns 均须完整回滚
+    mode["kind"] = "fail_immediately"
+    for attempt in ("失败追问1", "失败追问2"):
+        out_fail = io.StringIO()
+        assert cli_runner.run_headless_cli(
+            prompt=attempt,
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            session_id=sid_a,
+            model="nonexistent-model",
+            output_format="json",
+            save=True,
+            stdout=out_fail,
+            stderr=io.StringIO(),
+        ) == cli_runner.EXIT_ERROR
+        fail_payload = json.loads(out_fail.getvalue())
+        assert fail_payload["ok"] is False
+        assert fail_payload["session_id"] == sid_a
+        assert fail_payload["model"] == "nonexistent-model"
+
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        after_a = check_engine.export_session(sid_a)
+        assert after_a.model == orig_a.model == "valid-model"
+        assert after_a.history_epoch == orig_a.history_epoch
+        assert [m.role for m in after_a.messages] == [Role.SYSTEM, Role.USER, Role.ASSISTANT]
+        assert check_engine.session_store.entries(sid_a)[0][1] == orig_a_ns
+
+    # 3. 省略 --model 的 --continue 必须仍选中更新会话 B，不被失败的 A 抢占
+    mode["kind"] = "ok"
+    out_cont = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="续接最新会话",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        continue_last=True,
+        output_format="json",
+        save=True,
+        stdout=out_cont,
+        stderr=io.StringIO(),
+    ) == 0
+    assert json.loads(out_cont.getvalue())["session_id"] == sid_b
+    assert seen_requests[-1].model == "valid-model"
+
+    # 4. 恢复正常模型续接 A：请求中无连续双 USER 残留
+    out_a_ok = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="恢复正常提问",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        session_id=sid_a,
+        output_format="json",
+        save=True,
+        stdout=out_a_ok,
+        stderr=io.StringIO(),
+    ) == 0
+    assert seen_requests[-1].model == "valid-model"
+    assert [m.role for m in seen_requests[-1].messages] == [Role.SYSTEM, Role.USER, Role.ASSISTANT, Role.USER]
+
+    # 5. 续接换模型后首步已产出助手工具消息、第二步报错：绝不回滚新模型与已产出消息
+    mode["kind"] = "fail_after_tool_turn"
+    out_step2 = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="换模型后第二步报错",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        session_id=sid_a,
+        model="switched-model",
+        output_format="json",
+        save=True,
+        stdout=out_step2,
+        stderr=io.StringIO(),
+    ) == cli_runner.EXIT_ERROR
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        kept_a = check_engine.export_session(sid_a)
+        assert kept_a.model == "switched-model"
+        assert kept_a.history_epoch == orig_a.history_epoch + 1
+        assert any(m.tool_calls for m in kept_a.messages)
+
+    # 6. 续接失败但轮前主动压缩已推进：仅恢复失败路由，不回退压缩摘要、offset 与压缩代际
+    mode["kind"] = "fail_immediately"
+    orig_stream = TaskAgent.stream
+
+    def _compact_then_fail(self: TaskAgent, prompt: str, *args: Any, **kwargs: Any) -> Generator[Delta]:
+        if isinstance(self, WindowAgent) and self.id == sid_b:
+            self._commit_compaction("轮前主动摘要", len(self.messages) - 1)
+        yield from orig_stream(self, prompt, *args, **kwargs)
+
+    monkeypatch.setattr(TaskAgent, "stream", _compact_then_fail)
+    try:
+        assert cli_runner.run_headless_cli(
+            prompt="压缩后错模型失败",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            session_id=sid_b,
+            model="bad-after-compact",
+            output_format="json",
+            save=True,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        ) == cli_runner.EXIT_ERROR
+    finally:
+        monkeypatch.setattr(TaskAgent, "stream", orig_stream)
+
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        compacted_b = check_engine.export_session(sid_b)
+        assert compacted_b.model == "valid-model"
+        assert compacted_b.summary == "轮前主动摘要"
+        assert compacted_b.offset > 1
+        assert compacted_b.history_epoch >= 2
+
+    # 6b. 轮内触发压缩裁剪（实际至少裁掉 2 条历史消息）且首步已产出助手工具消息、第二步报错：绝不误回滚新模型
+    mode["kind"] = "ok"
+    for extra in ("补充轮1", "补充轮2", "补充轮3"):
+        assert cli_runner.run_headless_cli(
+            prompt=extra,
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            session_id=sid_b,
+            output_format="json",
+            save=True,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        ) == 0
+
+    mode["kind"] = "fail_after_tool_turn"
+    trim_dropped: dict[str, int] = {"n": 0}
+
+    def _compact_trim_then_run(self: TaskAgent, prompt: str, *args: Any, **kwargs: Any) -> Generator[Delta]:
+        if isinstance(self, WindowAgent) and self.id == sid_b:
+            before_len = len(self.messages)
+            before_count = self.message_count
+            self._commit_compaction("裁剪后摘要", len(self.messages) - 1)
+            self._trim()
+            trim_dropped["n"] = before_len - len(self.messages)
+            assert self.message_count == before_count
+        yield from orig_stream(self, prompt, *args, **kwargs)
+
+    monkeypatch.setattr(TaskAgent, "stream", _compact_trim_then_run)
+    try:
+        assert cli_runner.run_headless_cli(
+            prompt="压缩裁剪后工具成功再报错",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            session_id=sid_b,
+            model="trimmed-switched-model",
+            output_format="json",
+            save=True,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        ) == cli_runner.EXIT_ERROR
+    finally:
+        monkeypatch.setattr(TaskAgent, "stream", orig_stream)
+
+    assert trim_dropped["n"] >= 2
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        trimmed_b = check_engine.export_session(sid_b)
+        assert trimmed_b.model == "trimmed-switched-model"
+        assert any(m.tool_calls for m in trimmed_b.messages)
+
+    # 7. 回滚写盘抛含密钥异常时：精准命中回滚期 save_session()，保留退出码 1 且 stderr 脱敏告警
+    mode["kind"] = "fail_immediately"
+    orig_save = TaskAgent.save_session
+    rollback_save_hit: dict[str, bool] = {"hit": False}
+
+    def _boom_on_rollback_save(self: TaskAgent) -> None:
+        if self.id == sid_b and self.session.model == "trimmed-switched-model":
+            rollback_save_hit["hit"] = True
+            raise RuntimeError("disk busy Bearer sk-rollbackSecret999")
+        orig_save(self)
+
+    monkeypatch.setattr(TaskAgent, "save_session", _boom_on_rollback_save)
+    err_rb = io.StringIO()
+    try:
+        assert cli_runner.run_headless_cli(
+            prompt="回滚写盘报错测试",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            session_id=sid_b,
+            model="another-bad-model",
+            output_format="json",
+            save=True,
+            stdout=io.StringIO(),
+            stderr=err_rb,
+        ) == cli_runner.EXIT_ERROR
+    finally:
+        monkeypatch.setattr(TaskAgent, "save_session", orig_save)
+    assert rollback_save_hit["hit"] is True
+    assert "回滚失败续接会话" in err_rb.getvalue()
+    assert "sk-rollbackSecret999" not in err_rb.getvalue()
+
+    # 8. 续接时显式启用 AGENTS.md + 错模型首步失败：保留 project_source 与其推进的 history_epoch，仅回滚失败模型
+    (ws / "AGENTS.md").write_text("项目规范内容", encoding="utf-8")
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        pre_agents_a = check_engine.export_session(sid_a)
+
+    mode["kind"] = "fail_immediately"
+    assert cli_runner.run_headless_cli(
+        prompt="带项目指令错模型失败",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        session_id=sid_a,
+        model="bad-with-agents",
+        project_instructions=True,
+        output_format="json",
+        save=True,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    ) == cli_runner.EXIT_ERROR
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        post_agents_a = check_engine.export_session(sid_a)
+        assert post_agents_a.project_source is not None
+        assert post_agents_a.model == pre_agents_a.model
+        assert post_agents_a.history_epoch == pre_agents_a.history_epoch + 1
+
+    # 9. JSON 结果写出遇到 BrokenPipeError 时仍须经 finally 完成续接回滚
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        pre_pipe_a = check_engine.export_session(sid_a)
+        pre_pipe_ns = check_engine.session_store.entries(sid_a)[0][1]
+
+    class _BrokenPipeStream(io.StringIO):
+        def write(self, s: str) -> int:
+            raise BrokenPipeError("broken pipe")
+
+    assert cli_runner.run_headless_cli(
+        prompt="断管回滚测试",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        session_id=sid_a,
+        model="broken-pipe-bad-model",
+        project_instructions=True,
+        output_format="json",
+        save=True,
+        stdout=_BrokenPipeStream(),
+        stderr=io.StringIO(),
+    ) == cli_runner.EXIT_ERROR
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        post_pipe_a = check_engine.export_session(sid_a)
+        assert post_pipe_a.model == pre_pipe_a.model
+        assert len(post_pipe_a.messages) == len(pre_pipe_a.messages)
+        assert check_engine.session_store.entries(sid_a)[0][1] == pre_pipe_ns
+
+    # 10. 显式传入同值模型触发重复保存并在追加 USER 前失败：即使无字段变更也必须复原 updated_ns
+    def _fail_before_user_append(_self: TaskAgent, _prompt: str, *_args: Any, **_kwargs: Any) -> Generator[Delta]:
+        raise RuntimeError("failed before appending user")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(TaskAgent, "stream", _fail_before_user_append)
+    try:
+        assert cli_runner.run_headless_cli(
+            prompt="同值模型提前失败",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            session_id=sid_a,
+            model=pre_pipe_a.model,
+            project_instructions=True,
+            output_format="json",
+            save=True,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        ) == cli_runner.EXIT_ERROR
+    finally:
+        monkeypatch.setattr(TaskAgent, "stream", orig_stream)
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        assert check_engine.session_store.entries(sid_a)[0][1] == pre_pipe_ns

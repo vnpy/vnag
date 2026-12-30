@@ -97,3 +97,7 @@ def run_interactive(
         permission_mode=permission_mode or "auto_edits",
         project_instructions=cast(bool | None, args.project_instructions),
     )
+
+
+if __name__ == "__main__":
+    main()

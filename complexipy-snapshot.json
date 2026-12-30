@@ -4,10 +4,6 @@
     "file_name": "config.py",
     "functions": [
       {
-        "name": "derive_session_profile",
-        "complexity": 18
-      },
-      {
         "name": "_build_model_option",
         "complexity": 30
       }

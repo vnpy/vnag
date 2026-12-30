@@ -16,7 +16,7 @@ from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..interaction import AskPayload
-from ..object import Profile, ToolCall, ToolError, Usage
+from ..object import Message, Profile, ProjectSource, ToolCall, ToolError, Usage
 from ..policy import (
     PathPolicy,
     PermissionDecision,
@@ -441,29 +441,32 @@ def run_headless_cli(
                 )
                 agent.session.cwd = str(resolved_cwd)
 
+            project_baseline: _ResumedProjectBaseline | None = _read_resumed_project_baseline(
+                engine,
+                resumed_agent,
+                save=save,
+            )
             configure_project_instructions(agent, project_instructions)
-            apply_agent_overrides(
+            resumed_snapshot: _ResumedSessionSnapshot | None = _capture_resumed_snapshot(
+                resumed_agent,
+                baseline=project_baseline,
+            )
+            return _execute_headless_turn(
                 engine,
                 agent,
+                resumed_snapshot=resumed_snapshot,
+                is_new_session=(resumed_agent is None),
+                save=save,
                 home_dir=resolved_home,
                 explicit_gateway=gateway if resumed_agent is not None else "",
                 explicit_model=selected_model,
                 explicit_reasoning=reasoning,
                 primary_gateway=primary_gateway,
-            )
-            if resumed_agent is None and save:
-                agent.save = True
-                agent.save_session()
-
-            result: HeadlessResult = run_headless_agent(
-                agent,
-                cleaned_prompt,
+                prompt=cleaned_prompt,
                 output_format=output_format,
                 stdout=pure_stdout,
                 stderr=err_stream,
-                discard_if_unanswered=(resumed_agent is None and save),
             )
-            return result.exit_code
         except ValueError as exc:
             _write_stderr(err_stream, sanitize_diagnostic(str(exc)))
             return EXIT_USAGE
@@ -474,6 +477,219 @@ def run_headless_cli(
             if engine is not None:
                 with suppress(Exception):
                     engine.close()
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumedProjectBaseline:
+    """应用项目指令前记录的续接会话元信息，用于判断排序时间、版本与指令来源是否变化。"""
+
+    project_source: ProjectSource | None
+    updated_ns: int | None
+    storage_revision: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumedSessionSnapshot:
+    """续接已有会话应用路由覆盖前的基线快照，供首步无应答失败时局部回滚路由、孤立输入与排序时间。"""
+
+    gateway_name: str
+    model: str
+    reasoning_effort: str | None
+    history_epoch: int
+    message_count: int  # 含已裁剪历史的全局消息总数，避免 WindowAgent._trim() 后局部下标漂移
+    history_offset: int
+    summary: str
+    project_source: ProjectSource | None
+    updated_ns: int | None
+    storage_revision: str | None
+
+
+def _read_resumed_project_baseline(
+    engine: AgentEngine,
+    resumed_agent: TaskAgent | None,
+    *,
+    save: bool,
+) -> _ResumedProjectBaseline | None:
+    """在应用项目指令前记录续接会话原始排序时间、持久化版本与指令来源。"""
+    if resumed_agent is None or not save:
+        return None
+
+    entries = engine.session_store.entries(resumed_agent.id)
+    return _ResumedProjectBaseline(
+        project_source=resumed_agent.session.project_source,
+        updated_ns=entries[0][1] if entries else None,
+        storage_revision=resumed_agent.storage_revision,
+    )
+
+
+def _capture_resumed_snapshot(
+    resumed_agent: TaskAgent | None,
+    *,
+    baseline: _ResumedProjectBaseline | None,
+) -> _ResumedSessionSnapshot | None:
+    """在项目指令生效后、路由覆盖前记录续接会话基线，避免回滚误撤销项目指令推进的 history_epoch。"""
+    if resumed_agent is None or baseline is None:
+        return None
+
+    return _ResumedSessionSnapshot(
+        gateway_name=resumed_agent.session.gateway_name,
+        model=resumed_agent.session.model,
+        reasoning_effort=resumed_agent.session.reasoning_effort,
+        history_epoch=resumed_agent.session.history_epoch,
+        message_count=resumed_agent.message_count,
+        history_offset=resumed_agent.history_offset,
+        summary=resumed_agent.session.summary,
+        project_source=baseline.project_source,
+        updated_ns=baseline.updated_ns,
+        storage_revision=baseline.storage_revision,
+    )
+
+
+def _execute_headless_turn(
+    engine: AgentEngine,
+    agent: TaskAgent,
+    *,
+    resumed_snapshot: _ResumedSessionSnapshot | None,
+    is_new_session: bool,
+    save: bool,
+    home_dir: Path,
+    explicit_gateway: str,
+    explicit_model: str,
+    explicit_reasoning: str,
+    primary_gateway: str,
+    prompt: str,
+    output_format: OutputFormat,
+    stdout: TextIO,
+    stderr: TextIO,
+) -> int:
+    """应用路由覆盖、执行无头单轮推理，并在中途写盘或结果输出异常时通过 finally 触发续接回滚。"""
+    post_override_epoch: int = agent.session.history_epoch
+    overrides_finished: bool = False
+    turn_ok: bool = False
+    try:
+        apply_agent_overrides(
+            engine,
+            agent,
+            home_dir=home_dir,
+            explicit_gateway=explicit_gateway,
+            explicit_model=explicit_model,
+            explicit_reasoning=explicit_reasoning,
+            primary_gateway=primary_gateway,
+        )
+        post_override_epoch = agent.session.history_epoch
+        overrides_finished = True
+        if is_new_session and save:
+            agent.save = True
+            agent.save_session()
+
+        result: HeadlessResult = run_headless_agent(
+            agent,
+            prompt,
+            output_format=output_format,
+            stdout=stdout,
+            stderr=stderr,
+            discard_if_unanswered=(is_new_session and save),
+        )
+        turn_ok = result.ok
+        return result.exit_code
+    finally:
+        # 若 apply_agent_overrides() 中途抛错，覆盖阶段产生的代际即当前 history_epoch
+        rollback_epoch: int = (
+            post_override_epoch if overrides_finished else agent.session.history_epoch
+        )
+        _rollback_unanswered_resumed_session(
+            engine,
+            agent,
+            resumed_snapshot,
+            post_override_epoch=rollback_epoch,
+            ok=turn_ok,
+            stderr=stderr,
+        )
+
+
+def _restore_resumed_route(
+    agent: TaskAgent,
+    snapshot: _ResumedSessionSnapshot,
+    post_override_epoch: int,
+) -> bool:
+    """恢复续接会话在覆盖前记录的路由参数，并仅在未发生额外代际推进时还原 history_epoch。"""
+    epoch_from_override: bool = (
+        agent.session.history_epoch == post_override_epoch
+        and agent.session.history_epoch != snapshot.history_epoch
+    )
+    route_changed: bool = (
+        agent.session.gateway_name != snapshot.gateway_name
+        or agent.session.model != snapshot.model
+        or agent.session.reasoning_effort != snapshot.reasoning_effort
+        or epoch_from_override
+    )
+    if not route_changed:
+        return False
+
+    agent.session.gateway_name = snapshot.gateway_name
+    agent.session.model = snapshot.model
+    agent.session.reasoning_effort = snapshot.reasoning_effort
+    if epoch_from_override:
+        agent.session.history_epoch = snapshot.history_epoch
+    return True
+
+
+def _rollback_unanswered_resumed_session(
+    engine: AgentEngine,
+    agent: TaskAgent,
+    snapshot: _ResumedSessionSnapshot | None,
+    *,
+    post_override_epoch: int,
+    ok: bool,
+    stderr: TextIO,
+) -> None:
+    """续接会话首步失败且未产出助手消息时，局部回滚失败路由、单条未应答输入与排序时间戳。"""
+    if snapshot is None or ok:
+        return
+
+    # 按全局消息增量切片，即使轮内触发 WindowAgent._trim() 也能准确识别本轮新增消息
+    added_count: int = max(0, agent.message_count - snapshot.message_count)
+    new_messages: list[Message] = agent.messages[max(0, len(agent.messages) - added_count):]
+    if any(msg.role == Role.ASSISTANT for msg in new_messages):
+        return
+
+    route_changed: bool = _restore_resumed_route(agent, snapshot, post_override_epoch)
+    uncompacted: bool = (
+        agent.history_offset == snapshot.history_offset
+        and agent.session.summary == snapshot.summary
+    )
+    popped_user: bool = False
+    if (
+        uncompacted
+        and added_count == 1
+        and agent.messages
+        and agent.messages[-1].role == Role.USER
+        and not agent.messages[-1].tool_results
+    ):
+        agent.messages.pop()
+        popped_user = True
+
+    revision_changed: bool = agent.storage_revision != snapshot.storage_revision
+    if not route_changed and not popped_user and not revision_changed:
+        return
+
+    # 持久化回滚结果；仅当会话完整回到调用前状态时才恢复 updated_ns，保留显式压缩或指令变更排序
+    try:
+        if route_changed or popped_user:
+            agent.save_session()
+
+        fully_reverted: bool = (
+            uncompacted
+            and agent.message_count == snapshot.message_count
+            and agent.session.project_source == snapshot.project_source
+        )
+        if fully_reverted and snapshot.updated_ns is not None and agent.storage_revision is not None:
+            with agent.lease.writing(agent.storage_revision):
+                engine.session_store.restore_updated_ns(
+                    agent.id, agent.storage_revision, snapshot.updated_ns
+                )
+    except Exception as exc:
+        _write_stderr(stderr, f"回滚失败续接会话 [{agent.id}] 未完成: {type(exc).__name__}: {exc}")
 
 
 def _resolve_headless_session_id(

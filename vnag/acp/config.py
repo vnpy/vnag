@@ -127,16 +127,15 @@ def derive_session_profile(
             if tool_name not in effective_tools:
                 effective_tools.append(tool_name)
 
-    # 动态预设重算完整提示词；静态自定义预设保留用户正文，仅在初始 plan 模式追加约束后缀
+    # 动态预设重算完整提示词；静态自定义预设保留用户正文，plan 模式始终追加后缀以便冷恢复与正文引用精确区分
     is_dynamic: bool = is_dynamic_prompt_profile(base_profile)
-    if is_dynamic:
-        prompt_text: str = build_system_prompt(effective_tools, cwd=cwd)
-        if plan_mode:
-            prompt_text += PLAN_MODE_SUFFIX
-    else:
-        prompt_text = resolve_session_prompt(base_profile, cwd)
-        if plan_mode and PLAN_MODE_SUFFIX.strip() not in prompt_text:
-            prompt_text += PLAN_MODE_SUFFIX
+    prompt_text: str = (
+        build_system_prompt(effective_tools, cwd=cwd)
+        if is_dynamic
+        else resolve_session_prompt(base_profile, cwd)
+    )
+    if plan_mode:
+        prompt_text += PLAN_MODE_SUFFIX
 
     derived: Profile = base_profile.model_copy(
         update={

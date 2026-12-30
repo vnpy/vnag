@@ -58,6 +58,8 @@ _GUI_SLASH_COMMANDS: Final[list[tuple[str, str]]] = [
     ("/export", "导出当前会话为 Markdown"),
 ]
 _GUI_SLASH_COMMAND_SET: Final[frozenset[str]] = frozenset(command for command, _ in _GUI_SLASH_COMMANDS)
+_AWAITING_MODELS_NOTICE: Final[str] = "正在加载目标服务的可用模型，请稍候"
+_UNCONFIRMED_ROUTE_NOTICE: Final[str] = "当前服务暂无可用模型，请先选择模型或切换其他 AI 服务"
 
 
 class SessionHeaderBar(QtWidgets.QFrame):
@@ -303,6 +305,7 @@ class AgentWidget(QtWidgets.QWidget):
         self._pending_reload_models: bool = False
         self._configuring_project_instructions: bool = False
         self._awaiting_gateway_models: bool = False
+        self._gateway_route_unconfirmed: bool = False
         self._model_load_generation: int = 0
         self._model_worker: ModelListWorker | None = None
         self._closed: bool = False
@@ -333,6 +336,26 @@ class AgentWidget(QtWidgets.QWidget):
     def is_busy(self) -> bool:
         """返回当前会话是否正处于流式回复或上下文压缩运行中。"""
         return self.worker is not None or self.compact_worker is not None
+
+    @property
+    def awaiting_gateway_models(self) -> bool:
+        """返回当前会话是否正在等待目标网关的冷缓存模型列表加载完成。"""
+        return self._awaiting_gateway_models
+
+    @property
+    def gateway_route_unconfirmed(self) -> bool:
+        """返回多网关冷加载或跨网关切换后是否尚未匹配到当前服务的可用模型。"""
+        return self._gateway_route_unconfirmed
+
+    def _check_gateway_route_ready(self) -> bool:
+        """检查目标网关模型是否已加载并确认；未就绪时给出瞬时提示。"""
+        if self._awaiting_gateway_models:
+            self._show_transient_notice(_AWAITING_MODELS_NOTICE)
+            return False
+        if self._gateway_route_unconfirmed:
+            self._show_transient_notice(_UNCONFIRMED_ROUTE_NOTICE)
+            return False
+        return True
 
     # --- 界面初始化 ---
 
@@ -428,9 +451,10 @@ class AgentWidget(QtWidgets.QWidget):
         return prefix_len
 
     def _on_history_fork_requested(self, prefix_len: int) -> None:
-        """转发消息气泡的「从此处分叉」请求（流式或压缩运行期间忽略）。"""
-        if self.is_busy:
+        """转发消息气泡的「从此处分叉」请求（流式、压缩或目标模型未就绪期间忽略）。"""
+        if self.is_busy or not self._check_gateway_route_ready():
             return
+
         self.fork_requested.emit(self.agent.id, prefix_len)
 
     def _on_file_open_requested(self, raw_path: str) -> None:
@@ -515,8 +539,9 @@ class AgentWidget(QtWidgets.QWidget):
 
     def _on_fork_button_clicked(self) -> None:
         """转发顶栏按钮的当前会话分叉请求。"""
-        if self.is_busy:
+        if self.is_busy or not self._check_gateway_route_ready():
             return
+
         self.fork_requested.emit(self.agent.id, 0)
 
     def display_history(self) -> None:
@@ -608,9 +633,11 @@ class AgentWidget(QtWidgets.QWidget):
         self._update_tool_label()
 
     def _configure_project_instructions(self) -> None:
-        """仅在会话空闲时允许管理项目指令，确认弹窗期间延后异步模型刷新以防切换接收模型。"""
+        """仅在会话空闲且目标模型就绪时允许管理项目指令，确认弹窗期间延后异步模型刷新以防切换接收模型。"""
         if self.is_busy:
             self._show_transient_notice("请等待本轮结束后管理项目指令")
+            return
+        if not self._check_gateway_route_ready():
             return
 
         self._configuring_project_instructions = True
@@ -644,7 +671,7 @@ class AgentWidget(QtWidgets.QWidget):
             return
 
         if self._awaiting_gateway_models:
-            self._show_transient_notice("正在加载目标服务的可用模型，请稍候重发")
+            self._show_transient_notice(f"{_AWAITING_MODELS_NOTICE}重发")
             return
 
         gateway_name: str | None = self.agent.gateway_name or None
@@ -717,7 +744,7 @@ class AgentWidget(QtWidgets.QWidget):
 
     def compact_context(self) -> None:
         """在后台线程池中启动 CompactWorker 手动压缩早期对话历史。"""
-        if self.is_busy:
+        if self.is_busy or not self._check_gateway_route_ready():
             return
 
         if len(self.agent.messages) <= 1:
@@ -797,8 +824,9 @@ class AgentWidget(QtWidgets.QWidget):
         if self._history_pager is not None:
             self._history_pager.sync_controls(busy=running)
         count = self.agent.message_count
-        can_fork: bool = not running and count > 1
-        can_compact: bool = not running and len(self.agent.messages) > 1
+        route_ready: bool = not self._awaiting_gateway_models and not self._gateway_route_unconfirmed
+        can_fork: bool = not running and route_ready and count > 1
+        can_compact: bool = not running and route_ready and len(self.agent.messages) > 1
 
         self.header_bar.set_action_states(
             busy=running,
@@ -1126,6 +1154,7 @@ class AgentWidget(QtWidgets.QWidget):
             return
 
         self._awaiting_gateway_models = True
+        self._gateway_route_unconfirmed = True
         self.load_favorite_models()
 
     def on_model_changed(self, model: str) -> None:
@@ -1138,6 +1167,9 @@ class AgentWidget(QtWidgets.QWidget):
             self._show_transient_notice("请先关闭项目指令（AGENTS.md），再切换模型")
         elif model:
             self.agent.set_model(model)
+            if self._gateway_route_unconfirmed:
+                self._gateway_route_unconfirmed = False
+                self.update_buttons()
         self.refresh_reasoning_efforts()
 
     def on_effort_changed(self, index: int) -> None:
@@ -1208,11 +1240,13 @@ class AgentWidget(QtWidgets.QWidget):
                 self.model_combo.setCurrentIndex(-1)
 
     def _prepare_cold_model_placeholder(self) -> None:
-        """冷缓存异步查询期间设置占位模型；跨网关切换或未确认多网关新会话时禁止提前持久化或误发。"""
-        if self._awaiting_gateway_models or (len(self.engine.list_gateways()) > 1 and not self.agent.model):
+        """冷缓存异步查询期间设置占位模型；多网关冷启动或跨网关切换等待期间禁止提前持久化、发送、分叉或压缩。"""
+        if self._awaiting_gateway_models or len(self.engine.list_gateways()) > 1:
             self._awaiting_gateway_models = True
+            self._gateway_route_unconfirmed = True
             self._set_model_combo_items([], empty_placeholder="加载模型中...")
             self.refresh_reasoning_efforts()
+            self.update_buttons()
             return
 
         provisional_models: list[str] = list(load_favorite_models())
@@ -1245,6 +1279,7 @@ class AgentWidget(QtWidgets.QWidget):
         if cached_models is not None:
             self._awaiting_gateway_models = False
             self._apply_favorite_models(cached_models)
+            self.update_buttons()
             return
 
         self._prepare_cold_model_placeholder()
@@ -1274,6 +1309,7 @@ class AgentWidget(QtWidgets.QWidget):
         self._awaiting_gateway_models = False
         fetched_models: list[ModelInfo] = list(models) if isinstance(models, list) else []
         self._apply_favorite_models(fetched_models)
+        self.update_buttons()
 
     def _apply_favorite_models(self, fetched_models: list[ModelInfo]) -> None:
         """根据已获取的网关模型列表过滤常用模型、同步下拉框与推理强度档位。"""
@@ -1281,10 +1317,14 @@ class AgentWidget(QtWidgets.QWidget):
         favorite_models: list[str] = [m for m in load_favorite_models() if m in available_ids]
         self._set_model_combo_items(favorite_models, empty_placeholder="选择模型")
 
+        selected_model: str = self.model_combo.currentText()
+        if selected_model:
+            self._gateway_route_unconfirmed = False
+
         self._cached_models_for_efforts = fetched_models
         try:
-            if self.model_combo.currentText() != self.agent.model:
-                self.on_model_changed(self.model_combo.currentText())
+            if selected_model != self.agent.model:
+                self.on_model_changed(selected_model)
             else:
                 self.refresh_reasoning_efforts()
         finally:

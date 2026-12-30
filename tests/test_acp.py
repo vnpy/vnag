@@ -3890,3 +3890,148 @@ def test_acp_pushes_config_option_update_once_when_profile_locks_after_first_tur
         notify_release.set()
         harness.close()
         engine.close()
+
+
+def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_path: Path) -> None:
+    from vnag.acp.config import PLAN_MODE_SUFFIX
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    home_dir = tmp_path / "home"
+    skill_dir = home_dir / "skills" / "plan-doc-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: plan-doc-skill\ndescription: skill for plan suffix test\n---\nBODY\n",
+        encoding="utf-8",
+    )
+
+    quoted_prompt: str = f"你是规范评审助手，文档示例引用：{PLAN_MODE_SUFFIX}\n\n请按常规权限处理任务。"
+    custom_profile = Profile(
+        name="引用Plan文档助手",
+        prompt=quoted_prompt,
+        tools=["read", "write"],
+        use_skills=True,
+    )
+
+    empty_profile = Profile(
+        name="空提示自定义助手",
+        prompt="",
+        tools=["read", "write"],
+        use_skills=True,
+    )
+
+    scripts: list[list[Delta]] = [
+        # Case 1 (default): 首轮写入 -> load 后再写入 -> resume 后再写入
+        [
+            Delta(
+                id="d1-tc",
+                tool_calls=[ToolCall(id="dw1", name="write", arguments={"path": "d1.txt", "content": "one"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="d1-end", content="默认首轮写入成功", finish_reason=FinishReason.STOP)],
+        [
+            Delta(
+                id="d2-tc",
+                tool_calls=[ToolCall(id="dw2", name="write", arguments={"path": "d2.txt", "content": "two"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="d2-end", content="冷load后写入成功", finish_reason=FinishReason.STOP)],
+        [
+            Delta(
+                id="d3-tc",
+                tool_calls=[ToolCall(id="dw3", name="write", arguments={"path": "d3.txt", "content": "three"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="d3-end", content="冷resume后写入成功", finish_reason=FinishReason.STOP)],
+        # Case 2 (pre-Turn-1 plan): 首轮规划 -> resume 拦截 write -> 修改磁盘 Profile 缩短前缀后仍 Fail-Closed 拦截
+        [Delta(id="p1-end", content="自定义Plan首轮", finish_reason=FinishReason.STOP)],
+        [
+            Delta(
+                id="p2-tc",
+                tool_calls=[ToolCall(id="pw1", name="write", arguments={"path": "blocked1.txt", "content": "no"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="p2-end", content="Plan恢复拦截成功", finish_reason=FinishReason.STOP)],
+        [
+            Delta(
+                id="p3-tc",
+                tool_calls=[ToolCall(id="pw2", name="write", arguments={"path": "blocked2.txt", "content": "no"})],
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        ],
+        [Delta(id="p3-end", content="修改Profile后仍Fail-Closed", finish_reason=FinishReason.STOP)],
+        # Case 4 (empty prompt static profile): default 与 pre-Turn-1 plan 分别准确恢复
+        [Delta(id="e1-end", content="空提示默认首轮", finish_reason=FinishReason.STOP)],
+        [Delta(id="e2-end", content="空提示Plan首轮", finish_reason=FinishReason.STOP)],
+    ]
+    engine, gateway, _ = _build_engine(home_dir, scripts_a=scripts, engine_class=WindowEngine)
+    assert engine.add_profile(custom_profile)
+    assert engine.add_profile(empty_profile)
+    harness = _AcpTestHarness(engine, default_profile=custom_profile.name, permission_mode="auto_edits")
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+
+        # Case 1: 保持 mode=default（且 use_skills=True 尾部拼接技能目录），load/resume 均须保持 default 并放行写入
+        sid_def = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        assert harness.request("session/prompt", _acp_prompt(sid_def, "写 d1"))["stopReason"] == "end_turn"
+        assert (workspace / "d1.txt").read_text(encoding="utf-8") == "one"
+        harness.request("session/close", {"sessionId": sid_def})
+
+        loaded_def = harness.request("session/load", {"sessionId": sid_def, "cwd": str(workspace), "mcpServers": []})
+        assert {opt["id"]: opt["currentValue"] for opt in loaded_def["configOptions"]}["mode"] == "default"
+        assert harness.request("session/prompt", _acp_prompt(sid_def, "写 d2"))["stopReason"] == "end_turn"
+        assert (workspace / "d2.txt").read_text(encoding="utf-8") == "two"
+        harness.request("session/close", {"sessionId": sid_def})
+
+        resumed_def = harness.request("session/resume", {"sessionId": sid_def, "cwd": str(workspace), "mcpServers": []})
+        assert {opt["id"]: opt["currentValue"] for opt in resumed_def["configOptions"]}["mode"] == "default"
+        assert harness.request("session/prompt", _acp_prompt(sid_def, "写 d3"))["stopReason"] == "end_turn"
+        assert (workspace / "d3.txt").read_text(encoding="utf-8") == "three"
+        harness.request("session/close", {"sessionId": sid_def})
+
+        # Case 2: 首轮前显式切入 plan，冷恢复须识别为 plan 并执行硬守卫
+        sid_plan = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        harness.request("session/set_config_option", {"sessionId": sid_plan, "configId": "mode", "value": "plan"})
+        assert harness.request("session/prompt", _acp_prompt(sid_plan, "先规划"))["stopReason"] == "end_turn"
+        harness.request("session/close", {"sessionId": sid_plan})
+
+        resumed_plan = harness.request("session/resume", {"sessionId": sid_plan, "cwd": str(workspace), "mcpServers": []})
+        assert {opt["id"]: opt["currentValue"] for opt in resumed_plan["configOptions"]}["mode"] == "plan"
+        assert harness.request("session/prompt", _acp_prompt(sid_plan, "尝试写入1"))["stopReason"] == "end_turn"
+        assert not (workspace / "blocked1.txt").exists()
+        tool_res_1 = {r.id: r for r in gateway.requests[-1].messages[-1].tool_results}
+        assert tool_res_1["pw1"].is_error is True and "plan 只读规划模式" in tool_res_1["pw1"].content
+        harness.request("session/close", {"sessionId": sid_plan})
+
+        # Case 3: 事后将磁盘 Profile 截短为此前缀（不含 PLAN_MODE_SUFFIX），冷恢复仍须 Fail-Closed 保持 plan
+        shortened = custom_profile.model_copy(update={"prompt": "你是规范评审助手，文档示例引用："})
+        assert engine.update_profile(shortened)
+        resumed_edited = harness.request("session/resume", {"sessionId": sid_plan, "cwd": str(workspace), "mcpServers": []})
+        assert {opt["id"]: opt["currentValue"] for opt in resumed_edited["configOptions"]}["mode"] == "plan"
+        assert harness.request("session/prompt", _acp_prompt(sid_plan, "尝试写入2"))["stopReason"] == "end_turn"
+        assert not (workspace / "blocked2.txt").exists()
+        harness.request("session/close", {"sessionId": sid_plan})
+
+        # Case 4: 空静态 prompt + use_skills=True，default 与 pre-Turn-1 plan 均可准确恢复
+        sid_empty_def = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        harness.request("session/set_config_option", {"sessionId": sid_empty_def, "configId": "profile", "value": empty_profile.name})
+        assert harness.request("session/prompt", _acp_prompt(sid_empty_def, "空提示默认"))["stopReason"] == "end_turn"
+        harness.request("session/close", {"sessionId": sid_empty_def})
+        resumed_empty_def = harness.request("session/resume", {"sessionId": sid_empty_def, "cwd": str(workspace), "mcpServers": []})
+        assert {opt["id"]: opt["currentValue"] for opt in resumed_empty_def["configOptions"]}["mode"] == "default"
+        harness.request("session/close", {"sessionId": sid_empty_def})
+
+        sid_empty_plan = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        harness.request("session/set_config_option", {"sessionId": sid_empty_plan, "configId": "profile", "value": empty_profile.name})
+        harness.request("session/set_config_option", {"sessionId": sid_empty_plan, "configId": "mode", "value": "plan"})
+        assert harness.request("session/prompt", _acp_prompt(sid_empty_plan, "空提示规划"))["stopReason"] == "end_turn"
+        harness.request("session/close", {"sessionId": sid_empty_plan})
+        resumed_empty_plan = harness.request("session/resume", {"sessionId": sid_empty_plan, "cwd": str(workspace), "mcpServers": []})
+        assert {opt["id"]: opt["currentValue"] for opt in resumed_empty_plan["configOptions"]}["mode"] == "plan"
+    finally:
+        harness.close()
+        engine.close()

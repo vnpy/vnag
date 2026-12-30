@@ -268,6 +268,18 @@ class SessionStore:
             if not db.execute("DELETE FROM sessions WHERE id=? AND revision=?", (key, revision)).rowcount:
                 raise RuntimeError("会话已变更或删除，请重新加载")
 
+    def restore_updated_ns(self, key: str, revision: str, updated_ns: int) -> bool:
+        """仅在会话版本未变时恢复 `updated_ns`（用于无头续接首步无应答失败回滚排序）。"""
+        if not self._ready():
+            return False
+
+        with self.transaction(write=True) as db:
+            changed = db.execute(
+                "UPDATE sessions SET updated_ns=? WHERE id=? AND revision=?",
+                (updated_ns, key, revision),
+            )
+            return changed.rowcount == 1
+
     def _read_json(self, path: Path) -> Session:
         """校验旧文件及其依赖，不执行迁移或改写原件。"""
         if (

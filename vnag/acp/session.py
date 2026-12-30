@@ -35,6 +35,7 @@ from ..policy import (
     is_same_directory,
     matches_workspace_policy,
 )
+from ..profile import is_dynamic_prompt_profile, resolve_session_prompt
 from ..image import IMAGE_MAX_BYTES, inspect_image_bytes
 from ..window import WindowEngine
 from .config import (
@@ -357,7 +358,9 @@ class AcpSession:
                 agent.session.cwd = str(cwd)
 
             base_profile: Profile = base_engine.get_profile(agent.session.profile) or agent.profile
-            restored_mode: SessionMode = _infer_session_mode(agent.messages)
+            restored_mode: SessionMode = _infer_session_mode(
+                agent.messages, base_profile=base_profile, cwd=cwd,
+            )
             session: Self = cls(
                 base_engine=base_engine,
                 session_engine=session_engine,
@@ -1249,7 +1252,34 @@ class AcpSession:
 # --- 私有协议与格式化辅助 ---
 
 
-def _infer_session_mode(messages: Sequence[Message]) -> SessionMode:
+def _infer_initial_system_mode(
+    system_content: str,
+    *,
+    base_profile: Profile | None,
+    cwd: Path | None,
+    plan_marker: str,
+) -> SessionMode:
+    """结合基础 Profile 前缀推导首条系统消息的初始模式；静态预设失配时回退 Fail-Closed 子串匹配。"""
+    if base_profile is not None and not is_dynamic_prompt_profile(base_profile):
+        base_prompt: str = resolve_session_prompt(base_profile, cwd)
+        if system_content.startswith(base_prompt + PLAN_MODE_SUFFIX):
+            return "plan"
+        # 允许 default 模式在 base_prompt 尾部拼接技能目录，同时校验尾部不含 plan_marker 以防磁盘截短导致 Fail-Open
+        if system_content == base_prompt or (
+            system_content.startswith(f"{base_prompt}\n\n")
+            and plan_marker not in system_content[len(base_prompt):]
+        ):
+            return "default"
+
+    return "plan" if plan_marker in system_content else "default"
+
+
+def _infer_session_mode(
+    messages: Sequence[Message],
+    *,
+    base_profile: Profile | None = None,
+    cwd: Path | None = None,
+) -> SessionMode:
     """从活动窗口历史推导 ACP 会话模式（系统提示 Plan 后缀与内部切换通知），不触发全量解码。"""
     if not messages:
         return "default"
@@ -1261,7 +1291,11 @@ def _infer_session_mode(messages: Sequence[Message]) -> SessionMode:
     }
     first: Message = messages[0]
     inferred: SessionMode = (
-        "plan" if first.role == Role.SYSTEM and plan_marker in first.content else "default"
+        _infer_initial_system_mode(
+            first.content, base_profile=base_profile, cwd=cwd, plan_marker=plan_marker,
+        )
+        if first.role == Role.SYSTEM
+        else "default"
     )
     for message in messages[1:]:
         if message.role == Role.USER and is_internal_user_message(message):

@@ -604,21 +604,133 @@ def test_agent_widget_async_model_loading_nonblocking_and_guards(
             widget._on_favorite_models_loaded(widget._model_load_generation, "OtherGW", [], "")
             assert widget.model_combo.currentText() == "slow-model"
 
-            # 5. 跨网关冷缓存切换期间禁止用旧模型发送，保留草稿，待后台回包后恢复
+            # 5. 跨网关冷缓存切换期间禁止用旧模型发送、分叉、压缩或配置项目指令，保留草稿，待后台回包后恢复
+            # 先写入一条对话确保切换前分叉/压缩按钮真实可用，避免禁用断言出现伪覆盖
+            agent.session.messages.append(Message(role=Role.USER, content="已有对话"))
+            agent.save_session()
+            widget.update_buttons()
+            assert widget.fork_button.isEnabled() is True
+            assert widget.compact_button.isEnabled() is True
+
             engine.add_gateway("SlowSecondary", secondary_gw)
             widget.refresh_gateways()
             widget.gateway_combo.setCurrentText("SlowSecondary")
             assert secondary_gw.started.wait(3.0)
             assert widget._awaiting_gateway_models is True
+            assert widget.awaiting_gateway_models is True
+            assert widget.fork_button.isEnabled() is False
+            assert widget.compact_button.isEnabled() is False
+
+            fork_signals: list[tuple[str, int]] = []
+            widget.fork_requested.connect(lambda sid, prefix: fork_signals.append((sid, prefix)))
+            widget._on_fork_button_clicked()
+            widget._on_history_fork_requested(1)
+            widget.compact_context()
+            widget._configure_project_instructions()
+            assert fork_signals == []
+            assert widget.compact_worker is None
+            assert "正在加载目标服务的可用模型" in widget.tool_label.text()
+
             widget.input_widget.setPlainText("跨网关等待草稿")
             widget.send_message()
             assert widget.worker is None
             assert widget.input_widget.toPlainText() == "跨网关等待草稿"
             assert "正在加载目标服务的可用模型" in widget.tool_label.text()
+
+            # 模拟冷加载期间应用重启恢复：已有旧模型但多网关冷缓存仍必须启用发送/分叉守卫
+            restarted_widget = AgentWidget(engine, agent, lambda: None)
+            try:
+                assert restarted_widget.awaiting_gateway_models is True
+                assert restarted_widget.model_combo.currentText() == ""
+                assert restarted_widget.fork_button.isEnabled() is False
+                restarted_widget.input_widget.setPlainText("重启抢发草稿")
+                restarted_widget.send_message()
+                assert restarted_widget.worker is None
+                assert restarted_widget.input_widget.toPlainText() == "重启抢发草稿"
+                assert "正在加载目标服务的可用模型" in restarted_widget.tool_label.text()
+            finally:
+                restarted_widget.cleanup()
+                restarted_widget.close()
+                restarted_widget.deleteLater()
+                QtCore.QCoreApplication.sendPostedEvents(restarted_widget, QtCore.QEvent.Type.DeferredDelete)
+
             secondary_gw.release.set()
             qtbot.waitUntil(lambda: widget._model_worker is None, timeout=3000)
             assert widget._awaiting_gateway_models is False
+            assert widget.awaiting_gateway_models is False
+            assert widget.gateway_route_unconfirmed is False
             assert widget.model_combo.currentText() == "sec-model"
+            assert widget.fork_button.isEnabled() is True
+            assert widget.compact_button.isEnabled() is True
+
+            # 5b. 切至空模型列表网关后，等待标记解除但路由仍未确认：压缩/分叉/项目指令保持拦截，切回已缓存网关即恢复
+            class _EmptyModelsGateway(_OfflineGateway):
+                default_name: str = "EmptyGW"
+
+                def list_models(self) -> list[ModelInfo]:
+                    return []
+
+            engine.add_gateway("EmptyGW", _EmptyModelsGateway())
+            widget.refresh_gateways()
+            widget.gateway_combo.setCurrentText("EmptyGW")
+            qtbot.waitUntil(lambda: widget._model_worker is None, timeout=3000)
+            assert widget.awaiting_gateway_models is False
+            assert widget.gateway_route_unconfirmed is True
+            assert widget.model_combo.currentText() == ""
+            assert widget.fork_button.isEnabled() is False
+            assert widget.compact_button.isEnabled() is False
+            widget.compact_context()
+            widget._on_fork_button_clicked()
+            widget._configure_project_instructions()
+            assert widget.compact_worker is None
+            assert fork_signals == []
+            assert "暂无可用模型" in widget.tool_label.text()
+
+            # 快速切回已缓存的 SlowSecondary，路由立即确认且按钮恢复
+            widget.gateway_combo.setCurrentText("SlowSecondary")
+            assert widget.awaiting_gateway_models is False
+            assert widget.gateway_route_unconfirmed is False
+            assert widget.model_combo.currentText() == "sec-model"
+            assert widget.fork_button.isEnabled() is True
+            assert widget.compact_button.isEnabled() is True
+
+            # 5c. 验证 MainWindow.fork_agent_widget 拦截等待中活跃会话与未物化冷缓存侧栏会话
+            from vnag.gui.window import MainWindow
+
+            second_agent = _create_session(engine, project, "侧栏未物化会话")
+            second_agent.set_gateway("SlowSecondary")
+            second_agent.session.messages.append(Message(role=Role.USER, content="历史消息"))
+            second_agent.save_session()
+
+            window = MainWindow(engine)
+            info_mock = Mock(return_value=QtWidgets.QMessageBox.StandardButton.Ok)
+            monkeypatch.setattr(QtWidgets.QMessageBox, "information", info_mock)
+            try:
+                # 打开的会话是最近更新的 second_agent；先测未物化会话 agent.id 在冷缓存下被物化并拦截
+                secondary_gw.started.clear()
+                secondary_gw.release.clear()
+                engine._models_by_gateway.clear()
+                assert agent.id not in window.agent_widgets
+                before_metas = {m.id for m in engine.list_session_metas()}
+                window.fork_agent_widget(agent.id)
+                assert agent.id in window.agent_widgets
+                assert {m.id for m in engine.list_session_metas()} == before_metas
+                assert info_mock.call_count == 1
+                assert "模型加载中" in info_mock.call_args.args[1]
+
+                # 已物化会话处于 awaiting_gateway_models 期间再次分叉同样拦截
+                active_w = window.agent_widgets[agent.id]
+                assert secondary_gw.started.wait(3.0)
+                assert active_w.awaiting_gateway_models is True
+                window.fork_agent_widget(agent.id)
+                assert {m.id for m in engine.list_session_metas()} == before_metas
+                assert info_mock.call_count == 2
+                assert "模型加载中" in info_mock.call_args.args[1]
+            finally:
+                secondary_gw.release.set()
+                window.close()
+                window.deleteLater()
+                QtCore.QCoreApplication.sendPostedEvents(window, QtCore.QEvent.Type.DeferredDelete)
 
             # 6. 项目指令确认弹窗期间到达的异步模型列表必须延后，且弹窗内若路由被外部改写则拒绝绑定
             def _simulate_modal_race(_parent: QtWidgets.QWidget, target_agent: TaskAgent) -> None:

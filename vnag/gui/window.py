@@ -709,7 +709,7 @@ class MainWindow(QtWidgets.QMainWindow):
         *,
         message_count: int | None = None,
     ) -> None:
-        """从指定会话分叉创建新会话并继承项目 cwd（流式或压缩运行期间禁止分叉）。"""
+        """从指定会话分叉创建新会话并继承项目 cwd（流式、压缩或等待目标服务模型加载期间禁止分叉）。"""
         active_widget: AgentWidget | None = self.agent_widgets.get(session_id)
         if active_widget is not None and active_widget.is_busy:
             QtWidgets.QMessageBox.information(
@@ -720,12 +720,44 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return
 
+        if active_widget is not None and active_widget.awaiting_gateway_models:
+            QtWidgets.QMessageBox.information(
+                self,
+                "模型加载中",
+                "正在加载目标服务的可用模型，请等待加载完成后再创建分支。",
+                QtWidgets.QMessageBox.StandardButton.Ok,
+            )
+            return
+
+        if active_widget is not None and active_widget.gateway_route_unconfirmed:
+            QtWidgets.QMessageBox.information(
+                self,
+                "模型未确认",
+                "当前服务尚未确认可用模型，请先选择模型或切换其他 AI 服务后再创建分支。",
+                QtWidgets.QMessageBox.StandardButton.Ok,
+            )
+            return
+
         parent: TaskAgent | None = (
             active_widget.agent
             if active_widget is not None
             else self._get_bound_agent(session_id)
         )
         if parent is None:
+            return
+
+        if (
+            active_widget is None
+            and len(self.engine.list_gateways()) > 1
+            and self.engine.get_cached_models(parent.gateway_name or None) is None
+        ):
+            self.switch_agent_widget(session_id)
+            QtWidgets.QMessageBox.information(
+                self,
+                "模型加载中",
+                "正在加载目标服务的可用模型，请等待加载完成后再创建分支。",
+                QtWidgets.QMessageBox.StandardButton.Ok,
+            )
             return
 
         if parent.session.cwd and not self._resolve_directory_path(parent.session.cwd):
