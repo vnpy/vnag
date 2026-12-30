@@ -24,6 +24,7 @@ from vnag.tui.worker import (
     ToolCardStarted,
     TuiTurnTracer,
     WorkerEvent,
+    count_diff_changes,
 )
 
 
@@ -234,21 +235,27 @@ def test_activity_rate_waits_for_minimum_elapsed_time(monkeypatch: pytest.Monkey
     assert not activity.active
 
 
-def test_history_projects_edit_and_apply_patch_diff_stats(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("old_line", "new_line"),
+    [("old_a = 1", "new_a = 10"), ("-- item", "++ item"), ("--", "++")],
+)
+def test_history_and_live_cards_project_edit_and_apply_patch_diff_stats(
+    tmp_path: Path, old_line: str, new_line: str,
+) -> None:
     patch_text = "\n".join([
         "*** Begin Patch",
         "*** Update File: demo.py",
         "@@",
-        "-old_a = 1",
+        f"-{old_line}",
         "-old_b = 2",
-        "+new_a = 10",
+        f"+{new_line}",
         "*** End Patch",
     ])
     calls = [
         ToolCall(
             id="e1",
             name="edit",
-            arguments={"path": "note.txt", "old_string": "alpha", "new_string": "beta\ngamma"},
+            arguments={"path": "note.txt", "old_string": old_line, "new_string": f"{new_line}\ngamma"},
         ),
         ToolCall(id="p1", name="apply_patch", arguments={"patch": patch_text}),
         ToolCall(id="r1", name="read", arguments={"path": "note.txt"}),
@@ -273,3 +280,40 @@ def test_history_projects_edit_and_apply_patch_diff_stats(tmp_path: Path) -> Non
         ("apply_patch", "failed", True, (1, 2)),
         ("read", "completed", False, None),
     ]
+
+    events: list[WorkerEvent] = []
+    tracer = TuiTurnTracer(
+        session_id=session.id, profile_name=session.profile,
+        cwd=tmp_path, log_dir=tmp_path, post_event=events.append,
+    )
+    tracer.begin_turn(1)
+    for call in calls:
+        tracer.on_tool_start(call)
+    assert [(event.name, event.is_diff, event.diff_stats) for event in events if isinstance(event, ToolCardStarted)] == [
+        ("edit", True, (2, 1)),
+        ("apply_patch", True, (1, 2)),
+        ("read", False, None),
+    ]
+
+
+def test_diff_stats_count_header_like_lines_in_added_files() -> None:
+    patch = "*** Begin Patch\n*** Add File: demo.txt\n+++ item\n+++\n*** End Patch"
+    assert count_diff_changes(patch) == (2, 0)
+
+
+def test_diff_stats_skip_unified_diff_file_headers_between_changes() -> None:
+    diff_text = "\n".join([
+        "diff --git a/one.txt b/one.txt",
+        "--- a/one.txt",
+        "+++ b/one.txt",
+        "@@ -1 +1 @@",
+        "--- item",
+        "+++ item",
+        "diff --git a/two.txt b/two.txt",
+        "--- a/two.txt",
+        "+++ b/two.txt",
+        "@@ -1 +1 @@",
+        "---",
+        "+++",
+    ])
+    assert count_diff_changes(diff_text) == (2, 2)

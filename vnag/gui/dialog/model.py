@@ -8,7 +8,7 @@ from ...gateway import sanitize_diagnostic
 from ...object import ModelInfo
 from ..qt import QtCore, QtGui, QtWidgets
 from ..setting import load_favorite_models, save_favorite_models
-from ..worker import ModelListWorker, get_model_fetch_pool
+from ..worker import ModelFetchPool, ModelListWorker, get_model_fetch_pool
 from .card import install_scroll_wheel_guard, create_page_header
 
 
@@ -33,7 +33,7 @@ class ModelSettingsPage(QtWidgets.QWidget):
         self._load_generation: int = 0
         self._active_worker: ModelListWorker | None = None
         self._closed: bool = False
-        self._model_pool: QtCore.QThreadPool = get_model_fetch_pool()
+        self._model_pool: ModelFetchPool = get_model_fetch_pool()
         self._init_ui(defer_load=defer_load)
 
     def _init_ui(self, *, defer_load: bool = False) -> None:
@@ -192,7 +192,7 @@ class ModelSettingsPage(QtWidgets.QWidget):
     def _on_models_loaded(
         self,
         generation: int,
-        _gateway_name: str,
+        gateway_name: str,
         models: object,
         error_text: str,
     ) -> None:
@@ -202,6 +202,8 @@ class ModelSettingsPage(QtWidgets.QWidget):
         self._active_worker = None
         model_list: list[ModelInfo] = list(models) if isinstance(models, list) else []
         self._render_models_tree(model_list, error_text=error_text)
+        if model_list:
+            self._model_pool.models_available.emit(self._engine, gateway_name)
 
     def populate_models(self, _gateway_name: str = "") -> None:
         """同步按当前选中网关填充全量模型分类树并应用过滤关键字（兼容独立调用）。"""

@@ -153,16 +153,19 @@ class AgentEngine:
         按网关查询并缓存可用模型列表（缺省或空串查询默认主网关）。
 
         `refresh=True` 强制绕过缓存重新查询；`raise_on_error=True` 在网关抛出异常时向上传播
-        （否则脱敏记日志并返回空列表，且不清除已有可用缓存）。仅最新代次查询结果可更新缓存。
+        （否则脱敏记日志并返回空列表，且不清除已有可用缓存）。并发冷查询共用首个可用列表。
         """
         resolved_name: str = self._resolve_gateway_name(gateway_name)
         with self._models_lock:
-            if not refresh:
+            generation: int = self._model_fetch_generations.get(resolved_name, 0)
+            if refresh:
+                # 显式刷新使先前的请求失效，普通查询不能让另一个冷启动会话失去结果。
+                generation += 1
+                self._model_fetch_generations[resolved_name] = generation
+            else:
                 cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
                 if cached:
                     return list(cached)
-            generation: int = self._model_fetch_generations.get(resolved_name, 0) + 1
-            self._model_fetch_generations[resolved_name] = generation
             gateway: BaseGateway = self._gateways[resolved_name]
 
         try:
@@ -174,11 +177,13 @@ class AgentEngine:
             return []
 
         with self._models_lock:
-            if self._model_fetch_generations.get(resolved_name) == generation:
-                if models:
-                    self._models_by_gateway[resolved_name] = models
-                elif refresh:
+            if self._model_fetch_generations.get(resolved_name, 0) == generation:
+                if refresh:
+                    # 也使刷新期间启动的冷查询失效，避免它在列表清空后重新写入。
+                    self._model_fetch_generations[resolved_name] = generation + 1
                     self._models_by_gateway.pop(resolved_name, None)
+                if models:
+                    models = self._models_by_gateway.setdefault(resolved_name, models)
         return list(models)
 
     def get_cached_models(self, gateway_name: str | None = None) -> list[ModelInfo] | None:

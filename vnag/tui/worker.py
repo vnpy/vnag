@@ -315,10 +315,16 @@ def count_diff_changes(diff_text: str) -> tuple[int, int] | None:
     """统计统一 Diff 或 `apply_patch` 文本中的新增与删除行数，无变更返回 None。"""
     added: int = 0
     removed: int = 0
+    in_change_body: bool = False
 
     for line in diff_text.splitlines():
-        # 仅跳过文件头与 patch 指令头，保留形如 `+++counter;` 的真实代码变更行
-        if line in ("+++", "---", "***") or line.startswith(("+++ ", "--- ", "+++\t", "---\t", "*** ")):
+        if line.startswith("diff "):
+            in_change_body = False
+        elif line.startswith("@@") or line.strip() == "*** Begin Patch":
+            in_change_body = True
+
+        # 统一 Diff 的文件头在变更块之前，apply_patch 则用星号标记文件头。
+        if not in_change_body and (line in ("+++", "---") or line.startswith(("+++ ", "--- ", "+++\t", "---\t"))):
             continue
         if line.startswith("+"):
             added += 1

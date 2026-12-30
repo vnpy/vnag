@@ -1069,6 +1069,17 @@ def test_entry_launches_gui_alias_without_passing_cli_flags(
     desktop.main.assert_called_once_with()
 
 
+_UNANSWERED_FAILURES: tuple[str, ...] = ("fail_immediately", "empty_tool_calls", "whitespace")
+
+
+def _unanswered_response(kind: str) -> Generator[Delta]:
+    if kind == "fail_immediately":
+        raise RuntimeError("400 BadRequest: nonexistent model")
+    if kind == "whitespace":
+        yield Delta(id="empty", content="  \n", thinking="\t")
+    yield Delta(id="empty", finish_reason=FinishReason.TOOL_CALLS)
+
+
 def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_continue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1084,8 +1095,9 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
         def stream(self, request: Request) -> Generator[Delta]:
             seen_requests.append(request)
             kind = mode["kind"]
-            if kind == "fail_immediately":
-                raise RuntimeError("400 BadRequest: nonexistent model")
+            if kind in _UNANSWERED_FAILURES:
+                yield from _unanswered_response(kind)
+                return
             if kind == "fail_after_tool_turn":
                 if not any(m.role == Role.ASSISTANT for m in request.messages):
                     yield Delta(
@@ -1120,29 +1132,33 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
     sid_a: str = json.loads(out_ok.getvalue())["session_id"]
     assert sid_a
 
-    # 2. 新建会话首轮即失败（错模型 HTTP 400）：应自动删除该失败会话且返回空 session_id
-    mode["kind"] = "fail_immediately"
-    out_bad = io.StringIO()
-    err_bad = io.StringIO()
-    assert cli_runner.run_headless_cli(
-        prompt="错模型提问",
-        home_dir=str(home_dir),
-        cwd=str(ws),
-        profile="聊天助手",
-        model="nonexistent-model",
-        output_format="json",
-        save=True,
-        stdout=out_bad,
-        stderr=err_bad,
-    ) == cli_runner.EXIT_ERROR
-    bad_payload = json.loads(out_bad.getvalue())
-    assert bad_payload["ok"] is False
-    assert bad_payload["session_id"] == ""
-    assert "400 BadRequest" in (bad_payload["error"] or "")
+    # 2. 首轮未产生有效回复：应自动删除失败会话，返回空 session_id。
+    for failure_kind in _UNANSWERED_FAILURES:
+        mode["kind"] = failure_kind
+        out_bad = io.StringIO()
+        err_bad = io.StringIO()
+        assert cli_runner.run_headless_cli(
+            prompt="错模型提问",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            profile="聊天助手",
+            model="nonexistent-model",
+            output_format="json",
+            save=True,
+            stdout=out_bad,
+            stderr=err_bad,
+        ) == cli_runner.EXIT_ERROR
+        bad_payload = json.loads(out_bad.getvalue())
+        assert bad_payload["ok"] is False
+        assert bad_payload["session_id"] == ""
+        if failure_kind == "fail_immediately":
+            assert "400 BadRequest" in (bad_payload["error"] or "")
+        else:
+            assert [warning["code"] for warning in bad_payload["warnings"]] == ["empty_tool_calls"]
 
-    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
-        check_engine.init()
-        assert [meta.id for meta in check_engine.list_session_metas()] == [sid_a]
+        with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+            check_engine.init()
+            assert [meta.id for meta in check_engine.list_session_metas()] == [sid_a]
 
     # 3. 省略 --model 执行 --continue：必须继续正常会话 A，不被失败会话抢占且无连续双 USER 消息
     mode["kind"] = "ok"
@@ -1225,6 +1241,54 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
     assert "sk-deleteSecret123" not in err_del_err.getvalue()
 
 
+@pytest.mark.parametrize(
+    "partial_output",
+    [
+        pytest.param(Delta(id="partial", content="部分回答"), id="content"),
+        pytest.param(Delta(id="partial", thinking="中间推理"), id="thinking"),
+        pytest.param(
+            Delta(id="partial", reasoning=[{"type": "redacted_thinking", "data": "opaque"}]),
+            id="reasoning",
+        ),
+    ],
+)
+def test_headless_cli_keeps_partial_output_after_empty_tool_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial_output: Delta,
+) -> None:
+    gateway = _ScriptGateway(steps=[
+        [partial_output, Delta(id="partial", finish_reason=FinishReason.TOOL_CALLS)],
+    ])
+
+    def _init_gateway(_name: str, *, require_init: bool, **_kwargs: Any) -> _ScriptGateway | None:
+        return None if require_init else gateway
+
+    monkeypatch.setattr(cli_bootstrap, "_try_init_gateway", _init_gateway)
+    home_dir = tmp_path / "home"
+    output = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="保留模型已产生的信息",
+        home_dir=str(home_dir),
+        cwd=str(tmp_path),
+        profile="聊天助手",
+        model="script-model",
+        output_format="json",
+        save=True,
+        stdout=output,
+        stderr=io.StringIO(),
+    ) == cli_runner.EXIT_ERROR
+    payload = json.loads(output.getvalue())
+    assert [warning["code"] for warning in payload["warnings"]] == ["empty_tool_calls"]
+    assert payload["session_id"]
+
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        reply = check_engine.export_session(payload["session_id"]).messages[-1]
+        assert reply.role == Role.ASSISTANT
+        assert reply.content == (partial_output.content or "")
+        assert reply.thinking == (partial_output.thinking or "")
+        assert reply.reasoning == partial_output.reasoning
+
+
 def test_entry_module_execution_via_python_m(tmp_path: Path) -> None:
     env = os.environ.copy()
     pkg_root = str(Path(__file__).resolve().parents[1])
@@ -1288,8 +1352,9 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
         def stream(self, request: Request) -> Generator[Delta]:
             seen_requests.append(request)
             kind = mode["kind"]
-            if kind == "fail_immediately":
-                raise RuntimeError("400 BadRequest: nonexistent model")
+            if kind in _UNANSWERED_FAILURES:
+                yield from _unanswered_response(kind)
+                return
             if kind == "fail_after_tool_turn":
                 if not any(m.tool_calls for m in request.messages):
                     yield Delta(
@@ -1346,12 +1411,12 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
         assert snap_engine.session_store.restore_updated_ns(sid_a, "stale-revision", 123) is False
         assert snap_engine.session_store.entries(sid_a)[0][1] == orig_a_ns
 
-    # 2. 对旧会话 A 使用错模型 --resume 连续失败两次：路由、消息与 updated_ns 均须完整回滚
-    mode["kind"] = "fail_immediately"
-    for attempt in ("失败追问1", "失败追问2"):
+    # 2. 旧会话 A 在每种无应答失败后都须完整回滚。
+    for failure_kind in _UNANSWERED_FAILURES:
+        mode["kind"] = failure_kind
         out_fail = io.StringIO()
         assert cli_runner.run_headless_cli(
-            prompt=attempt,
+            prompt="失败追问",
             home_dir=str(home_dir),
             cwd=str(ws),
             session_id=sid_a,
@@ -1365,14 +1430,16 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
         assert fail_payload["ok"] is False
         assert fail_payload["session_id"] == sid_a
         assert fail_payload["model"] == "nonexistent-model"
+        if failure_kind != "fail_immediately":
+            assert [warning["code"] for warning in fail_payload["warnings"]] == ["empty_tool_calls"]
 
-    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
-        check_engine.init()
-        after_a = check_engine.export_session(sid_a)
-        assert after_a.model == orig_a.model == "valid-model"
-        assert after_a.history_epoch == orig_a.history_epoch
-        assert [m.role for m in after_a.messages] == [Role.SYSTEM, Role.USER, Role.ASSISTANT]
-        assert check_engine.session_store.entries(sid_a)[0][1] == orig_a_ns
+        with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+            check_engine.init()
+            after_a = check_engine.export_session(sid_a)
+            assert after_a.model == orig_a.model == "valid-model"
+            assert after_a.history_epoch == orig_a.history_epoch
+            assert after_a.messages == orig_a.messages
+            assert check_engine.session_store.entries(sid_a)[0][1] == orig_a_ns
 
     # 3. 省略 --model 的 --continue 必须仍选中更新会话 B，不被失败的 A 抢占
     mode["kind"] = "ok"

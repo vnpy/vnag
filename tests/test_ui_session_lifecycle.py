@@ -1,6 +1,7 @@
 from collections.abc import Generator, Iterator
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import Mock
 
@@ -22,6 +23,7 @@ from pytestqt.qtbot import QtBot
 from vnag.gui.chat import HistoryPage, resolve_safe_open_target
 from vnag.gui.composer import AttachmentInputWidget
 from vnag.gui.dialog import gateway as gateway_page
+from vnag.gui.dialog.model import ModelSettingsPage
 from vnag.gui.factory import load_gateway_setting, save_gateway_setting
 from vnag.gui.qt import QtCore, QtGui, QtWebEngineCore, QtWidgets
 from vnag.gui.setting import (
@@ -519,6 +521,128 @@ def test_open_target_uses_workspace_when_policy_is_absent(tmp_path: Path) -> Non
         assert resolve_safe_open_target(path, path_policy=None, workspace_cwd=project) == (None, False)
     assert resolve_safe_open_target(document.as_uri(), path_policy=None, workspace_cwd=project) == (document, False)
     assert resolve_safe_open_target("notes.md", path_policy=None, workspace_cwd=None) == (None, False)
+
+
+class _ConcurrentModelGateway(_OfflineGateway):
+    default_name: str = "Primary"
+
+    def __init__(self, first: tuple[str, ...] | Exception, second: tuple[str, ...]) -> None:
+        self.started = [Event(), Event()]
+        self.release = [Event(), Event()]
+        self.results = iter(enumerate((first, second)))
+
+    def list_models(self) -> list[ModelInfo]:
+        index, result = next(self.results)
+        self.started[index].set()
+        assert self.release[index].wait(10.0)
+        if isinstance(result, Exception):
+            raise result
+        return [ModelInfo(id=model_id) for model_id in result]
+
+
+@pytest.mark.parametrize("first_result", [("current",), (), RuntimeError("offline")], ids=["ok", "empty", "error"])
+def test_concurrent_cold_sessions_share_first_available_models(
+    qtbot: QtBot, tmp_path: Path, first_result: tuple[str, ...] | Exception,
+) -> None:
+    first_ok = first_result == ("current",)
+    gateway = _ConcurrentModelGateway(first_result, ("other",) if first_ok else ("current",))
+    home = tmp_path / "runtime"
+    with use_home_dir(home), closing(WindowEngine(gateway, home_dir=home, mcp_configs={})) as engine:
+        engine.init()
+        engine.add_gateway("Backup", _OfflineGateway())
+        save_gateway_type("Primary")
+        save_favorite_models(["current", "other"])
+        widgets: list[AgentWidget] = []
+        try:
+            for index, ready in enumerate(gateway.started):
+                agent = _create_session(engine, tmp_path, f"会话 {index}")
+                agent.set_model("current")
+                widgets.append(AgentWidget(engine, agent, lambda: None))
+                assert ready.wait(5.0)
+
+            gateway.release[0].set()
+            qtbot.waitUntil(lambda: widgets[0]._model_worker is None, timeout=5000)
+            assert widgets[0].gateway_route_unconfirmed is (not first_ok)
+            assert widgets[0].model_combo.currentText() == ("current" if first_ok else "")
+
+            gateway.release[1].set()
+            qtbot.waitUntil(lambda: widgets[1]._model_worker is None, timeout=5000)
+            for widget in widgets:
+                assert widget.model_combo.currentText() == "current"
+                assert not widget.gateway_route_unconfirmed
+                assert engine.export_session(widget.agent.id).model == "current"
+        finally:
+            for event in gateway.release:
+                event.set()
+            for widget in widgets:
+                widget.close()
+
+
+@pytest.mark.parametrize("latest_ids", [("current", "alternate"), ()], ids=["updated-list", "empty-list"])
+@pytest.mark.parametrize("order", ["late-chat", "early-chat", "chat-during-refresh"])
+def test_chat_uses_latest_models_after_settings_refresh(
+    qtbot: QtBot, tmp_path: Path, latest_ids: tuple[str, ...], order: str,
+) -> None:
+    home = tmp_path / "runtime"
+    refresh_first = order == "chat-during-refresh"
+    stale_ids = ("retired",)
+    replies = (latest_ids, stale_ids) if refresh_first else (stale_ids, latest_ids)
+    gateway = _ConcurrentModelGateway(*replies)
+    with use_home_dir(home), closing(WindowEngine(gateway, home_dir=home, mcp_configs={})) as engine:
+        engine.init()
+        engine.add_gateway("Backup", _OfflineGateway())
+        engine.list_models("Backup")
+        save_gateway_type("Primary")
+        save_favorite_models(["retired", "current", "alternate", "offline-model"])
+        agent = _create_session(engine, tmp_path, "异步模型刷新")
+        agent.set_model("current")
+        settings = ModelSettingsPage(engine, defer_load=True)
+        settings.gateway_combo.setCurrentText("Primary")
+        widget: AgentWidget | None = None
+        try:
+            if refresh_first:
+                settings.request_models_async(refresh=True)
+                assert gateway.started[0].wait(5.0)
+            widget = AgentWidget(engine, agent, lambda: None)
+            assert widget.awaiting_gateway_models
+            if not refresh_first:
+                assert gateway.started[0].wait(5.0)
+                settings.request_models_async(refresh=True)
+            assert gateway.started[1].wait(5.0)
+
+            # 若旧查询在刷新中途返回，不能先把已过期的模型写入会话。
+            if order == "early-chat":
+                gateway.release[0].set()
+                qtbot.waitUntil(lambda: widget._model_worker is None, timeout=5000)
+                assert widget.gateway_route_unconfirmed
+                assert engine.export_session(agent.id).model == "current"
+
+            gateway.release[0 if refresh_first else 1].set()
+            qtbot.waitUntil(lambda: settings._active_worker is None, timeout=5000)
+            if not latest_ids:
+                assert settings.tree_widget.topLevelItem(0).text(1).startswith("未获取到可用模型")
+            assert tuple(model.id for model in engine.get_cached_models() or []) == latest_ids
+
+            gateway.release[1 if refresh_first else 0].set()
+            qtbot.waitUntil(lambda: widget._model_worker is None, timeout=5000)
+            assert tuple(model.id for model in engine.get_cached_models() or []) == latest_ids
+            assert tuple(widget.model_combo.itemText(i) for i in range(widget.model_combo.count())) == latest_ids
+            assert widget.gateway_route_unconfirmed is (not latest_ids)
+            assert agent.model == engine.export_session(agent.id).model == "current"
+
+            if latest_ids:
+                widget.model_combo.setCurrentText("alternate")
+                assert engine.export_session(agent.id).model == "alternate"
+            else:
+                widget.gateway_combo.setCurrentText("Backup")
+                assert engine.export_session(agent.id).model == "offline-model"
+            assert not widget.gateway_route_unconfirmed
+        finally:
+            for event in gateway.release:
+                event.set()
+            settings.close()
+            if widget is not None:
+                widget.close()
 
 
 def test_agent_widget_async_model_loading_nonblocking_and_guards(

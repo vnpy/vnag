@@ -643,14 +643,15 @@ def _rollback_unanswered_resumed_session(
     ok: bool,
     stderr: TextIO,
 ) -> None:
-    """续接会话首步失败且未产出助手消息时，局部回滚失败路由、单条未应答输入与排序时间戳。"""
+    """续接失败且没有实质助手输出时，回滚失败路由、未应答轮次与排序时间。"""
     if snapshot is None or ok:
         return
 
-    # 按全局消息增量切片，即使轮内触发 WindowAgent._trim() 也能准确识别本轮新增消息
+    # 按全局消息增量切片，避免窗口裁剪改变本轮的起始下标。
     added_count: int = max(0, agent.message_count - snapshot.message_count)
-    new_messages: list[Message] = agent.messages[max(0, len(agent.messages) - added_count):]
-    if any(msg.role == Role.ASSISTANT for msg in new_messages):
+    turn_start: int = max(0, len(agent.messages) - added_count)
+    new_messages: list[Message] = agent.messages[turn_start:]
+    if _has_assistant_output(new_messages):
         return
 
     route_changed: bool = _restore_resumed_route(agent, snapshot, post_override_epoch)
@@ -658,24 +659,24 @@ def _rollback_unanswered_resumed_session(
         agent.history_offset == snapshot.history_offset
         and agent.session.summary == snapshot.summary
     )
-    popped_user: bool = False
-    if (
+    # 保留压缩过的历史、工具结果以及未落在当前窗口里的消息。
+    removed_turn: bool = (
         uncompacted
-        and added_count == 1
-        and agent.messages
-        and agent.messages[-1].role == Role.USER
-        and not agent.messages[-1].tool_results
-    ):
-        agent.messages.pop()
-        popped_user = True
+        and 0 < added_count == len(new_messages)
+        and new_messages[0].role == Role.USER
+        and not new_messages[0].tool_results
+        and all(message.role == Role.ASSISTANT for message in new_messages[1:])
+    )
+    if removed_turn:
+        del agent.messages[turn_start:]
 
     revision_changed: bool = agent.storage_revision != snapshot.storage_revision
-    if not route_changed and not popped_user and not revision_changed:
+    if not route_changed and not removed_turn and not revision_changed:
         return
 
     # 持久化回滚结果；仅当会话完整回到调用前状态时才恢复 updated_ns，保留显式压缩或指令变更排序
     try:
-        if route_changed or popped_user:
+        if route_changed or removed_turn:
             agent.save_session()
 
         fully_reverted: bool = (
@@ -699,11 +700,11 @@ def _resolve_headless_session_id(
     discard_if_unanswered: bool,
     stderr: TextIO,
 ) -> str:
-    """首轮失败且从未产出助手消息的新建会话删除并返回空 ID，避免无效路由污染后续 `--continue`。"""
+    """清理首轮失败且没有实质助手输出的新会话，避免抢占后续续接。"""
     if not discard_if_unanswered or ok:
         return agent.id
 
-    if any(msg.role == Role.ASSISTANT for msg in agent.messages):
+    if _has_assistant_output(agent.messages):
         return agent.id
 
     try:
@@ -712,6 +713,21 @@ def _resolve_headless_session_id(
     except Exception as exc:
         _write_stderr(stderr, f"清理失败新建会话 [{agent.id}] 未完成: {type(exc).__name__}: {exc}")
     return agent.id
+
+
+def _has_assistant_output(messages: list[Message]) -> bool:
+    """判断助手是否留下有效输出。空白正文和思考文本可能只是网关的占位。"""
+    return any(
+        message.role == Role.ASSISTANT
+        and (
+            message.content.strip()
+            or message.thinking.strip()
+            or message.reasoning
+            or message.tool_calls
+            or message.attachments
+        )
+        for message in messages
+    )
 
 
 def _check_project_resume(agent: TaskAgent, enabled: bool | None) -> None:

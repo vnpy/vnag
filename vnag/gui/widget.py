@@ -46,7 +46,7 @@ from .qt import QtCore, QtGui, QtWidgets
 from .setting import get_setting, load_favorite_models
 from .sidebar import project_display_name
 from .style import COLOR_TEXT_SECONDARY, create_vector_icon
-from .worker import CompactWorker, ModelListWorker, StreamWorker, get_model_fetch_pool
+from .worker import CompactWorker, ModelFetchPool, ModelListWorker, StreamWorker, get_model_fetch_pool
 
 
 _DEFAULT_EFFORT_CHOICES: Final[tuple[str, ...]] = ("off", "low", "medium", "high", "max")
@@ -306,6 +306,7 @@ class AgentWidget(QtWidgets.QWidget):
         self._configuring_project_instructions: bool = False
         self._awaiting_gateway_models: bool = False
         self._gateway_route_unconfirmed: bool = False
+        self._model_pool: ModelFetchPool = get_model_fetch_pool()
         self._model_load_generation: int = 0
         self._model_worker: ModelListWorker | None = None
         self._closed: bool = False
@@ -329,6 +330,7 @@ class AgentWidget(QtWidgets.QWidget):
         self.init_ui()
         self.update_header(settled=False)
         self.refresh_gateways()
+        self._model_pool.models_available.connect(self._on_models_available)
         self.load_favorite_models()
         self.display_history()
 
@@ -1287,16 +1289,16 @@ class AgentWidget(QtWidgets.QWidget):
         worker = ModelListWorker(self.engine.list_models, gateway_name, generation)
         self._model_worker = worker
         worker.signals.loaded.connect(self._on_favorite_models_loaded)
-        get_model_fetch_pool().start(worker)
+        self._model_pool.start(worker)
 
     def _on_favorite_models_loaded(
         self,
         generation: int,
         loaded_gateway: str,
-        models: object,
+        _models: object,
         _error_text: str,
     ) -> None:
-        """在主线程消费最新代次的异步模型列表，丢弃过期、跨网关或已销毁控件的回包。"""
+        """有效回包到达后，从引擎缓存更新当前会话的常用模型。"""
         if self._closed or generation != self._model_load_generation:
             return
         self._model_worker = None
@@ -1307,9 +1309,22 @@ class AgentWidget(QtWidgets.QWidget):
             return
 
         self._awaiting_gateway_models = False
-        fetched_models: list[ModelInfo] = list(models) if isinstance(models, list) else []
+        # 设置页可能先完成刷新并更新或清空缓存，迟到的回包不能覆盖该结果。
+        fetched_models: list[ModelInfo] = self.engine.get_cached_models(loaded_gateway) or []
         self._apply_favorite_models(fetched_models)
         self.update_buttons()
+        if fetched_models:
+            self._model_pool.models_available.emit(self.engine, loaded_gateway)
+
+    def _on_models_available(self, engine: AgentEngine, gateway_name: str) -> None:
+        """本窗口先查空或失败时，复用其他窗口随后查到的列表，保留已有选择。"""
+        if engine is not self.engine or self._closed or self._model_worker is not None:
+            return
+        current_gateway: str = self.agent.gateway_name or engine.default_gateway_name
+        if self.model_combo.count() or current_gateway != (gateway_name or engine.default_gateway_name):
+            return
+        if engine.get_cached_models(current_gateway):
+            self.load_favorite_models()
 
     def _apply_favorite_models(self, fetched_models: list[ModelInfo]) -> None:
         """根据已获取的网关模型列表过滤常用模型、同步下拉框与推理强度档位。"""
