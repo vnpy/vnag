@@ -1254,6 +1254,7 @@ class VnagApp(App[None]):
                         summary=tool_item.summary,
                         input_preview=tool_item.input_preview,
                         is_diff=tool_item.is_diff,
+                        diff_stats=tool_item.diff_stats,
                         output_preview=tool_item.output_preview,
                         status=tool_item.status,
                     )

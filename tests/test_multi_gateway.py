@@ -652,3 +652,79 @@ def test_agent_tool_optional_gateway_and_error_isolation(tmp_path: Path) -> None
     assert "Ghost" in res_bad.content
     assert "未注册" in res_bad.content
     assert len(engine.get_all_agents()) == agent_count_before_bad
+
+
+def test_list_models_refresh_and_raise_on_error_contract(tmp_path: Path) -> None:
+    import threading
+
+    gateway = _MultiScriptedGateway(
+        gateway_name="DeepSeek",
+        models=[ModelInfo(id="deepseek-v1", provider="deepseek")],
+    )
+    engine = AgentEngine(gateway, home_dir=tmp_path)
+
+    # 1. 默认查询命中缓存
+    assert [m.id for m in engine.list_models()] == ["deepseek-v1"]
+    assert [m.id for m in engine.list_models()] == ["deepseek-v1"]
+    assert gateway.list_models_calls == 1
+
+    # 2. refresh=True 跳过缓存并更新最新列表
+    gateway.models = [ModelInfo(id="deepseek-v2", provider="deepseek")]
+    assert [m.id for m in engine.list_models(refresh=True)] == ["deepseek-v2"]
+    assert [m.id for m in engine.get_cached_models() or []] == ["deepseek-v2"]
+    assert gateway.list_models_calls == 2
+
+    # 3. 刷新报错时默认返回 []、raise_on_error=True 向上抛错，且均保留既有可用缓存并脱敏记日志
+    gateway.fail_list_models_error = "401 Unauthorized Bearer sk-refreshSecret123456"
+    assert engine.list_models(refresh=True) == []
+    assert [m.id for m in engine.get_cached_models() or []] == ["deepseek-v2"]
+    with pytest.raises(RuntimeError, match="401 Unauthorized"):
+        engine.list_models(refresh=True, raise_on_error=True)
+    assert [m.id for m in engine.get_cached_models() or []] == ["deepseek-v2"]
+    assert len(gateway.logs) == 2
+    assert all("查询模型列表失败" in line and "sk-refreshSecret123456" not in line for line in gateway.logs)
+
+    # 4. 刷新正常返回空列表时清理陈旧缓存
+    gateway.fail_list_models_error = ""
+    gateway.models = []
+    assert engine.list_models(refresh=True) == []
+    assert engine.get_cached_models() is None
+
+    # 5. 并发逆序返回：较慢的旧查询绝不能覆盖较新的刷新缓存，替换主网关同样使旧查询失效
+    stale_entered = threading.Event()
+    stale_release = threading.Event()
+    call_seq = 0
+
+    def _raced_list_models() -> list[ModelInfo]:
+        nonlocal call_seq
+        call_seq += 1
+        if call_seq == 1:
+            stale_entered.set()
+            assert stale_release.wait(5.0)
+            return [ModelInfo(id="stale-old", provider="deepseek")]
+        return [ModelInfo(id="fresh-new", provider="deepseek")]
+
+    gateway.list_models = _raced_list_models  # type: ignore[method-assign]
+    old_thread = threading.Thread(target=lambda: engine.list_models(refresh=True))
+    old_thread.start()
+    assert stale_entered.wait(5.0)
+    assert [m.id for m in engine.list_models(refresh=True)] == ["fresh-new"]
+    stale_release.set()
+    old_thread.join(timeout=5.0)
+    assert [m.id for m in engine.get_cached_models() or []] == ["fresh-new"]
+
+    # 替换主网关期间若有旧查询仍在途，其返回值不得写入新主网关缓存
+    call_seq = 0
+    stale_entered.clear()
+    stale_release.clear()
+    swap_thread = threading.Thread(target=lambda: engine.list_models(refresh=True))
+    swap_thread.start()
+    assert stale_entered.wait(5.0)
+    engine.gateway = _MultiScriptedGateway(
+        gateway_name="DeepSeek",
+        models=[ModelInfo(id="swapped-model", provider="deepseek")],
+    )
+    stale_release.set()
+    swap_thread.join(timeout=5.0)
+    assert engine.get_cached_models() is None
+    assert [m.id for m in engine.list_models()] == ["swapped-model"]

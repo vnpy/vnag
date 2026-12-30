@@ -1,27 +1,15 @@
 """设置窗口常用模型页：后台线程池拉取各网关模型列表，并维护对话中可切换的常用模型排序。"""
 
 from collections import defaultdict
+from functools import partial
 
 from ...engine import AgentEngine
 from ...gateway import sanitize_diagnostic
 from ...object import ModelInfo
 from ..qt import QtCore, QtGui, QtWidgets
 from ..setting import load_favorite_models, save_favorite_models
-from ..worker import ModelListWorker
+from ..worker import ModelListWorker, get_model_fetch_pool
 from .card import install_scroll_wheel_guard, create_page_header
-
-
-_MODEL_FETCH_POOL: QtCore.QThreadPool | None = None
-
-
-def _get_model_fetch_pool() -> QtCore.QThreadPool:
-    """惰性获取供模型异步查询共享的有界后台线程池，独立于单个设置弹窗生命周期。"""
-    global _MODEL_FETCH_POOL
-    if _MODEL_FETCH_POOL is None:
-        pool = QtCore.QThreadPool()
-        pool.setMaxThreadCount(2)
-        _MODEL_FETCH_POOL = pool
-    return _MODEL_FETCH_POOL
 
 
 class ModelSettingsPage(QtWidgets.QWidget):
@@ -45,7 +33,7 @@ class ModelSettingsPage(QtWidgets.QWidget):
         self._load_generation: int = 0
         self._active_worker: ModelListWorker | None = None
         self._closed: bool = False
-        self._model_pool: QtCore.QThreadPool = _get_model_fetch_pool()
+        self._model_pool: QtCore.QThreadPool = get_model_fetch_pool()
         self._init_ui(defer_load=defer_load)
 
     def _init_ui(self, *, defer_load: bool = False) -> None:
@@ -60,11 +48,17 @@ class ModelSettingsPage(QtWidgets.QWidget):
         self.filter_line.setClearButtonEnabled(True)
         self.filter_line.textChanged.connect(self.apply_model_filter)
 
+        self.refresh_button: QtWidgets.QPushButton = QtWidgets.QPushButton("刷新")
+        self.refresh_button.setProperty("vnagCompactButton", True)
+        self.refresh_button.setToolTip("重新向当前 AI 服务查询最新可用模型列表")
+        self.refresh_button.clicked.connect(lambda: self.request_models_async(refresh=True))
+
         top_bar = QtWidgets.QHBoxLayout()
         top_bar.addWidget(QtWidgets.QLabel("AI 服务"))
         top_bar.addWidget(self.gateway_combo)
         top_bar.addSpacing(8)
         top_bar.addWidget(self.filter_line, 1)
+        top_bar.addWidget(self.refresh_button)
 
         scope_hint = QtWidgets.QLabel(
             "常用模型按模型 ID 跨 AI 服务共享；当前服务未返回的已收藏模型不会被自动移除。"
@@ -165,7 +159,7 @@ class ModelSettingsPage(QtWidgets.QWidget):
         if self._models_loaded:
             self.request_models_async()
 
-    def request_models_async(self) -> None:
+    def request_models_async(self, *, refresh: bool = False) -> None:
         """在后台线程池异步拉取当前网关模型列表，使用递增代次丢弃过期回包。"""
         if self._closed:
             return
@@ -186,7 +180,11 @@ class ModelSettingsPage(QtWidgets.QWidget):
             self.tree_widget.resizeColumnToContents(i)
 
         gateway_name: str | None = self.gateway_combo.currentText() or None
-        worker = ModelListWorker(self._engine.list_models, gateway_name, gen)
+        worker = ModelListWorker(
+            partial(self._engine.list_models, refresh=refresh, raise_on_error=True),
+            gateway_name,
+            gen,
+        )
         self._active_worker = worker
         worker.signals.loaded.connect(self._on_models_loaded)
         self._model_pool.start(worker)
@@ -215,7 +213,9 @@ class ModelSettingsPage(QtWidgets.QWidget):
 
         gateway_name: str | None = self.gateway_combo.currentText() or None
         try:
-            models: list[ModelInfo] = list(self._engine.list_models(gateway_name))
+            models: list[ModelInfo] = list(
+                self._engine.list_models(gateway_name, raise_on_error=True)
+            )
             error_text: str = ""
         except Exception as exc:
             models = []

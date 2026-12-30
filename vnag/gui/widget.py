@@ -46,7 +46,7 @@ from .qt import QtCore, QtGui, QtWidgets
 from .setting import get_setting, load_favorite_models
 from .sidebar import project_display_name
 from .style import COLOR_TEXT_SECONDARY, create_vector_icon
-from .worker import CompactWorker, StreamWorker
+from .worker import CompactWorker, ModelListWorker, StreamWorker, get_model_fetch_pool
 
 
 _DEFAULT_EFFORT_CHOICES: Final[tuple[str, ...]] = ("off", "low", "medium", "high", "max")
@@ -299,8 +299,13 @@ class AgentWidget(QtWidgets.QWidget):
         )
         self._on_stop_ask: Callable[[str], None] | None = on_stop_ask
 
-        # 运行期延迟模型刷新标记、单次复用模型快照、运行中工具队列、轮中转向排队计数、瞬时提示定时器、自动压缩边界快照与待发送附件
+        # 运行期延迟模型刷新标记、异步模型加载状态、单次复用模型快照、运行中工具队列与待发送附件
         self._pending_reload_models: bool = False
+        self._configuring_project_instructions: bool = False
+        self._awaiting_gateway_models: bool = False
+        self._model_load_generation: int = 0
+        self._model_worker: ModelListWorker | None = None
+        self._closed: bool = False
         self._cached_models_for_efforts: list[ModelInfo] | None = None
         self._running_tools: list[str] = []
         self._queued_steer_count: int = 0
@@ -603,12 +608,19 @@ class AgentWidget(QtWidgets.QWidget):
         self._update_tool_label()
 
     def _configure_project_instructions(self) -> None:
-        """仅在会话空闲时允许管理项目指令。"""
+        """仅在会话空闲时允许管理项目指令，确认弹窗期间延后异步模型刷新以防切换接收模型。"""
         if self.is_busy:
             self._show_transient_notice("请等待本轮结束后管理项目指令")
             return
 
-        configure_project_instructions(self, self.agent)
+        self._configuring_project_instructions = True
+        try:
+            configure_project_instructions(self, self.agent)
+        finally:
+            self._configuring_project_instructions = False
+            if self._pending_reload_models and not self._closed and not self.is_busy:
+                self._pending_reload_models = False
+                self.load_favorite_models()
 
     def _project_instructions_ready(self) -> bool:
         """保留待确认会话的草稿，显式选择后才能恢复业务推理。"""
@@ -631,8 +643,17 @@ class AgentWidget(QtWidgets.QWidget):
             self._steer_active_stream(text, attachments)
             return
 
+        if self._awaiting_gateway_models:
+            self._show_transient_notice("正在加载目标服务的可用模型，请稍候重发")
+            return
+
         gateway_name: str | None = self.agent.gateway_name or None
-        if not get_setting("gateway_type") and not gateway_name and not self.engine.list_models():
+        if (
+            not get_setting("gateway_type")
+            and not gateway_name
+            and not self.engine.get_cached_models()
+            and not self.model_combo.currentText()
+        ):
             QtWidgets.QMessageBox.warning(
                 self,
                 "AI服务未配置",
@@ -755,7 +776,12 @@ class AgentWidget(QtWidgets.QWidget):
             self._on_stop_ask(self.agent.id)
 
     def cleanup(self) -> None:
-        """释放控件内定时器、转向队列与 WebEngine 页面等非线程资源。"""
+        """释放控件内定时器、取消在途模型查询、清空转向队列并释放 WebEngine 页面资源。"""
+        self._closed = True
+        self._model_load_generation += 1
+        if self._model_worker is not None:
+            self._model_worker.cancel()
+            self._model_worker = None
         self._notice_timer.stop()
         self.clear_pending_steers()
         self.history_widget.cleanup()
@@ -1099,6 +1125,7 @@ class AgentWidget(QtWidgets.QWidget):
             self.refresh_gateways()
             return
 
+        self._awaiting_gateway_models = True
         self.load_favorite_models()
 
     def on_model_changed(self, model: str) -> None:
@@ -1122,17 +1149,14 @@ class AgentWidget(QtWidgets.QWidget):
         self.composer_widget.refresh_model_trigger()
 
     def _resolve_model_efforts(self, model_id: str) -> list[str]:
-        """解析目标模型支持的推理强度档位列表（优先复用 load_favorite_models 当次快照）。"""
+        """零网络解析目标模型支持的推理强度档位（优先当次快照与引擎缓存，缺省回退静态目录）。"""
         gateway_name: str | None = self.agent.gateway_name or None
         if model_id:
             models_to_scan: list[ModelInfo]
             if self._cached_models_for_efforts is not None:
                 models_to_scan = self._cached_models_for_efforts
             else:
-                try:
-                    models_to_scan = list(self.engine.list_models(gateway_name))
-                except Exception:
-                    models_to_scan = []
+                models_to_scan = self.engine.get_cached_models(gateway_name) or []
 
             for info in models_to_scan:
                 if info.id == model_id and info.reasoning_efforts:
@@ -1166,38 +1190,96 @@ class AgentWidget(QtWidgets.QWidget):
         self.effort_combo.blockSignals(False)
         self.composer_widget.refresh_model_trigger()
 
+    def _set_model_combo_items(self, models: list[str], *, empty_placeholder: str) -> None:
+        """静默刷新模型下拉项并尽量保持当前或会话既有模型选中。"""
+        current_text: str = self.model_combo.currentText()
+        with QtCore.QSignalBlocker(self.model_combo):
+            self.model_combo.clear()
+            self.model_combo.addItems(models)
+
+            if current_text in models:
+                self.model_combo.setCurrentText(current_text)
+            elif self.agent.model in models:
+                self.model_combo.setCurrentText(self.agent.model)
+            elif models:
+                self.model_combo.setCurrentIndex(0)
+            else:
+                self.model_combo.setPlaceholderText(empty_placeholder)
+                self.model_combo.setCurrentIndex(-1)
+
+    def _prepare_cold_model_placeholder(self) -> None:
+        """冷缓存异步查询期间设置占位模型；跨网关切换或未确认多网关新会话时禁止提前持久化或误发。"""
+        if self._awaiting_gateway_models or (len(self.engine.list_gateways()) > 1 and not self.agent.model):
+            self._awaiting_gateway_models = True
+            self._set_model_combo_items([], empty_placeholder="加载模型中...")
+            self.refresh_reasoning_efforts()
+            return
+
+        provisional_models: list[str] = list(load_favorite_models())
+        if self.agent.model and self.agent.model not in provisional_models:
+            provisional_models.insert(0, self.agent.model)
+        self._set_model_combo_items(provisional_models, empty_placeholder="加载模型中...")
+
+        selected_model: str = self.model_combo.currentText()
+        if selected_model and selected_model != self.agent.model:
+            self.on_model_changed(selected_model)
+        else:
+            self.refresh_reasoning_efforts()
+
     def load_favorite_models(self) -> None:
-        """按当前会话网关加载可用常用模型并同步推理档位（忙碌期间延迟至结束后刷新）。"""
-        if self.is_busy:
+        """按当前会话网关加载可用常用模型并同步推理档位（缓存命中同步更新，未命中后台异步查询）。"""
+        if self._closed:
+            return
+        if self.is_busy or self._configuring_project_instructions:
             self._pending_reload_models = True
             return
 
-        current_text: str = self.model_combo.currentText()
+        self._model_load_generation += 1
+        generation: int = self._model_load_generation
+        if self._model_worker is not None:
+            self._model_worker.cancel()
+            self._model_worker = None
+
         gateway_name: str | None = self.agent.gateway_name or None
-        favorite_models: list[str] = load_favorite_models()
+        cached_models: list[ModelInfo] | None = self.engine.get_cached_models(gateway_name)
+        if cached_models is not None:
+            self._awaiting_gateway_models = False
+            self._apply_favorite_models(cached_models)
+            return
 
-        try:
-            fetched_models: list[ModelInfo] = list(self.engine.list_models(gateway_name))
-            available_ids: set[str] = {m.id for m in fetched_models}
-        except Exception:
-            fetched_models = []
-            available_ids = set()
+        self._prepare_cold_model_placeholder()
 
-        favorite_models = [m for m in favorite_models if m in available_ids]
+        worker = ModelListWorker(self.engine.list_models, gateway_name, generation)
+        self._model_worker = worker
+        worker.signals.loaded.connect(self._on_favorite_models_loaded)
+        get_model_fetch_pool().start(worker)
 
-        with QtCore.QSignalBlocker(self.model_combo):
-            self.model_combo.clear()
-            self.model_combo.addItems(favorite_models)
+    def _on_favorite_models_loaded(
+        self,
+        generation: int,
+        loaded_gateway: str,
+        models: object,
+        _error_text: str,
+    ) -> None:
+        """在主线程消费最新代次的异步模型列表，丢弃过期、跨网关或已销毁控件的回包。"""
+        if self._closed or generation != self._model_load_generation:
+            return
+        self._model_worker = None
+        if (self.agent.gateway_name or "") != loaded_gateway:
+            return
+        if self.is_busy or self._configuring_project_instructions:
+            self._pending_reload_models = True
+            return
 
-            if current_text in favorite_models:
-                self.model_combo.setCurrentText(current_text)
-            elif self.agent.model in favorite_models:
-                self.model_combo.setCurrentText(self.agent.model)
-            elif favorite_models:
-                self.model_combo.setCurrentIndex(0)
-            else:
-                self.model_combo.setPlaceholderText("选择模型")
-                self.model_combo.setCurrentIndex(-1)
+        self._awaiting_gateway_models = False
+        fetched_models: list[ModelInfo] = list(models) if isinstance(models, list) else []
+        self._apply_favorite_models(fetched_models)
+
+    def _apply_favorite_models(self, fetched_models: list[ModelInfo]) -> None:
+        """根据已获取的网关模型列表过滤常用模型、同步下拉框与推理强度档位。"""
+        available_ids: set[str] = {m.id for m in fetched_models}
+        favorite_models: list[str] = [m for m in load_favorite_models() if m in available_ids]
+        self._set_model_combo_items(favorite_models, empty_placeholder="选择模型")
 
         self._cached_models_for_efforts = fetched_models
         try:

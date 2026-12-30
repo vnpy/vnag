@@ -519,3 +519,156 @@ def test_open_target_uses_workspace_when_policy_is_absent(tmp_path: Path) -> Non
         assert resolve_safe_open_target(path, path_policy=None, workspace_cwd=project) == (None, False)
     assert resolve_safe_open_target(document.as_uri(), path_policy=None, workspace_cwd=project) == (document, False)
     assert resolve_safe_open_target("notes.md", path_policy=None, workspace_cwd=None) == (None, False)
+
+
+def test_agent_widget_async_model_loading_nonblocking_and_guards(
+    qtbot: QtBot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from vnag.gui.dialog import project as project_dialog
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("项目规范内容", encoding="utf-8")
+    home = tmp_path / "runtime"
+    main_tid: int = threading.get_ident()
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    caller_tids: list[int] = []
+
+    class _SlowGateway(_OfflineGateway):
+        default_name: str = "SlowPrimary"
+
+        def list_models(self) -> list[ModelInfo]:
+            caller_tids.append(threading.get_ident())
+            started.set()
+            assert release.wait(5.0)
+            try:
+                return [
+                    ModelInfo(
+                        id="slow-model",
+                        provider="slow",
+                        reasoning_efforts=["off", "low", "max"],
+                    )
+                ]
+            finally:
+                finished.set()
+
+    class _SlowSecondaryGateway(_OfflineGateway):
+        default_name: str = "SlowSecondary"
+
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def list_models(self) -> list[ModelInfo]:
+            self.started.set()
+            assert self.release.wait(5.0)
+            return [ModelInfo(id="sec-model", provider="slow")]
+
+    secondary_gw = _SlowSecondaryGateway()
+    with use_home_dir(home), closing(WindowEngine(_SlowGateway(), home_dir=home, mcp_configs={})) as engine:
+        engine.init()
+        save_gateway_type("SlowPrimary")
+        save_favorite_models(["slow-model", "sec-model"])
+        agent = _create_session(engine, project, "异步加载测试")
+        widget = AgentWidget(engine, agent, lambda: None)
+        try:
+            # 1. 网关阻塞时构造必须立即返回，且后台工作线程在非主线程发起查询
+            assert started.wait(3.0)
+            assert widget._model_worker is not None
+            assert widget.model_combo.currentText() == "slow-model"
+            # _resolve_model_efforts 严格零网络，不额外触发 list_models
+            assert len(caller_tids) == 1
+            _ = widget._resolve_model_efforts("slow-model")
+            assert len(caller_tids) == 1
+
+            # 2. 放行后台查询后更新到完整在线推理档位（默认 medium/high 消失），且调用在工作线程
+            release.set()
+            qtbot.waitUntil(lambda: widget._model_worker is None, timeout=3000)
+            assert caller_tids == [caller_tids[0]] and caller_tids[0] != main_tid
+            efforts = [
+                widget.effort_combo.itemData(i, QtCore.Qt.ItemDataRole.UserRole)
+                for i in range(widget.effort_combo.count())
+            ]
+            assert efforts == [None, "off", "low", "max"]
+
+            # 3. 缓存命中路径同步返回，零后台任务与零二次查询
+            widget.load_favorite_models()
+            assert widget._model_worker is None
+            assert len(caller_tids) == 1
+
+            # 4. 过期代次与跨网关回包必须被丢弃，不覆盖当前下拉选项
+            widget._on_favorite_models_loaded(0, "", [], "")
+            widget._on_favorite_models_loaded(widget._model_load_generation, "OtherGW", [], "")
+            assert widget.model_combo.currentText() == "slow-model"
+
+            # 5. 跨网关冷缓存切换期间禁止用旧模型发送，保留草稿，待后台回包后恢复
+            engine.add_gateway("SlowSecondary", secondary_gw)
+            widget.refresh_gateways()
+            widget.gateway_combo.setCurrentText("SlowSecondary")
+            assert secondary_gw.started.wait(3.0)
+            assert widget._awaiting_gateway_models is True
+            widget.input_widget.setPlainText("跨网关等待草稿")
+            widget.send_message()
+            assert widget.worker is None
+            assert widget.input_widget.toPlainText() == "跨网关等待草稿"
+            assert "正在加载目标服务的可用模型" in widget.tool_label.text()
+            secondary_gw.release.set()
+            qtbot.waitUntil(lambda: widget._model_worker is None, timeout=3000)
+            assert widget._awaiting_gateway_models is False
+            assert widget.model_combo.currentText() == "sec-model"
+
+            # 6. 项目指令确认弹窗期间到达的异步模型列表必须延后，且弹窗内若路由被外部改写则拒绝绑定
+            def _simulate_modal_race(_parent: QtWidgets.QWidget, target_agent: TaskAgent) -> None:
+                # 确认弹窗打开时模拟异步模型回包到达：必须只置 _pending_reload_models，不篡改当前模型
+                widget._on_favorite_models_loaded(
+                    widget._model_load_generation,
+                    target_agent.gateway_name or "",
+                    [ModelInfo(id="slow-model", provider="slow")],
+                    "",
+                )
+                assert widget._pending_reload_models is True
+                assert target_agent.model == "sec-model"
+
+            monkeypatch.setattr("vnag.gui.widget.configure_project_instructions", _simulate_modal_race)
+            widget._configure_project_instructions()
+            assert widget._configuring_project_instructions is False
+            assert widget._pending_reload_models is False
+
+            # 直接验证 _load_project_instructions：若确认框 exec() 期间模型发生变更，必须拒绝绑定
+            def _mutating_exec(dialog: QtWidgets.QMessageBox) -> int:
+                for btn in dialog.buttons():
+                    if btn.text() in ("确认启用", "确认采用新版"):
+                        agent.set_model("slow-model")
+                        monkeypatch.setattr(dialog, "clickedButton", lambda target=btn: target)
+                        return 0
+                return 0
+
+            monkeypatch.setattr(QtWidgets.QMessageBox, "exec", _mutating_exec)
+            with pytest.raises(RuntimeError, match="确认期间接收模型已变更"):
+                project_dialog._load_project_instructions(widget, agent, "SlowSecondary", "sec-model")
+            assert agent.project_instructions is None
+
+            # 7. 在途加载期间执行 cleanup() 后放行工作线程，确定性等待线程结束且控件状态不再被修改
+            agent.set_gateway(None)
+            engine._models_by_gateway.clear()
+            started.clear()
+            release.clear()
+            finished.clear()
+            widget.load_favorite_models()
+            assert started.wait(3.0)
+            widget.cleanup()
+            assert widget._closed is True and widget._model_worker is None
+            release.set()
+            assert finished.wait(3.0)
+            QtWidgets.QApplication.processEvents()
+            assert widget._closed is True and widget._model_worker is None
+        finally:
+            release.set()
+            secondary_gw.release.set()
+            widget.cleanup()
+            widget.close()
+            widget.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(widget, QtCore.QEvent.Type.DeferredDelete)

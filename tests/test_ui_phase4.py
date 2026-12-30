@@ -1155,9 +1155,14 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
         list_models_calls: list[Any] = []
         orig_list_models = engine.list_models
 
-        def _spy_list_models(gateway_name: str | None = None) -> list[ModelInfo]:
-            list_models_calls.append(gateway_name)
-            return orig_list_models(gateway_name)
+        def _spy_list_models(
+            gateway_name: str | None = None,
+            *,
+            refresh: bool = False,
+            raise_on_error: bool = False,
+        ) -> list[ModelInfo]:
+            list_models_calls.append((gateway_name, refresh, raise_on_error))
+            return orig_list_models(gateway_name, refresh=refresh, raise_on_error=raise_on_error)
 
         monkeypatch.setattr(engine, "list_models", _spy_list_models)
 
@@ -2001,16 +2006,30 @@ def test_apply_theme_respects_24px_ceiling_and_load_favorite_models_queries_once
         agent = engine.create_agent(engine.get_all_profiles()[0], save=False)
         widget = AgentWidget(engine=engine, agent=agent, update_list=lambda: None)
         try:
+            _wait_until(lambda: widget._model_worker is None, timeout_ms=3000)
             call_count: int = 0
             orig_list_models = engine.list_models
 
-            def _counting_list_models(gateway_name: str | None = None):
+            def _counting_list_models(
+                gateway_name: str | None = None,
+                *,
+                refresh: bool = False,
+                raise_on_error: bool = False,
+            ) -> list[ModelInfo]:
                 nonlocal call_count
                 call_count += 1
-                return orig_list_models(gateway_name)
+                return orig_list_models(gateway_name, refresh=refresh, raise_on_error=raise_on_error)
 
             engine.list_models = _counting_list_models  # type: ignore[method-assign]
+            # 缓存已就绪时同步命中缓存，零重复查询
             widget.load_favorite_models()
+            assert widget._model_worker is None
+            assert call_count == 0
+
+            # 清空缓存后异步查询，仍只调用一次网关且不阻塞主线程
+            engine._models_by_gateway.clear()
+            widget.load_favorite_models()
+            _wait_until(lambda: widget._model_worker is None, timeout_ms=3000)
             assert call_count == 1
         finally:
             widget.cleanup()
@@ -2124,6 +2143,82 @@ def test_codex_review_regression_guards(
             monkeypatch.setattr(dlg.profile_page, "confirm_leave_editor", lambda: True)
             dlg.close()
             assert dlg.model_page._closed is True
+        finally:
+            dlg.model_page.cleanup()
+            dlg.deleteLater()
+
+
+def test_model_settings_refresh_button_and_error_surface(tmp_path: Path) -> None:
+    _require_qt()
+    from vnag.gui.dialog.settings import SettingsDialog
+    from vnag.gui.qt import QtCore
+
+    class _DynamicModelsGateway(_FakePhase4Gateway):
+        def __init__(self, name: str = "FakeP4", model_id: str = "model-v1", display: str = "Model V1") -> None:
+            super().__init__(
+                name=name,
+                models=[ModelInfo(id=model_id, provider="fake", name=display)],
+            )
+            self.fail_error: str = ""
+            self.calls: int = 0
+
+        def list_models(self) -> list[ModelInfo]:
+            self.calls += 1
+            if self.fail_error:
+                raise RuntimeError(self.fail_error)
+            return list(self._models)
+
+    home_dir: Path = tmp_path / "home_model_refresh"
+    home_dir.mkdir()
+    with use_home_dir(home_dir):
+        save_gateway_type("FakeP4")
+        gateway = _DynamicModelsGateway()
+        engine = AgentEngine(gateway, gateway_name="FakeP4", home_dir=home_dir)
+        engine.init()
+        # 预先填满缓存，验证点击刷新按钮确实绕过缓存
+        assert [m.id for m in engine.list_models()] == ["model-v1"]
+        assert gateway.calls == 1
+
+        dlg = SettingsDialog(engine, initial_section="model")
+        try:
+            _wait_until(lambda: dlg.model_page._active_worker is None, timeout_ms=3000)
+            initial_group = dlg.model_page.tree_widget.topLevelItem(0)
+            assert initial_group is not None and initial_group.childCount() == 1
+            assert initial_group.child(0).data(0, QtCore.Qt.ItemDataRole.UserRole) == "model-v1"
+            assert gateway.calls == 1
+
+            # 远端模型更新后，点击“刷新”绕过缓存拉取新列表
+            gateway._models = [ModelInfo(id="model-v2", provider="fake", name="Model V2")]
+            dlg.model_page.refresh_button.click()
+            _wait_until(lambda: gateway.calls == 2 and dlg.model_page._active_worker is None, timeout_ms=3000)
+            first_group = dlg.model_page.tree_widget.topLevelItem(0)
+            assert first_group is not None and first_group.childCount() == 1
+            assert first_group.child(0).data(0, QtCore.Qt.ItemDataRole.UserRole) == "model-v2"
+            assert first_group.child(0).text(1) == "Model V2"
+
+            # 模拟 401 报错并夹带密钥：页面应展示“获取模型失败”且脱敏不泄露密钥
+            gateway.fail_error = "401 Unauthorized Authorization: Bearer sk-uiSecret987654321"
+            dlg.model_page.refresh_button.click()
+            _wait_until(lambda: gateway.calls == 3 and dlg.model_page._active_worker is None, timeout_ms=3000)
+            err_item = dlg.model_page.tree_widget.topLevelItem(0)
+            assert err_item is not None
+            assert err_item.text(0) == "提示"
+            assert "获取模型失败" in err_item.text(1)
+            assert "401" in err_item.text(1)
+            assert "sk-uiSecret987654321" not in err_item.text(1)
+
+            # 热注册新网关后保存回调应切换并刷新新网关，而不是继续刷新旧网关
+            second_gw = _DynamicModelsGateway(name="HotGW", model_id="hot-model-1", display="Hot Model 1")
+            engine.add_gateway("HotGW", second_gw)
+            dlg.gateway_page.hot_registered_gateway = "HotGW"
+            dlg.gateway_page.hot_register_error = ""
+            dlg._on_gateway_saved()
+            _wait_until(lambda: second_gw.calls == 1 and dlg.model_page._active_worker is None, timeout_ms=3000)
+            assert dlg.model_page.gateway_combo.currentText() == "HotGW"
+            assert gateway.calls == 3
+            hot_group = dlg.model_page.tree_widget.topLevelItem(0)
+            assert hot_group is not None and hot_group.childCount() == 1
+            assert hot_group.child(0).data(0, QtCore.Qt.ItemDataRole.UserRole) == "hot-model-1"
         finally:
             dlg.model_page.cleanup()
             dlg.deleteLater()

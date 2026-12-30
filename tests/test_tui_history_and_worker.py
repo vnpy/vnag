@@ -232,3 +232,44 @@ def test_activity_rate_waits_for_minimum_elapsed_time(monkeypatch: pytest.Monkey
     finally:
         activity.stop()
     assert not activity.active
+
+
+def test_history_projects_edit_and_apply_patch_diff_stats(tmp_path: Path) -> None:
+    patch_text = "\n".join([
+        "*** Begin Patch",
+        "*** Update File: demo.py",
+        "@@",
+        "-old_a = 1",
+        "-old_b = 2",
+        "+new_a = 10",
+        "*** End Patch",
+    ])
+    calls = [
+        ToolCall(
+            id="e1",
+            name="edit",
+            arguments={"path": "note.txt", "old_string": "alpha", "new_string": "beta\ngamma"},
+        ),
+        ToolCall(id="p1", name="apply_patch", arguments={"patch": patch_text}),
+        ToolCall(id="r1", name="read", arguments={"path": "note.txt"}),
+    ]
+    results = [
+        ToolResult(id="e1", name="edit", content="已修改"),
+        ToolResult(id="p1", name="apply_patch", content="补丁失败", is_error=True),
+        ToolResult(id="r1", name="read", content="alpha"),
+    ]
+    session = Session(
+        id="diff-stats-history",
+        profile="测试助手",
+        name="编辑统计测试",
+        messages=[
+            Message(role=Role.ASSISTANT, tool_calls=calls),
+            Message(role=Role.USER, tool_results=results),
+        ],
+    )
+    entry, = history.project_session_history(session, cwd=tmp_path)
+    assert [(card.name, card.status, card.is_diff, card.diff_stats) for card in entry.tools] == [
+        ("edit", "completed", True, (2, 1)),
+        ("apply_patch", "failed", True, (1, 2)),
+        ("read", "completed", False, None),
+    ]

@@ -69,6 +69,9 @@ def _load_project_instructions(
     )
     confirmation.exec()
     if confirmation.clickedButton() is bind_button:
+        current_gateway = agent.gateway_name or agent.engine.default_gateway_name
+        if current_gateway != gateway or agent.model != model:
+            raise RuntimeError("确认期间接收模型已变更，请重新核对后再启用项目指令")
         agent.bind_project_instructions(snapshot, replace=replace)
 
 

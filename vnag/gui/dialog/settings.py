@@ -229,15 +229,20 @@ class SettingsDialog(QtWidgets.QDialog):
         self.hot_register_error = self.gateway_page.hot_register_error
         if self.hot_registered_gateway:
             self.any_gateway_hot_registered = True
-            current = self.model_page.gateway_combo.currentText()
+            gateways: list[str] = self.engine.list_gateways()
+            target: str = (
+                self.hot_registered_gateway
+                if self.hot_registered_gateway in gateways
+                else self.model_page.gateway_combo.currentText()
+            )
             self.model_page.gateway_combo.blockSignals(True)
             self.model_page.gateway_combo.clear()
-            self.model_page.gateway_combo.addItems(self.engine.list_gateways())
-            if current:
-                self.model_page.gateway_combo.setCurrentText(current)
+            self.model_page.gateway_combo.addItems(gateways)
+            if target:
+                self.model_page.gateway_combo.setCurrentText(target)
             self.model_page.gateway_combo.blockSignals(False)
             if self.model_page._models_loaded:
-                self.model_page.request_models_async()
+                self.model_page.request_models_async(refresh=True)
 
     def _on_models_saved(self) -> None:
         """记录常用模型配置已修改。"""

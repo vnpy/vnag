@@ -17,8 +17,8 @@ from ..gateway import redact_diagnostic_text
 from ..object import Session, ToolCall, ToolResult
 from ..utility import write_text_atomic
 from .worker import (
+    build_tool_card_input,
     extract_todo_items,
-    format_tool_card_input,
     format_tool_card_output,
     summarize_tool_call,
     summarize_tool_result,
@@ -47,6 +47,7 @@ class HistoryToolItem:
     output_preview: str = ""
     status: str = "completed"  # completed | failed | pending
     is_diff: bool = False
+    diff_stats: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,7 +330,7 @@ def project_session_history(
             tool_items: list[HistoryToolItem] = []
             entry_index: int = len(entries)
             for tool_index, call in enumerate(message.tool_calls):
-                input_text, is_diff = format_tool_card_input(call, cwd=cwd)
+                input_text, is_diff, diff_stats = build_tool_card_input(call, cwd=cwd)
                 tool_items.append(
                     HistoryToolItem(
                         name=call.name,
@@ -337,6 +338,7 @@ def project_session_history(
                         input_preview=input_text,
                         status="pending",
                         is_diff=is_diff,
+                        diff_stats=diff_stats,
                     )
                 )
                 pending_tools.append(_PendingToolRef(call, entry_index, tool_index))
@@ -511,4 +513,5 @@ def _attach_tool_result(
         output_preview=format_tool_card_output(result),
         status="failed" if result.is_error else "completed",
         is_diff=old_item.is_diff,
+        diff_stats=old_item.diff_stats,
     )

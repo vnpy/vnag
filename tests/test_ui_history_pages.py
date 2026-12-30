@@ -181,3 +181,38 @@ def test_send_from_older_page_returns_to_latest_and_uses_global_position(
             widget.close()
             widget.deleteLater()
             QtCore.QCoreApplication.sendPostedEvents(widget, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_history_scroll_to_bottom_runs_without_js_reference_error(
+    qtbot: Any, tmp_path: Path,
+) -> None:
+    # 运行期实测：QtWebEngine 加载后 window.scrollToBottom 可正常调用且不抛 ReferenceError
+    with closing(WindowEngine(_Gateway(), home_dir=tmp_path, mcp_configs={})) as engine:
+        engine.init()
+        agent = _seed(engine)
+        widget = AgentWidget(engine, agent, lambda: None)
+        try:
+            qtbot.waitUntil(lambda: widget.history_widget.page_loaded)
+            widget.history_widget.scroll_history(to_end=True)
+            probe: list[str] = []
+            widget.history_widget.page().runJavaScript(
+                """
+                (() => {
+                    try {
+                        scrollToBottom();
+                        return JSON.stringify({ok: true, fnType: typeof window.scrollToBottom});
+                    } catch (err) {
+                        return JSON.stringify({ok: false, err: String(err)});
+                    }
+                })()
+                """,
+                probe.append,
+            )
+            qtbot.waitUntil(lambda: bool(probe))
+            result = json.loads(probe[0])
+            assert result == {"ok": True, "fnType": "function"}
+        finally:
+            widget.cleanup()
+            widget.close()
+            widget.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(widget, QtCore.QEvent.Type.DeferredDelete)

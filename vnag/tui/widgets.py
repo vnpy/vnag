@@ -123,7 +123,7 @@ class ToolCard(Collapsible):
             self._output_label,
             self._output_widget,
             title=self._format_title(status, "", 0.0),
-            collapsed=True,
+            collapsed=status != "failed",
         )
 
         if status == "completed":

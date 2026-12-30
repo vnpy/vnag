@@ -1067,3 +1067,159 @@ def test_entry_launches_gui_alias_without_passing_cli_flags(
     monkeypatch.setitem(sys.modules, "vnag.__main__", desktop)
     cli_entry.main([command])
     desktop.main.assert_called_once_with()
+
+
+def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_continue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_dir: Path = (tmp_path / "home_discard").resolve()
+    ws: Path = (tmp_path / "ws_discard").resolve()
+    ws.mkdir()
+
+    seen_requests: list[Request] = []
+    mode: dict[str, str] = {"kind": "ok"}
+
+    class _ModeGateway(_ScriptGateway):
+        def stream(self, request: Request) -> Generator[Delta]:
+            seen_requests.append(request)
+            kind = mode["kind"]
+            if kind == "fail_immediately":
+                raise RuntimeError("400 BadRequest: nonexistent model")
+            if kind == "fail_after_tool_turn":
+                if not any(m.role == Role.ASSISTANT for m in request.messages):
+                    yield Delta(
+                        id="step-1",
+                        tool_calls=[ToolCall(id="r1", name="read", arguments={"path": "seed.txt"})],
+                        finish_reason=FinishReason.TOOL_CALLS,
+                    )
+                    return
+                raise RuntimeError("500 upstream error after assistant message")
+            yield Delta(id="ok", content="正常回答", finish_reason=FinishReason.STOP)
+
+    (ws / "seed.txt").write_text("seed", encoding="utf-8")
+
+    def _init_gateway(_name: str, *, require_init: bool, **_kwargs: Any) -> _ScriptGateway | None:
+        return None if require_init else _ModeGateway(steps=[])
+
+    monkeypatch.setattr(cli_bootstrap, "_try_init_gateway", _init_gateway)
+
+    # 1. 建立正常会话 A
+    out_ok = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="记住暗号BETA",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        profile="聊天助手",
+        model="valid-model",
+        output_format="json",
+        save=True,
+        stdout=out_ok,
+        stderr=io.StringIO(),
+    ) == 0
+    sid_a: str = json.loads(out_ok.getvalue())["session_id"]
+    assert sid_a
+
+    # 2. 新建会话首轮即失败（错模型 HTTP 400）：应自动删除该失败会话且返回空 session_id
+    mode["kind"] = "fail_immediately"
+    out_bad = io.StringIO()
+    err_bad = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="错模型提问",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        profile="聊天助手",
+        model="nonexistent-model",
+        output_format="json",
+        save=True,
+        stdout=out_bad,
+        stderr=err_bad,
+    ) == cli_runner.EXIT_ERROR
+    bad_payload = json.loads(out_bad.getvalue())
+    assert bad_payload["ok"] is False
+    assert bad_payload["session_id"] == ""
+    assert "400 BadRequest" in (bad_payload["error"] or "")
+
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        assert [meta.id for meta in check_engine.list_session_metas()] == [sid_a]
+
+    # 3. 省略 --model 执行 --continue：必须继续正常会话 A，不被失败会话抢占且无连续双 USER 消息
+    mode["kind"] = "ok"
+    out_cont = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="暗号是什么",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        continue_last=True,
+        output_format="json",
+        save=True,
+        stdout=out_cont,
+        stderr=io.StringIO(),
+    ) == 0
+    assert json.loads(out_cont.getvalue())["session_id"] == sid_a
+    assert seen_requests[-1].model == "valid-model"
+    assert [m.role for m in seen_requests[-1].messages] == [Role.SYSTEM, Role.USER, Role.ASSISTANT, Role.USER]
+
+    # 4. 续接已有会话期间失败：绝不删除既有会话 A
+    mode["kind"] = "fail_immediately"
+    out_resume_fail = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="续接报错",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        session_id=sid_a,
+        output_format="json",
+        save=True,
+        stdout=out_resume_fail,
+        stderr=io.StringIO(),
+    ) == cli_runner.EXIT_ERROR
+    assert json.loads(out_resume_fail.getvalue())["session_id"] == sid_a
+
+    # 5. 新建会话已产出助手消息后第二步失败：必须保留用于排障与恢复
+    mode["kind"] = "fail_after_tool_turn"
+    out_partial = io.StringIO()
+    assert cli_runner.run_headless_cli(
+        prompt="先读再报错",
+        home_dir=str(home_dir),
+        cwd=str(ws),
+        profile="聊天助手",
+        model="valid-model",
+        output_format="json",
+        save=True,
+        stdout=out_partial,
+        stderr=io.StringIO(),
+    ) == cli_runner.EXIT_ERROR
+    partial_sid: str = json.loads(out_partial.getvalue())["session_id"]
+    assert partial_sid and partial_sid != sid_a
+    with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
+        check_engine.init()
+        assert {meta.id for meta in check_engine.list_session_metas()} == {sid_a, partial_sid}
+
+    # 6. 删除失败新建会话抛异常时保留原始 ID 并向 stderr 记录脱敏警告
+    mode["kind"] = "fail_immediately"
+    orig_delete = AgentEngine.delete_agent
+
+    def _boom_delete(_self: AgentEngine, _session_id: str) -> bool:
+        raise RuntimeError("db locked Bearer sk-deleteSecret123")
+
+    monkeypatch.setattr(AgentEngine, "delete_agent", _boom_delete)
+    out_del_err = io.StringIO()
+    err_del_err = io.StringIO()
+    try:
+        assert cli_runner.run_headless_cli(
+            prompt="删除失败测试",
+            home_dir=str(home_dir),
+            cwd=str(ws),
+            profile="聊天助手",
+            model="bad-model",
+            output_format="json",
+            save=True,
+            stdout=out_del_err,
+            stderr=err_del_err,
+        ) == cli_runner.EXIT_ERROR
+    finally:
+        monkeypatch.setattr(AgentEngine, "delete_agent", orig_delete)
+    assert json.loads(out_del_err.getvalue())["session_id"] != ""
+    assert "清理失败新建会话" in err_del_err.getvalue()
+    assert "sk-deleteSecret123" not in err_del_err.getvalue()

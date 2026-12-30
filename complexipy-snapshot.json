@@ -510,10 +510,6 @@
     "file_name": "widget.py",
     "functions": [
       {
-        "name": "AgentWidget::_resolve_model_efforts",
-        "complexity": 17
-      },
-      {
         "name": "AgentWidget::eventFilter",
         "complexity": 23
       }

@@ -631,7 +631,7 @@ def test_main_window_lazy_v1_controls_prefix_fork_guards_and_cleanup(
             assert active_widget.gateway_combo.count() == 2
             active_widget.gateway_combo.setCurrentText("Secondary")
             assert active_widget.agent.gateway_name == "Secondary"
-            assert active_widget.model_combo.currentText() == "model-b"
+            qtbot.waitUntil(lambda: active_widget.model_combo.currentText() == "model-b", timeout=3000)
 
             # 1.0 UI 入口：会话级 reasoning_effort 切换
             max_idx: int = active_widget.effort_combo.findData("max", QtCore.Qt.ItemDataRole.UserRole)

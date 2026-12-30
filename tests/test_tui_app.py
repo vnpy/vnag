@@ -2886,3 +2886,66 @@ def test_pending_project_preserves_draft_until_explicit_resend(tmp_path: Path, d
         restored = engine.get_agent(session_id)
         assert restored and restored.session.project_source and restored.project_instructions is None
         asyncio.run(exercise(restored))
+
+
+def test_tui_history_replay_restores_diff_stats_and_expands_failed_tool_card(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import ToolCard
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    calls = [
+        ToolCall(
+            id="edit-1",
+            name="edit",
+            arguments={"path": "demo.txt", "old_string": "old_line", "new_string": "new_line"},
+        ),
+        ToolCall(
+            id="write-fail",
+            name="write",
+            arguments={"path": "blocked.txt", "content": "nope"},
+        ),
+    ]
+    results = [
+        ToolResult(id="edit-1", name="edit", content="已替换 1 处"),
+        ToolResult(id="write-fail", name="write", content="当前只读模式禁止写入", is_error=True),
+    ]
+    session = Session(
+        id="replay-tool-cards",
+        profile="聊天助手",
+        name="历史工具卡测试",
+        cwd=str(workspace),
+        messages=[
+            Message(role=Role.SYSTEM, content="系统提示"),
+            Message(role=Role.USER, content="编辑并尝试写入"),
+            Message(role=Role.ASSISTANT, tool_calls=calls),
+            Message(role=Role.USER, tool_results=results),
+            Message(role=Role.ASSISTANT, content="处理完成"),
+        ],
+    )
+    source = tmp_path / "replay_cards.json"
+    source.write_text(session.model_dump_json(), encoding="utf-8")
+
+    with closing(AgentEngine(_TuiFakeGateway(), home_dir=home, mcp_configs={}, path_policy=policy)) as engine:
+        engine.init()
+        assert engine.import_session(source)
+        agent = engine.get_agent(session.id, path_policy=policy)
+        assert agent is not None
+
+        async def scenario() -> None:
+            app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                cards = list(app.query(ToolCard))
+                assert len(cards) == 2
+                edit_card, failed_card = cards
+                assert edit_card._diff_stats == (1, 1)
+                assert "(+1 -1)" in edit_card.title
+                assert edit_card.collapsed is True
+                assert "✗" in failed_card.title
+                assert failed_card.collapsed is False
+
+        asyncio.run(scenario())

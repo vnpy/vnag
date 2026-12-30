@@ -12,7 +12,7 @@ import threading
 from typing import Any, Final, Literal, TextIO
 
 from ..agent import TaskAgent
-from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
+from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
 from ..interaction import AskPayload
@@ -198,6 +198,7 @@ def run_headless_agent(  # noqa: C901
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     install_signal_handlers: bool = True,
+    discard_if_unanswered: bool = False,
 ) -> HeadlessResult:
     """
     在非 daemon 工作线程中消费同步 `TaskAgent.stream()` 并输出纯 stdout 结果。
@@ -310,11 +311,18 @@ def run_headless_agent(  # noqa: C901
         exit_code = EXIT_OK
         ok = True
 
+    session_id: str = _resolve_headless_session_id(
+        agent,
+        ok=ok,
+        discard_if_unanswered=discard_if_unanswered,
+        stderr=err_stream,
+    )
+
     result = HeadlessResult(
         ok=ok,
         status=status,
         exit_code=exit_code,
-        session_id=agent.id,
+        session_id=session_id,
         profile=agent.profile.name,
         gateway=agent.gateway_name or agent.engine.default_gateway_name,
         model=agent.model,
@@ -453,6 +461,7 @@ def run_headless_cli(
                 output_format=output_format,
                 stdout=pure_stdout,
                 stderr=err_stream,
+                discard_if_unanswered=(resumed_agent is None and save),
             )
             return result.exit_code
         except ValueError as exc:
@@ -465,6 +474,28 @@ def run_headless_cli(
             if engine is not None:
                 with suppress(Exception):
                     engine.close()
+
+
+def _resolve_headless_session_id(
+    agent: TaskAgent,
+    *,
+    ok: bool,
+    discard_if_unanswered: bool,
+    stderr: TextIO,
+) -> str:
+    """首轮失败且从未产出助手消息的新建会话删除并返回空 ID，避免无效路由污染后续 `--continue`。"""
+    if not discard_if_unanswered or ok:
+        return agent.id
+
+    if any(msg.role == Role.ASSISTANT for msg in agent.messages):
+        return agent.id
+
+    try:
+        if agent.engine.delete_agent(agent.id):
+            return ""
+    except Exception as exc:
+        _write_stderr(stderr, f"清理失败新建会话 [{agent.id}] 未完成: {type(exc).__name__}: {exc}")
+    return agent.id
 
 
 def _check_project_resume(agent: TaskAgent, enabled: bool | None) -> None:

@@ -93,6 +93,8 @@ class AgentEngine:
         self._profiles: dict[str, Profile] = {}
         self._agents: dict[str, TaskAgent] = {}
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
+        self._model_fetch_generations: dict[str, int] = {}
+        self._models_lock: threading.Lock = threading.Lock()  # 保护按网关模型缓存与查询代次，网络请求在锁外执行
 
         self._session_id_lock: threading.Lock = threading.Lock()  # 保护 _session_seq 递增；锁序严格先于 _session_lock
         self._session_lock: threading.RLock = threading.RLock()  # 只保护实例和锁的登记表
@@ -111,8 +113,13 @@ class AgentEngine:
     @gateway.setter
     def gateway(self, value: BaseGateway) -> None:
         """替换默认主网关实例并清理主网关模型缓存，保持旧属性赋值语义兼容。"""
-        self._gateways[self._default_gateway_name] = _validate_gateway_instance(value)
-        self._models_by_gateway.pop(self._default_gateway_name, None)
+        validated: BaseGateway = _validate_gateway_instance(value)
+        with self._models_lock:
+            self._gateways[self._default_gateway_name] = validated
+            self._model_fetch_generations[self._default_gateway_name] = (
+                self._model_fetch_generations.get(self._default_gateway_name, 0) + 1
+            )
+            self._models_by_gateway.pop(self._default_gateway_name, None)
 
     @property
     def default_gateway_name(self) -> str:
@@ -135,29 +142,51 @@ class AgentEngine:
         """按注册顺序列出全部已注册网关名称（默认主网关位于首位）。"""
         return list(self._gateways.keys())
 
-    def list_models(self, gateway_name: str | None = None) -> list[ModelInfo]:
-        """按网关查询并缓存可用模型列表（缺省或空串查询默认主网关）。"""
-        resolved_name: str = self._resolve_gateway_name(gateway_name)
-        cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
-        if cached:
-            return list(cached)
+    def list_models(
+        self,
+        gateway_name: str | None = None,
+        *,
+        refresh: bool = False,
+        raise_on_error: bool = False,
+    ) -> list[ModelInfo]:
+        """
+        按网关查询并缓存可用模型列表（缺省或空串查询默认主网关）。
 
-        gateway: BaseGateway = self._gateways[resolved_name]
+        `refresh=True` 强制绕过缓存重新查询；`raise_on_error=True` 在网关抛出异常时向上传播
+        （否则脱敏记日志并返回空列表，且不清除已有可用缓存）。仅最新代次查询结果可更新缓存。
+        """
+        resolved_name: str = self._resolve_gateway_name(gateway_name)
+        with self._models_lock:
+            if not refresh:
+                cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
+                if cached:
+                    return list(cached)
+            generation: int = self._model_fetch_generations.get(resolved_name, 0) + 1
+            self._model_fetch_generations[resolved_name] = generation
+            gateway: BaseGateway = self._gateways[resolved_name]
+
         try:
             models: list[ModelInfo] = list(gateway.list_models())
         except Exception as exc:
             gateway.write_log(sanitize_diagnostic(f"查询模型列表失败: {exc}"))
+            if raise_on_error:
+                raise
             return []
 
-        if models:
-            self._models_by_gateway[resolved_name] = models
+        with self._models_lock:
+            if self._model_fetch_generations.get(resolved_name) == generation:
+                if models:
+                    self._models_by_gateway[resolved_name] = models
+                elif refresh:
+                    self._models_by_gateway.pop(resolved_name, None)
         return list(models)
 
     def get_cached_models(self, gateway_name: str | None = None) -> list[ModelInfo] | None:
         """返回指定网关已缓存的模型列表副本（零网络）；未缓存或未注册时返回 None。"""
         resolved_name: str = gateway_name or self._default_gateway_name
-        cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
-        return list(cached) if cached else None
+        with self._models_lock:
+            cached: list[ModelInfo] | None = self._models_by_gateway.get(resolved_name)
+            return list(cached) if cached else None
 
     # --- 引擎初始化、工具目录与显式刷新 ---
 

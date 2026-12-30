@@ -179,6 +179,7 @@ class AcpSession:
         allow_image_prompts: bool,
         model_cache: dict[str, list[ModelInfo]],
         persisted: bool,
+        mode: SessionMode = "default",
     ) -> None:
         """绑定会话核心对象、回调桥接与延迟日志 Tracer。"""
         # 引擎视图、隔离 MCP 与底层 TaskAgent
@@ -199,7 +200,7 @@ class AcpSession:
         self._model_cache: dict[str, list[ModelInfo]] = model_cache
 
         # 会话模式、持久化标记与关闭后静默开关
-        self._mode: SessionMode = "default"
+        self._mode: SessionMode = mode
         self._persisted: bool = persisted
         self._closed: bool = False
         self._silence_updates: bool = False  # close() 完成后置 True，屏蔽迟到线程的 session/update
@@ -356,6 +357,7 @@ class AcpSession:
                 agent.session.cwd = str(cwd)
 
             base_profile: Profile = base_engine.get_profile(agent.session.profile) or agent.profile
+            restored_mode: SessionMode = _infer_session_mode(agent.messages)
             session: Self = cls(
                 base_engine=base_engine,
                 session_engine=session_engine,
@@ -371,6 +373,7 @@ class AcpSession:
                 allow_image_prompts=allow_image_prompts,
                 model_cache=model_cache,
                 persisted=True,
+                mode=restored_mode,
             )
             # 恢复后同步派生 Profile 与系统提示词（适配跨客户端 elicitation.form 能力变化）
             session._refresh_agent_profile_locked()
@@ -507,6 +510,7 @@ class AcpSession:
         cancel_event: threading.Event,
     ) -> dict[str, Any]:
         """在独立工作线程执行已占位的 prompt 轮次，返回标准 ACP `PromptResponse` 字典。"""
+        was_profile_locked: bool = self._has_user_turns()
         try:
             prepared = self._prepare_prompt(prompt_blocks, cancel_event)
             if prepared is None:
@@ -601,12 +605,28 @@ class AcpSession:
                 sanitize_diagnostic(f"执行对话失败: {type(exc).__name__}: {exc}"),
             ) from exc
         finally:
-            with self._turn_lock:
-                self._turn_active = False
-                self._turn_cancel = None
-                self._turn_request_id = None
-                self._pending_permissions.clear()
-                self._turn_done.set()
+            try:
+                # 通知期间保持 _turn_active=True 且不持 _turn_lock，防新轮抢占 _turn_done 并遵守锁序
+                self._notify_profile_locked_if_needed(was_profile_locked)
+            finally:
+                with self._turn_lock:
+                    self._turn_active = False
+                    self._turn_cancel = None
+                    self._turn_request_id = None
+                    self._pending_permissions.clear()
+                    self._turn_done.set()
+
+    def _notify_profile_locked_if_needed(self, was_profile_locked: bool) -> None:
+        """首轮提交用户对话并锁定 Profile 后，主动向客户端推送收缩后的 `configOptions`。"""
+        if was_profile_locked or self._closed or not self._has_user_turns():
+            return
+        self._emit_update(
+            {
+                "sessionUpdate": "config_option_update",
+                "configOptions": self.get_config_options(),
+            },
+            cancel_on_failure=False,
+        )
 
     def _prepare_prompt(
         self, prompt_blocks: list[dict[str, Any]], cancel_event: threading.Event,
@@ -959,6 +979,9 @@ class AcpSession:
         combined_text: str = "".join(text_parts)
         if not combined_text.strip() and not pending_images:
             raise AcpRpcError(INVALID_PARAMS, "prompt 内容不能为空")
+        # 避免外部用户输入伪装为内部上下文覆盖通知（影响回放过滤与冷恢复模式推导）
+        if combined_text.startswith(f"{CONTEXT_UPDATE_PREFIX}\n"):
+            combined_text = f" {combined_text}"
 
         # 全部内容块通过后才落盘，避免后续块拒绝时留下本轮已解码图片
         return combined_text, self._persist_inline_images(pending_images)
@@ -1224,6 +1247,27 @@ class AcpSession:
 
 
 # --- 私有协议与格式化辅助 ---
+
+
+def _infer_session_mode(messages: Sequence[Message]) -> SessionMode:
+    """从活动窗口历史推导 ACP 会话模式（系统提示 Plan 后缀与内部切换通知），不触发全量解码。"""
+    if not messages:
+        return "default"
+
+    plan_marker: str = PLAN_MODE_SUFFIX.strip()
+    mode_markers: dict[str, SessionMode] = {
+        plan_marker: "plan",
+        PLAN_MODE_EXIT_NOTICE.strip(): "default",
+    }
+    first: Message = messages[0]
+    inferred: SessionMode = (
+        "plan" if first.role == Role.SYSTEM and plan_marker in first.content else "default"
+    )
+    for message in messages[1:]:
+        if message.role == Role.USER and is_internal_user_message(message):
+            body: str = message.content[len(CONTEXT_UPDATE_PREFIX):].strip()
+            inferred = mode_markers.get(body, inferred)
+    return inferred
 
 
 def _build_elicitation_schema(payload: AskPayload) -> dict[str, Any]:

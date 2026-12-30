@@ -242,6 +242,19 @@ class CompactWorker(QtCore.QRunnable):
             )
 
 
+_MODEL_FETCH_POOL: QtCore.QThreadPool | None = None
+
+
+def get_model_fetch_pool() -> QtCore.QThreadPool:
+    """惰性获取供会话栏与设置页共用的有界异步模型查询线程池。"""
+    global _MODEL_FETCH_POOL
+    if _MODEL_FETCH_POOL is None:
+        pool = QtCore.QThreadPool()
+        pool.setMaxThreadCount(2)
+        _MODEL_FETCH_POOL = pool
+    return _MODEL_FETCH_POOL
+
+
 class ModelListSignals(QtCore.QObject):
     """ModelListWorker 跨线程发射的异步模型列表拉取信号。"""
 

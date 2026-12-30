@@ -105,3 +105,22 @@ def test_settings_dialog_cleans_model_page_if_modal_raises(monkeypatch: pytest.M
         window.MainWindow.show_settings_dialog(launcher)
     assert dialog.mock_calls == [call.exec(), call.model_page.cleanup(), call.deleteLater()]
     launcher.sidebar.session_list.doItemsLayout.assert_not_called()
+
+
+def test_chat_html_exports_all_python_top_level_js_entries() -> None:
+    from pathlib import Path
+    import re
+
+    gui_root = Path(__file__).resolve().parent.parent / "vnag" / "gui"
+    chat_py = (gui_root / "chat.py").read_text(encoding="utf-8")
+    chat_html = (gui_root / "resources" / "chat.html").read_text(encoding="utf-8")
+
+    # 静态门禁（不依赖 Qt）：chat.py 通过 _run_js / runJavaScript 调用的顶层函数名均须挂在 window.*
+    called_funcs = set(
+        re.findall(r'(?:_run_js|runJavaScript)\([^)]*?["\']([a-zA-Z_][a-zA-Z0-9_]*)\(', chat_py)
+    )
+    called_funcs.discard("window")
+    assert "scrollToBottom" in called_funcs
+    exported_funcs = set(re.findall(r"window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*=", chat_html))
+    missing_exports = called_funcs - exported_funcs
+    assert not missing_exports, f"chat.html 缺少 window 全局导出: {sorted(missing_exports)}"

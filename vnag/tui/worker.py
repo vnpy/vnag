@@ -261,32 +261,46 @@ def summarize_tool_result(tool_name: str, result: ToolResult) -> str:
     return ""
 
 
-def format_tool_card_input(tool_call: ToolCall, *, cwd: Path) -> tuple[str, bool]:
-    """格式化工具卡片的输入详情，返回 `(预览文本, 是否为 Diff 内容)`。"""
+def build_tool_card_input(
+    tool_call: ToolCall,
+    *,
+    cwd: Path,
+) -> tuple[str, bool, tuple[int, int] | None]:
+    """单次构造工具卡片输入详情，返回 `(预览文本, 是否为 Diff, 增删行统计)`。"""
     args: dict[str, Any] = tool_call.arguments
 
     if raw_diff := _build_raw_tool_diff(tool_call, cwd=cwd):
-        return _truncate_block(raw_diff, max_chars=_MAX_INPUT_PREVIEW_CHARS), True
+        return (
+            _truncate_block(raw_diff, max_chars=_MAX_INPUT_PREVIEW_CHARS),
+            True,
+            count_diff_changes(raw_diff),
+        )
 
     match tool_call.name:
         case "run_shell":
             command: str = str(args.get("command", ""))
             scope: str = _display_path(args.get("cwd", ""), cwd)
             header: str = f"$ {command}" if not scope else f"[{scope}] $ {command}"
-            return _truncate_block(header, max_chars=_MAX_INPUT_PREVIEW_CHARS), False
+            return _truncate_block(header, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
         case "write":
             target: str = _display_path(args.get("path", ""), cwd)
             content: Any = args.get("content")
             body: str = str(content) if isinstance(content, str) else ""
             preview: str = f"文件: {target} ({len(body)} 字符)\n\n{body}"
-            return _truncate_block(preview, max_chars=_MAX_INPUT_PREVIEW_CHARS), False
+            return _truncate_block(preview, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
 
     safe_args: dict[str, Any] = sanitize_tool_arguments(args)
     if not safe_args:
-        return "(无参数)", False
+        return "(无参数)", False, None
 
     formatted: str = json.dumps(safe_args, ensure_ascii=False, indent=2)
-    return _truncate_block(formatted, max_chars=_MAX_INPUT_PREVIEW_CHARS), False
+    return _truncate_block(formatted, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
+
+
+def format_tool_card_input(tool_call: ToolCall, *, cwd: Path) -> tuple[str, bool]:
+    """格式化工具卡片的输入详情，返回 `(预览文本, 是否为 Diff 内容)`。"""
+    preview, is_diff, _ = build_tool_card_input(tool_call, cwd=cwd)
+    return preview, is_diff
 
 
 def format_tool_card_output(result: ToolResult) -> str:
@@ -463,14 +477,7 @@ class TuiTurnTracer(LogTracer):
                 self._pending_todos[card_id] = todo_snapshot
 
         summary: str = summarize_tool_call(tool_call.name, tool_call.arguments, cwd=self._cwd)
-        raw_diff: str | None = _build_raw_tool_diff(tool_call, cwd=self._cwd)
-        if raw_diff is not None:
-            input_preview = _truncate_block(raw_diff, max_chars=_MAX_INPUT_PREVIEW_CHARS)
-            is_diff = True
-            diff_stats: tuple[int, int] | None = count_diff_changes(raw_diff)
-        else:
-            input_preview, is_diff = format_tool_card_input(tool_call, cwd=self._cwd)
-            diff_stats = None
+        input_preview, is_diff, diff_stats = build_tool_card_input(tool_call, cwd=self._cwd)
 
         self._safe_post(
             ToolCardStarted(
