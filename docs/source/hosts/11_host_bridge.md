@@ -29,13 +29,13 @@
 
 ### 1. 装配引擎
 
-CLI、TUI、ACP 共用 `vnag/cli/bootstrap.py` 的 `bootstrap_engine()`：
+CLI、TUI、ACP 共用 `vnag/host/bootstrap.py` 的 `bootstrap_engine()`：
 
 - 运行目录取 `--home-dir` 参数，默认**固定为** `~/.vnag`，不受当前目录下 `.vnag/` 影响（`resolve_home_dir_arg()`）。
 - 主网关按“显式 `--gateway` → `cli_setting.json` → `ui_setting.json` → 第一个存在 `connect_*.json` 的网关 → `OpenAI`”的顺序确定（`resolve_primary_gateway_name()`）。
-- 其余所有配置了 `connect_*.json` 的网关一并注册，供 `/gateway` 切换和 `delegate` 跨模型使用。
+- 其余已保存配置且初始化成功的网关一并注册，供 `/gateway` 切换和 `delegate` 跨模型使用。
 
-GUI 在创建网关前绑定用户运行目录。四个官方宿主默认共享 `~/.vnag/sessions.db`，用 `WindowEngine` 恢复会话，项目执行目录另行校验（第 6 章）。
+GUI 在创建网关前绑定用户运行目录，与其他三个宿主共用网关创建、代理检查和附加网关注册逻辑。原有 `vnag.cli.bootstrap` 和 `vnag.cli.tasks` 导入路径仍可使用。四个官方宿主默认共享 `~/.vnag/sessions.db`，用 `WindowEngine` 恢复会话，项目执行目录另行校验（第 6 章）。
 
 ### 2. 创建或恢复会话
 
@@ -98,8 +98,8 @@ ACP v1 不允许通过并发 `session/prompt` 转向。同一会话已有提示�
 
 | 符号 | 位置 | 看什么 |
 | :--- | :--- | :--- |
-| `bootstrap_engine`、`resolve_home_dir_arg`、`resolve_primary_gateway_name` | `vnag/cli/bootstrap.py` | 共享引导 |
-| `resolve_initial_profile`、`resolve_resumed_agent`、`apply_agent_overrides` | `vnag/cli/bootstrap.py` | 会话选择与覆盖 |
+| `bootstrap_engine`、`resolve_home_dir_arg`、`resolve_primary_gateway_name` | `vnag/host/bootstrap.py` | 共享引导 |
+| `resolve_initial_profile`、`resolve_resumed_agent`、`apply_agent_overrides` | `vnag/host/bootstrap.py` | 会话选择与覆盖 |
 | `run_headless_agent` | `vnag/cli/runner.py` | 最小事件消费循环 |
 | `LogTracer` | `vnag/tracer.py` | 宿主可覆写的 5 个钩子 |
 | `main` | `vnag/cli/entry.py` | 统一命令分发 |

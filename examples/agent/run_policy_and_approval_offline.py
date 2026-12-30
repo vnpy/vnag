@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from vnag.cli.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
+from vnag.host.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
 from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway

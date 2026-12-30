@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 import httpx
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 from openai.types.responses import Response as OAIResponse
 from openai.types.responses.response_stream_event import ResponseStreamEvent
 
@@ -376,7 +376,7 @@ class OpenaiGateway(BaseGateway):
         self.reasoning_effort = setting.get("reasoning_effort", "medium")
         self._is_deepseek = httpx.URL(base_url).host == "api.deepseek.com"
 
-        http_client: httpx.Client | None = httpx.Client(proxy=proxy) if proxy else None
+        http_client = DefaultHttpxClient(proxy=proxy, follow_redirects=False) if proxy else None
 
         self.client = OpenAI(
             api_key=api_key,

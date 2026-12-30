@@ -1,9 +1,14 @@
 """VNAG 统一命令行分发入口（`vnag acp` / `vnag cli` / `vnag tui` / `vnag gui` / `vnag --task`），保持零重依赖导入副作用。"""
 
+from argparse import Namespace
+from pathlib import Path
 import sys
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 from .. import __version__
+
+if TYPE_CHECKING:
+    from ..policy import PermissionMode
 
 _USAGE: Final[str] = (
     "用法: vnag <命令> [选项]\n"
@@ -61,3 +66,34 @@ def main(argv: list[str] | None = None) -> None:
         case _:
             sys.stderr.write(f"未知命令: {command}\n\n{_USAGE}")
             raise SystemExit(2)
+
+
+def run_interactive(
+    args: Namespace, *, session_id: str, continue_last: bool, permission_mode: "PermissionMode | None",
+) -> None:
+    """参数校验并确定交互模式后才加载 Textual。"""
+    try:
+        from ..tui.app import run_tui
+    except ImportError as exc:
+        if exc.name and exc.name.split(".", 1)[0] in ("textual", "rich"):
+            from ..host.bootstrap import EXIT_USAGE
+
+            sys.stderr.write(
+                "[vnag] 未安装 TUI 可选依赖，请先运行: pip install \"vnag[tui]\"\n"
+            )
+            raise SystemExit(EXIT_USAGE) from None
+        raise
+
+    resolved_cwd: Path | None = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    run_tui(
+        home_dir=str(args.home_dir or ""),
+        cwd=resolved_cwd,
+        gateway=str(args.gateway or ""),
+        model=str(args.model or ""),
+        profile=str(args.profile or ""),
+        reasoning=str(args.reasoning or ""),
+        session_id=session_id,
+        continue_last=continue_last,
+        permission_mode=permission_mode or "auto_edits",
+        project_instructions=cast(bool | None, args.project_instructions),
+    )

@@ -38,7 +38,7 @@ ui = [
     "vnag[gui]",
 ]
 mcp = [
-    "mcp>=1.24",
+    "mcp>=1.24,<2",
 ]
 anthropic = [
     "anthropic",

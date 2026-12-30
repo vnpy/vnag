@@ -202,7 +202,7 @@ class AiSettingsPage(QtWidgets.QWidget):
                     return f"连接地址：{endpoint}"
                 if has_key:
                     return "API 密钥已配置"
-                if gateway_type in OPTIONAL_API_KEY_GATEWAYS:
+                if GATEWAY_CLASSES[gateway_type].default_name in OPTIONAL_API_KEY_GATEWAYS:
                     return "使用本地服务或默认环境凭证"
                 return "尚未填写 API 密钥"
         except Exception:

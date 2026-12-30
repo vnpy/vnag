@@ -5,7 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..agent import TaskAgent
-from ..cli.tasks import handle_task_command, task_notice_text
+from ..host.tasks import handle_task_command, task_notice_text
 from ..engine import TaskReport
 
 

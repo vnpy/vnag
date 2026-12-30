@@ -1,7 +1,7 @@
 """
 Gateway 懒加载注册表。
 
-已注册 13 个网关按协议基类分为两组：
+内置 13 个网关按协议基类分为两组：
 - 6 个直接继承 BaseGateway 的原生协议网关：
   Completion、OpenAI、Anthropic、Bedrock、Gemini、Ollama
 - 7 个继承 CompletionGateway 的派生厂商网关：
@@ -9,12 +9,15 @@ Gateway 懒加载注册表。
 
 本模块仅在真正访问具体网关类时按需导入子模块，避免在启动或枚举名称时拉起
 可选第三方 SDK（如 anthropic、boto3、google-genai、ollama）。
-增删网关时须同步维护 TYPE_CHECKING 导入、_GATEWAY_SPECS 与 __all__。
+新增内置网关时须同步维护 TYPE_CHECKING 导入、_GATEWAY_SPECS 与 __all__。
 """
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 import importlib
+import inspect
+import re
+from threading import Lock
 from typing import Final, TYPE_CHECKING, cast
 
 # 仅供静态类型检查可见，运行时不触发任何网关子模块与可选 SDK 的导入
@@ -118,43 +121,74 @@ def _load_gateway_class(name: str) -> type["BaseGateway"]:
     return cast(type["BaseGateway"], getattr(module, spec.class_name))
 
 
+# 运行时只登记显式提供的类。内置类名导入仍指向原实现。
+_REGISTERED_GATEWAYS: Final[dict[str, type["BaseGateway"]]] = {}
+_REGISTRY_LOCK: Final = Lock()
+
+
+def register_gateway(name: str, gateway_cls: type["BaseGateway"], *, replace: bool = False) -> None:
+    """
+    为当前进程注册可由宿主无参构造的网关类型，建议在启动宿主前调用。
+
+    名称用于生成小写配置文件名，不允许仅大小写不同的别名。
+    显式替换只影响后续按名称创建的实例，不修改已运行的引擎。
+    """
+    from ..gateway import BaseGateway
+
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+        raise ValueError("网关类型名仅允许英文字母、数字、下划线和连字符")
+    if not isinstance(replace, bool):
+        raise TypeError("replace 必须是布尔值")
+    if not isinstance(gateway_cls, type) or not issubclass(gateway_cls, BaseGateway) or inspect.isabstract(gateway_cls):
+        raise TypeError("网关类型必须是 BaseGateway 的具体子类")
+    try:
+        inspect.signature(gateway_cls).bind()
+    except (TypeError, ValueError) as exc:
+        raise TypeError("网关类型必须支持无参构造") from exc
+
+    with _REGISTRY_LOCK:
+        for existing in (*_GATEWAY_SPECS, *_REGISTERED_GATEWAYS):
+            if existing.lower() == name.lower() and (not replace or existing != name):
+                raise ValueError(f"网关类型 [{existing}] 已注册")
+        _REGISTERED_GATEWAYS[name] = gateway_cls
+
+
+def get_gateway_names() -> list[str]:
+    """按内置顺序和外部注册顺序返回类型名快照，不导入厂商 SDK。"""
+    with _REGISTRY_LOCK:
+        return list(_GATEWAY_SPECS | _REGISTERED_GATEWAYS)
+
+
 class _LazyGatewayRegistry(Mapping[str, type["BaseGateway"]]):
     """只读懒加载网关映射，查询名称时不触发子模块导入。"""
 
     def __getitem__(self, key: str) -> type["BaseGateway"]:
-        """按网关名称按需导入并返回对应的 Gateway 类。"""
-        if key not in _GATEWAY_SPECS:
-            raise KeyError(key)
-        return _load_gateway_class(key)
+        """按注册名获取网关类，导入厂商模块期间不持锁。"""
+        with _REGISTRY_LOCK:
+            registered = _REGISTERED_GATEWAYS.get(key)
+        return registered if registered is not None else _load_gateway_class(key)
 
     def __iter__(self) -> Iterator[str]:
-        """遍历全部已注册的网关名称（不触发模块导入）。"""
-        return iter(_GATEWAY_SPECS)
+        """遍历调用时已注册的网关名称。"""
+        return iter(get_gateway_names())
 
     def __len__(self) -> int:
-        """返回已注册的网关总数（不触发模块导入）。"""
-        return len(_GATEWAY_SPECS)
+        """返回已注册的网关总数。"""
+        return len(get_gateway_names())
 
     def __contains__(self, key: object) -> bool:
-        """判断名称是否为已注册网关（不触发模块导入）。"""
-        return key in _GATEWAY_SPECS
+        """判断名称是否为已注册网关，不触发模块导入。"""
+        with _REGISTRY_LOCK:
+            return key in _GATEWAY_SPECS or key in _REGISTERED_GATEWAYS
 
 
-# Gateway 类型名称到类的懒加载只读映射（保持既有 GATEWAY_CLASSES 契约兼容）
 GATEWAY_CLASSES: Final[Mapping[str, type["BaseGateway"]]] = _LazyGatewayRegistry()
 
 
-def get_gateway_names() -> list[str]:
-    """获取所有已注册的 gateway 名称列表（不触发子模块导入）。"""
-    return list(_GATEWAY_SPECS.keys())
-
-
 def get_gateway_class(name: str) -> type["BaseGateway"]:
-    """根据名称懒加载并返回 gateway 类；名称不存在时回退至 CompletionGateway。"""
-    if name in _GATEWAY_SPECS:
-        return _load_gateway_class(name)
-
-    # 未知网关名称回退至 CompletionGateway，便于接入自定义 OpenAI 兼容端点
+    """按注册名获取网关类，未知名称仍使用内置 CompletionGateway。"""
+    if name in GATEWAY_CLASSES:
+        return GATEWAY_CLASSES[name]
     return _load_gateway_class("Completion")
 
 
@@ -174,6 +208,7 @@ def __dir__() -> list[str]:
 # 公开导出符号清单（增删网关类时须与 TYPE_CHECKING 及 _GATEWAY_SPECS 保持同步）
 __all__ = [
     "GATEWAY_CLASSES",
+    "register_gateway",
     "get_gateway_names",
     "get_gateway_class",
     "OpenaiGateway",

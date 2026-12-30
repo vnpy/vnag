@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 from ..agent import TaskAgent
-from ..cli.bootstrap import (
+from ..host.bootstrap import (
     configure_project_instructions,
     is_valid_reasoning_effort,
     list_gateway_models,
@@ -14,7 +14,7 @@ from ..cli.bootstrap import (
     resolve_resumed_agent,
     set_cli_value,
 )
-from ..cli.tasks import handle_task_command
+from ..host.tasks import handle_task_command
 from ..compaction import resolve_model_info
 from ..gateway import sanitize_diagnostic
 from ..object import ModelInfo, Profile, SessionMeta
@@ -108,6 +108,33 @@ async def dispatch_slash_command(app: "VnagApp", raw: str) -> None:
                 )
     finally:
         app._command_busy = False
+
+
+def project_instructions_ready(app: "VnagApp") -> bool:
+    """在消费草稿或启动压缩前核验项目状态。弹窗只变更授权，不代替用户发送。"""
+    agent = app.agent
+    if agent.session.project_source is None:
+        return True
+
+    snapshot = agent.project_instructions
+    if snapshot is not None:
+        try:
+            snapshot.validate(agent)
+        except (OSError, ValueError) as exc:
+            app.notify(sanitize_diagnostic(str(exc)), severity="error")
+        else:
+            return True
+
+    modal = PickerModal(
+        title="确认工作区 AGENTS.md 后请重新提交",
+        options=[
+            PickerOption("on", "核验原版并启用"),
+            PickerOption("reload", "确认采用当前文件版本"),
+            PickerOption("off", "解除绑定"),
+        ],
+    )
+    app.push_screen(modal, lambda action: app.submit_slash_command(f"/agents {action}") if action else None)
+    return False
 
 
 async def notify_project_instructions(app: "VnagApp", *, only_bound: bool = False) -> None:
@@ -603,6 +630,9 @@ async def _cmd_fork(app: "VnagApp", arg: str) -> None:
 
 async def _cmd_compact(app: "VnagApp") -> None:
     """在后台线程触发手动上下文压缩。"""
+    if not project_instructions_ready(app):
+        return
+
     await app._append_notice("正在执行上下文压缩…", level="info")
     app.query_one("#activity-bar", ActivityBar).start("压缩上下文中…")
     app._active_turn_id = app._runner.start_compact(app.agent)

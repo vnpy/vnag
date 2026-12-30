@@ -9,17 +9,19 @@ import sqlite3
 import subprocess
 import sys
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from vnag.cli import app as cli_app
-from vnag.cli import bootstrap as cli_bootstrap
+from vnag.host import bootstrap as cli_bootstrap
 from vnag.cli import entry as cli_entry
 from vnag.cli import runner as cli_runner
 from vnag.constant import DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
+from vnag.host.proxy import ProxyError
 from vnag.object import (
     Delta,
     Message,
@@ -231,12 +233,98 @@ def test_bootstrap_pins_home_dir_and_resolves_gateway_and_model(
         == ""
     )
 
-    # Ubuntu/GNOME 导出的 socks:// 代理环境变量自动规范化为 httpx 可识别的 socks5://
-    monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7897/")
-    monkeypatch.setenv("all_proxy", "SOCKS://127.0.0.1:7897/")
-    cli_bootstrap._normalize_socks_proxy_env()
-    assert os.environ["ALL_PROXY"] == "socks5://127.0.0.1:7897/"
-    assert os.environ["all_proxy"] == "socks5://127.0.0.1:7897/"
+
+@pytest.mark.parametrize("key", ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "http_proxy"])
+@pytest.mark.parametrize("scheme", ["socks", "SOCKS5", "socks5h", "socks4"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_gateway_proxy_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, scheme: str, *, installed: bool,
+) -> None:
+    from vnag.gui.factory import create_gateway_by_type
+    from vnag.gateways import completion_gateway
+
+    for name in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    address = "demo:private@127.0.0.1:7897"
+    value = f"{scheme}://{address}"
+    monkeypatch.setattr("vnag.host.proxy.find_spec", lambda name: object() if installed else None)
+
+    setting = {"base_url": "https://example.invalid/v1", "api_key": "test-key"}
+    (tmp_path / "connect_deepseek.json").write_text(json.dumps(setting), encoding="utf-8")
+    client = Mock()
+    monkeypatch.setattr(completion_gateway, "OpenAI", client)
+
+    def launch_cli() -> None:
+        engine, name = cli_bootstrap.bootstrap_engine(home_dir=tmp_path, gateway_name="DeepSeek", mcp_configs={})
+        with closing(engine):
+            assert name == "DeepSeek"
+
+    for launch in (launch_cli, lambda: create_gateway_by_type("DeepSeek", setting, require_init=True)):
+        monkeypatch.setenv(key, value)
+        client.reset_mock()
+        if installed and scheme != "socks4":
+            launch()
+            client.assert_called_once_with(**setting, http_client=None)
+            expected = "socks5" if scheme == "socks" else scheme.lower()
+            assert os.environ[key].lower() == f"{expected}://{address}"
+        else:
+            with pytest.raises(ProxyError) as error:
+                launch()
+            client.assert_not_called()
+            assert ("SOCKS4" if scheme == "socks4" else "httpx[socks]") in str(error.value)
+            assert "private" not in str(error.value)
+            assert os.environ[key] == value
+
+
+def test_proxy_error_precedes_missing_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnag.gui import factory
+
+    missing_sdk = Mock(side_effect=ImportError("missing optional SDK"))
+    monkeypatch.setattr(cli_bootstrap, "get_gateway_class", missing_sdk)
+    monkeypatch.setenv("ALL_PROXY", "socks4://localhost:1080")
+    with pytest.raises(ProxyError, match="SOCKS4"):
+        cli_bootstrap.bootstrap_engine(home_dir=tmp_path, gateway_name="Anthropic", mcp_configs={})
+    with pytest.raises(ProxyError, match="SOCKS4"):
+        factory.create_gateway_by_type("Anthropic", {})
+    missing_sdk.assert_not_called()
+
+
+@pytest.mark.parametrize("address", ["localhost:bad", "localhost:65536", "[", ":1080"])
+def test_invalid_socks_stops_primary_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, address: str,
+) -> None:
+    monkeypatch.setattr("vnag.host.proxy.find_spec", lambda name: object())
+    monkeypatch.setenv("ALL_PROXY", "socks://localhost:1080")
+    monkeypatch.setenv("HTTPS_PROXY", f"socks5://demo:private@{address}")
+    with pytest.raises(ProxyError, match="SOCKS") as error:
+        cli_bootstrap.bootstrap_engine(home_dir=tmp_path, gateway_name="DeepSeek", mcp_configs={})
+    assert "private" not in str(error.value)
+    assert os.environ["ALL_PROXY"] == "socks://localhost:1080"
+
+
+@pytest.mark.parametrize("gateway", ["DeepSeek", "OpenAI"])
+def test_explicit_gateway_proxy_precedes_environment(monkeypatch: pytest.MonkeyPatch, gateway: str) -> None:
+    from vnag.gateways import completion_gateway, openai_gateway
+    from vnag.gui.factory import create_gateway_by_type
+
+    module = completion_gateway if gateway == "DeepSeek" else openai_gateway
+    client, sdk = Mock(), Mock()
+    monkeypatch.setattr(module, "DefaultHttpxClient", client)
+    monkeypatch.setattr(module, "OpenAI", sdk)
+    monkeypatch.setenv("ALL_PROXY", "socks4://localhost:1080")
+    monkeypatch.setattr("vnag.host.proxy.find_spec", lambda name: object())
+    setting = {"base_url": "https://example.invalid/v1", "api_key": "test-key", "proxy": "socks://localhost:1081"}
+    create_gateway_by_type(gateway, setting, require_init=True)
+    client.assert_called_once_with(proxy="socks5://localhost:1081", follow_redirects=False)
+    sdk.assert_called_once_with(api_key=setting["api_key"], base_url=setting["base_url"], http_client=client.return_value)
+    assert setting["proxy"] == "socks://localhost:1081"
+    assert os.environ["ALL_PROXY"] == "socks4://localhost:1080"
+
+    monkeypatch.setattr("vnag.host.proxy.find_spec", lambda name: None)
+    with pytest.raises(ProxyError, match="httpx"):
+        create_gateway_by_type(gateway, setting)
+    assert client.call_count == sdk.call_count == 1
 
 
 def test_headless_runner_default_read_only_blocks_write_and_allows_read(
@@ -975,8 +1063,6 @@ def test_entry_tui_rejects_headless_task(capsys: pytest.CaptureFixture[str]) -> 
 def test_entry_launches_gui_alias_without_passing_cli_flags(
     monkeypatch: pytest.MonkeyPatch, command: str,
 ) -> None:
-    from unittest.mock import Mock
-
     desktop = Mock()
     monkeypatch.setitem(sys.modules, "vnag.__main__", desktop)
     cli_entry.main([command])

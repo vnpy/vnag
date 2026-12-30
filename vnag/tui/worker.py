@@ -13,11 +13,11 @@ import time
 from typing import Any, Final, Literal
 
 from ..agent import TaskAgent
-from ..cli.bootstrap import (
+from ..host.bootstrap import (
     is_read_only_tool_call,
     is_workspace_edit_tool_call,
 )
-from ..cli.tasks import background_approval
+from ..host.tasks import background_approval
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..interaction import AskPayload

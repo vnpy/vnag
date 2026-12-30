@@ -6,8 +6,7 @@ from dataclasses import dataclass
 import json
 from typing import Any, Final, TYPE_CHECKING
 
-import httpx
-from openai import OpenAI, Stream
+from openai import DefaultHttpxClient, OpenAI, Stream
 from openai.types import Model as OpenAIModel
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion import Choice
@@ -110,8 +109,7 @@ class CompletionGateway(BaseGateway):
                 self.write_log("  - api_key: API密钥未设置")
             return False
 
-        # 如果设置了代理，则构建 httpx 客户端
-        http_client: httpx.Client | None = httpx.Client(proxy=proxy) if proxy else None
+        http_client = DefaultHttpxClient(proxy=proxy, follow_redirects=False) if proxy else None
 
         self.client = OpenAI(
             api_key=api_key,
@@ -480,7 +478,7 @@ def parse_openai_model(model: OpenAIModel) -> ModelInfo:
     return ModelInfo(id=model_id, provider=owned_by, name=model_id)
 
 
-def _extract_reasoning_content(payload: Any) -> str:
+def extract_reasoning_content(payload: Any) -> str:
     """从兼容网关的完整消息或流式增量中读取 reasoning_content，缺失或为空时返回空串。"""
     if hasattr(payload, "reasoning_content") and payload.reasoning_content:
         return str(payload.reasoning_content)

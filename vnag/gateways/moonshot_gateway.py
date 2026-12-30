@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from .completion_gateway import CompletionGateway, _extract_reasoning_content
+from .completion_gateway import CompletionGateway, extract_reasoning_content
 
 
 class MoonshotGateway(CompletionGateway):
@@ -32,7 +32,7 @@ class MoonshotGateway(CompletionGateway):
 
     def _extract_thinking(self, message: Any) -> str:
         """从完整消息的 reasoning_content 提取思考文本。"""
-        return _extract_reasoning_content(message)
+        return extract_reasoning_content(message)
 
     def _convert_thinking_for_request(self, thinking: str) -> dict[str, Any]:
         """
@@ -49,4 +49,4 @@ class MoonshotGateway(CompletionGateway):
 
     def _extract_thinking_delta(self, delta: Any) -> str:
         """从流式分片的 reasoning_content 提取思考增量。"""
-        return _extract_reasoning_content(delta)
+        return extract_reasoning_content(delta)

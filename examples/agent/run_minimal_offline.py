@@ -98,6 +98,7 @@ def main() -> None:
 
             for delta in agent.stream(f"请帮我计算 {FIRST_NUMBER} + {SECOND_NUMBER}"):
                 if delta.event == DeltaEvent.TOOL_START:
+                    # TOOL_START 在审批与执行前发出；若在此处关闭流，收尾会补写“未执行”结果。
                     print(f"[工具开始] {delta.payload.get('name')}")
                 elif delta.event == DeltaEvent.TOOL_END:
                     print(f"[工具结束] {delta.payload.get('name')} (success={delta.payload.get('success')})")

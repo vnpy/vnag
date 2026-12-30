@@ -101,7 +101,7 @@
     "functions": [
       {
         "name": "main",
-        "complexity": 29
+        "complexity": 18
       }
     ]
   },
@@ -366,10 +366,6 @@
     "file_name": "app.py",
     "functions": [
       {
-        "name": "VnagApp::_start_chat_turn",
-        "complexity": 16
-      },
-      {
         "name": "VnagApp::_on_composer_changed",
         "complexity": 19
       }
@@ -392,10 +388,6 @@
       {
         "name": "match_command_arguments",
         "complexity": 16
-      },
-      {
-        "name": "match_workspace_paths",
-        "complexity": 19
       }
     ]
   },
@@ -681,7 +673,7 @@
       },
       {
         "name": "GatewaySettingsPage::save_setting",
-        "complexity": 60
+        "complexity": 50
       }
     ]
   },

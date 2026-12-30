@@ -1,6 +1,5 @@
 """设置窗口「智能体」分区：智能体卡片列表与配置编辑区（提示词、生成参数、压缩阈值与工具勾选）。"""
 
-from collections.abc import Iterator
 from typing import Any, Final
 
 from ...agent import AgentTool, Profile
@@ -303,13 +302,15 @@ class ProfileSettingsPage(QtWidgets.QWidget):
                 return cleaned[:96]
         return "自定义智能体配置"
 
-    def _iter_tool_tree(self) -> Iterator[tuple[QtWidgets.QTreeWidgetItem, str]]:
-        """按显示顺序遍历整棵树。分组没有工具名，新建配置时也要重置其勾选状态。"""
+    def _iter_tool_tree(self) -> list[tuple[QtWidgets.QTreeWidgetItem, str]]:
+        """按显示顺序收集整棵树节点。提前收集为列表，避免调用方提前退出时悬挂 Qt 迭代器。"""
+        items: list[tuple[QtWidgets.QTreeWidgetItem, str]] = []
         iterator = QtWidgets.QTreeWidgetItemIterator(self.tool_tree)
         while (item := iterator.value()) is not None:
-            tool_name = str(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
-            yield item, tool_name
+            tool_name: str = str(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
+            items.append((item, tool_name))
             iterator += 1
+        return items
 
     def _capture_form_snapshot(self) -> tuple[Any, ...]:
         """捕获当前编辑表单状态快照，用于判断是否存在未保存修改。"""

@@ -10,7 +10,7 @@ import sys
 from typing import Any, BinaryIO, cast
 
 from .. import __version__
-from ..cli.bootstrap import (
+from ..host.bootstrap import (
     bootstrap_engine as _shared_bootstrap_engine,
     canonical_gateway_name as _canonical_gateway_name,
     load_saved_cli_model as _load_saved_cli_model,
@@ -19,6 +19,7 @@ from ..cli.bootstrap import (
 )
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
+from ..host.proxy import ProxyError
 from ..tracer import setup_logging
 from .config import DEFAULT_PROFILE_NAME, VALID_PERMISSION_MODES, PermissionMode
 from .server import AcpServer
@@ -31,7 +32,14 @@ def main(argv: list[str] | None = None) -> None:
     read_stream, write_stream = isolate_stdio()
 
     home_dir: Path = resolve_home_dir_arg(args.home_dir)
-    engine, primary_gateway = bootstrap_engine(home_dir=home_dir, gateway_name=args.gateway)
+    try:
+        engine, primary_gateway = bootstrap_engine(home_dir=home_dir, gateway_name=args.gateway)
+    except ProxyError as exc:
+        read_stream.close()
+        write_stream.close()
+        _write_stderr(str(exc))
+        raise SystemExit(2) from None
+
     default_model: str = str(args.model or "").strip() or _load_saved_cli_model(
         home_dir,
         explicit_gateway=args.gateway,

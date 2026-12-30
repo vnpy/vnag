@@ -28,7 +28,7 @@ TUI 需要真实模型配置，本章没有离线 Demo；界面行为由 `tests/
 | `vnag/tui/app.py` | `VnagApp` 主应用、布局、快捷键，以及启动入口 `run_tui()` |
 | `vnag/tui/worker.py` | `TurnRunner`（工作线程）、`TuiTurnTracer`（工具卡片）、`InteractionGate`（审批与提问握手），以及线程到界面的消息类型 |
 | `vnag/tui/handlers.py` | 斜杠命令的具体实现，入口 `dispatch_slash_command()` |
-| `vnag/tui/commands.py` | 命令清单 `SlashCommandSpec`、补全、`@` 路径补全与图片附件解析 |
+| `vnag/tui/commands.py` | 命令清单 `SlashCommandSpec`、命令补全与图片附件解析 |
 | `vnag/tui/modals.py` | 审批、提问、选择器三种模态框 |
 | `vnag/tui/widgets.py`、`status.py`、`banner.py` | 对话区控件、状态栏、欢迎头 |
 | `vnag/tui/history.py`、`clipboard.py` | 输入历史与剪贴板 |
@@ -89,6 +89,8 @@ Textual 运行在 `asyncio` 事件循环上，`TaskAgent.stream()` 却是会阻�
 
 ## 管理项目指令
 
+重开已绑定项目指令的会话后，首次发消息或执行 `/compact` 时，先选择核验原版、采用当前文件版本或解除绑定。按 Esc 可取消。弹窗不会清空草稿或自动发送，确认后请再次按回车提交。
+
 在可信工作区用 `/agents on` 读取根目录的 `AGENTS.md` 并授权发送给当前模型。`/agents` 显示状态和已记录的指纹。检查过磁盘上的新版后，用 `/agents reload` 明确换版，或用 `/agents off` 解除。请先结束本轮与后台任务。切换网关或模型前先解除绑定。启动时也可以使用[无头 CLI 的两个项目指令参数](12_headless_cli.md)。
 
 ## 关键帧：一次需要审批的写入
@@ -108,7 +110,8 @@ Textual 运行在 `asyncio` 事件循环上，`TaskAgent.stream()` 却是会阻�
 | `VnagApp`、`run_tui` | `vnag/tui/app.py` | 启动、绑定、消息处理 |
 | `TurnRunner`、`TuiTurnTracer`、`InteractionGate` | `vnag/tui/worker.py` | 线程桥接 |
 | `dispatch_slash_command` | `vnag/tui/handlers.py` | 命令分派 |
-| `SlashCommandSpec`、`match_workspace_paths` | `vnag/tui/commands.py` | 命令清单与 `@` 路径补全（GUI 也复用后者） |
+| `SlashCommandSpec` | `vnag/tui/commands.py` | 斜杠命令清单 |
+| `extract_at_path_partial`、`match_workspace_paths` | `vnag/host/completion.py` | 与 GUI 共用的 `@` 工作区路径补全 |
 | `ApproveModal`、`AskUserModal`、`PickerModal` | `vnag/tui/modals.py` | 模态框 |
 
 ## 断点观察点

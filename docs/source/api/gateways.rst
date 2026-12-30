@@ -9,11 +9,13 @@ vnag.gateways
 
 .. py:module:: vnag.gateways
 
-注册表 ``_GATEWAY_SPECS`` 的键序决定 ``get_gateway_names()`` 与界面列表顺序。
+``get_gateway_names()`` 先列出内置类型，再按注册顺序追加外部类型。GUI 的连接设置页按名称排序。
 按名称或类名首次取类时才导入对应子模块，缺少可选 SDK 时抛出带 ``pip install`` 提示的 ``ImportError``。
 
 .. autodata:: vnag.gateways.GATEWAY_CLASSES
    :no-value:
+
+.. autofunction:: vnag.gateways.register_gateway
 
 .. autofunction:: vnag.gateways.get_gateway_names
 

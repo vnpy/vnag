@@ -52,7 +52,6 @@ from .retry import MAX_TRANSIENT_RETRIES, compute_retry_delay, is_context_overfl
 from .skill import SkillManager, parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .task import TaskOwner
-from .tools.history_tools import _HistoryTool
 from .tools.subagent_tools import (
     DELEGATE_TOOL_NAME, ToolDirectory, _progress_scope, _run_role, _tool_scope,
     collect_child_stream as collect_child_stream,
@@ -98,7 +97,6 @@ class StepResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
 
     usage: Usage = field(default_factory=Usage)
-    has_usage: bool = False  # 是否实际收到服务端返回的用量数据，用于区分缺用量错误步与真实 0 命中
     finish_reason: FinishReason | None = None
 
     source_gateway: str = ""
@@ -413,7 +411,8 @@ class TaskAgent:
         每步流式返回模型输出。有工具调用时，下一步用工具结果继续推理。
         无工具调用且模型正常结束时，只有成功注入转向消息才继续。
 
-        _stream_step 负责一次推理及其重试，本方法负责提交消息和中止时的历史回滚。
+        调用分工：本方法驱动整轮 ReAct 循环并管理提交与回滚，`_prepare_step()` 构造 `Request`，
+        `_stream_step()` 经 `AgentEngine.stream()` 转发给 `BaseGateway.stream()` 执行单次推理与重试。
         """
         if not self._busy_lock.acquire(blocking=False):
             raise RuntimeError("当前会话已有任务正在执行")
@@ -446,9 +445,10 @@ class TaskAgent:
 
             # 本轮只向模型提供这份目录。审批期间可以撤销权限，执行前还要复核。
             local_names = frozenset(self.engine.get_local_schemas())
-            directory = ToolDirectory(self.engine, self._get_tool_schemas(), local_names)
+            directory = ToolDirectory(self, self._get_tool_schemas(), local_names)
             tool_schemas = directory.schemas
             allowed_tools = tuple(directory.bindings)
+            # 绑定本轮所有工具（不仅限于子代理）共用的取消信号、路径策略与授权复核上下文。
             tool_scope = _tool_scope(
                 self, self._path_policy, turn_cancel, allowed_tools,
                 bindings=directory.bindings, owner=self._task_owner,
@@ -1137,9 +1137,7 @@ class TaskAgent:
             self.lease.start(self.storage_revision)
 
         # 回查结果会出现在后续模型请求中，整个会话停止记录正文。
-        if "search_history" in self.profile.tools and isinstance(
-            self.engine.get_local_tool("search_history"), _HistoryTool
-        ):
+        if any(self.engine.tool_requires_history(name) for name in self.profile.tools):
             self._disable_content_log()
 
     def _disable_content_log(self) -> None:
@@ -1775,7 +1773,6 @@ class TaskAgent:
         if delta.tool_calls:
             step.tool_calls.extend(tool_call.model_copy(deep=True) for tool_call in delta.tool_calls)
         if delta.usage:
-            step.has_usage = True
             step.usage.add(delta.usage)
         if delta.finish_reason:
             step.finish_reason = delta.finish_reason
@@ -1860,10 +1857,8 @@ class TaskAgent:
         if is_task_notice(self.id):
             return []
         schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
-        if not self.save and "search_history" in self.profile.tools and isinstance(
-            self.engine.get_local_tool("search_history"), _HistoryTool
-        ):
-            schemas = [item for item in schemas if item.name != "search_history"]
+        if not self.save:
+            schemas = [item for item in schemas if not self.engine.tool_requires_history(item.name)]
 
         if self.profile.use_skills:
             known: dict[str, str] = (
@@ -1895,7 +1890,12 @@ class TaskAgent:
         return batches
 
     def _check_approval(self, tool_call: ToolCall) -> ToolResult | None:
-        """在工具执行前运行可选同步审批回调；放行返回 None，拒绝或异常按 fail-closed 返回错误结果。"""
+        """
+        在工具执行前运行可选同步审批回调；放行返回 None，拒绝或异常按 fail-closed 返回错误结果。
+
+        权限分三层：`Profile.tools` 控制会话白名单，本回调执行核心审批，
+        四档权限策略 `evaluate_tool_permission()` 则由 CLI/TUI/ACP 等宿主按需装配。
+        """
         if self.approve is None or tool_call.parse_error or self._is_turn_aborted():
             return None
 

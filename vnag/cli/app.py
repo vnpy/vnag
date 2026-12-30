@@ -1,13 +1,12 @@
 """`vnag cli` / `vnag tui` 参数解析与无头/交互分流入口（纯标准库，零 TUI 重依赖）。"""
 
 import argparse
-from pathlib import Path
 import sys
 from typing import cast
 
 from .. import __version__
-from .bootstrap import DEFAULT_CLI_PROFILE_NAME, VALID_PERMISSION_MODES
-from .runner import EXIT_USAGE, OutputFormat, PermissionMode, run_headless_cli
+from ..host.bootstrap import DEFAULT_CLI_PROFILE_NAME, EXIT_USAGE, VALID_PERMISSION_MODES
+from .runner import OutputFormat, PermissionMode, run_headless_cli
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -193,28 +192,6 @@ def main(argv: list[str] | None = None, *, force_tui: bool = False) -> None:
             raise SystemExit(exit_code)
         return
 
-    # 交互模式延迟导入 vnag.tui，确保无头管道与核心导入零 Textual 依赖
-    try:
-        from ..tui.app import run_tui
-    except ImportError as exc:
-        if exc.name and exc.name.split(".", 1)[0] in ("textual", "rich"):
-            sys.stderr.write(
-                "[vnag] 未安装 TUI 可选依赖，请先运行: pip install \"vnag[tui]\"\n"
-            )
-            raise SystemExit(EXIT_USAGE) from None
-        raise
+    from .entry import run_interactive
 
-    resolved_cwd: Path | None = Path(args.cwd).expanduser().resolve() if args.cwd else None
-    effective_tui_mode: PermissionMode = permission_mode or "auto_edits"
-    run_tui(
-        home_dir=str(args.home_dir or ""),
-        cwd=resolved_cwd,
-        gateway=str(args.gateway or ""),
-        model=str(args.model or ""),
-        profile=str(args.profile or ""),
-        reasoning=str(args.reasoning or ""),
-        session_id=session_id,
-        continue_last=continue_last,
-        permission_mode=effective_tui_mode,
-        project_instructions=cast(bool | None, args.project_instructions),
-    )
+    run_interactive(args, session_id=session_id, continue_last=continue_last, permission_mode=permission_mode)

@@ -72,7 +72,7 @@ class SessionStore:
         if not self._ready() and revision is None:
             return []
 
-        with self._transaction() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT header, revision FROM sessions WHERE id=?", (key,)).fetchone()
 
         if revision is not None and (not row or row[1] != revision):
@@ -83,7 +83,7 @@ class SessionStore:
     def mark(self, key: str, revision: str, calls: list[tuple[str, str]]) -> str:
         """派发前只追加调用标识和名称。空列表仅用于显式核对后的恢复。"""
         token = uuid4().hex
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             row = db.execute("SELECT header FROM sessions WHERE id=? AND revision=?", (key, revision)).fetchone()
             if not row:
                 raise RuntimeError("会话已变更或删除，请重新加载")
@@ -102,7 +102,8 @@ class SessionStore:
         return self.path.is_file() and self.path.stat().st_size > 0
 
     @contextmanager
-    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """独占短连接，正常退出提交，异常时回滚。写事务立即加锁并按需建库。"""
         if self.path.is_symlink():
             raise ValueError("会话库不能是符号链接")
         if write:
@@ -154,7 +155,7 @@ class SessionStore:
         if key is not None:
             sql += " WHERE id=?"
         result: list[tuple[SessionMeta, int]] = []
-        with self._transaction() as db:
+        with self.transaction() as db:
             rows = db.execute(sql + " ORDER BY updated_ns DESC, id DESC", () if key is None else (key,)).fetchall()
 
         for session_id, header, updated, revision in rows:
@@ -167,7 +168,7 @@ class SessionStore:
         if not self._ready():
             return None
 
-        with self._transaction() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT header,revision FROM sessions WHERE id=?", (key,)).fetchone()
             if row and (not visible or self._visible(key, *row)):
                 return str(row[1])
@@ -178,7 +179,7 @@ class SessionStore:
         if not self._ready():
             return None
 
-        with self._transaction() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT header, revision, count FROM sessions WHERE id=?", (key,)).fetchone()
             if not row:
                 return None
@@ -203,7 +204,7 @@ class SessionStore:
         if not self._ready():
             return []
 
-        with self._transaction() as db:
+        with self.transaction() as db:
             row = db.execute("SELECT header,revision FROM sessions WHERE id=?", (key,)).fetchone()
             if not row or self._visible(key, *row) is None:
                 return []
@@ -219,7 +220,7 @@ class SessionStore:
 
     def _compare(self, key: str, bodies: list[str]) -> tuple[list[tuple[str, str, int]], int | None]:
         """在读事务中逐行对照 SDK 可变列表，写入时再校验版本。"""
-        with self._transaction() as db:
+        with self.transaction() as db:
             rows = db.execute("SELECT seq, body FROM messages WHERE id=? ORDER BY seq", (key,))
             updates = [(new, key, seq) for new, (seq, old) in zip(bodies, rows, strict=False) if new != old]
             # 先迭代新列表，耗尽后游标恰好指向撤销的第一条旧消息。
@@ -236,7 +237,7 @@ class SessionStore:
 
         # 每次提交都生成新版本，同 ID 删除重建后也不允许旧实例保存。
         token = uuid4().hex
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             row = db.execute("SELECT revision,next_seq,count FROM sessions WHERE id=?", (key,)).fetchone()
             if (row[0] if row else None) != revision:
                 raise RuntimeError("会话已变更或删除，请重新加载")
@@ -263,7 +264,7 @@ class SessionStore:
 
     def delete(self, key: str, revision: str) -> None:
         """只删除指定版本的会话，关联消息随同事务删除。"""
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             if not db.execute("DELETE FROM sessions WHERE id=? AND revision=?", (key, revision)).rowcount:
                 raise RuntimeError("会话已变更或删除，请重新加载")
 

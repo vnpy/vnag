@@ -54,6 +54,9 @@ def generate_function_schema(func: Callable[..., Any]) -> dict[str, Any]:
 class LocalTool:
     """本地同步工具封装，支持 Schema 推导和入参校验，分别声明并发安全与只读权限。"""
 
+    # 仅向持久化会话提供回查工具。启用后整轮关闭正文日志，执行时仍需复核授权。
+    requires_history: bool = False
+
     def __init__(
         self,
         function: Callable[..., Any],

@@ -27,8 +27,7 @@ from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import SessionLease, SessionStore, session_to_meta, validate_profile_name
 from .task import TaskManager as TaskManager, TaskReport as TaskReport
-from .tools.history_tools import _HistoryTool
-from .tools.subagent_tools import TASK_TOOLS, delegate, submit_background
+from .tools.subagent_tools import TASK_TOOLS, try_submit_background
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
 
@@ -259,6 +258,11 @@ class AgentEngine:
     def get_local_tool(self, name: str) -> LocalTool | None:
         """返回当前目录中已注册的本地工具，供调度与授权分别查询。"""
         return self._local_manager.get_tool(name) if name in self._local_schemas else None
+
+    def tool_requires_history(self, name: str) -> bool:
+        """检查本地工具是否依赖已提交的会话历史。"""
+        local = self.get_local_tool(name)
+        return local is not None and local.requires_history
 
     def is_tool_concurrency_safe(self, tool_name: str) -> bool:
         """判断本地工具是否允许并发执行，固定角色始终独占一个执行组。"""
@@ -617,19 +621,18 @@ class AgentEngine:
             if not turn.permits(call.name):
                 raise ToolError(f"工具 [{call.name}] 当前已不可用或未被授权")
 
-            if isinstance(local, _HistoryTool) and agent.save and agent.storage_revision:
+            if local is not None and local.requires_history and agent.save and agent.storage_revision:
                 history = (agent.id, agent.storage_revision)
 
-        context = ToolContext(self, explicit_policy, get_cancel_check(), history=history)
+        context = ToolContext(self, explicit_policy, get_cancel_check(), history=history, local_tool=local)
         with (
             use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext(),
             use_path_policy(policy), use_spill_dir(policy.spill_dir), use_tool_context(context),
         ):
-            if (
-                agent and call.arguments.get("background") is True
-                and (local is delegate or isinstance(local, AgentTool))
-            ):
-                return submit_background(call, policy, role=local if isinstance(local, AgentTool) else None)
+            if agent and call.arguments.get("background") is True:
+                submitted = try_submit_background(local, call, policy)
+                if submitted is not None:
+                    return submitted
             return self._local_manager.execute_tool(call.name, call.arguments)
 
     def _resolve_gateway_name(self, name: str | None) -> str:

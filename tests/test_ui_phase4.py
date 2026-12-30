@@ -1851,27 +1851,6 @@ def test_p0_p1_t3_polish_navigation_file_open_completion_model_picker_and_minima
             window.close()
 
 
-def test_factory_normalize_socks_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib.util
-    from vnag.gui.factory import _normalize_socks_proxy_env
-
-    # 无 socksio 时清除 ALL_PROXY/all_proxy 的 socks 兜底，保留 HTTP(S)_PROXY
-    monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7897/")
-    monkeypatch.setenv("all_proxy", "socks5://127.0.0.1:7897/")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897/")
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
-    _normalize_socks_proxy_env()
-    assert "ALL_PROXY" not in os.environ
-    assert "all_proxy" not in os.environ
-    assert os.environ["HTTPS_PROXY"] == "http://127.0.0.1:7897/"
-
-    # 有 socksio 时将 socks:// 规范化为 socks5://
-    monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7897/")
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
-    _normalize_socks_proxy_env()
-    assert os.environ["ALL_PROXY"] == "socks5://127.0.0.1:7897/"
-
-
 def test_history_widget_renders_mermaid_diagrams_with_toggle_lightbox_and_error_fallback() -> None:
     """验证离线 Mermaid 渲染：流式未闭合不闪烁、定稿渲染 SVG、图表/源码切换、放大灯箱与语法错误降级。"""
     _require_qt()

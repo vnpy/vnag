@@ -41,7 +41,7 @@ class GatewaySettingsPage(QtWidgets.QWidget):
         set_primary_on_save: bool = True,
         show_header: bool = True,
     ) -> None:
-        """初始化 13 家厂商表单堆栈并加载当前默认网关。"""
+        """为已注册的网关类型创建表单并加载当前默认网关。"""
         super().__init__(parent)
 
         self._engine: AgentEngine | None = engine
@@ -253,45 +253,42 @@ class GatewaySettingsPage(QtWidgets.QWidget):
             elif isinstance(widget, QtWidgets.QLineEdit):
                 setting[key] = widget.text().strip()
 
+        # 注册名决定配置文件，参数约束跟随实际厂商，允许同一类配置多个端点。
         gateway_cls = get_gateway_class(gateway_type)
-        if gateway_cls:
-            for key, default_value in gateway_cls.default_setting.items():
-                value: str = str(setting.get(key, ""))
-                if (
-                    key == "api_key"
-                    and gateway_type not in OPTIONAL_API_KEY_GATEWAYS
-                    and not value
-                ):
-                    QtWidgets.QMessageBox.warning(self, "配置错误", "API 密钥不能为空")
-                    return False
-                if key == "base_url" and gateway_type == "OpenAI" and not value:
-                    QtWidgets.QMessageBox.warning(self, "配置错误", "OpenAI 的 API 地址不能为空")
-                    return False
-                if key == "host" and gateway_type == "Ollama" and not value:
-                    QtWidgets.QMessageBox.warning(self, "配置错误", "Ollama 服务地址不能为空")
-                    return False
-                if key.endswith("_tokens") or (
-                    isinstance(default_value, int) and not isinstance(default_value, bool)
-                ):
-                    if not value:
-                        setting[key] = str(default_value) if default_value else "0"
-                    else:
-                        try:
-                            parsed_int: int = int(value)
-                        except ValueError:
-                            QtWidgets.QMessageBox.warning(
-                                self,
-                                "配置错误",
-                                f"「{self.get_field_label(key)}」必须为非负整数",
-                            )
-                            return False
-                        if parsed_int < 0:
-                            QtWidgets.QMessageBox.warning(
-                                self,
-                                "配置错误",
-                                f"「{self.get_field_label(key)}」必须为非负整数",
-                            )
-                            return False
+        provider = gateway_cls.default_name
+        for key, default_value in gateway_cls.default_setting.items():
+            value: str = str(setting.get(key, ""))
+            if key == "api_key" and provider not in OPTIONAL_API_KEY_GATEWAYS and not value:
+                QtWidgets.QMessageBox.warning(self, "配置错误", "API 密钥不能为空")
+                return False
+            if key == "base_url" and provider == "OpenAI" and not value:
+                QtWidgets.QMessageBox.warning(self, "配置错误", "OpenAI 的 API 地址不能为空")
+                return False
+            if key == "host" and provider == "Ollama" and not value:
+                QtWidgets.QMessageBox.warning(self, "配置错误", "Ollama 服务地址不能为空")
+                return False
+            if key.endswith("_tokens") or (
+                isinstance(default_value, int) and not isinstance(default_value, bool)
+            ):
+                if not value:
+                    setting[key] = str(default_value) if default_value else "0"
+                else:
+                    try:
+                        parsed_int: int = int(value)
+                    except ValueError:
+                        QtWidgets.QMessageBox.warning(
+                            self,
+                            "配置错误",
+                            f"「{self.get_field_label(key)}」必须为非负整数",
+                        )
+                        return False
+                    if parsed_int < 0:
+                        QtWidgets.QMessageBox.warning(
+                            self,
+                            "配置错误",
+                            f"「{self.get_field_label(key)}」必须为非负整数",
+                        )
+                        return False
 
         # 合并保留原配置文件中的未知手工字段（文件损坏时干净覆盖）
         merged_setting: dict[str, Any] = dict(setting)

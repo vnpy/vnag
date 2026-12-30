@@ -16,9 +16,9 @@ from ..compaction import validate_fork_prefix
 from ..constant import AttachmentKind, Role
 from ..engine import AgentEngine
 from ..catalog import get_model_info
+from ..host.completion import match_workspace_paths
 from ..object import Attachment, Message, ModelInfo
 from ..skill import parse_skill_catalog
-from ..tui.commands import match_workspace_paths
 from ..window import WindowAgent, WindowEngine
 from .chat import (
     HistoryPage,

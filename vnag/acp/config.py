@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from ..agent import TaskAgent
-from ..cli.bootstrap import list_gateway_models
+from ..host.bootstrap import list_gateway_models
 from ..compaction import resolve_model_info
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic

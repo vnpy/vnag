@@ -226,6 +226,7 @@ vnag/
 │   ├── skill.py         # 技能系统
 │   ├── gateways/        # 大模型网关（13 种）
 │   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 delegate）
+│   ├── host/            # 宿主共用的引导、任务命令、代理检查与路径补全
 │   ├── cli/             # 统一命令入口与无头 CLI
 │   ├── tui/             # Textual 全屏终端界面
 │   ├── gui/             # PySide6 桌面图形界面

@@ -10,7 +10,7 @@ import inspect
 import json
 from pathlib import Path
 from threading import BoundedSemaphore, Event
-from typing import TYPE_CHECKING, Annotated, Any, Final
+from typing import TYPE_CHECKING, Annotated, Any, Final, TypeIs
 
 from ..catalog import list_static_models
 from ..constant import (
@@ -122,7 +122,7 @@ class SubagentContext:
         return self.depth < self.max_depth or (name != DELEGATE_TOOL_NAME and not _is_role(local))
 
 
-def _is_role(local: LocalTool | None) -> bool:
+def _is_role(local: LocalTool | None) -> TypeIs["AgentTool"]:
     # AgentTool 依赖本模块的子会话执行逻辑，运行时再取类型。
     from ..agent import AgentTool
 
@@ -133,9 +133,10 @@ class ToolDirectory:
     """按轮绑定实际工具，向模型仅展示一个委派入口。"""
 
     def __init__(
-        self, engine: "AgentEngine", schemas: list[ToolSchema], local_names: frozenset[str],
+        self, agent: "TaskAgent", schemas: list[ToolSchema], local_names: frozenset[str],
     ) -> None:
         """绑定本轮的工具实例，防止后来注册的本地工具接手同名 MCP 调用。"""
+        engine = agent.engine
         local_schemas = engine.get_local_schemas()
         self.bindings: dict[str, LocalTool | None] = {
             item.name: engine.get_local_tool(item.name)
@@ -143,19 +144,36 @@ class ToolDirectory:
             for item in schemas
         }
 
-        # 角色与自由咨询独立授权，模型目录只展示获准的参数。
-        self.roles: dict[str, str] = {
-            item.name: item.description for item in schemas if _is_role(self.bindings[item.name])
-        }
+        self.project_bound: bool = agent.project_instructions is not None
+        self.roles: dict[str, str] = {}
+        schemas = self._bind_roles(agent, schemas)
         self.allow_free: bool = self.bindings.get(DELEGATE_TOOL_NAME) is delegate
         parent = get_active_subagent_context()
         self.allow_background: bool = engine.task_manager is not None and not (parent and parent.depth)
 
         self.schemas: list[ToolSchema] = self._model_schemas(schemas) if self.roles else schemas
-        if self.allow_background and (self.roles or self.allow_free):
+        if (self.roles or self.allow_free) and (self.project_bound or self.allow_background):
             self.schemas = [
-                _with_background(item) if item.name == DELEGATE_TOOL_NAME else item for item in self.schemas
+                self._delegate_schema(item) if item.name == DELEGATE_TOOL_NAME else item for item in self.schemas
             ]
+
+    def _bind_roles(self, agent: "TaskAgent", schemas: list[ToolSchema]) -> list[ToolSchema]:
+        """固定角色未指定网关时使用引擎默认网关，跨路由角色同时移出目录和授权名单。"""
+        default = agent.engine.default_gateway_name
+        route = (agent.gateway_name or default, agent.model)
+        for item in schemas:
+            role = self.bindings[item.name]
+            if not _is_role(role):
+                continue
+
+            if self.project_bound and (role.gateway_name or default, role.model) != route:
+                del self.bindings[item.name]
+            else:
+                self.roles[item.name] = item.description
+
+        if len(self.bindings) == len(schemas):
+            return schemas
+        return [item for item in schemas if item.name in self.bindings]
 
     def resolve(self, call: ToolCall) -> ToolCall:
         """分批前解析一次，协议错误与坏 JSON 一样在审批前结算。"""
@@ -167,6 +185,9 @@ class ToolDirectory:
 
         if call.name != DELEGATE_TOOL_NAME:
             return call
+
+        if self.project_bound and call.arguments.keys() & {"gateway", "model"}:
+            return call.model_copy(update={"parse_error": "已绑定 AGENTS.md，请省略 gateway 和 model，沿用当前路由"})
 
         try:
             return self._resolve_delegate(call)
@@ -201,6 +222,26 @@ class ToolDirectory:
 
         return visible
 
+    def _delegate_schema(self, schema: ToolSchema) -> ToolSchema:
+        """仅修改本轮副本，避免影响同引擎中其他会话的工具目录。"""
+        schema = schema.model_copy(deep=True)
+        properties = schema.parameters["properties"]
+        if self.project_bound:
+            if self.allow_free:
+                del properties["gateway"], properties["model"]
+                properties["reasoning_effort"]["description"] = "自由咨询可选的推理强度档位，默认继承父会话。"
+                if not self.roles:
+                    schema.description = "并行咨询独立的只读子代理，不继承父会话历史。"
+            schema.description += "已绑定 AGENTS.md，仅可委派给当前网关和模型。"
+
+        if self.allow_background:
+            properties["background"] = {
+                "type": "boolean", "default": False,
+                "description": "true 表示在后台独立执行，立即返回 task_id。默认等待最终结果。",
+            }
+
+        return schema
+
     def _resolve_delegate(self, call: ToolCall) -> ToolCall:
         arguments = call.arguments.copy()
         background = arguments.pop("background", False)
@@ -230,16 +271,6 @@ class ToolDirectory:
             arguments["background"] = True
 
         return ToolCall(id=call.id, name=name, arguments=arguments)
-
-
-def _with_background(schema: ToolSchema) -> ToolSchema:
-    """只扩展当前父轮的模型目录，保持引擎注册的本地工具签名不变。"""
-    schema = schema.model_copy(deep=True)
-    schema.parameters["properties"]["background"] = {
-        "type": "boolean", "default": False,
-        "description": "true 表示在后台独立执行，立即返回 task_id。默认等待最终结果。",
-    }
-    return schema
 
 
 @dataclass(slots=True)
@@ -296,6 +327,7 @@ def list_models(
     ctx: SubagentContext = _require_context()
     engine = ctx.engine
 
+    notice = "\n已绑定 AGENTS.md，模型列表仅供查询，委派只能使用当前网关和模型。" if ctx.project else ""
     gateway_name: str = (gateway or "").strip()
     if not gateway_name:
         default_gateway: str = engine.default_gateway_name
@@ -306,7 +338,7 @@ def list_models(
             f"\n当前父会话路由: gateway={parent_gateway}, model={ctx.parent_model or '(未设置)'}",
             f"提示: 传入 gateway 参数调用 {LIST_MODELS_TOOL_NAME} 可查看该网关的可用模型与推理档位。",
         ]
-        return "\n".join(lines)
+        return "\n".join(lines) + notice
 
     instance = _require_registered_gateway(engine, gateway_name)
     models = engine.list_models(gateway_name)
@@ -315,11 +347,11 @@ def list_models(
         models = list_static_models(provider) if provider else []
 
     if not models:
-        return f"网关 [{gateway_name}] 当前未返回可用模型列表。"
+        return f"网关 [{gateway_name}] 当前未返回可用模型列表。{notice}"
 
     lines = [f"网关 [{gateway_name}] 可用模型 ({len(models)}):"]
     lines.extend(_format_model_line(gateway_name, item) for item in models)
-    return "\n".join(lines)
+    return "\n".join(lines) + notice
 
 
 @tool(name=DELEGATE_TOOL_NAME, concurrency_safe=True, read_only=True)
@@ -668,6 +700,15 @@ TASK_TOOLS: Final[tuple[LocalTool, ...]] = (
     LocalTool(_task_wait, name="task_wait", read_only=True),
     LocalTool(_task_cancel, name="task_cancel"),
 )
+
+
+def try_submit_background(local: LocalTool | None, call: ToolCall, policy: PathPolicy) -> str | None:
+    """只有委派工具解释调度标志，其他工具可以自行定义 background 参数。"""
+    if local is delegate:
+        return submit_background(call, policy, role=None)
+    if _is_role(local):
+        return submit_background(call, policy, role=local)
+    return None
 
 
 def submit_background(call: ToolCall, policy: PathPolicy, *, role: "AgentTool | None") -> str:

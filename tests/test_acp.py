@@ -710,7 +710,7 @@ def test_cancel_during_background_workspace_check(
 
             monkeypatch.setattr(Path, "resolve", resolve_workspace)
         else:
-            module = "vnag.acp.session" if stage == "role" else "vnag.cli.tasks"
+            module = "vnag.acp.session" if stage == "role" else "vnag.host.tasks"
             monkeypatch.setattr(f"{module}.matches_workspace_policy", check_workspace)
 
         turn = harness.send_request_async("session/prompt", _acp_prompt(session_id, "后台分析"))

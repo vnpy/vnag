@@ -452,3 +452,74 @@ def test_marker_and_steer_survive_overflow_and_manual_compaction(
         assert "stable-marker" not in gateway.requests[-1].model_dump_json()
         agent.invoke("after")
         assert gateway.requests[-1].model_dump_json().count("stable-marker") == 1
+
+
+@pytest.mark.parametrize("free,roles", [(True, False), (False, True), (True, True), (False, False)])
+def test_project_delegate_directory(tmp_path: Path, *, free: bool, roles: bool) -> None:
+    from vnag.agent import AgentTool
+
+    (tmp_path / "AGENTS.md").write_text("rule")
+    gateway = _Gateway()
+    with closing(AgentEngine(
+        gateway, home_dir=tmp_path / "home", path_policy=PathPolicy(tmp_path), task_manager=TaskManager(),
+    )) as engine:
+        engine.init()
+        other = _Gateway()
+        engine.add_gateway("other", other)
+        tools = ["list_models", "agent_default", "agent_wrong"]
+        if free:
+            tools.append("delegate")
+        if roles:
+            tools.append("agent_same")
+        for name, model, route in (("default", "m", None), ("wrong", "x", "other"), ("same", "m", "other")):
+            engine.register_tool(AgentTool(engine, _profile(), model, name=name, gateway_name=route))
+
+        profile = Profile(name="parent", prompt="test", tools=tools)
+        parent = engine.create_agent(profile, gateway_name="other", save=False)
+        parent.set_model("m")
+        parent.invoke("before")
+        baseline = other.requests[-1].tool_schemas
+        original = next(item for item in baseline if item.name == "delegate")
+        assert "agent_default" in original.parameters["properties"]["agent"]["enum"]
+        assert ({"gateway", "model"} <= original.parameters["properties"].keys()) == free
+        parent.bind_project_instructions(ProjectInstructions.load(parent))
+        parent.invoke("bound")
+        schemas = other.requests[-1].tool_schemas
+        expected = ["list_models", "delegate"] if roles or free else ["list_models"]
+        assert [item.name for item in schemas] == expected
+        if roles or free:
+            schema = schemas[-1]
+            assert "AGENTS.md" in schema.description
+            properties = schema.parameters["properties"]
+            assert not properties.keys() & {"gateway", "model"}
+            assert "background" in properties
+            assert ("reasoning_effort" in properties) == free
+            assert properties.get("agent", {}).get("enum", []) == (["agent_same"] if roles else [])
+
+        parent.bind_project_instructions(None)
+        parent.invoke("after")
+        assert [s.model_dump_json() for s in other.requests[-1].tool_schemas] == [s.model_dump_json() for s in baseline]
+
+
+def test_project_model_discovery_and_execution_guard(agent: TaskAgent, tmp_path: Path) -> None:
+    from vnag.object import ToolError
+    from vnag.tools.subagent_tools import SubagentContext, list_models, use_subagent_context
+
+    (tmp_path / "AGENTS.md").write_text("rule")
+    route = (agent.engine.default_gateway_name, "m")
+    context = SubagentContext(agent.engine, agent.profile, *route)
+    with use_subagent_context(context):
+        assert "AGENTS.md" not in str(list_models.execute({}))
+
+    bound = replace(context, project=ProjectInstructions.load(agent), project_route=route)
+    with use_subagent_context(bound):
+        assert "AGENTS.md" in str(list_models.execute({}))
+        assert "AGENTS.md" in str(list_models.execute({"gateway": route[0]}))
+
+    bound.check_project_target()
+    with pytest.raises(ToolError, match="未授权"):
+        replace(bound, parent_model="different").check_project_target()
+    with pytest.raises(ToolError, match="未授权"):
+        replace(bound, parent_gateway_name="different").check_project_target()
+    with pytest.raises(ToolError, match="工作目录"):
+        replace(bound, parent_path_policy=PathPolicy(tmp_path.parent)).check_project_target()

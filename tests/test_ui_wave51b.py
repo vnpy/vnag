@@ -540,7 +540,7 @@ def test_register_configured_gateways_resilience_ollama_and_require_init(
                 return _StubMiniMax
             raise ImportError("pip install vnag[anthropic]")
 
-        monkeypatch.setattr("vnag.gui.factory.get_gateway_class", _fake_get_cls)
+        monkeypatch.setattr("vnag.host.bootstrap.get_gateway_class", _fake_get_cls)
         engine = AgentEngine(_FakeUiGateway("OpenAI"), gateway_name="OpenAI", home_dir=home_dir)
         added: list[str] = register_configured_gateways(
             engine,
@@ -729,12 +729,13 @@ def test_gui_bootstrap_uses_one_user_database_for_two_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vnag import __main__ as desktop
+    from vnag.gui import launcher
     from vnag.gui.setting import get_setting, set_setting
     from vnag.utility import get_active_home_dir
     from vnag.window import WindowEngine
 
     user = tmp_path / "user"
-    monkeypatch.setattr(desktop, "get_default_home_dir", lambda: user)
+    monkeypatch.setattr(launcher, "get_default_home_dir", lambda: user)
     ids: list[str] = []
 
     def launch() -> None:
@@ -751,7 +752,7 @@ def test_gui_bootstrap_uses_one_user_database_for_two_projects(
             ids.append(agent.id)
             set_setting("example", ids)
 
-    monkeypatch.setattr(desktop, "_run_gui", launch)
+    monkeypatch.setattr(launcher, "_run_gui", launch)
     for project in ("A", "B"):
         directory = tmp_path / project
         (directory / ".vnag").mkdir(parents=True)
@@ -761,3 +762,45 @@ def test_gui_bootstrap_uses_one_user_database_for_two_projects(
 
     assert (user / "sessions.db").is_file()
     assert len(ids) == 2
+
+
+@pytest.mark.parametrize(("provider", "address"), [("Ollama", "host"), ("Bedrock", "region_name"), ("OpenAI", "base_url")])
+def test_registered_gateway_type_in_settings(
+    qtbot: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, address: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from vnag import gateways
+    from vnag.gui.dialog.gateway import GatewaySettingsPage
+    from vnag.gui.factory import load_gateway_setting
+
+    class _ExtraGateway(_FakeUiGateway):
+        default_name = provider
+        default_setting = {address: "", "api_key": ""}
+
+    monkeypatch.setattr(gateways, "_REGISTERED_GATEWAYS", {})
+    gateways.register_gateway("LocalDemo", _ExtraGateway)
+    warn = Mock()
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warn)
+    with use_home_dir(tmp_path), closing(AgentEngine(_FakeUiGateway(), home_dir=tmp_path, mcp_configs={})) as engine:
+        save_gateway_type("LocalDemo")
+        save_gateway_setting("LocalDemo", {address: "offline", "api_key": "test" if provider == "OpenAI" else ""})
+        page = GatewaySettingsPage(engine=engine)
+        qtbot.addWidget(page)
+        assert page.type_combo.currentText() == "LocalDemo"
+        endpoint = page.setting_widgets["LocalDemo"][address]
+        assert isinstance(endpoint, QtWidgets.QLineEdit) and endpoint.text() == "offline"
+
+        if provider in {"Ollama", "OpenAI"}:
+            endpoint.clear()
+            assert not page.save_setting()
+            assert "地址" in warn.call_args.args[-1]
+            warn.reset_mock()
+
+        endpoint.setText("other")
+        assert page.save_setting()
+        warn.assert_not_called()
+        assert page.hot_registered_gateway == "LocalDemo"
+        assert isinstance(engine.get_gateway("LocalDemo"), _ExtraGateway)
+        assert load_gateway_setting("LocalDemo")[address] == "other"
+        assert not load_gateway_setting(provider)

@@ -1,8 +1,23 @@
 宿主层
 ======
 
-无头 CLI 与 ACP 服务端只依赖标准库与核心模块。这里只收录宿主嵌入时会直接调用的入口，
+无头 CLI 与 ACP 服务端共用引导和权限判断，可在没有图形界面和 Textual 的环境中运行。这里只收录宿主嵌入时会直接调用的入口，
 内部桥接细节见第 11、12、15 章的源码阅读卡片。
+
+vnag.host
+---------
+
+原有的 ``vnag.cli.bootstrap`` 导入路径保留兼容。
+
+.. py:module:: vnag.host.bootstrap
+
+.. autofunction:: vnag.host.bootstrap.resolve_home_dir_arg
+
+.. autofunction:: vnag.host.bootstrap.bootstrap_engine
+
+.. autofunction:: vnag.host.bootstrap.is_read_only_tool_call
+
+.. autofunction:: vnag.host.bootstrap.is_workspace_edit_tool_call
 
 vnag.cli
 --------
@@ -10,16 +25,6 @@ vnag.cli
 .. py:module:: vnag.cli.entry
 
 .. autofunction:: vnag.cli.entry.main
-
-.. py:module:: vnag.cli.bootstrap
-
-.. autofunction:: vnag.cli.bootstrap.resolve_home_dir_arg
-
-.. autofunction:: vnag.cli.bootstrap.bootstrap_engine
-
-.. autofunction:: vnag.cli.bootstrap.is_read_only_tool_call
-
-.. autofunction:: vnag.cli.bootstrap.is_workspace_edit_tool_call
 
 .. py:module:: vnag.cli.runner
 

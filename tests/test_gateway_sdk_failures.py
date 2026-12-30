@@ -121,8 +121,12 @@ def test_responses_sdk_does_not_dispatch_tools_after_failed_stream(
             with closing(agent.stream("保存结果")) as frames:
                 if disposition == "disconnect":
                     assert next(frames).content == "部分正文"
-                    with pytest.raises(httpx.ReadError, match="合成连接中断"):
+                    # 部分 OpenAI SDK 会将流中断包装为 APIConnectionError。
+                    with pytest.raises((httpx.ReadError, openai.APIConnectionError)) as caught:
                         list(frames)
+                    error = caught.value
+                    cause = error.__cause__ if isinstance(error, openai.APIConnectionError) else error
+                    assert isinstance(cause, httpx.ReadError) and str(cause) == "合成连接中断"
                 else:
                     deltas = list(frames)
                     call_delta, = [d for d in deltas if d.tool_calls]

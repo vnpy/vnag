@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from vnag.cli import app as cli_app
-from vnag.cli import bootstrap as cli_bootstrap
+from vnag.host import bootstrap as cli_bootstrap
 from vnag.cli import runner as cli_runner
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine

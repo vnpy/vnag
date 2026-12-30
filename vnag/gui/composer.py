@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Final
 import uuid
 
+from ..host.completion import extract_at_path_partial
 from ..object import Attachment
 from ..utility import get_folder_path
 from .chat import get_attachment_display_name, get_attachment_source
@@ -651,7 +652,6 @@ def build_at_completions(
     """根据光标前 `@` 片段生成工作区相对路径补全候选（纯函数便于单测）。"""
     if workspace_cwd is None:
         return []
-    from ..tui.commands import extract_at_path_partial
 
     token = extract_at_path_partial(text[:cursor_pos])
     if token is None:

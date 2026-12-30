@@ -19,8 +19,8 @@ import threading
 from typing import Any, Final, Self
 
 from ..agent import TaskAgent
-from ..cli.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
-from ..cli.tasks import background_approval
+from ..host.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
+from ..host.tasks import background_approval
 from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
 from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from ..engine import AgentEngine

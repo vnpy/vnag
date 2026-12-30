@@ -2801,3 +2801,88 @@ def test_tui_command_picker_unknown_session_and_busy_clear_copy(
     with closing(AgentEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
         engine.init()
         asyncio.run(scenario(engine))
+
+
+@pytest.mark.parametrize("draft", ["  保留空白\n第二行  ", "/comp"])
+def test_pending_project_preserves_draft_until_explicit_resend(tmp_path: Path, draft: str) -> None:
+    pytest.importorskip("textual")
+    from vnag.instructions import ProjectInstructions
+    from vnag.tui.app import VnagApp
+    from vnag.tui.modals import PickerModal
+    from vnag.tui.widgets import ComposerArea, NoticeWidget, UserMessageWidget
+    from vnag.window import WindowEngine
+
+    home = tmp_path / "home"
+    policy = PathPolicy(cwd=tmp_path, home_dir=home)
+    source = tmp_path / "AGENTS.md"
+    source.write_text("original", encoding="utf-8")
+    gateway = _TuiFakeGateway()
+    with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        profile = engine.get_profile("聊天助手")
+        assert profile
+        agent = engine.create_agent(profile, save=True)
+        agent.set_model("fake-model-a")
+        agent.rename("冷恢复")
+        agent.bind_project_instructions(ProjectInstructions.load(agent))
+        session_id = agent.id
+
+    async def exercise(restored: TaskAgent) -> None:
+        app = VnagApp(engine=engine, agent=restored, home_dir=home, cwd=tmp_path)
+        before = engine.export_session(session_id)
+        async with app.run_test(size=(100, 32)) as pilot:
+            composer = app.query_one(ComposerArea)
+            if draft == "/comp":
+                composer.load_text(draft)
+                await _wait_for(lambda: composer.slash_popup_visible, pilot)
+                await pilot.press("enter", "enter")
+                await _wait_for(lambda: restored.project_instructions is not None and not app._is_busy(), pilot)
+                assert composer.text == draft and not app._prompt_history.entries
+                await pilot.press("enter")
+                await _wait_for(lambda: not app._is_busy() and bool(app._prompt_history.entries), pilot)
+                assert app._prompt_history.entries[-1] == "/compact"
+                assert any("正在执行上下文压缩" in str(item.render()) for item in app.query(NoticeWidget))
+                return
+
+            composer.load_text("/compact")
+            await pilot.press("enter")
+            assert isinstance(app.screen, PickerModal)
+            await pilot.press("escape")
+            assert composer.text == "/compact"
+            composer.load_text(draft)
+            await pilot.press("enter")
+            assert isinstance(app.screen, PickerModal)
+            await pilot.press("escape")
+            await app._dispatch_user_input("/compact")
+            await pilot.pause()
+            assert isinstance(app.screen, PickerModal)
+            await pilot.press("escape")
+            assert not app._is_busy() and not gateway.requests
+            assert not app.query(UserMessageWidget) and not app._prompt_history.entries
+            assert composer.text == draft
+            assert restored.messages == before.messages and engine.export_session(session_id) == before
+
+            # 原版核验失败时仍需明确选择换版，确认本身不发送草稿。
+            source.write_text("updated", encoding="utf-8")
+            await pilot.press("enter", "enter")
+            await _wait_for(
+                lambda: any("AGENTS.md 已变更" in str(item.render()) for item in app.query(NoticeWidget)), pilot,
+            )
+            assert restored.project_instructions is None and composer.text == draft
+            assert not gateway.requests and not app._prompt_history.entries
+            assert engine.export_session(session_id) == before
+            await pilot.press("enter", "down", "enter")
+            await _wait_for(lambda: restored.project_instructions is not None and not app._is_busy(), pilot)
+            assert composer.text == draft and not gateway.requests
+            await pilot.press("enter")
+            await _wait_for(lambda: gateway.requests and not app._is_busy(), pilot)
+            assert len(gateway.requests) == len(app.query(UserMessageWidget)) == 1
+            assert gateway.requests[0].messages[-1].content == draft.strip()
+            assert "updated" in gateway.requests[0].messages[1].content
+            assert not composer.text
+
+    with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        restored = engine.get_agent(session_id)
+        assert restored and restored.session.project_source and restored.project_instructions is None
+        asyncio.run(exercise(restored))

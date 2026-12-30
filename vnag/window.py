@@ -123,7 +123,7 @@ class WindowAgent(TaskAgent):
         encoded = json.dumps(header, ensure_ascii=False)
         revision = uuid4().hex
 
-        with self.engine.session_store._transaction(write=True) as db:
+        with self.engine.session_store.transaction(write=True) as db:
             if self.storage_revision is None:
                 db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)",
                            (self.id, encoded, time_ns(), revision, next_seq, self.message_count))
@@ -260,7 +260,7 @@ class WindowEngine(AgentEngine):
             raise ValueError("分页游标应为有效的消息序号")
 
         order = "seq>? ORDER BY seq" if after is not None else "seq<? ORDER BY seq DESC"
-        with self.session_store._transaction() as db:
+        with self.session_store.transaction() as db:
             row = db.execute("SELECT revision FROM sessions WHERE id=?", (session_id,)).fetchone()
             if not row or row[0] != revision:
                 raise RuntimeError("会话已变更或删除，请重新加载")
@@ -357,7 +357,7 @@ def _read_prefix(db: sqlite3.Connection, key: str, point: _Checkpoint) -> dict[i
 
 
 def _read_window(store: SessionStore, key: str) -> _Restored | None:
-    with store._transaction() as db:
+    with store.transaction() as db:
         row = db.execute("SELECT header, revision, count, next_seq FROM sessions WHERE id=?", (key,)).fetchone()
         if not row:
             return None

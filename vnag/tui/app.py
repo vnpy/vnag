@@ -19,7 +19,8 @@ from textual.widgets import Collapsible, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from ..agent import TaskAgent
-from ..cli.bootstrap import (
+from ..host.bootstrap import (
+    EXIT_USAGE,
     apply_agent_overrides,
     bootstrap_engine,
     configure_project_instructions,
@@ -28,11 +29,11 @@ from ..cli.bootstrap import (
     resolve_initial_profile,
     resolve_resumed_agent,
 )
-from ..cli.runner import EXIT_USAGE
 from ..compaction import resolve_model_info
 from ..engine import AgentEngine
 from ..object import Attachment, ModelInfo, Profile
 from ..policy import PathPolicy
+from ..host.proxy import ProxyError
 from ..tracer import setup_logging
 from ..window import WindowAgent
 from .banner import WelcomeBanner, extract_loaded_skill_names
@@ -61,7 +62,7 @@ from .modals import (
     PickerModal,
     PickerOption,
 )
-from .handlers import dispatch_slash_command, notify_project_instructions
+from .handlers import dispatch_slash_command, notify_project_instructions, project_instructions_ready
 from .session import BackgroundTaskFinished, SessionHooks
 from .status import ActivityBar, StatusBar, TodoBar
 from .widgets import (
@@ -574,9 +575,8 @@ class VnagApp(App[None]):
         await scroll.mount(card)
         self._apply_follow_scroll(should_follow)
 
-    async def _handle_steer_injected(self, event: SteerInjected) -> None:
-        """轮中转向消息注入历史后，闭合前段思考/正文卡片、追加用户转向消息并按实时队列深度刷新计数。"""
-        should_follow: bool = self._capture_follow_intent()
+    async def _finish_stream_cards(self) -> None:
+        """闭合当前流式卡片，保留上一段非空正文供复制。"""
         if self._active_thinking is not None:
             self._active_thinking.finish()
             self._active_thinking = None
@@ -585,6 +585,11 @@ class VnagApp(App[None]):
             if self._active_assistant.raw_text.strip():
                 self._last_assistant_text = self._active_assistant.raw_text
             self._active_assistant = None
+
+    async def _handle_steer_injected(self, event: SteerInjected) -> None:
+        """轮中转向消息注入历史后，闭合前段思考/正文卡片、追加用户转向消息并按实时队列深度刷新计数。"""
+        should_follow: bool = self._capture_follow_intent()
+        await self._finish_stream_cards()
 
         display_text: str = event.content or (
             f"[附带 {event.attachment_count} 个附件]" if event.attachment_count > 0 else ""
@@ -610,15 +615,7 @@ class VnagApp(App[None]):
         self.query_one("#activity-bar", ActivityBar).stop()
         self._dismiss_interaction_modals()
 
-        if self._active_thinking is not None:
-            self._active_thinking.finish()
-            self._active_thinking = None
-
-        if self._active_assistant is not None:
-            await self._active_assistant.finish()
-            if self._active_assistant.raw_text.strip():
-                self._last_assistant_text = self._active_assistant.raw_text
-            self._active_assistant = None
+        await self._finish_stream_cards()
 
         if event.aborted:
             await self._append_notice("[已中止]", level="warning")
@@ -871,13 +868,8 @@ class VnagApp(App[None]):
             return
 
         if cleaned.startswith("/"):
-            if not self._can_accept_input(event.text):
-                self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
-                return
-            if cleaned.lower() != "/exit":
-                self._prompt_history.record(event.text)
-            self.query_one("#composer", ComposerArea).clear()
-            await self._dispatch_user_input(event.text)
+            if self._accept_slash_command(event.text):
+                await self._dispatch_user_input(event.text)
             return
 
         if self._runner.is_chat_running and not self._command_busy:
@@ -892,9 +884,7 @@ class VnagApp(App[None]):
             self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
             return
 
-        self._prompt_history.record(event.text)
-        self.query_one("#composer", ComposerArea).clear()
-        await self._start_chat_turn(cleaned)
+        await self._start_chat_turn(cleaned, composer_text=event.text)
 
     @on(_SlashCommandSubmitted)
     async def _on_slash_command_submitted(self, event: _SlashCommandSubmitted) -> None:
@@ -942,48 +932,27 @@ class VnagApp(App[None]):
         """按当前补全面板模式与序号应用选中的命令、参数或路径项。"""
         match self._popup_mode:
             case "slash" if 0 <= index < len(self._slash_matches):
-                self._apply_slash_completion(self._slash_matches[index], submit=submit)
+                command = self._slash_matches[index].name
+                completion = command + " "
             case "arg" if 0 <= index < len(self._arg_matches):
                 value, _ = self._arg_matches[index]
-                self._apply_arg_completion(self._arg_cmd, value, submit=submit)
+                command = completion = f"{self._arg_cmd} {value}"
             case "path" if 0 <= index < len(self._path_matches):
                 self._apply_path_completion(self._path_matches[index])
-
-    def _apply_slash_completion(self, spec: SlashCommandSpec, *, submit: bool) -> None:
-        """填入补全后的斜杠命令并将光标移至末尾；用户按 Enter 时通过统一消息分派执行。"""
-        composer = self.query_one("#composer", ComposerArea)
-        self._hide_slash_popup()
+                return
+            case _:
+                return
 
         if submit:
-            if not self._can_accept_input(spec.name):
-                self.notify("当前有任务正在执行，请先按 Esc 或 Ctrl+C 中止", severity="warning")
-                return
-            if spec.name != "/exit":
-                self._prompt_history.record(spec.name)
-            composer.clear()
-            self.post_message(_SlashCommandSubmitted(spec.name))
+            # 授权弹窗关闭后仍要能用回车提交选中的完整命令。
+            if self._accept_slash_command(command):
+                self._hide_slash_popup()
+                self.submit_slash_command(command)
             return
 
-        composer.load_text(spec.name + " ")
-        composer.move_cursor(composer.document.end)
-        composer.focus()
-
-    def _apply_arg_completion(self, command: str, value: str, *, submit: bool) -> None:
-        """填入或直接执行二级参数补全命令。"""
-        full_command: str = f"{command} {value}"
-        composer = self.query_one("#composer", ComposerArea)
         self._hide_slash_popup()
-
-        if submit:
-            if not self._can_accept_input(full_command):
-                self.notify("当前有任务正在执行，请先按 Esc 或 Ctrl+C 中止", severity="warning")
-                return
-            self._prompt_history.record(full_command)
-            composer.clear()
-            self.post_message(_SlashCommandSubmitted(full_command))
-            return
-
-        composer.load_text(full_command)
+        composer = self.query_one("#composer", ComposerArea)
+        composer.load_text(completion)
         composer.move_cursor(composer.document.end)
         composer.focus()
 
@@ -1058,21 +1027,23 @@ class VnagApp(App[None]):
             or self._runner.is_running
         )
 
-    def _can_accept_input(self, raw_text: str) -> bool:
-        """判断当前状态下是否允许接受该条用户输入（对话运行中允许普通文本转向与只读/退出命令）。"""
+    def _accept_slash_command(self, raw_text: str) -> bool:
+        """手动输入和补全提交共用受理检查，未受理时保留输入框与历史。"""
         if self._shutting_down:
             return False
 
-        cleaned: str = raw_text.strip()
-        if cleaned.startswith("/"):
-            command, _ = parse_slash_command(cleaned)
-            if command in LIVE_ALLOWED_COMMANDS:
-                return True
-            return not self._is_busy()
+        command, _ = parse_slash_command(raw_text.strip())
+        if command not in LIVE_ALLOWED_COMMANDS and self._is_busy():
+            self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
+            return False
 
-        if self._runner.is_chat_running and not self._command_busy:
-            return True
-        return not self._is_busy()
+        if command == "/compact" and not project_instructions_ready(self):
+            return False
+
+        if command != "/exit":
+            self._prompt_history.record(raw_text)
+        self.query_one("#composer", ComposerArea).clear()
+        return True
 
     async def _extract_prompt_images(self, prompt: str, *, policy: PathPolicy) -> list[Attachment] | None:
         """扫描输入中的 `@image` 工作区图片引用并展示校验告警。"""
@@ -1133,17 +1104,18 @@ class VnagApp(App[None]):
         *,
         attachments: list[Attachment] | None = None,
         revalidate_attachments: bool = True,
+        composer_text: str | None = None,
     ) -> None:
-        """挂载用户消息、校验 `@image` 或复用图片附件并启动后台同步 `TaskAgent.stream()`。"""
+        """确认授权后再消费输入框原文、挂载用户消息并启动后台推理。"""
+        if not project_instructions_ready(self):
+            return
+
+        if composer_text is not None:
+            self._prompt_history.record(composer_text)
+            self.query_one("#composer", ComposerArea).clear()
+
         # 确保上一轮流式卡片已闭合，防止直接调用入口或迟到终态导致跨轮内容拼接
-        if self._active_thinking is not None:
-            self._active_thinking.finish()
-            self._active_thinking = None
-        if self._active_assistant is not None:
-            await self._active_assistant.finish()
-            if self._active_assistant.raw_text.strip():
-                self._last_assistant_text = self._active_assistant.raw_text
-            self._active_assistant = None
+        await self._finish_stream_cards()
 
         policy = PathPolicy(cwd=self.cwd, home_dir=self.home_dir)
         resolved_attachments: list[Attachment] | None = None
@@ -1443,13 +1415,17 @@ def run_tui(
     policy = PathPolicy(cwd=resolved_cwd, home_dir=resolved_home)
 
     startup_warnings: list[str] = []
-    engine, primary_gateway = bootstrap_engine(
-        home_dir=resolved_home,
-        gateway_name=gateway,
-        path_policy=policy,
-        on_warning=startup_warnings.append,
-        background_tasks=True,
-    )
+    try:
+        engine, primary_gateway = bootstrap_engine(
+            home_dir=resolved_home,
+            gateway_name=gateway,
+            path_policy=policy,
+            on_warning=startup_warnings.append,
+            background_tasks=True,
+        )
+    except ProxyError as exc:
+        sys.stderr.write(f"[vnag] {exc}\n")
+        raise SystemExit(EXIT_USAGE) from None
 
     app: VnagApp | None = None
     try:

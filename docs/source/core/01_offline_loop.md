@@ -57,7 +57,7 @@ python examples/agent/run_minimal_offline.py
 
 **动手试一次。** 把 `FIRST_NUMBER` 从 19 改为 20，再运行脚本。工具开始和结束两行保持不变，最后一行应变成“工具 add_numbers 返回 43，所以答案是 43。”在 `add_numbers()` 和 `_DemoGateway.stream()` 的 `result = last_message.tool_results[0]` 两处设断点，观察字符串 `"43"` 如何从函数返回值进入下一次请求。
 
-`engine.register_tool(add_numbers)` 让引擎能找到函数。`Profile.tools` 决定这次会话允许调用哪些工具。`engine.create_agent(profile)` 创建持有会话历史的 `TaskAgent`，迭代 `agent.stream(prompt)` 才开始处理提问。
+`engine.register_tool(add_numbers)` 让引擎能找到函数。权限分三层：`Profile.tools` 决定会话工具白名单，`create_agent(..., approve=...)` 提供可选同步审批回调，四档权限策略 `evaluate_tool_permission()` 则由 CLI/TUI/ACP 等宿主按需装配。`engine.create_agent(profile)` 创建持有会话历史的 `TaskAgent`，迭代 `agent.stream(prompt)` 才开始处理提问——三个同名 `stream()` 各司其职：`TaskAgent.stream()` 驱动整轮 ReAct 循环并在 `_prepare_step()` 构造 `Request`，再经 `AgentEngine.stream()` 转发给具体网关的 `BaseGateway.stream()`。
 
 ## 原理与关键帧：一次对话的 5 个阶段
 
@@ -71,7 +71,7 @@ python examples/agent/run_minimal_offline.py
 | 4. Observation | 按原调用顺序收集结果，追加一条 `Role.USER` 的 `tool_results` 消息，更新 `checkpoint = 4`，进入第 2 步 | 无 | `[SYSTEM, USER, ASSISTANT(tool_calls), USER(tool_results)]` |
 | 5. 第 2 步 Thought 与收尾 | 网关看到工具结果，流式返回答案与 `STOP`；消费完这一步后追加 `ASSISTANT(content)`，由 `_finalize_stream()` 收尾 | 正文帧与 `finish_reason=STOP` 帧 | `yield` 时正文仍在 `current_step`；退出后历史为 5 条 |
 
-示例里 `create_agent()` 没有传 `save=True`，所以 `save_session()` 直接返回，不写磁盘。第 6 章会打开持久化。
+示例里 `create_agent()` 没有传 `save=True`，所以 `save_session()` 直接返回，不会创建 `sessions.db` 会话库；但首次访问 `agent.tracer` 记录推理日志时，仍会在 `home_dir/log/` 下写出日志文件（本例把 `home_dir` 指向临时目录，不会触碰真实 `~/.vnag/`）。第 6 章会打开会话持久化。
 
 两条规律值得现在就记住：
 

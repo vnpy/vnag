@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
+    from .local import LocalTool
     from .policy import PathPolicy
 
 
@@ -19,7 +20,8 @@ class ToolContext:
     path_policy: "PathPolicy | None"
     cancel_check: Callable[[], bool] | None
     permits: Callable[[str], bool] | None = None
-    history: tuple[str, str] | None = None  # 仅在本地历史工具执行期间绑定会话编号与已提交版本
+    history: tuple[str, str] | None = None  # 当前会话编号与已提交版本
+    local_tool: "LocalTool | None" = None  # 本次派发的实例，嵌套调用不能借用其回查授权
 
 
 active_tool_context: ContextVar[ToolContext | None] = ContextVar("vnag_tool_context", default=None)

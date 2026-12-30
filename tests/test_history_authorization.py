@@ -184,9 +184,11 @@ def test_history_approval_uses_exact_dispatch_and_rechecks_live_permissions(
     _assert_denied(engine.execute_tool(_call()))
 
 
-@pytest.mark.parametrize("forwarder_name", ["forward_history", _TOOL])
+@pytest.mark.parametrize(("forwarder_name", "requires_history"), [
+    ("forward_history", False), ("forward_history", True), (_TOOL, False), (_TOOL, True),
+])
 def test_nested_local_tool_cannot_borrow_history_dispatch(
-    history_engine: tuple[AgentEngine, _Gateway], forwarder_name: str,
+    history_engine: tuple[AgentEngine, _Gateway], forwarder_name: str, *, requires_history: bool,
 ) -> None:
     engine, gateway = history_engine
     history = create_history_tool()
@@ -200,12 +202,15 @@ def test_nested_local_tool_cannot_borrow_history_dispatch(
         # 即使外层工具使用同名注册，原回查实例也没有本次调用权。
         return history.execute({"query": query})
 
-    engine.register_tool(LocalTool(forward, name=forwarder_name, read_only=True))
+    forwarder = LocalTool(forward, name=forwarder_name, read_only=True)
+    forwarder.requires_history = requires_history
+    engine.register_tool(forwarder)
     tools = [_TOOL] if forwarder_name == _TOOL else [forwarder_name, _TOOL]
     profile = Profile(name="嵌套执行", prompt="离线", tools=tools)
     agent = _prepare_agent(engine, gateway, profile)
     with pytest.raises(ToolError):
         history.execute({"query": _QUERY})
+    agent.approve = lambda call: call.name == forwarder_name
     wrapped = ToolCall(id="forward", name=forwarder_name, arguments={"query": _QUERY})
     gateway.batches = [_dispatch(wrapped), _reply()]
     assert agent.invoke("尝试转发").content == "完成"
@@ -389,3 +394,39 @@ def test_history_rejects_bad_requests(history_engine: tuple[AgentEngine, _Gatewa
     gateway.batches = [_dispatch(ToolCall(id="history", name=_TOOL, arguments=arguments)), _reply()]
     assert agent.invoke("检查请求").content == "完成"
     _assert_denied(_tool_result(gateway.requests[-1]))
+
+
+def test_session_transaction_rolls_back_only_failed_writes(tmp_path: Path) -> None:
+    from vnag.storage import SessionStore
+
+    store = SessionStore(tmp_path / "sessions.db", {}, pytest.fail)
+    with store.transaction(write=True) as connection:
+        connection.execute("INSERT INTO sessions VALUES ('keep','{}',0,'a',0,0)")
+    with pytest.raises(RuntimeError, match="中止写入"), store.transaction(write=True) as connection:
+        connection.execute("DELETE FROM sessions")
+        raise RuntimeError("中止写入")
+    with store.transaction() as connection:
+        assert connection.execute("SELECT id FROM sessions").fetchall() == [("keep",)]
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_history_and_background_are_not_inferred_from_names(
+    history_engine: tuple[AgentEngine, _Gateway], *, save: bool,
+) -> None:
+    from vnag.interaction import active_tool_context
+
+    engine, gateway = history_engine
+
+    def ordinary_tool(*, background: bool) -> str:
+        context = active_tool_context.get()
+        assert context is not None and context.history is None
+        return "普通参数" if background else "未设置"
+
+    engine.register_tool(LocalTool(ordinary_tool, name=_TOOL))
+    agent = _prepare_agent(engine, gateway, Profile(name="普通工具", prompt="离线", tools=[_TOOL]), save=save)
+    call = ToolCall(id="history", name=_TOOL, arguments={"background": True})
+    gateway.batches = [_dispatch(call), _reply()]
+    agent.invoke("检查同名工具")
+    assert agent.log_content
+    assert [schema.name for schema in gateway.requests[-2].tool_schemas] == [_TOOL]
+    assert _tool_result(gateway.requests[-1]).content == "普通参数"

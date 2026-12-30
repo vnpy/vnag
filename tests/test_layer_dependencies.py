@@ -10,22 +10,20 @@ _ALLOWED: Final[dict[str, set[str]]] = {
     "core": set(),
     "gateways": {"core"},
     "tools": {"core"},
-    "gui": {"core", "gateways"},
-    "tui": {"core", "cli"},
-    "acp": {"core", "cli", "gateways"},
-    "cli": {"core", "gateways"},
+    "host": {"core", "gateways"},
+    "gui": {"core", "gateways", "host"},
+    "tui": {"core", "host"},
+    "acp": {"core", "host", "gateways"},
+    "cli": {"core", "host"},
 }
 
 # 只保留现有文件依赖的具体模块，禁止同文件顺带引入其他越层实现。
 _EXCEPTIONS: Final[dict[str, set[str]]] = {
-    "__main__.py": {"gui.window", "gui.widget", "gui.factory", "gui.qt"},
-    "agent.py": {"tools.history_tools", "tools.subagent_tools"},
-    "engine.py": {"tools.history_tools", "tools.subagent_tools"},
+    "__main__.py": {"gui.launcher"},
+    "agent.py": {"tools.subagent_tools"},
+    "engine.py": {"tools.subagent_tools"},
     "acp/updates.py": {"tools.subagent_tools"},
-    "cli/entry.py": {"acp.cli"},
-    "cli/app.py": {"tui.app"},
-    "gui/composer.py": {"tui.commands"},
-    "gui/widget.py": {"tui.commands"},
+    "cli/entry.py": {"acp.cli", "tui.app"},
 }
 
 

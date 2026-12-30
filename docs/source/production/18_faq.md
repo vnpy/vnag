@@ -64,7 +64,11 @@
 
 ### 怎么配置网络代理？
 
-在对应的 `connect_*.json` 中填写 `proxy` 字段，例如 `"proxy": "http://127.0.0.1:7890"`。命令行宿主与 GUI 在创建网关前会把代理环境变量里的 `socks://` 规范化为 `socks5://`。联网搜索与网页抓取工具分别在 `tool_search.json`、`tool_web.json` 中配置 `proxy`。
+在对应的 `connect_*.json` 中填写 `proxy` 字段，例如 `"proxy": "http://127.0.0.1:7890"`。显式配置优先。留空时，宿主检查 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及其小写形式。
+
+使用 SOCKS 代理时，请先在运行 VNAG 的环境中执行 `pip install "httpx[socks]"`。CLI、TUI、ACP 和 GUI 会将 `socks://` 转换为 `socks5://`，也支持 `socks5h://`。若缺少 `socksio` 或使用 SOCKS4，主网关会提示错误并停止启动，避免绕过代理或切换厂商。请检查系统代理设置后重试。
+
+联网搜索与网页抓取工具分别在 `tool_search.json`、`tool_web.json` 中配置 `proxy`。
 
 ### Windows 上 `run_shell` 执行的是什么？
 

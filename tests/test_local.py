@@ -737,16 +737,15 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
             profile_dialog.on_profile_selected(item)
             break
 
-    checked_tools: list[str] = []
-    iterator = QtWidgets.QTreeWidgetItemIterator(profile_dialog.tool_tree)
-    while iterator.value():
-        node = iterator.value()
-        if node.checkState(0) == QtCore.Qt.CheckState.Checked:
-            name_data = node.data(0, QtCore.Qt.ItemDataRole.UserRole)
-            if name_data:
-                checked_tools.append(name_data)
-        iterator += 1
-    assert set(checked_tools) == set(enabled_tools)
+    # 避免 PySide6 6.12 在工具树销毁后再释放仍引用它的迭代器。
+    nodes = profile_dialog.tool_tree.findItems(
+        "", QtCore.Qt.MatchFlag.MatchContains | QtCore.Qt.MatchFlag.MatchRecursive,
+    )
+    checked_tools: set[str] = {
+        name for node in nodes
+        if node.checkState(0) == QtCore.Qt.CheckState.Checked and (name := node.data(0, QtCore.Qt.ItemDataRole.UserRole))
+    }
+    assert checked_tools == set(enabled_tools)
     profiles_role_items = profile_dialog.tool_tree.findItems(
         "agent_reviewer（固定角色，按角色权限执行）",
         QtCore.Qt.MatchFlag.MatchExactly | QtCore.Qt.MatchFlag.MatchRecursive,

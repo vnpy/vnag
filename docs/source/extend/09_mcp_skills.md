@@ -11,6 +11,8 @@
 
 ## 示例
 
+先安装 `pip install "vnag[mcp]"`。当前支持 MCP Python SDK 1.24 及以上的 1.x 版本，2.x 的工具参数和分页接口尚未适配。
+
 MCP 需要真实的服务进程，本章没有离线 Demo。联网示例 `examples/tool/run_mcp_tool.py` 不需要模型 API Key，但需要 Node.js：
 
 ```bash
@@ -88,7 +90,7 @@ MCP 工具没有 `concurrency_safe` 标记，在第 5 章的调度中总是串�
 - 构造引擎时显式传了 `home_dir`：扫描 `<home_dir>/skills/`。CLI、TUI、ACP 默认即 `~/.vnag/skills/`。
 - 未传 `home_dir`：扫描 `get_working_dir()` 下的 `skills/`（当前目录存在 `.vnag/` 时为 `./skills/`，否则为用户主目录下的 `skills/`）。
 
-仓库根目录的 `skills/` 下有 8 个内置技能（`answer-with-sources`、`ask-all`、`clarify-before-action`、`dev-flow`、`environment-tool-check`、`mcp-tool-routing`、`plan-and-track`、`search-then-read`），需要复制到上述目录才会被加载。
+仓库根目录的 `skills/` 下有 8 个内置技能（`answer-with-sources`、`ask-all`、`clarify-before-action`、`dev-flow`、`environment-tool-check`、`mcp-tool-routing`、`plan-and-track`、`search-then-read`），需要复制到上述目录才会被加载。升级软件包不会更新已复制的技能。使用项目指令时，请对照当前版本的 `ask-all` 和 `dev-flow` 更新本地副本，保留自己的修改。
 
 ### 两级加载
 

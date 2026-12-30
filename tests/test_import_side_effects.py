@@ -842,7 +842,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
     expected_extras: dict[str, list[str]] = {
         "gui": ["PySide6", "PySide6-Addons"],
         "ui": ["vnag[gui]"],
-        "mcp": ["mcp>=1.24"],
+        "mcp": ["mcp>=1.24,<2"],
         "anthropic": ["anthropic"],
         "bedrock": ["boto3"],
         "gemini": ["google-genai"],
@@ -857,3 +857,29 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "vnag": "vnag.cli.entry:main",
         "vnag-acp": "vnag.acp.cli:main",
     }
+
+
+def test_gui_entrypoints_without_qt(tmp_path: Path) -> None:
+    for entry in (
+        'import runpy; runpy.run_module("vnag", run_name="__main__")',
+        'from vnag.cli.entry import main; main(["gui"])',
+        'from vnag.cli.entry import main; main(["ui"])',
+    ):
+        code = 'import sys; sys.modules["PySide6"] = None; ' + entry
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=tmp_path, env=_isolated_env(tmp_path),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 1
+        assert 'pip install "vnag[gui]"' in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_gui_internal_import_failure_is_visible(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", 'import sys, vnag.__main__; sys.modules["vnag.gui.launcher"] = None; vnag.__main__.main()'],
+        cwd=tmp_path, env=_isolated_env(tmp_path), capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1
+    assert "ModuleNotFoundError" in result.stderr and "vnag.gui.launcher" in result.stderr
+    assert "vnag[gui]" not in result.stderr

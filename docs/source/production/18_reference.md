@@ -158,7 +158,7 @@ apply_patch(f"""*** Begin Patch
 | :--- | :--- |
 | 库调用 `AgentEngine(...)`、`load_json()` 等工具函数 | `vnag/utility.py` 的 `resolve_home_dir()`：显式传入的 `home_dir` → `use_home_dir()` 绑定的上下文目录 → 当前工作目录下**已存在**的 `.vnag/` → 用户主目录下的 `~/.vnag/` |
 | 桌面 GUI | 默认 `~/.vnag/`，嵌入启动时可用 `use_home_dir()` 指定 |
-| `vnag cli`、`vnag tui`、`vnag acp` | `vnag/cli/bootstrap.py` 的 `resolve_home_dir_arg()`：`--home-dir` 参数，否则**固定**为 `~/.vnag/`，不受当前目录 `.vnag/` 影响 |
+| `vnag cli`、`vnag tui`、`vnag acp` | `vnag/host/bootstrap.py` 的 `resolve_home_dir_arg()`：`--home-dir` 参数，否则**固定**为 `~/.vnag/`，不受当前目录 `.vnag/` 影响 |
 
 构造 `AgentEngine` 时**显式**传入 `home_dir`，用户工具和技能目录也会收口到 `<home_dir>/tools/`、`<home_dir>/skills/`；未传时它们位于 `get_working_dir()` 下（当前目录有 `.vnag/` 时为当前目录，否则为用户主目录）。导入 `vnag` 不会创建任何目录，目录在首次写入时才创建。
 

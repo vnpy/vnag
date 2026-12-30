@@ -1,7 +1,6 @@
 """TUI 斜杠命令注册表、二级参数补全、`@` 工作区路径/图片附件解析与帮助文本构造。"""
 
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -9,6 +8,10 @@ from typing import Final
 
 from ..constant import AttachmentKind
 from ..gateway import sanitize_diagnostic
+from ..host.completion import (
+    extract_at_path_partial as extract_at_path_partial,
+    match_workspace_paths as match_workspace_paths,
+)
 from ..object import Attachment
 from ..policy import PathPolicy
 
@@ -36,13 +39,11 @@ PERMISSION_MODE_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
 DEFAULT_REASONING_EFFORTS: Final[tuple[str, ...]] = ("low", "medium", "high")
 
 # `@` 路径与图片扫描正则
-_AT_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:^|\s)@([^\s]*)$")
 _AT_SCAN_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"""(?:^|[\s(\[{"'（【「『])@(?:(?:"([^"\n]+)")|(?:'([^'\n]+)')|([^\s,;!?()\[\]{}"'，。；：！？（）【】「」『』]+))"""
 )
 
-# 工作区路径过滤与图片附件安全限制
-_IGNORED_NAMES: Final[frozenset[str]] = frozenset({"__pycache__", "node_modules"})
+# 图片附件安全限制
 _IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _MAX_IMAGE_BYTES: Final[int] = 20 * 1024 * 1024  # 单张本地图片附件大小上限（20 MiB）
 
@@ -250,65 +251,6 @@ def revalidate_image_attachments(
         seen_paths.add(checked.path)
 
     return validated, warnings
-
-
-def extract_at_path_partial(text_before_cursor: str) -> tuple[int, str] | None:
-    """从光标前文本末尾提取 `@<partial>` 片段，返回 `(@ 字符偏移, partial)`。"""
-    match: re.Match[str] | None = _AT_TOKEN_PATTERN.search(text_before_cursor)
-    if match is None:
-        return None
-
-    at_offset: int = match.start(1) - 1
-    return at_offset, match.group(1)
-
-
-def match_workspace_paths(cwd: Path, partial: str, *, limit: int = 30) -> list[str]:
-    """
-    基于工作区 `cwd` 匹配 `@` 相对路径候选项（目录追加 `/`）。
-
-    拒绝绝对路径、`..` 穿越与越界符号链接，默认跳过隐藏目录/文件与 `__pycache__`。
-    """
-    normalized: str = partial.replace("\\", "/")
-    if normalized.startswith("/") or ".." in Path(normalized).parts:
-        return []
-
-    resolved_cwd: Path = cwd.resolve()
-    if "/" in normalized:
-        dir_part, name_prefix = normalized.rsplit("/", 1)
-        search_dir: Path = resolved_cwd / dir_part
-    else:
-        name_prefix = normalized
-        search_dir = resolved_cwd
-
-    with suppress(OSError, ValueError):
-        resolved_dir: Path = search_dir.resolve()
-        if not resolved_dir.is_relative_to(resolved_cwd) or not resolved_dir.is_dir():
-            return []
-
-        results: list[str] = []
-        entries = sorted(
-            resolved_dir.iterdir(),
-            key=lambda entry: (not entry.is_dir(), entry.name.lower()),
-        )
-        for entry in entries:
-            if entry.name.startswith(".") or entry.name in _IGNORED_NAMES:
-                continue
-            if name_prefix and not entry.name.lower().startswith(name_prefix.lower()):
-                continue
-
-            with suppress(OSError, ValueError):
-                if not entry.resolve().is_relative_to(resolved_cwd):
-                    continue
-                relative_path: str = entry.relative_to(resolved_cwd).as_posix()
-                if entry.is_dir():
-                    relative_path += "/"
-                results.append(relative_path)
-                if len(results) >= limit:
-                    break
-
-        return results
-
-    return []
 
 
 def format_help_text() -> str:

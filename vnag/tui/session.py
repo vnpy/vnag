@@ -8,7 +8,7 @@ from pathlib import Path
 from textual.message import Message
 
 from ..agent import TaskAgent, ToolApproveCallback
-from ..cli.tasks import task_notice_text
+from ..host.tasks import task_notice_text
 from ..engine import TaskReport
 from ..interaction import AskHandler
 from ..object import SubagentProgressCallback

@@ -35,7 +35,23 @@
 
 逐家的类名、模块、可选依赖与配置字段见第 18 章的网关表。
 
-`vnag.gateways` 是一个懒加载注册表：`get_gateway_names()`、`len(GATEWAY_CLASSES)`、`"Anthropic" in GATEWAY_CLASSES` 都只读静态元数据，不导入任何厂商 SDK；只有 `get_gateway_class("Anthropic")` 或 `from vnag.gateways import AnthropicGateway` 才真正导入子模块。缺少 SDK 时抛出 `ImportError`，消息里带 `pip install vnag[anthropic]` 之类的安装提示。`get_gateway_class()` 遇到未知名称时回退到 `CompletionGateway`，便于接入自定义 OpenAI 兼容端点。
+`vnag.gateways` 是一个懒加载注册表：`get_gateway_names()`、`len(GATEWAY_CLASSES)`、`"Anthropic" in GATEWAY_CLASSES` 都只查询已注册的名称，不导入任何厂商 SDK；只有 `get_gateway_class("Anthropic")` 或 `from vnag.gateways import AnthropicGateway` 才真正导入子模块。缺少 SDK 时抛出 `ImportError`，消息里带 `pip install vnag[anthropic]` 之类的安装提示。`get_gateway_class()` 遇到未知名称时回退到 `CompletionGateway`，便于接入自定义 OpenAI 兼容端点。
+
+### 为宿主注册网关类型
+
+在自己的 Python 启动脚本中，可以让多个兼容端点使用同一个网关类，各自保存连接参数。请在创建引擎或打开设置页之前完成注册。
+
+```python
+from vnag.gateways import CompletionGateway, register_gateway
+
+register_gateway("Office", CompletionGateway)
+```
+
+此后，同一进程中的 GUI 设置页会列出 `Office`。宿主按注册名读取 `connect_office.json`，可通过 `--gateway Office` 选中它。GUI 按网关类的 `default_name` 沿用相应厂商的必填项校验。注册只在当前进程生效，重新启动时要再次执行。直接在另一个终端启动 `vnag` 不会继承这次注册。
+
+传入的类须为可无参构造的 `BaseGateway` 具体子类。名称限英文字母、数字、下划线和连字符。重名默认报错，精确同名可用 `replace=True` 替换，大小写不同的同名项会共用配置文件，因此始终拒绝。替换只影响后续按名称获取的类型，已创建的实例和直接导入的内置类保持原样。
+
+如果手里已经有网关实例，用 `engine.add_gateway()` 即可让当前引擎的会话切换到它。该操作不会给 GUI 增加配置表单。
 
 ### 一个引擎，多个网关
 
@@ -47,7 +63,7 @@ agent = engine.create_agent(profile, gateway_name="deep_gw")
 agent.set_gateway("fast_gw")                # 切回，持久化到 Session.gateway_name
 ```
 
-`Session.gateway_name` 为空表示跟随引擎的默认主网关。CLI、TUI、ACP 启动时会把所有存在 `connect_*.json` 的网关都注册上，名称就是网关名（如 `DeepSeek`）。`AgentTool` 可以用 `gateway_name=` 固定子智能体的网关，自由咨询可通过不带 `agent` 的 `delegate` 调用临时指定网关，而固定角色始终使用宿主绑定的路由（第 10 章）。
+`Session.gateway_name` 为空表示跟随引擎的默认主网关。四个宿主启动时还会注册已保存配置且初始化成功的其他网关，名称就是网关名（如 `DeepSeek`）。`AgentTool` 可以用 `gateway_name=` 固定子智能体的网关，自由咨询可通过不带 `agent` 的 `delegate` 调用临时指定网关，而固定角色始终使用宿主绑定的路由（第 10 章）。
 
 `engine.get_cached_models()` 只读缓存。`engine.list_models(gateway_name)` 先查该网关的缓存，未命中才调用网关，且只缓存非空列表。即使你要找的模型不在表中，已有的非空缓存也会直接返回。
 
@@ -116,7 +132,7 @@ VNAG 的做法是给每条助手消息打上 `source_gateway`、`source_model` �
 
 | 符号 | 位置 | 看什么 |
 | :--- | :--- | :--- |
-| `GATEWAY_CLASSES`、`get_gateway_names`、`get_gateway_class`、`_GATEWAY_SPECS` | `vnag/gateways/__init__.py` | 懒加载注册表与安装提示 |
+| `GATEWAY_CLASSES`、`get_gateway_names`、`get_gateway_class`、`register_gateway` | `vnag/gateways/__init__.py` | 懒加载注册表与安装提示 |
 | `AgentEngine.add_gateway`、`get_gateway`、`list_gateways`、`list_models`、`get_cached_models` | `vnag/engine.py` | 多网关注册与模型缓存 |
 | `get_model_info`、`list_static_models`、`merge_model_infos` | `vnag/catalog.py` | 静态能力表 |
 | `resolve_model_info`、`resolve_max_tokens`、`resolve_thinking_budget` | `vnag/compaction.py` | 模型元数据与输出预算 |

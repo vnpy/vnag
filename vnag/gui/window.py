@@ -848,13 +848,6 @@ class MainWindow(QtWidgets.QMainWindow):
         except (OSError, RuntimeError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "错误", f"无法保存文件：{exc}")
 
-    def rename_current_widget(self) -> None:
-        """重命名当前选中的会话。"""
-        if not self.current_id:
-            QtWidgets.QMessageBox.warning(self, "警告", "没有选中的会话")
-            return
-        self.rename_agent_widget(self.current_id)
-
     def delete_current_widget(self) -> None:
         """删除当前选中的会话。"""
         if not self.current_id:

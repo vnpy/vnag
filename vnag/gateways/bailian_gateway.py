@@ -3,7 +3,7 @@
 from typing import Any
 
 from ..object import Request
-from .completion_gateway import CompletionGateway, _extract_reasoning_content
+from .completion_gateway import CompletionGateway, extract_reasoning_content
 
 
 class BailianGateway(CompletionGateway):
@@ -26,11 +26,11 @@ class BailianGateway(CompletionGateway):
 
     def _extract_thinking(self, message: Any) -> str:
         """从完整消息的 reasoning_content 提取思考文本。"""
-        return _extract_reasoning_content(message)
+        return extract_reasoning_content(message)
 
     def _extract_thinking_delta(self, delta: Any) -> str:
         """从流式分片的 reasoning_content 提取思考增量。"""
-        return _extract_reasoning_content(delta)
+        return extract_reasoning_content(delta)
 
     def _get_extra_body(self) -> dict[str, Any] | None:
         """

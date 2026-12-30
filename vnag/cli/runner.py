@@ -25,7 +25,8 @@ from ..policy import (
     matches_workspace_policy,
 )
 from ..tracer import setup_logging
-from .bootstrap import (
+from ..host.bootstrap import (
+    EXIT_USAGE as EXIT_USAGE,
     apply_agent_overrides,
     bootstrap_engine,
     configure_project_instructions,
@@ -41,7 +42,6 @@ OutputFormat = Literal["text", "json"]
 
 EXIT_OK: Final[int] = 0
 EXIT_ERROR: Final[int] = 1
-EXIT_USAGE: Final[int] = 2
 EXIT_INTERRUPTED: Final[int] = 130
 
 

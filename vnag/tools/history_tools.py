@@ -47,6 +47,8 @@ def create_history_tool(*, argument_fields: Mapping[str, Sequence[str]] | None =
 class _HistoryTool(LocalTool):
     """仅在受授权的顶层派发期间访问当前会话的已提交版本。"""
 
+    requires_history: bool = True
+
     def __init__(self, fields: Mapping[str, Sequence[str]]) -> None:
         """冻结每个工具的可见字段，排除自身与凭据。"""
         self._fields: dict[str, tuple[str, ...]] = {}
@@ -68,7 +70,8 @@ class _HistoryTool(LocalTool):
         context = active_tool_context.get()
         turn = get_active_subagent_context()
         if (
-            not context or not context.history or not turn or turn.depth or turn.background
+            not context or context.local_tool is not self or not context.history
+            or not turn or turn.depth or turn.background
             or not turn.owner or turn.owner.closed or turn.owner.session_id != context.history[0]
             or turn.engine is not context.engine or context.engine.get_local_tool(self.name) is not self
             or self.name not in turn.parent_profile.tools or not turn.permits(self.name)
@@ -77,7 +80,7 @@ class _HistoryTool(LocalTool):
 
         _validate(query, seq, before)
         key, revision = context.history
-        with context.engine.session_store._transaction() as db:
+        with context.engine.session_store.transaction() as db:
             row = db.execute("SELECT revision, next_seq FROM sessions WHERE id=?", (key,)).fetchone()
             if not row or row[0] != revision:
                 raise ToolError("会话已变更或删除，请重新加载")

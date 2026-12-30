@@ -269,6 +269,9 @@ def test_official_mcp_sdk_real_client_session_roundtrip_offline(
     with McpManager(home_dir=tmp_path, start_timeout=5.0, call_timeout=5.0) as mgr:
         schemas = mgr.list_tools()
         assert {s.name for s in schemas} == {"calc_calc_add", "calc_fail_me"}
+        addition = next(schema for schema in schemas if schema.name == "calc_calc_add")
+        assert addition.parameters["required"] == ["a", "b"]
+        assert set(addition.parameters["properties"]) == {"a", "b"}
         assert mgr.execute_tool("calc_calc_add", {"a": 19, "b": 23}) == "sum=42"
         assert mgr.execute_tool("calc_add", {"a": 2, "b": 3}) == "sum=5"
         with pytest.raises(ToolError, match="bad_calc_input"):
