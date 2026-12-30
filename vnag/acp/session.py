@@ -39,7 +39,7 @@ from ..profile import is_dynamic_prompt_profile, resolve_session_prompt
 from ..image import IMAGE_MAX_BYTES, inspect_image_bytes
 from ..window import WindowEngine
 from .config import (
-    _PLAN_READ_ONLY_TOOLS,
+    PLAN_READ_ONLY_TOOLS,
     DEFAULT_REASONING_VALUE,
     MODE_CONFIG_ID,
     MODEL_CONFIG_ID,
@@ -1072,7 +1072,7 @@ class AcpSession:
         is_read_only_local: bool = is_read_only_tool_call(self._session_engine, tool_call)
 
         # 只读声明不授予 Plan 权限，咨询和固定角色仍须在退出 Plan 后派发。
-        if self._mode == "plan" and (not is_read_only_local or tool_call.name not in _PLAN_READ_ONLY_TOOLS):
+        if self._mode == "plan" and (not is_read_only_local or tool_call.name not in PLAN_READ_ONLY_TOOLS):
             raise ToolError("当前处于 plan 只读规划模式，只能执行规划白名单内的工具")
 
         # 本地只读安全工具、技能读取与待办清单直接放行

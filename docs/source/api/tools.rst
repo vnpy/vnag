@@ -46,6 +46,8 @@ vnag.tools.interaction_tools
 vnag.tools.subagent_tools
 -------------------------
 
+兼容旧导入路径与自动发现锚点，核心委派运行时实现见 ``vnag.subagent``。
+
 .. automodule:: vnag.tools.subagent_tools
    :no-members:
 

@@ -8,10 +8,10 @@ import requests
 from ..local import LocalTool
 from ..object import ToolError
 from .helpers.web_search import (
-    _get_requests_proxies as _build_requests_proxies,
-    _LazyStringSetting,
+    LazyStringSetting,
     format_redirect_error,
     format_request_error,
+    get_requests_proxies as _build_requests_proxies,
     get_search_setting,
     normalize_deepseek_base_url,
     run_web_search,
@@ -34,7 +34,7 @@ _DEFAULT_SETTING: Final[dict[str, str]] = {
 }
 
 # 默认配置（首次执行网页抓取工具时按需只读加载，不在导入期写盘）
-_setting_store: _LazyStringSetting = _LazyStringSetting(SETTING_NAME, _DEFAULT_SETTING)
+_setting_store: LazyStringSetting = LazyStringSetting(SETTING_NAME, _DEFAULT_SETTING)
 setting: dict[str, str] = _setting_store.values
 
 

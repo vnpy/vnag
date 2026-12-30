@@ -9,7 +9,7 @@ from urllib.parse import unquote
 import uuid
 
 from ..constant import Role
-from ..gateway import redact_diagnostic_text
+from ..host.preview import sanitize_tool_mapping
 from ..object import Attachment
 from ..policy import PathPolicy
 from .qt import (
@@ -30,22 +30,7 @@ _NON_EXEC_OPEN_SUFFIXES: Final[frozenset[str]] = frozenset({
 })
 _LINE_ANCHOR_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$")
 
-# 工具参数脱敏敏感键、单行主参数优先级与展示字符上限
-_SENSITIVE_ARG_TOKENS: Final[tuple[str, ...]] = (
-    "api_key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "authorization",
-    "cookie",
-    "credential",
-    "private_key",
-    "access_key",
-    "session_key",
-    "webhook",
-)
+# 工具参数单行主参数优先级与展示字符上限
 _PRIMARY_ARG_KEYS: Final[tuple[str, ...]] = (
     "command",
     "path",
@@ -124,8 +109,8 @@ def format_tool_arguments(arguments: dict[str, Any] | None) -> tuple[str, str]:
     if not arguments:
         return "", ""
 
-    sanitized: Any = _sanitize_arg_value(arguments)
-    if not isinstance(sanitized, dict) or not sanitized:
+    sanitized: dict[str, Any] = sanitize_tool_mapping(arguments)
+    if not sanitized:
         return "", ""
 
     primary_key: str = ""
@@ -136,7 +121,7 @@ def format_tool_arguments(arguments: dict[str, Any] | None) -> tuple[str, str]:
 
     parts: list[str] = []
     if primary_key:
-        parts.append(_compact_scalar(sanitized[primary_key], limit=68))
+        parts.append(_compact_scalar(sanitized[primary_key], limit=68, raw_value=arguments.get(primary_key)))
         extras: list[str] = []
         for key, value in sanitized.items():
             if key == primary_key or value in (None, ""):
@@ -151,7 +136,7 @@ def format_tool_arguments(arguments: dict[str, Any] | None) -> tuple[str, str]:
     else:
         kv_parts: list[str] = []
         for key, value in list(sanitized.items())[:3]:
-            kv_parts.append(f"{key}={_compact_scalar(value, limit=28)}")
+            kv_parts.append(f"{key}={_compact_scalar(value, limit=28, raw_value=arguments.get(key))}")
         summary = ", ".join(kv_parts)
 
     if len(summary) > _MAX_SUMMARY_CHARS:
@@ -168,29 +153,13 @@ def format_tool_arguments(arguments: dict[str, Any] | None) -> tuple[str, str]:
     return summary, detail_json
 
 
-def _sanitize_arg_value(value: Any, *, key_name: str = "") -> Any:
-    """递归脱敏工具参数中的敏感键与凭据片段，防止密钥进入对话视图。"""
-    lowered_key: str = key_name.lower()
-    if lowered_key and any(token in lowered_key for token in _SENSITIVE_ARG_TOKENS):
-        return "***"
-    if isinstance(value, dict):
-        return {
-            str(k): _sanitize_arg_value(v, key_name=str(k))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_sanitize_arg_value(item) for item in value]
-    if isinstance(value, str):
-        return redact_diagnostic_text(value)
-    return value
-
-
-def _compact_scalar(value: Any, *, limit: int = 64) -> str:
-    """将单个参数值压缩为适合单行摘要展示的短文本。"""
+def _compact_scalar(value: Any, *, limit: int = 64, raw_value: Any = None) -> str:
+    """将单个参数值压缩为适合单行摘要展示的短文本；非敏感列表保留真实项数。"""
     if isinstance(value, str):
         cleaned: str = " ".join(value.split())
     elif isinstance(value, list):
-        cleaned = f"[{len(value)} 项]"
+        count: int = len(raw_value) if isinstance(raw_value, list | tuple) else len(value)
+        cleaned = f"[{count} 项]"
     elif isinstance(value, dict):
         cleaned = f"{{{len(value)} 项}}"
     else:

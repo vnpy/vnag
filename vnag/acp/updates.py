@@ -17,8 +17,15 @@ from typing import Any, Final
 from ..agent import TaskAgent
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
+from ..host.preview import (
+    EXIT_CODE_PATTERN,
+    PATCH_PATH_PATTERN,
+    SUBAGENT_PROGRESS_LABELS,
+    format_preview_value,
+    sanitize_tool_mapping,
+)
 from ..object import Delta, Message, Request, SubagentProgress, ToolCall, ToolResult, Usage
-from ..tools.subagent_tools import get_active_subagent_context
+from ..subagent import get_active_subagent_context
 from ..tracer import LogTracer
 from ..window import WindowEngine
 from .protocol import INTERNAL_ERROR, AcpRpcError
@@ -34,13 +41,6 @@ _HOST_INSTRUCTIONS_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\s*<t3_code_instructions>.*?</t3_code_instructions>\s*",
     re.DOTALL,
 )
-
-_SUBAGENT_PROGRESS_LABELS: Final[dict[str, str]] = {
-    "started": "子任务运行中",
-    "completed": "子任务已完成",
-    "failed": "子任务失败",
-    "cancelled": "子任务已取消",
-}
 
 _TOOL_KINDS: Final[dict[str, str]] = {
     "read": "read",
@@ -58,16 +58,6 @@ _TOOL_KINDS: Final[dict[str, str]] = {
     "write_todos": "think",
     "delegate": "think",
 }
-
-_PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
-    re.MULTILINE,
-)  # 提取 apply_patch 补丁头中的受影响路径
-_EXIT_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")  # 提取 run_shell 输出中的退出码标记
-_SENSITIVE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)",
-    re.IGNORECASE,
-)  # 审批 rawInput 脱敏用的敏感字段名匹配
 
 _MAX_TOOL_OUTPUT_CHARS: Final[int] = 16_000  # 单条 tool_call_update 回传文本上限
 _MAX_INPUT_STR_CHARS: Final[int] = 4_000  # rawInput 中单个字段字符串展示上限
@@ -93,7 +83,7 @@ def extract_tool_locations(
     if tool_name == "apply_patch":
         patch_text: Any = arguments.get("patch")
         if isinstance(patch_text, str):
-            for match in _PATCH_PATH_PATTERN.finditer(patch_text):
+            for match in PATCH_PATH_PATTERN.finditer(patch_text):
                 if resolved := _resolve_display_path(match.group(1), cwd):
                     paths.append(resolved)
     elif tool_name == "run_shell":
@@ -120,7 +110,7 @@ def describe_tool_call(
     match tool_name:
         case "run_shell":
             command: str = _preview_text(arguments.get("command", ""))
-            scope: str = str(arguments.get("cwd") or cwd.name or ".")
+            scope: str = _preview_text(arguments.get("cwd") or cwd.name or ".")
             return f"执行命令 (cwd={scope}): {command} [副作用: 进程执行/工作区变更]"
         case "write":
             target: str = _preview_text(arguments.get("path", ""))
@@ -160,8 +150,7 @@ def describe_tool_call(
 
 def sanitize_tool_input(arguments: Mapping[str, Any]) -> dict[str, Any]:
     """返回适合放入 ACP `rawInput` 的脱敏限长参数字典。"""
-    sanitized: Any = _sanitize_value(arguments, depth=0)
-    return sanitized if isinstance(sanitized, dict) else {}
+    return sanitize_tool_mapping(arguments, format_string=_truncate_input_text)
 
 
 def extract_default_title(prompt_text: str) -> str:
@@ -336,7 +325,7 @@ class RecoverySummary:
                 self._files[location["path"]] = None
         elif result.name == "run_shell":
             command = _preview_text(call.arguments.get("command", ""), max_len=60)
-            match = _EXIT_CODE_PATTERN.search(result.content)
+            match = EXIT_CODE_PATTERN.search(result.content)
             code = f"exit={match.group(1)}" if match else "done"
             self._checks.append(f"`{command}` ({code})")
         elif result.name == "write_todos":
@@ -490,7 +479,7 @@ class AcpTurnTracer(LogTracer):
             ):
                 return
 
-        label = _SUBAGENT_PROGRESS_LABELS[progress.status]
+        label = SUBAGENT_PROGRESS_LABELS[progress.status]
         route = _preview_text(f"{progress.gateway}/{progress.model}", max_len=48)
         title = f"{_preview_text(progress.name, max_len=32)} · {route} · {label}"
         if progress.elapsed_ms > 0:
@@ -590,36 +579,17 @@ def _resolve_display_path(raw: Any, cwd: Path) -> str | None:
 
 
 def _preview_text(value: Any, *, max_len: int = _MAX_TITLE_PREVIEW_CHARS) -> str:
-    """将单行预览文本脱敏并压缩空白后截断到指定长度。"""
-    text: str = " ".join(redact_diagnostic_text(str(value)).split())
+    """将单行预览文本脱敏并压缩空白后截断到指定长度，嵌套容器先做敏感键脱敏。"""
+    text: str = " ".join(format_preview_value(value).split())
     if len(text) <= max_len:
         return text
 
     return text[: max_len - 3] + "..."
 
 
-def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
-    """递归脱敏敏感键名与凭据文本并限制超长字符串，防止审批载荷泄露凭据或膨胀。"""
-    if depth >= 6:
-        return "..."
-
-    if isinstance(value, str):
-        cleaned: str = redact_diagnostic_text(value)
-        if len(cleaned) <= _MAX_INPUT_STR_CHARS:
-            return cleaned
-        return cleaned[: _MAX_INPUT_STR_CHARS - 3] + "..."
-
-    if isinstance(value, Mapping):
-        sanitized: dict[str, Any] = {}
-        for raw_key, raw_value in value.items():
-            key_str: str = str(raw_key)
-            if _SENSITIVE_KEY_PATTERN.search(key_str):
-                sanitized[key_str] = "***"
-            else:
-                sanitized[key_str] = _sanitize_value(raw_value, depth=depth + 1)
-        return sanitized
-
-    if isinstance(value, list):
-        return [_sanitize_value(item, depth=depth + 1) for item in value[:50]]
-
-    return value
+def _truncate_input_text(value: str) -> str:
+    """对 ACP `rawInput` 中的单个字符串字段执行凭据脱敏与限长。"""
+    cleaned: str = redact_diagnostic_text(value)
+    if len(cleaned) <= _MAX_INPUT_STR_CHARS:
+        return cleaned
+    return cleaned[: _MAX_INPUT_STR_CHARS - 3] + "..."

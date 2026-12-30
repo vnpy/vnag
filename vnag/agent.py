@@ -34,7 +34,9 @@ from .compaction import (
 from .constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role, WarningCode
 from .gateway import sanitize_diagnostic
 from .instructions import ProjectInstructions
-from .interaction import AskHandler, active_tool_context, get_cancel_check, use_ask_handler
+from .interaction import (
+    AskHandler, active_dispatching_call, active_tool_context, get_cancel_check, use_ask_handler,
+)
 from .local import LocalTool, is_async_callable
 from .object import (
     Attachment, Delta, Message, ModelInfo, Profile, Request, Response,
@@ -52,21 +54,17 @@ from .retry import MAX_TRANSIENT_RETRIES, compute_retry_delay, is_context_overfl
 from .skill import SkillManager, parse_skill_catalog
 from .spill import resolve_session_spill_dir, use_spill_dir
 from .task import TaskOwner
-from .tools.subagent_tools import (
-    DELEGATE_TOOL_NAME, ToolDirectory, _progress_scope, _run_role, _tool_scope,
+from .subagent import (
+    DELEGATE_TOOL_NAME, ToolDirectory,
     collect_child_stream as collect_child_stream,
-    commit_task_notice, is_task_notice, task_notice, wait_for_tool_cleanup,
+    commit_task_notice, is_task_notice, progress_scope, run_role, task_notice, tool_scope,
+    wait_for_tool_cleanup,
 )
 from .storage import SessionLease
 from .tracer import LogTracer, remove_file_sink
 
 if TYPE_CHECKING:
     from .engine import AgentEngine
-
-# 宿主可在审批期间自行调用工具，只有待分发的原始调用受本轮绑定约束。
-_dispatching_call: contextvars.ContextVar[tuple[ToolCall, "TaskAgent"] | None] = contextvars.ContextVar(
-    "vnag_dispatching_call", default=None,
-)
 
 type ToolApproveCallback = Callable[[ToolCall], bool]
 # 模型能力元数据缓存，键序：(生效网关标识, 模型 ID, 是否允许触发 list_models 在线发现)
@@ -449,7 +447,7 @@ class TaskAgent:
             tool_schemas = directory.schemas
             allowed_tools = tuple(directory.bindings)
             # 绑定本轮所有工具（不仅限于子代理）共用的取消信号、路径策略与授权复核上下文。
-            tool_scope = _tool_scope(
+            turn_scope = tool_scope(
                 self, self._path_policy, turn_cancel, allowed_tools,
                 bindings=directory.bindings, owner=self._task_owner,
             )
@@ -585,7 +583,7 @@ class TaskAgent:
                             self._record_tool_start(pending_tools, index)
 
                             # 先查权限，再按需询问宿主。工具上下文只在审批和执行时生效。
-                            with tool_scope():
+                            with turn_scope():
                                 access_error, is_protocol_error = self._evaluate_tool_access(tool_call, allowed_tools)
                                 denied: ToolResult | None = access_error or self._check_approval(tool_call)
 
@@ -604,7 +602,7 @@ class TaskAgent:
                         calls_to_run = [
                             (index, call) for index, call in execution_group if pending_tools.results[index] is None
                         ]
-                        with tool_scope():
+                        with turn_scope():
                             self._execute_tool_batch(calls_to_run, pending_tools, allowed_tools=allowed_tools)
 
                         if self._is_turn_aborted(turn_cancel):
@@ -1826,10 +1824,10 @@ class TaskAgent:
         if denied is not None:
             return denied
 
-        token = _dispatching_call.set((tool_call, self))
+        token = active_dispatching_call.set((tool_call, self))
         try:
             context = active_tool_context.get()
-            scope = nullcontext if context else _tool_scope(
+            scope = nullcontext if context else tool_scope(
                 self, self._path_policy, cancel_event or self._cancel_event, allowed_tools,
             )
             with (
@@ -1850,7 +1848,7 @@ class TaskAgent:
             msg: str = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}")
             return ToolResult(id=tool_call.id, name=tool_call.name, content=msg, is_error=True)
         finally:
-            _dispatching_call.reset(token)
+            active_dispatching_call.reset(token)
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """查询当前 profile 声明的工具 Schema 列表（启用技能时追加去重后的 get_skill）。"""
@@ -1972,7 +1970,7 @@ class TaskAgent:
         if run is None:
             return self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=cancel)
 
-        with _progress_scope(run):
+        with progress_scope(run):
             result = self._execute_tool(call, allowed_tools=allowed_tools, cancel_event=cancel)
         run.finish(failed=result.is_error, cancelled=cancel.is_set())
         return result
@@ -2108,4 +2106,4 @@ class AgentTool(LocalTool):
         validate_path_policy(path_policy)
         if not isinstance(task, str) or not task.strip():
             raise ToolError("固定角色需要非空字符串 task")
-        return _run_role(self, task, path_policy)
+        return run_role(self, task, path_policy)

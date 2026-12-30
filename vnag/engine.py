@@ -9,9 +9,11 @@ import threading
 from typing import Self
 from weakref import WeakValueDictionary
 
-from .agent import AgentTool, TaskAgent, ToolApproveCallback, _dispatching_call
+from .agent import AgentTool, TaskAgent, ToolApproveCallback
 from .gateway import BaseGateway, sanitize_diagnostic
-from .interaction import AskHandler, ToolContext, active_tool_context, get_cancel_check, use_tool_context
+from .interaction import (
+    AskHandler, ToolContext, active_dispatching_call, active_tool_context, get_cancel_check, use_tool_context,
+)
 from .local import RESERVED_TOOL_NAMES, LocalManager, LocalTool
 from .mcp import McpManager, McpServerConfig
 from .object import (
@@ -27,7 +29,7 @@ from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import SessionLease, SessionStore, session_to_meta, validate_profile_name
 from .task import TaskManager as TaskManager, TaskReport as TaskReport
-from .tools.subagent_tools import TASK_TOOLS, try_submit_background
+from .subagent import TASK_TOOLS, try_submit_background
 from .tracer import remove_file_sink
 from .utility import resolve_home_dir, use_home_dir, write_text_atomic
 
@@ -647,7 +649,7 @@ class AgentEngine:
         """复核本地绑定，并将显式策略与包含本会话溢写目录的执行策略分开传递。"""
         # 本地工具注册后不能换绑。在选定本地分支后核对，避免新工具接手旧 MCP 调用。
         turn = active_tool_context.get()
-        dispatch = _dispatching_call.get()
+        dispatch = active_dispatching_call.get()
         agent = dispatch[1] if dispatch and dispatch[0] is call else None
         local = self.get_local_tool(call.name)
         history = None

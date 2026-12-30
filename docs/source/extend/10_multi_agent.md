@@ -213,8 +213,8 @@ limit=10
 | 符号 | 位置 | 看什么 |
 | :--- | :--- | :--- |
 | `AgentTool` | `vnag/agent.py` | 固定角色的注册与同步调用入口 |
-| `delegate`、`list_models` | `vnag/tools/subagent_tools.py` | 咨询路由与模型发现 |
-| `SubagentContext`、`collect_child_stream` | `vnag/tools/subagent_tools.py` | 轮次上下文、工具权限复核与子会话结果收集 |
+| `delegate`、`list_models` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 咨询路由与模型发现 |
+| `SubagentContext`、`collect_child_stream` | `vnag/subagent.py` | 轮次上下文、工具权限复核与子会话结果收集 |
 | `SubagentProgress` | `vnag/object.py` | 子任务进度对象 |
 | `SubagentRun`、`SubagentReporter` | `vnag/progress.py` | 子会话计时与用量统计，父流按进度到达顺序通知宿主 |
 | `TaskManager`、`TaskReport` | `vnag/task.py` | 后台任务准入、取消及完成通知，宿主仍从 `vnag.engine` 导入 |

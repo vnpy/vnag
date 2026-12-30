@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
+    from .agent import TaskAgent
     from .engine import AgentEngine
     from .local import LocalTool
+    from .object import ToolCall
     from .policy import PathPolicy
 
 
@@ -25,6 +27,12 @@ class ToolContext:
 
 
 active_tool_context: ContextVar[ToolContext | None] = ContextVar("vnag_tool_context", default=None)
+
+# 宿主可在审批期间自行调用工具，只有待分发的原始调用受本轮绑定约束。
+active_dispatching_call: ContextVar[tuple["ToolCall", "TaskAgent"] | None] = ContextVar(
+    "vnag_dispatching_call",
+    default=None,
+)
 
 
 def get_cancel_check() -> Callable[[], bool] | None:

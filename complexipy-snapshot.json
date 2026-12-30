@@ -334,8 +334,8 @@
     ]
   },
   {
-    "path": "vnag/tools/subagent_tools.py",
-    "file_name": "subagent_tools.py",
+    "path": "vnag/subagent.py",
+    "file_name": "subagent.py",
     "functions": [
       {
         "name": "_resolve_child_route",
@@ -471,7 +471,7 @@
       },
       {
         "name": "format_tool_arguments",
-        "complexity": 28
+        "complexity": 27
       },
       {
         "name": "HistoryPage::acceptNavigationRequest",
@@ -620,7 +620,7 @@
     "file_name": "web_search.py",
     "functions": [
       {
-        "name": "_LazyStringSetting::get",
+        "name": "LazyStringSetting::get",
         "complexity": 18
       }
     ]

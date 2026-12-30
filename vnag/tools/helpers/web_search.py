@@ -53,7 +53,7 @@ _REQUEST_ERROR_HINTS: Final[tuple[tuple[type[Exception], str | None, str], ...]]
 type _Normalizer = Callable[[dict[str, Any], int], list[dict[str, Any]]]
 
 
-class _LazyStringSetting:
+class LazyStringSetting:
     """按需只读加载的字符串配置缓存；隔离上下文不共享全局状态，锁仅包裹内存操作。"""
 
     def __init__(self, filename: str, defaults: Mapping[str, str]) -> None:
@@ -93,7 +93,7 @@ class _LazyStringSetting:
 
 
 # 默认配置（首次执行搜索时按需只读加载，不在导入期写盘）
-_setting_store: _LazyStringSetting = _LazyStringSetting(SETTING_NAME, _DEFAULT_SETTING)
+_setting_store: LazyStringSetting = LazyStringSetting(SETTING_NAME, _DEFAULT_SETTING)
 setting: dict[str, str] = _setting_store.values
 
 
@@ -107,7 +107,7 @@ def get_search_setting() -> dict[str, str]:
     return _get_setting()
 
 
-def _get_requests_proxies(
+def get_requests_proxies(
     config: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
     """将搜索代理配置转换为 requests 可接受的 proxies 参数。"""
@@ -181,7 +181,7 @@ def _request_search_json(
     """发送搜索 HTTP 请求并校验顶层 JSON 对象，受控脱敏全部网络与解析异常。"""
     request_kwargs: dict[str, Any] = {
         "timeout": timeout,
-        "proxies": _get_requests_proxies(config),
+        "proxies": get_requests_proxies(config),
     }
     if headers is not None:
         request_kwargs["headers"] = headers

@@ -689,7 +689,7 @@ def test_search_response_json_error_hides_private_details(tmp_path: Path) -> Non
 
 
 def test_search_config_cache_respects_runtime_home_and_memory_overrides(tmp_path: Path) -> None:
-    store = _search._LazyStringSetting("tool_search.json", {"proxy": "", "jina_key": ""})
+    store = _search.LazyStringSetting("tool_search.json", {"proxy": "", "jina_key": ""})
     store.values["proxy"] = "in-memory"
     with patch.object(_search, "load_json", return_value={"proxy": "disk", "jina_key": None}) as load:
         snapshot = store.get()

@@ -14,7 +14,8 @@ from ..interaction import AskHandler
 from ..object import SubagentProgressCallback
 from ..policy import PathPolicy
 from ..tracer import LogTracer
-from .worker import InteractionGate, TuiTurnTracer, WorkerEvent
+from .events import WorkerEvent
+from .worker import InteractionGate, TuiTurnTracer
 
 
 class BackgroundTaskFinished(Message):

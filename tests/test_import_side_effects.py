@@ -132,9 +132,15 @@ import vnag.spill
 import vnag.storage
 import vnag.profile
 import vnag.compaction
+import vnag.subagent
 import vnag.agent
 import vnag.engine
+import vnag.window
 import vnag.gateways
+import vnag.host.preview
+
+# 导入全部核心模块、网关注册表与宿主预览模块时，不应加载内置工具包。
+assert "vnag.tools" not in sys.modules
 
 # 兼容属性读取与网关名称查询也必须保持零写盘、零模块加载
 working_dir = str(vnag.utility.WORKING_DIR)
@@ -381,12 +387,12 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
     with utility.use_home_dir(home_a):
         assert utility.TEMP_DIR == home_a.resolve()
         assert _search.get_auto_providers("") == ["serper", "jina"]
-        assert _search._get_requests_proxies() is None
+        assert _search.get_requests_proxies() is None
         assert web_tools._get_requests_proxies() is None
     with utility.use_home_dir(home_b):
         assert utility.TEMP_DIR == home_b.resolve()
         assert _search.get_auto_providers("") == ["bocha", "jina"]
-        assert _search._get_requests_proxies() == {
+        assert _search.get_requests_proxies() == {
             "http": "http://127.0.0.1:10002",
             "https": "http://127.0.0.1:10002",
         }

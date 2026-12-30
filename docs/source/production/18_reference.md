@@ -49,8 +49,8 @@
 | `web_fetch` | `vnag/tools/web_tools.py` | 是 | 无 | 经 Jina Reader 抓取网页并转为 Markdown |
 | `write_todos` | `vnag/tools/todo_tools.py` | 否 | 无 | 声明式覆盖当前任务的待办列表 |
 | `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问，需要宿主提供 `ask_handler` |
-| `delegate` | `vnag/tools/subagent_tools.py` | 是 | 继承父会话 | 自由咨询可并发，固定角色按实际目标串行执行 |
-| `list_models` | `vnag/tools/subagent_tools.py` | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
+| `delegate` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 是 | 继承父会话 | 自由咨询可并发，固定角色按实际目标串行执行 |
+| `list_models` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
 
 表中的并发标记描述前台执行。`delegate` 选中固定角色时沿用角色的串行声明。配置 `TaskManager` 后，顶层会话可以传 `background=true` 提交独立任务，同一工作区的后台写任务互斥。
 

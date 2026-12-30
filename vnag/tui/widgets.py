@@ -12,7 +12,7 @@ from textual.message import Message
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 from textual.widgets._markdown import MarkdownStream
 
-from .cards import ToolCardFinished, ToolCardProgress
+from .events import ToolCardFinished, ToolCardProgress
 from .status import format_duration
 
 # 提示块可附加的视觉级别 CSS 类集合

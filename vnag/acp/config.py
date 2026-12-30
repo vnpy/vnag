@@ -51,7 +51,7 @@ type _ConfigOption = dict[str, Any]
 type _ModelChoiceMap = dict[str, tuple[str, str]]  # option value -> (gateway_name, model_id)
 
 # Plan 只读规划模式下允许保留的本地只读、技能与规划工具集合
-_PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
+PLAN_READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset({
     "read",
     "read_image",
     "glob",

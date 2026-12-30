@@ -16,7 +16,7 @@ from ..gateway import has_secret_value, redact_diagnostic_text
 from ..interaction import active_tool_context
 from ..local import LocalTool
 from ..object import Message, ToolCall, ToolError
-from .subagent_tools import get_active_subagent_context
+from ..subagent import get_active_subagent_context
 
 
 # 按已提交序号倒序扫描。单行过大直接跳过，累计预算耗尽则留给下页。

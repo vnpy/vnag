@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 
 from vnag.agent import AgentTool, TaskAgent, ToolApproveCallback
-from vnag.cli.tasks import background_approval, handle_task_command, task_notice_text
+from vnag.host.tasks import background_approval, handle_task_command, task_notice_text
 from vnag.constant import FinishReason, Role
 from vnag.engine import AgentEngine, TaskManager, TaskReport
 from vnag.gateway import BaseGateway

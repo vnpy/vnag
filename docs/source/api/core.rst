@@ -78,6 +78,36 @@ vnag.agent
    :members:
    :show-inheritance:
 
+vnag.subagent
+~~~~~~~~~~~~~
+
+.. automodule:: vnag.subagent
+   :no-members:
+
+.. autoclass:: vnag.subagent.SubagentContext
+   :show-inheritance:
+
+.. autoclass:: vnag.subagent.ChildStreamResult
+   :show-inheritance:
+
+.. autofunction:: vnag.subagent.get_active_subagent_context
+
+.. autofunction:: vnag.subagent.use_subagent_context
+
+.. autofunction:: vnag.subagent.collect_child_stream
+
+vnag.window
+~~~~~~~~~~~
+
+.. automodule:: vnag.window
+   :no-members:
+
+.. autoclass:: vnag.window.WindowAgent
+   :show-inheritance:
+
+.. autoclass:: vnag.window.WindowEngine
+   :show-inheritance:
+
 vnag.profile
 ~~~~~~~~~~~~
 
@@ -132,6 +162,7 @@ vnag.interaction
 
 .. automodule:: vnag.interaction
    :members:
+   :exclude-members: active_dispatching_call
    :show-inheritance:
 
 vnag.mcp

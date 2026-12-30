@@ -476,7 +476,7 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
 def test_tui_delegate_progress_updates_own_card_and_restores_callback(tmp_path: Path) -> None:
     pytest.importorskip("textual")
     from vnag.tui.app import VnagApp, _WorkerEventMessage
-    from vnag.tui.cards import ToolCardProgress
+    from vnag.tui.events import ToolCardProgress
     from vnag.tui.widgets import ComposerArea, ToolCard
 
     workspace = tmp_path / "ws"

@@ -74,11 +74,10 @@ from .widgets import (
     UserMessageWidget,
     update_tool_card,
 )
-from .worker import (
+from .events import (
     ApproveRequested,
     AskUserRequested,
     CompactFinished,
-    InteractionGate,
     SteerInjected,
     StepUsageReported,
     StreamTextChunk,
@@ -87,12 +86,15 @@ from .worker import (
     ToolCardFinished,
     ToolCardProgress,
     ToolCardStarted,
-    TuiPermissionMode,
     TurnFinished,
     TurnNotice,
-    TurnRunner,
     TurnUsageDelta,
     WorkerEvent,
+)
+from .worker import (
+    InteractionGate,
+    TuiPermissionMode,
+    TurnRunner,
 )
 
 # 推理强度档位对应的输入框边框 CSS 类

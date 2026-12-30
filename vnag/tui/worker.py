@@ -3,11 +3,9 @@
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from contextlib import suppress
-from dataclasses import dataclass
 import difflib
 import json
 from pathlib import Path
-import re
 import threading
 import time
 from typing import Any, Final, Literal
@@ -16,6 +14,13 @@ from ..agent import TaskAgent
 from ..host.bootstrap import (
     is_read_only_tool_call,
     is_workspace_edit_tool_call,
+)
+from ..host.preview import (
+    EXIT_CODE_PATTERN,
+    PATCH_PATH_PATTERN,
+    SUBAGENT_PROGRESS_LABELS,
+    format_preview_value,
+    sanitize_tool_mapping,
 )
 from ..host.tasks import background_approval
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
@@ -29,30 +34,28 @@ from ..policy import (
     matches_workspace_policy,
 )
 from ..tracer import LogTracer
-from .cards import ToolCardFinished as ToolCardFinished, ToolCardProgress, ToolCardStarted as ToolCardStarted
+from .events import (
+    ApproveRequested as ApproveRequested,
+    AskUserRequested as AskUserRequested,
+    CompactFinished as CompactFinished,
+    SteerInjected as SteerInjected,
+    StepUsageReported as StepUsageReported,
+    StreamTextChunk as StreamTextChunk,
+    TitleFinished as TitleFinished,
+    TodosUpdated as TodosUpdated,
+    ToolCardFinished as ToolCardFinished,
+    ToolCardProgress as ToolCardProgress,
+    ToolCardStarted as ToolCardStarted,
+    TurnFinished as TurnFinished,
+    TurnNotice as TurnNotice,
+    TurnUsageDelta as TurnUsageDelta,
+    WorkerEvent as WorkerEvent,
+)
 
 ApproveDecision = Literal["allow_once", "allow_always", "deny", "deny_always"]
 TuiPermissionMode = PermissionMode
 
 type _ToolKey = tuple[str, str]  # (tool_call.id, tool_call.name)
-
-_SUBAGENT_PROGRESS_LABELS: Final[dict[str, str]] = {
-    "started": "子任务运行中",
-    "completed": "子任务已完成",
-    "failed": "子任务失败",
-    "cancelled": "子任务已取消",
-}
-
-# 工具参数脱敏与摘要解析正则
-_SENSITIVE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)",
-    re.IGNORECASE,
-)
-_EXIT_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")
-_PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
-    re.MULTILINE,
-)
 
 # 预览截断与高频流式合帧阈值
 _MAX_INPUT_PREVIEW_CHARS: Final[int] = 6_000  # 工具输入/Diff 预览保留正文字符数（超长时追加截断提示）
@@ -64,144 +67,12 @@ _AUTO_TITLE_MIN_MESSAGES: Final[int] = 3  # 默认名称会话触发自动命名
 _AUTO_TITLE_MAX_CHARS: Final[int] = 12  # 向模型请求生成的目标标题长度（提示词软约束）
 
 
-# --- 跨线程只读事件载荷（工作线程投递，UI 线程消费） ---
-
-
-@dataclass(frozen=True, slots=True)
-class StreamTextChunk:
-    """合并后的流式文本或思考增量。"""
-
-    turn_id: int
-    kind: Literal["thinking", "content"]
-    text: str
-
-
-@dataclass(frozen=True, slots=True)
-class TodosUpdated:
-    """`write_todos` 成功执行后的最新声明式待办列表快照。"""
-
-    turn_id: int
-    items: tuple[tuple[str, str], ...]  # ((content, status), ...)
-
-
-@dataclass(frozen=True, slots=True)
-class StepUsageReported:
-    """单步推理完成后的上下文窗口占用与缓存命中快照。"""
-
-    turn_id: int
-    context_tokens: int
-    cache_read_tokens: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class TurnUsageDelta:
-    """流式增量 Token 用量（来自 `Delta.usage`，不重复统计）。"""
-
-    turn_id: int
-    usage: Usage
-
-
-@dataclass(frozen=True, slots=True)
-class TurnNotice:
-    """单轮过程中的结构化告警或错误提示。"""
-
-    turn_id: int
-    level: Literal["info", "warning", "error"]
-    message: str
-    code: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class SteerInjected:
-    """轮中转向消息已写入历史的通知。"""
-
-    turn_id: int
-    content: str
-    attachment_count: int = 0
-    remaining: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class ApproveRequested:
-    """工具审批请求（工作线程已阻塞等待对应 `request_id` Future）。"""
-
-    turn_id: int
-    request_id: str
-    tool_name: str
-    summary: str
-    input_preview: str
-    is_diff: bool
-
-
-@dataclass(frozen=True, slots=True)
-class AskUserRequested:
-    """`ask_user` 提问请求（工作线程已阻塞等待对应 `request_id` Future）。"""
-
-    turn_id: int
-    request_id: str
-    payload: AskPayload
-
-
-@dataclass(frozen=True, slots=True)
-class TurnFinished:
-    """单轮对话彻底结束并落盘后的收尾通知。"""
-
-    turn_id: int
-    aborted: bool
-    failed: bool
-    title: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class CompactFinished:
-    """后台手动压缩完成事件。"""
-
-    turn_id: int
-    compacted: bool
-    warning: str | None
-    usage: Usage
-
-
-@dataclass(frozen=True, slots=True)
-class TitleFinished:
-    """后台手动生成标题完成事件。"""
-
-    turn_id: int
-    title: str
-    error: str | None = None
-
-
-type WorkerEvent = (
-    StreamTextChunk
-    | ToolCardStarted
-    | ToolCardFinished
-    | ToolCardProgress
-    | TodosUpdated
-    | StepUsageReported
-    | TurnUsageDelta
-    | TurnNotice
-    | SteerInjected
-    | ApproveRequested
-    | AskUserRequested
-    | TurnFinished
-    | CompactFinished
-    | TitleFinished
-)
-
-
 # --- 工具参数脱敏、摘要与拟议 Diff 格式化 ---
 
 
 def sanitize_tool_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
     """对工具参数字典执行递归敏感键脱敏（含嵌套列表与字典），避免泄露凭据。"""
-    cleaned: dict[str, Any] = {}
-    for key, value in arguments.items():
-        key_text: str = str(key)
-        if _SENSITIVE_KEY_PATTERN.search(key_text):
-            cleaned[key_text] = "***"
-        else:
-            cleaned[key_text] = _sanitize_value(value)
-    return cleaned
+    return sanitize_tool_mapping(arguments, format_string=_truncate_arg_text)
 
 
 def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Path) -> str:
@@ -221,7 +92,7 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
             if isinstance(patch_text, str):
                 files: list[str] = [
                     _display_path(match.group(1), cwd)
-                    for match in _PATCH_PATH_PATTERN.finditer(patch_text)
+                    for match in PATCH_PATH_PATTERN.finditer(patch_text)
                 ]
                 if files:
                     unique_files: list[str] = list(dict.fromkeys(files))
@@ -230,7 +101,7 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
                     return _preview_one_line(shown + extra)
             return "补丁变更"
         case "glob" | "grep":
-            pattern: str = str(arguments.get("pattern", ""))
+            pattern: str = format_preview_value(arguments.get("pattern", ""))
             path: str = _display_path(arguments.get("path", ""), cwd)
             return _preview_one_line(f"{pattern} ({path})" if path else pattern)
         case "web_search":
@@ -238,10 +109,11 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
         case "web_fetch":
             return _preview_one_line(arguments.get("url", ""))
         case "delegate":
-            return _preview_one_line(
-                f"{arguments.get('agent') or arguments.get('model') or arguments.get('gateway') or 'delegate'}: "
-                f"{arguments.get('task', '')}"
+            role_text: str = format_preview_value(
+                arguments.get("agent") or arguments.get("model") or arguments.get("gateway") or "delegate"
             )
+            task_text: str = format_preview_value(arguments.get("task", ""))
+            return _preview_one_line(f"{role_text}: {task_text}")
         case "list_models":
             return _preview_one_line(arguments.get("gateway") or "已注册网关")
         case _:
@@ -249,13 +121,14 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
                 return ""
             safe_args: dict[str, Any] = sanitize_tool_arguments(arguments)
             first_key: str = next(iter(safe_args))
-            return _preview_one_line(f"{first_key}={safe_args[first_key]}")
+            first_value: str = format_preview_value(safe_args[first_key], format_string=_truncate_arg_text)
+            return _preview_one_line(f"{first_key}={first_value}")
 
 
 def summarize_tool_result(tool_name: str, result: ToolResult) -> str:
     """从工具执行结果中提取紧凑状态尾标（如 `run_shell` 退出码）。"""
     if tool_name == "run_shell":
-        match = _EXIT_CODE_PATTERN.search(result.content)
+        match = EXIT_CODE_PATTERN.search(result.content)
         if match:
             return f"[exit={match.group(1)}]"
     return ""
@@ -276,18 +149,9 @@ def build_tool_card_input(
             count_diff_changes(raw_diff),
         )
 
-    match tool_call.name:
-        case "run_shell":
-            command: str = str(args.get("command", ""))
-            scope: str = _display_path(args.get("cwd", ""), cwd)
-            header: str = f"$ {command}" if not scope else f"[{scope}] $ {command}"
-            return _truncate_block(header, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
-        case "write":
-            target: str = _display_path(args.get("path", ""), cwd)
-            content: Any = args.get("content")
-            body: str = str(content) if isinstance(content, str) else ""
-            preview: str = f"文件: {target} ({len(body)} 字符)\n\n{body}"
-            return _truncate_block(preview, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
+    special_preview: str | None = _format_special_tool_input(tool_call.name, args, cwd=cwd)
+    if special_preview is not None:
+        return _truncate_block(special_preview, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
 
     safe_args: dict[str, Any] = sanitize_tool_arguments(args)
     if not safe_args:
@@ -295,6 +159,28 @@ def build_tool_card_input(
 
     formatted: str = json.dumps(safe_args, ensure_ascii=False, indent=2)
     return _truncate_block(formatted, max_chars=_MAX_INPUT_PREVIEW_CHARS), False, None
+
+
+def _format_special_tool_input(tool_name: str, args: Mapping[str, Any], *, cwd: Path) -> str | None:
+    """为 `run_shell` 与 `write` 构造专用输入预览；字段类型不符时返回 None 回退到脱敏 JSON。"""
+    if tool_name == "run_shell":
+        command: Any = args.get("command", "")
+        raw_cwd: Any = args.get("cwd", "")
+        if not isinstance(command, str) or not isinstance(raw_cwd, str | None):
+            return None
+        scope: str = _display_path(raw_cwd or "", cwd)
+        return f"$ {command}" if not scope else f"[{scope}] $ {command}"
+
+    if tool_name == "write":
+        raw_path: Any = args.get("path", "")
+        content: Any = args.get("content", "")
+        if not isinstance(raw_path, str) or not isinstance(content, str | None):
+            return None
+        target: str = _display_path(raw_path, cwd)
+        body: str = content or ""
+        return f"文件: {target} ({len(body)} 字符)\n\n{body}"
+
+    return None
 
 
 def format_tool_card_input(tool_call: ToolCall, *, cwd: Path) -> tuple[str, bool]:
@@ -506,7 +392,7 @@ class TuiTurnTracer(LogTracer):
             if progress.session_id != self.session_id or card_id not in self._active_ids.get(key, ()):
                 return
 
-        summary = _SUBAGENT_PROGRESS_LABELS[progress.status]
+        summary = SUBAGENT_PROGRESS_LABELS[progress.status]
         self._safe_post(ToolCardProgress(turn_id, card_id, summary, progress.elapsed_ms / 1000))
 
     def on_tool_end(self, result: ToolResult) -> None:
@@ -1189,8 +1075,9 @@ def _build_raw_tool_diff(tool_call: ToolCall, *, cwd: Path) -> str | None:
     if tool_call.name == "edit":
         old_str: Any = args.get("old_string")
         new_str: Any = args.get("new_string")
-        if isinstance(old_str, str) and isinstance(new_str, str):
-            target: str = _display_path(args.get("path", "file"), cwd) or "file"
+        raw_path: Any = args.get("path", "file")
+        if isinstance(old_str, str) and isinstance(new_str, str) and isinstance(raw_path, str):
+            target: str = _display_path(raw_path, cwd) or "file"
             diff_lines: list[str] = list(
                 difflib.unified_diff(
                     old_str.splitlines(),
@@ -1215,9 +1102,8 @@ def _build_raw_tool_diff(tool_call: ToolCall, *, cwd: Path) -> str | None:
 
 
 def _preview_one_line(value: Any, *, max_len: int = _MAX_SUMMARY_CHARS) -> str:
-    """将任意值折叠为脱敏的单行摘要。"""
-    text: str = " ".join(str(value or "").split())
-    redacted: str = redact_diagnostic_text(text)
+    """将任意值折叠为脱敏的单行摘要，嵌套容器先做敏感键脱敏。"""
+    redacted: str = " ".join(format_preview_value(value).split())
     if len(redacted) <= max_len:
         return redacted
     return redacted[: max_len - 1] + "…"
@@ -1232,20 +1118,17 @@ def _truncate_block(text: str, *, max_chars: int) -> str:
     return f"{redacted[:max_chars]}\n... (已截断 {omitted} 字符)"
 
 
-def _sanitize_value(value: Any) -> Any:
-    """递归对嵌套字典、列表与字符串值执行敏感键与令牌脱敏。"""
-    if isinstance(value, Mapping):
-        return sanitize_tool_arguments(value)
-    if isinstance(value, list | tuple):
-        return [_sanitize_value(item) for item in value]
-    if isinstance(value, str):
-        return _truncate_block(value, max_chars=_MAX_ARG_VALUE_CHARS)
-    return value
+def _truncate_arg_text(value: str) -> str:
+    """对工具参数中的单个字符串值执行凭据脱敏与限长。"""
+    return _truncate_block(value, max_chars=_MAX_ARG_VALUE_CHARS)
 
 
 def _display_path(raw: Any, cwd: Path) -> str:
-    """尽量将路径格式化为相对 cwd 的简洁路径。"""
-    text: str = str(raw or "").strip()
+    """尽量将路径格式化为相对 cwd 的简洁路径；非字符串值退回脱敏预览。"""
+    if not isinstance(raw, str):
+        return format_preview_value(raw)
+
+    text: str = raw.strip()
     if not text:
         return ""
 
