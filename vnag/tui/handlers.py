@@ -28,7 +28,7 @@ from .commands import (
     format_help_text,
     parse_slash_command,
 )
-from .history import detect_git_branch, export_session_markdown
+from .history import export_session_markdown
 from .modals import PickerModal, PickerOption
 from .status import ActivityBar
 from .worker import TuiPermissionMode
@@ -499,8 +499,8 @@ async def _cmd_reload(app: "VnagApp", arg: str) -> None:
         if app._shutting_down:
             return
 
-        app._git_branch = detect_git_branch(app.cwd)
-        app._refresh_hud()
+        app._refresh_after_skill_reload()
+
         preview: str = (
             f"（{', '.join(names[:_MAX_RELOAD_SKILL_PREVIEW])}"
             f"{'…' if len(names) > _MAX_RELOAD_SKILL_PREVIEW else ''}）"

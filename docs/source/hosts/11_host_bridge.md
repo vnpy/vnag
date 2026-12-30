@@ -20,10 +20,12 @@
 ```{literalinclude} ../../../vnag/cli/runner.py
 :language: python
 :pyobject: run_headless_agent
-:start-at: "for delta in agent.stream(prompt):"
+:start-at: "for delta in agent.stream(prompt, user_input=True):"
 :end-before: "except Exception as exc:"
 :dedent:
 ```
+
+`user_input=True` 表示本轮来自用户，可识别开头的 [技能点名](../extend/09_mcp_skills.md)。宿主自动生成的内容、委派任务和历史重放应保留默认值。
 
 ## 原理：宿主的 5 件事
 

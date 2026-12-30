@@ -1,5 +1,6 @@
 """PySide6 一体式 820px 中轴圆角消息输入卡片、组合模型选择器与 `@` / `/` 补全浮层。"""
 
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,10 @@ from .style import COLOR_PRIMARY_FG, COLOR_TEXT_SECONDARY, create_vector_icon
 
 # 与 WebEngine 820px 正文阅读列对齐的卡片最大宽度
 COMPOSER_BASE_MAX_WIDTH: Final[int] = 820
+
+# 斜杠与路径候选共用一个弹窗，技能简介留出名称和标签的显示空间。
+_MAX_COMPLETION_ITEMS: Final[int] = 12
+_MAX_SKILL_DESCRIPTION_CHARS: Final[int] = 36
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,39 +613,43 @@ def invoke_slash_completion(
     commands: list[tuple[str, str]],
     skills: list[tuple[str, str]],
 ) -> list[CompletionEntry]:
-    """根据输入框首行 `/` 前缀生成命令与技能补全候选条目（纯函数便于单测）。"""
-    prefix: str = text[:cursor_pos]
-    if "\n" in prefix or not prefix.startswith("/") or " " in prefix:
+    """按输入框首词筛选命令和技能。命令优先，选择技能后可继续填写问题。"""
+    prefix = text[:cursor_pos]
+    if not prefix.startswith("/") or any(char.isspace() for char in prefix):
         return []
-    needle: str = prefix[1:].lower()
+
+    needle = prefix[1:].lower()
+    command_names = {command.lower() for command, _ in commands}
     results: list[CompletionEntry] = []
-    for cmd, desc in commands:
-        cmd_body: str = cmd.lstrip("/").lower()
-        if not needle or needle in cmd_body:
-            results.append(
-                CompletionEntry(
-                    kind="command",
-                    label=cmd,
-                    detail=desc,
-                    insert_text=cmd,
-                    replace_start=0,
-                    replace_end=cursor_pos,
-                )
-            )
-    for skill_name, skill_desc in skills:
-        if not needle or needle in skill_name.lower():
-            short_desc: str = skill_desc.strip().splitlines()[0][:36] if skill_desc else "内置/本地技能"
-            results.append(
-                CompletionEntry(
-                    kind="skill",
-                    label=f"/{skill_name}",
-                    detail=f"[技能] {short_desc}",
-                    insert_text=f"请使用 {skill_name} 技能：",
-                    replace_start=0,
-                    replace_end=cursor_pos,
-                )
-            )
-    return results[:12]
+    for command, description in commands:
+        if needle not in command.lstrip("/").lower():
+            continue
+
+        results.append(CompletionEntry(
+            kind="command",
+            label=command,
+            detail=description,
+            insert_text=command,
+            replace_start=0,
+            replace_end=cursor_pos,
+        ))
+
+    for name, description in skills:
+        label = f"/{name}"
+        if label.lower() in command_names or (needle and needle not in name.lower()):
+            continue
+
+        summary = description.strip()[:_MAX_SKILL_DESCRIPTION_CHARS] or "内置/本地技能"
+        results.append(CompletionEntry(
+            kind="skill",
+            label=label,
+            detail=f"[技能] {summary}",
+            insert_text=f"{label} ",
+            replace_start=0,
+            replace_end=cursor_pos,
+        ))
+
+    return results[:_MAX_COMPLETION_ITEMS]
 
 
 def build_at_completions(
@@ -656,10 +665,11 @@ def build_at_completions(
     token = extract_at_path_partial(text[:cursor_pos])
     if token is None:
         return []
+
     at_offset, partial = token
     matches: list[str] = matcher(workspace_cwd, partial)
     entries: list[CompletionEntry] = []
-    for rel_path in matches[:12]:
+    for rel_path in matches[:_MAX_COMPLETION_ITEMS]:
         is_dir: bool = rel_path.endswith("/")
         insert_text: str = f"@{rel_path}" if is_dir else f"@{rel_path} "
         entries.append(

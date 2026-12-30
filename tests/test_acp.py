@@ -2590,8 +2590,10 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
         assert opts["permission"]["currentValue"] == "auto_edits"
 
         # 第 1 轮：仅 run_shell 触发 1 次审批；write/edit/get_skill 全部免弹窗成功；../escape.txt 被 PathPolicy 拦截
-        r1 = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第一轮"}]})
+        r1 = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "/ask-all 第一轮"}]})
         assert r1["stopReason"] == "end_turn"
+        assert gw.requests[0].messages[-1].content == "/ask-all 第一轮"
+        assert "# 技能: ask-all" in gw.requests[0].messages[1].content
         assert (workspace / "created.txt").read_text(encoding="utf-8") == "ok"
         assert (workspace / "edit_me.txt").read_text(encoding="utf-8") == "beta\n"
         assert not (tmp_path / "escape.txt").exists()
@@ -2609,6 +2611,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
         )
         assert {o["id"]: o for o in set_ask["configOptions"]}["permission"]["currentValue"] == "ask"
         harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "第二轮"}]})
+        assert "# 技能: ask-all" not in gw.requests[2].model_dump_json()
         assert len(harness.permission_requests) == 2
         assert harness.permission_requests[1]["toolCall"]["kind"] == "edit"
         assert not (workspace / "denied.txt").exists()

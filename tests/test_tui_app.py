@@ -4,7 +4,7 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
@@ -37,6 +37,8 @@ from vnag.tui.commands import (
     format_help_text,
     match_slash_commands,
     match_slash_commands_ranked,
+    match_user_skill_invocation,
+    match_user_skills,
     match_workspace_paths,
     parse_slash_command,
 )
@@ -59,6 +61,10 @@ from vnag.tui.worker import (
     sanitize_tool_arguments,
     summarize_tool_call,
 )
+
+
+if TYPE_CHECKING:
+    from vnag.tui.app import VnagApp
 
 
 class _TuiFakeGateway(BaseGateway):
@@ -157,6 +163,25 @@ def test_slash_commands_match_parse_and_help() -> None:
         assert cmd in help_text
     for cmd in ("/tasks", "/cancel"):
         assert cmd in help_text and match_slash_commands_ranked(cmd, busy=True)[0][1]
+    assert "/技能名 [问题]" in help_text
+
+
+def test_user_skill_slash_match_keeps_host_priority_and_case() -> None:
+    skills = {
+        "ask-all": "并行征求意见",
+        "Ask-All": "大小写不同的技能",
+        "help": "与宿主命令冲突",
+        "manual-only": "仅供点名",
+    }
+    assert match_user_skills("/ask", skills) == [("ask-all", "并行征求意见")]
+    assert match_user_skills("/Ask", skills) == [("Ask-All", "大小写不同的技能")]
+    assert match_user_skills("/h", skills) == []
+    assert match_user_skills("/help", skills) == []
+    assert match_user_skill_invocation("/ask-all 比较方案", skills) == "ask-all"
+    assert match_user_skill_invocation("/Ask-All 比较方案", skills) == "Ask-All"
+    assert match_user_skill_invocation("/help", skills) is None
+    assert match_user_skill_invocation("/ask-allx", skills) is None
+    assert match_user_skill_invocation("/manual-only", skills) == "manual-only"
 
 
 def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp_path: Path) -> None:
@@ -2949,3 +2974,316 @@ def test_tui_history_replay_restores_diff_stats_and_expands_failed_tool_card(tmp
                 assert failed_card.collapsed is False
 
         asyncio.run(scenario())
+
+
+def _write_user_skill(
+    home: Path,
+    name: str,
+    description: str,
+    body: str,
+    *,
+    user_invocable: bool = True,
+    disable_model: bool = False,
+) -> None:
+    skill_dir = home / "skills" / name
+    skill_dir.mkdir(parents=True)
+    flags = ""
+    if not user_invocable:
+        flags += "user-invocable: false\n"
+    if disable_model:
+        flags += "disable-model-invocation: true\n"
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {description}\n{flags}---\n{body}\n",
+        encoding="utf-8",
+    )
+
+
+def _widget_texts(app: "VnagApp") -> str:
+    from textual.widgets import Static
+
+    return "\n".join(str(widget.render()) for widget in app.query(Static))
+
+
+def test_tui_reload_updates_welcome_skills(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import ComposerArea
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _write_user_skill(home, "old-guide", "旧指南", "旧正文")
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    engine = AgentEngine(_TuiFakeGateway(), home_dir=home, path_policy=policy)
+    engine.init()
+
+    async def scenario() -> None:
+        profile = engine.get_profile("全能助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, path_policy=policy)
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert "old-guide" in str(app.query_one("#welcome-meta").render())
+
+            (home / "skills" / "old-guide" / "SKILL.md").unlink()
+            _write_user_skill(home, "new-guide", "用户指南", "新正文", disable_model=True)
+            _write_user_skill(home, "hidden", "模型指南", "隐藏正文", user_invocable=False)
+            _write_user_skill(home, "help", "同名技能", "冲突正文")
+            await app._dispatch_user_input("/reload")
+            app.query_one("#composer", ComposerArea).load_text("/")
+            await pilot.pause()
+
+            candidates = [spec.name[1:] for spec in app._slash_matches if spec.is_skill]
+            assert "new-guide" in candidates
+            assert {"old-guide", "help", "hidden"}.isdisjoint(candidates)
+            welcome = str(app.query_one("#welcome-meta").render())
+            assert ", ".join(candidates) in welcome
+            assert "old-guide" not in welcome
+
+    with closing(engine):
+        asyncio.run(scenario())
+
+
+def test_tui_user_skill_candidates_typed_selected_conflict_and_closed(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from textual.widgets import OptionList
+
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import ComposerArea, NoticeWidget, UserMessageWidget
+
+    home = (tmp_path / "home").resolve()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    secret = "SECRET_SKILL_BODY_SHOULD_NOT_RENDER"
+    _write_user_skill(home, "manual-only", "仅供用户点名的手册", secret, disable_model=True)
+    _write_user_skill(home, "hidden-skill", "不对用户开放", "HIDDEN_BODY", user_invocable=False)
+    _write_user_skill(home, "help", "冲突技能简介", "HELP_SKILL_BODY")
+    _write_user_skill(home, "permission full_auto", "旧名称", "不能补全成切换权限命令")
+
+    gateway = _TuiFakeGateway(
+        steps=[
+            [Delta(id="skill-1", content="已按手册处理", finish_reason=FinishReason.STOP)],
+            [Delta(id="title-1", content="技能点名", finish_reason=FinishReason.STOP)],
+            [Delta(id="skill-2", content="选中后完成", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    engine = AgentEngine(gateway, gateway_name="SkillGW", home_dir=home, path_policy=policy)
+    engine.init()
+
+    async def scenario() -> None:
+        profile = engine.get_profile("全能助手")
+        assert profile is not None and profile.use_skills
+        agent = engine.create_agent(profile, save=True, gateway_name="SkillGW", path_policy=policy)
+        agent.set_model("fake-model-a")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace, permission_mode="full_auto")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            welcome = str(app.query_one("#welcome-meta").render())
+            assert "manual-only" in welcome
+            assert "hidden-skill" not in welcome
+            assert secret not in welcome
+            assert "help" in agent.get_user_skills()
+            skill_line = next(line for line in welcome.splitlines() if line.startswith("技能"))
+            assert "help" not in skill_line.replace(",", " ").split()
+
+            composer = app.query_one("#composer", ComposerArea)
+            composer.load_text("/")
+            await pilot.pause()
+            skill_names = [spec.name[1:] for spec in app._slash_matches if spec.is_skill]
+            assert "manual-only" in skill_names
+            assert "ask-all" in skill_names
+            assert "hidden-skill" not in skill_names
+            assert "help" not in skill_names
+            assert "permission full_auto" not in skill_names
+            popup = app.query_one("#slash-popup", OptionList)
+            popup_text = "\n".join(str(popup.get_option_at_index(i).prompt) for i in range(popup.option_count))
+            assert "[技能]" in popup_text and "仅供用户点名的手册" in popup_text
+            assert secret not in popup_text
+
+            composer.load_text("/manual-only 比较方案")
+            await pilot.press("enter")
+            await _wait_for(lambda: not app._is_busy() and bool(gateway.requests), pilot)
+            bubbles = [str(widget.render()) for widget in app.query(UserMessageWidget)]
+            assert any("/manual-only 比较方案" in text for text in bubbles)
+            first, title = gateway.requests
+            assert first.messages[-1].content == "/manual-only 比较方案"
+            assert secret in first.messages[1].content
+            assert not title.tool_schemas
+            assert secret not in title.model_dump_json()
+            assert secret not in _widget_texts(app)
+            assert len(app.query(UserMessageWidget)) == 1
+
+            composer.load_text("/manual")
+            await pilot.pause()
+            assert [spec.name for spec in app._slash_matches] == ["/manual-only"]
+            await pilot.press("enter")
+            await pilot.pause()
+            assert composer.text == "/manual-only "
+            assert len(app.query(UserMessageWidget)) == 1
+            composer.load_text("/manual-only 继续比较")
+            await pilot.press("enter")
+            await _wait_for(lambda: not app._is_busy() and len(app.query(UserMessageWidget)) == 2, pilot)
+            assert len(gateway.requests) == 3
+            second = gateway.requests[-1]
+            assert second.messages[-1].content == "/manual-only 继续比较"
+            assert secret in second.messages[1].content
+            assert any("/manual-only 继续比较" in str(widget.render()) for widget in app.query(UserMessageWidget))
+            assert secret not in _widget_texts(app)
+
+            # 补全或选择器投递的命令到达时，输入框可能已有下一份草稿。
+            before_help = len(gateway.requests)
+            history = list(app._prompt_history.entries)
+            composer.load_text("下一轮草稿")
+            app.submit_slash_command("/help")
+            await pilot.pause()
+            notices = [str(widget.render()) for widget in app.query(NoticeWidget)]
+            assert any("可用斜杠命令" in text for text in notices)
+            assert len(gateway.requests) == before_help
+            assert composer.text == "下一轮草稿"
+            assert list(app._prompt_history.entries) == history
+            assert "HELP_SKILL_BODY" not in _widget_texts(app)
+
+        closed_profile = engine.get_profile("聊天助手")
+        assert closed_profile is not None and not closed_profile.use_skills
+        closed_agent = engine.create_agent(closed_profile, save=True, gateway_name="SkillGW", path_policy=policy)
+        closed_agent.set_model("fake-model-a")
+        closed_app = VnagApp(engine=engine, agent=closed_agent, home_dir=home, cwd=workspace)
+        async with closed_app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert closed_agent.get_user_skills() == {}
+            assert "技能" not in str(closed_app.query_one("#welcome-meta").render())
+            composer = closed_app.query_one("#composer", ComposerArea)
+            composer.load_text("/")
+            await pilot.pause()
+            assert not any(spec.is_skill for spec in closed_app._slash_matches)
+            await closed_app._dispatch_user_input("/manual-only 不应点名")
+            await pilot.pause()
+            notices = [str(widget.render()) for widget in closed_app.query(NoticeWidget)]
+            assert any("未知命令: /manual-only" in text for text in notices)
+            assert not closed_app.query(UserMessageWidget)
+
+    with closing(engine):
+        asyncio.run(scenario())
+
+
+def test_tui_user_skill_busy_keeps_draft(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.tui.app import VnagApp
+    from vnag.tui.widgets import ComposerArea, UserMessageWidget
+
+    home = (tmp_path / "home").resolve()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    secret = "BUSY_SKILL_BODY_HIDDEN"
+    _write_user_skill(home, "manual-only", "忙态点名手册", secret, disable_model=True)
+    release = threading.Event()
+    gateway = _TuiFakeGateway(
+        steps=[
+            [Delta(id="hold", content="先占住一轮", finish_reason=FinishReason.STOP)],
+            [Delta(id="title-hold", content="占位标题", finish_reason=FinishReason.STOP)],
+            [Delta(id="skill", content="恢复后完成", finish_reason=FinishReason.STOP)],
+        ],
+        step_gate=release,
+    )
+    policy = PathPolicy(cwd=workspace, home_dir=home)
+    engine = AgentEngine(gateway, gateway_name="BusyGW", home_dir=home, path_policy=policy)
+    engine.init()
+
+    async def busy_scenario() -> None:
+        profile = engine.get_profile("全能助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True, gateway_name="BusyGW", path_policy=policy)
+        agent.set_model("fake-model-a")
+        app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace, permission_mode="full_auto")
+        draft = "/manual-only 忙态草稿"
+        async with app.run_test(size=(120, 40)) as pilot:
+            composer = app.query_one("#composer", ComposerArea)
+            composer.load_text("先开始一轮")
+            await pilot.press("enter")
+            await _wait_for(lambda: app._runner.is_chat_running, pilot)
+            composer.load_text(draft)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert composer.text == draft
+            assert agent.pending_steers == 0
+            assert len(app.query(UserMessageWidget)) == 1
+            assert secret not in _widget_texts(app)
+            release.set()
+            await _wait_for(lambda: not app._is_busy(), pilot)
+            await pilot.press("enter")
+            await _wait_for(lambda: not app._is_busy() and len(app.query(UserMessageWidget)) == 2, pilot)
+            assert any(draft in str(widget.render()) for widget in app.query(UserMessageWidget))
+            skill_request, = [
+                request for request in gateway.requests
+                if any(secret in message.content for message in request.messages)
+            ]
+            assert skill_request.messages[-1].content == draft
+
+    try:
+        asyncio.run(busy_scenario())
+    finally:
+        release.set()
+        engine.close()
+
+
+def test_tui_user_skill_pending_project_keeps_draft(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    from vnag.instructions import ProjectInstructions
+    from vnag.tui.app import VnagApp
+    from vnag.tui.modals import PickerModal
+    from vnag.tui.widgets import ComposerArea, UserMessageWidget
+    from vnag.window import WindowEngine
+
+    source = tmp_path / "AGENTS.md"
+    source.write_text("project-rule", encoding="utf-8")
+    gateway = _TuiFakeGateway(
+        steps=[
+            [Delta(id="pending-skill", content="确认后完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="pending-title", content="确认标题", finish_reason=FinishReason.STOP)],
+        ],
+    )
+    home = tmp_path / "home"
+    _write_user_skill(home, "manual-only", "待确认手册", "PENDING_SKILL_BODY", disable_model=True)
+    policy = PathPolicy(cwd=tmp_path, home_dir=home)
+    with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        profile = engine.get_profile("全能助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True)
+        agent.set_model("fake-model-a")
+        agent.bind_project_instructions(ProjectInstructions.load(agent))
+        session_id = agent.id
+
+    async def pending_scenario(restored: TaskAgent) -> None:
+        app = VnagApp(engine=engine, agent=restored, home_dir=home, cwd=tmp_path)
+        draft = "/manual-only 待确认草稿"
+        async with app.run_test(size=(100, 32)) as pilot:
+            composer = app.query_one(ComposerArea)
+            composer.load_text(draft)
+            await pilot.press("enter")
+            assert isinstance(app.screen, PickerModal)
+            await pilot.press("escape")
+            assert composer.text == draft
+            assert not gateway.requests and not app.query(UserMessageWidget)
+            await pilot.press("enter", "enter")
+            await _wait_for(lambda: restored.project_instructions is not None and not app._is_busy(), pilot)
+            assert composer.text == draft and not gateway.requests
+            await pilot.press("enter")
+            await _wait_for(lambda: gateway.requests and not app._is_busy(), pilot)
+            skill_request, = [
+                request for request in gateway.requests
+                if any("PENDING_SKILL_BODY" in message.content for message in request.messages)
+            ]
+            assert skill_request.messages[-1].content == draft
+            assert len(app.query(UserMessageWidget)) == 1
+            assert any(draft in str(widget.render()) for widget in app.query(UserMessageWidget))
+            assert "PENDING_SKILL_BODY" not in _widget_texts(app)
+            assert not composer.text
+
+    with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
+        engine.init()
+        restored = engine.get_agent(session_id)
+        assert restored and restored.session.project_source and restored.project_instructions is None
+        asyncio.run(pending_scenario(restored))

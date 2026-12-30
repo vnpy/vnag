@@ -1,5 +1,6 @@
 """设置窗口「工具与技能」分区：浏览本地工具、MCP 服务工具的 JSON Schema 与技能目录。"""
 
+
 import json
 
 from ...engine import AgentEngine
@@ -39,7 +40,7 @@ class ToolBrowserPage(QtWidgets.QWidget):
             create_vector_icon("refresh", color=COLOR_TEXT_SECONDARY, size=14)
         )
         self.reload_skills_button.setIconSize(QtCore.QSize(14, 14))
-        self.reload_skills_button.setToolTip("重新扫描 skills/ 目录（下一轮对话生效）")
+        self.reload_skills_button.setToolTip("重新扫描随包与用户技能目录（下一轮对话生效）")
         self.reload_skills_button.clicked.connect(self.reload_skills)
 
         skill_hbox.addWidget(self.skill_status_label)
@@ -87,15 +88,16 @@ class ToolBrowserPage(QtWidgets.QWidget):
         if reloaded_count is not None:
             self.skill_status_label.setText(f"已刷新 {reloaded_count} 个技能")
             return
-        catalog: str = self._engine.get_skill_catalog()
-        has_skills: bool = bool(catalog.strip())
+
+        # 工具页汇总整个引擎，包含仅用户点名和仅模型可用的技能。
+        has_skills = bool(self._engine.get_user_skills() or self._engine.get_skill_schema())
         self.skill_status_label.setText("技能目录已就绪" if has_skills else "暂无可用技能")
 
     def reload_skills(self) -> None:
-        """显式触发 L1 技能目录重载并更新页面状态。"""
-        skills: list[str] = self._engine.reload_skills()
+        """重新加载技能目录，显示合并后成功加载的技能总数。"""
+        names = self._engine.reload_skills()
         self.populate_tree()
-        self._refresh_skill_hint(len(skills))
+        self._refresh_skill_hint(len(names))
 
     def populate_tree(self) -> None:
         """填充单列层级工具树并自动选中首个工具项以消除右侧空态。"""

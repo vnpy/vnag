@@ -8,7 +8,6 @@ on:
     paths:
       - 'README.md'
       - 'pyproject.toml'
-      - 'skills/**'
       - 'docs/**'
       - 'examples/**'
       - 'vnag/**'
@@ -20,7 +19,6 @@ on:
     paths:
       - 'README.md'
       - 'pyproject.toml'
-      - 'skills/**'
       - 'docs/**'
       - 'examples/**'
       - 'vnag/**'

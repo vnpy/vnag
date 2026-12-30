@@ -9,7 +9,6 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 
 from .. import __version__
-from ..skill import parse_skill_catalog
 
 type _Rgb = tuple[int, int, int]  # (red, green, blue)，范围 0..255
 
@@ -104,6 +103,11 @@ class WelcomeBanner(Horizontal):
         """终端缩放时动态显隐左侧骏马图并调整分割线宽度。"""
         self._sync_responsive_layout(self.app.size.width)
 
+    def _refresh_skills(self, names: list[str]) -> None:
+        """刷新已挂载的技能摘要，保留滚动区中的其他内容。"""
+        self._skill_names = names
+        self.query_one("#welcome-meta", Static).update(self._build_meta_text())
+
     def _sync_responsive_layout(self, width: int) -> None:
         """宽度低于阈值时隐藏左侧骏马图，保护右侧文字清晰不折行。"""
         art = self.query_one("#welcome-art", Static)
@@ -149,14 +153,6 @@ def format_display_cwd(cwd: Path, *, max_chars: int = _MAX_CWD_DISPLAY_CHARS) ->
         return text
 
     return f"…{text[-(max_chars - 1):]}"
-
-
-def extract_loaded_skill_names(catalog_text: str) -> list[str]:
-    """从引擎技能目录文本中提取已加载技能名称列表（保持原有稳定顺序）。"""
-    if not catalog_text.strip():
-        return []
-
-    return list(parse_skill_catalog(catalog_text).keys())
 
 
 def _lerp_hex(start_rgb: _Rgb, end_rgb: _Rgb, ratio: float) -> str:

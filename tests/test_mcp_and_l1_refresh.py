@@ -696,10 +696,10 @@ def test_skill_manager_reload_atomically_rebuilds_cache_and_updates_schema(tmp_p
 
     mgr = SkillManager(skills_dir=skills_dir)
     mgr.load_skills()
-    assert mgr.list_skills() == ["alpha"]
+    assert mgr.list_skills() == ["alpha", "ask-all", "dev-flow", "office", "vnag-doc"]
     schema1 = mgr.get_tool_schema()
     assert schema1 is not None
-    assert schema1.parameters["properties"]["skill_name"]["enum"] == ["alpha"]
+    assert schema1.parameters["properties"]["skill_name"]["enum"] == ["alpha", "office", "vnag-doc"]
 
     (skills_dir / "alpha" / "SKILL.md").write_text(
         "---\nname: alpha\ndescription: 升级 Alpha\n---\nAlpha 正文 v2。\n",
@@ -712,10 +712,10 @@ def test_skill_manager_reload_atomically_rebuilds_cache_and_updates_schema(tmp_p
     )
 
     reloaded: list[str] = mgr.reload()
-    assert reloaded == ["alpha", "beta"]
+    assert reloaded == ["alpha", "ask-all", "beta", "dev-flow", "office", "vnag-doc"]
     schema2 = mgr.get_tool_schema()
     assert schema2 is not None
-    assert schema2.parameters["properties"]["skill_name"]["enum"] == ["alpha", "beta"]
+    assert schema2.parameters["properties"]["skill_name"]["enum"] == ["alpha", "beta", "office", "vnag-doc"]
     # 默认 Schema 去重，不重复整份技能简介
     assert "升级 Alpha" not in schema2.description
     assert "新增 Beta" not in schema2.description
@@ -732,14 +732,14 @@ def test_skill_manager_reload_atomically_rebuilds_cache_and_updates_schema(tmp_p
         "---\nname: zebra\ndescription: 末尾技能\n---\nZebra。\n",
         encoding="utf-8",
     )
-    assert mgr.reload() == ["alpha", "beta", "zebra"]
+    assert mgr.reload() == ["alpha", "ask-all", "beta", "dev-flow", "office", "vnag-doc", "zebra"]
     (skills_dir / "a_dir" / "SKILL.md").unlink()
 
     (skills_dir / "alpha" / "SKILL.md").unlink()
-    assert mgr.reload() == ["beta"]
+    assert mgr.reload() == ["ask-all", "beta", "dev-flow", "office", "vnag-doc"]
     schema3 = mgr.get_tool_schema()
     assert schema3 is not None
-    assert schema3.parameters["properties"]["skill_name"]["enum"] == ["beta"]
+    assert schema3.parameters["properties"]["skill_name"]["enum"] == ["beta", "office", "vnag-doc"]
     assert mgr.get_skill("alpha") is None
     with pytest.raises(ToolError, match="不存在"):
         mgr.execute_tool("alpha")
@@ -878,7 +878,7 @@ def test_engine_l1_refresh_drains_inflight_call_and_syncs_next_turn(
             "---\nname: fresh-skill\ndescription: 动态新增技能\n---\n新技能指南。\n",
             encoding="utf-8",
         )
-        assert engine.reload_skills() == ["fresh-skill"]
+        assert engine.reload_skills() == ["ask-all", "dev-flow", "fresh-skill", "office", "vnag-doc"]
 
         allow_finish_tool.set()
         worker.join(timeout=5.0)
@@ -889,8 +889,10 @@ def test_engine_l1_refresh_drains_inflight_call_and_syncs_next_turn(
         # 核验第一轮真实工具结果成功返回 v1 内容，且在途两步工具表未被篡改
         req1_tools = [t.name for t in gateway.requests[0].tool_schemas]
         req2_tools = [t.name for t in gateway.requests[1].tool_schemas]
-        assert req1_tools == ["srv_tool_v1"]
-        assert req2_tools == ["srv_tool_v1"]
+        assert req1_tools == ["srv_tool_v1", "get_skill"]
+        assert req2_tools == ["srv_tool_v1", "get_skill"]
+        for request in gateway.requests[:2]:
+            assert request.tool_schemas[-1].parameters["properties"]["skill_name"]["enum"] == ["office", "vnag-doc"]
         turn1_results = gateway.requests[1].messages[-1].tool_results
         assert len(turn1_results) == 1
         assert turn1_results[0].is_error is False
@@ -901,7 +903,7 @@ def test_engine_l1_refresh_drains_inflight_call_and_syncs_next_turn(
         assert any(d.content == "turn2-done" for d in turn2_deltas)
         req3_schemas = {t.name: t for t in gateway.requests[2].tool_schemas}
         assert list(req3_schemas.keys()) == ["srv_tool_v2", "get_skill"]
-        assert req3_schemas["get_skill"].parameters["properties"]["skill_name"]["enum"] == ["fresh-skill"]
+        assert req3_schemas["get_skill"].parameters["properties"]["skill_name"]["enum"] == ["fresh-skill", "office", "vnag-doc"]
         assert "fresh-skill(动态新增技能)" in req3_schemas["get_skill"].description
         turn2_results = gateway.requests[3].messages[-1].tool_results
         assert turn2_results[0].is_error is False
@@ -1162,7 +1164,7 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
         assert "- `alpha`: 初版 Alpha 多行简介" in req1.messages[0].content
         assert "- `gamma`: 常驻 Gamma" in req1.messages[0].content
         skill_s1 = req1.tool_schemas[-1]
-        assert skill_s1.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert skill_s1.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma", "office", "vnag-doc"]
         assert "初版 Alpha" not in skill_s1.description
         assert "常驻 Gamma" not in skill_s1.description
 
@@ -1185,23 +1187,23 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
             "---\nname: beta\ndescription: 新增 Beta\n---\nBeta。\n",
             encoding="utf-8",
         )
-        assert engine.reload_skills() == ["alpha", "beta", "gamma"]
+        assert engine.reload_skills() == ["alpha", "ask-all", "beta", "dev-flow", "gamma", "office", "vnag-doc"]
         list(agent.stream("第四轮"))
         req4 = gateway.requests[3]
         assert req4.messages[0].content == req1.messages[0].content
         skill_s4 = req4.tool_schemas[-1]
-        assert skill_s4.parameters["properties"]["skill_name"]["enum"] == ["alpha", "beta", "gamma"]
+        assert skill_s4.parameters["properties"]["skill_name"]["enum"] == ["alpha", "beta", "gamma", "office", "vnag-doc"]
         assert "alpha(升级 Alpha)" in skill_s4.description
         assert "beta(新增 Beta)" in skill_s4.description
         assert "常驻 Gamma" not in skill_s4.description
 
         # 4. 删除新增技能后再次刷新：enum 移除已删项，未变项仍不重复
         (skills_dir / "beta" / "SKILL.md").unlink()
-        assert engine.reload_skills() == ["alpha", "gamma"]
+        assert engine.reload_skills() == ["alpha", "ask-all", "dev-flow", "gamma", "office", "vnag-doc"]
         list(agent.stream("第五轮"))
         req5 = gateway.requests[4]
         skill_s5 = req5.tool_schemas[-1]
-        assert skill_s5.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert skill_s5.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma", "office", "vnag-doc"]
         assert "beta" not in skill_s5.description
         assert "alpha(升级 Alpha)" in skill_s5.description
         assert "常驻 Gamma" not in skill_s5.description
@@ -1213,7 +1215,7 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
         req_fresh = gateway.requests[5]
         assert "- `alpha`: 升级 Alpha" in req_fresh.messages[0].content
         skill_fresh = req_fresh.tool_schemas[-1]
-        assert skill_fresh.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert skill_fresh.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma", "office", "vnag-doc"]
         assert "升级 Alpha" not in skill_fresh.description
         assert "常驻 Gamma" not in skill_fresh.description
         saved_session_id: str = agent.id
@@ -1235,7 +1237,7 @@ def test_skill_catalog_dedup_and_request_prefix_stability(
         list(reloaded_agent.stream("冷恢复首轮"))
         req_reloaded = reload_gateway.requests[0]
         skill_reloaded = req_reloaded.tool_schemas[-1]
-        assert skill_reloaded.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma"]
+        assert skill_reloaded.parameters["properties"]["skill_name"]["enum"] == ["alpha", "gamma", "office", "vnag-doc"]
         assert "alpha(升级 Alpha)" in skill_reloaded.description
         assert "常驻 Gamma" not in skill_reloaded.description
     finally:

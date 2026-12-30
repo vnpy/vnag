@@ -1,5 +1,6 @@
 """智能体引擎：协调网关、工具、技能、配置与会话生命周期。"""
 
+
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 import copy
@@ -224,8 +225,19 @@ class AgentEngine:
         with self._mcp_schema_lock:
             return dict(self._mcp_schemas)
 
+    def get_user_skills(self) -> dict[str, str]:
+        """列出引擎中可点名的技能。宿主补全通过 TaskAgent 再检查会话总开关。"""
+        return self._skill_manager.get_user_skills()
+
+    def resolve_user_skill(self, prompt: str, *, profile: Profile, user_input: bool) -> str:
+        """只有宿主确认的直接用户输入才能点名，委派任务与后台通知按普通文本处理。"""
+        if not user_input or not profile.use_skills:
+            return ""
+
+        return self._skill_manager.resolve_user_skill(prompt)
+
     def get_skill_catalog(self) -> str:
-        """获取技能目录文本（Level 1 元数据）。"""
+        """返回模型允许自主加载的技能目录，不包含仅供用户点名的技能。"""
         return self._skill_manager.get_skill_catalog()
 
     def get_skill_schema(self, *, known_descriptions: Mapping[str, str] | None = None) -> ToolSchema | None:
@@ -233,7 +245,7 @@ class AgentEngine:
         return self._skill_manager.get_tool_schema(known_descriptions=known_descriptions)
 
     def reload_skills(self) -> list[str]:
-        """显式原子重建技能缓存，下一轮开始生效，不影响在途轮次工具表。"""
+        """刷新技能并返回全部名称。本轮工具声明不变，执行时按新目录复核权限。"""
         return self._skill_manager.reload()
 
     def reconnect_mcp_server(self, name: str, *, timeout: float | None = None) -> list[ToolSchema]:

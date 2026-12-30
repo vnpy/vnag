@@ -526,7 +526,7 @@ class AcpSession:
             stop_reason: str = "end_turn"
             fatal_error: str | None = None
 
-            delta_stream = self.agent.stream(prompt_text, attachments=attachments or None)
+            delta_stream = self.agent.stream(prompt_text, attachments=attachments or None, user_input=True)
             try:
                 for delta in delta_stream:
                     if cancel_event.is_set():

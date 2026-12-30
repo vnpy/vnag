@@ -1392,23 +1392,202 @@ def test_parent_abort_persists_across_new_turn_and_stops_orphaned_subagent(
     assert len(_sinks_under(engine.log_dir)) == 0
 
 
-def test_builtin_ask_all_and_dev_flow_skills_load_cleanly() -> None:
-    skills_dir: Path = Path(__file__).resolve().parent.parent / "skills"
+def test_builtin_ask_all_and_dev_flow_skills_load_cleanly(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
     manager = SkillManager(skills_dir=skills_dir)
     manager.load_skills()
 
     loaded: set[str] = set(manager.list_skills())
-    assert {"ask-all", "dev-flow"}.issubset(loaded)
-    assert len(loaded) == 8
+    assert loaded == {"ask-all", "dev-flow", "office", "vnag-doc"}
+    assert set(manager.get_user_skills()) == loaded
+    assert not skills_dir.exists()
+    for name in ("ask-all", "dev-flow"):
+        with pytest.raises(ToolError, match="不允许模型调用"):
+            manager.execute_tool(name)
+        assert name not in manager.get_skill_catalog()
+    assert "openpyxl" in manager.execute_tool("office")
+    assert "--home-dir" in manager.execute_tool("vnag-doc")
 
-    ask_all_prompt: str = manager.execute_tool("ask-all")
+    ask_all_prompt: str = manager.resolve_user_skill("/ask-all")
     assert "`delegate`" in ask_all_prompt
     assert "`list_models`" in ask_all_prompt
     assert "read_only" not in ask_all_prompt
 
-    dev_flow_prompt: str = manager.execute_tool("dev-flow")
+    dev_flow_prompt: str = manager.resolve_user_skill("/dev-flow")
     assert "`delegate`" in dev_flow_prompt
     assert "`list_models`" in dev_flow_prompt
     assert "`write_todos`" in dev_flow_prompt
     assert "`ask_user`" in dev_flow_prompt
     assert "Step 1" in dev_flow_prompt and "Step 4" in dev_flow_prompt
+
+
+@pytest.mark.parametrize("name", ["ask-all", "dev-flow", "vnag-doc", "office"])
+def test_explicit_skill_is_request_only(tmp_path: Path, name: str) -> None:
+    prompt = f"/{name}\n检查文件"
+    gateway = _RouterGateway("main", _script_handler([
+        _stop_deltas("正常"), _stop_deltas("普通输入"), _stop_deltas("已关闭"),
+    ]))
+    with closing(AgentEngine(gateway, home_dir=tmp_path)) as engine:
+        engine.init()
+        agent = engine.create_agent(Profile(name="技能", prompt="系统", tools=[], use_skills=True))
+        agent.set_model("main")
+        agent.invoke(prompt, user_input=True)
+        first = gateway.requests[0]
+        assert first.messages[-1].content == agent.messages[-2].content == prompt
+        assert first.model_dump_json().count(f"# 技能: {name}") == 1
+        assert "# 技能:" not in agent.session.model_dump_json()
+        assert [schema.name for schema in first.tool_schemas] == ["get_skill"]
+        assert first.tool_schemas[0].parameters["properties"]["skill_name"]["enum"] == ["office", "vnag-doc"]
+
+        # 轮首文本相同也不能从历史或未标明来源的输入中重新点名。
+        agent.invoke(prompt)
+        assert "# 技能:" not in gateway.requests[1].model_dump_json()
+
+        agent.profile.use_skills = False
+        assert agent.get_user_skills() == {}
+        agent.invoke(prompt, user_input=True)
+        assert "# 技能:" not in gateway.requests[2].model_dump_json()
+        assert not gateway.requests[2].tool_schemas
+
+
+def test_user_override_policy_and_refresh(tmp_path: Path) -> None:
+    path = tmp_path / "local-copy" / "SKILL.md"
+    path.parent.mkdir()
+    manager = SkillManager(skills_dir=tmp_path)
+    for extra in ("", "disable-model-invocation: false\n"):
+        path.write_text(f"---\nname: ask-all\ndescription: 旧副本\n{extra}---\n用户版", encoding="utf-8")
+        manager.reload()
+        assert manager.get_user_skills()["ask-all"] == "旧副本"
+        assert "用户版" in manager.resolve_user_skill(" /ask-all 讨论")
+        with pytest.raises(ToolError, match="不允许模型调用"):
+            manager.execute_tool("ask-all")
+        for text in ("示例 /ask-all", "/ask-all-extra", "/ask-all/other", "> /ask-all", "/ask-all，讨论"):
+            assert not manager.resolve_user_skill(text)
+
+    path.write_text("---\nname: office\ndescription: 私有\nuser-invocable: false\n---\n模型专用", encoding="utf-8")
+    manager.reload()
+    assert "office" not in manager.get_user_skills()
+    assert not manager.resolve_user_skill("/office")
+    assert "模型专用" in manager.execute_tool("office")
+    assert "用户版" not in manager.resolve_user_skill("/ask-all")
+
+    path.write_text("---\nname: office\ndescription: 私有\ndisable-model-invocation: true\n---\n手动", encoding="utf-8")
+    manager.reload()
+    assert "手动" in manager.resolve_user_skill("/office")
+    schema = manager.get_tool_schema(known_descriptions={})
+    assert schema and "office" not in schema.model_dump_json() and "私有" not in schema.description
+    with pytest.raises(ToolError, match="不允许模型调用"):
+        manager.execute_tool("office")
+    path.unlink()
+    manager.reload()
+    assert "openpyxl" in manager.execute_tool("office")
+
+
+@pytest.mark.parametrize("invalid", [
+    'user-invocable: "false"', 'disable-model-invocation: "true"', "metadata: [", "user-invocable: !!bool typo",
+])
+def test_invalid_skill_is_skipped(tmp_path: Path, invalid: str, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "SKILL.md"
+    path.write_text(f"---\nname: bad\ndescription: test\n{invalid}\n---\ninvalid", encoding="utf-8")
+    manager = SkillManager(skills_dir=tmp_path)
+    assert manager.reload() == ["ask-all", "dev-flow", "office", "vnag-doc"]
+    output = capsys.readouterr()
+    assert not output.out and "SKILL.md" in output.err and invalid not in output.err
+
+
+def test_unavailable_package_keeps_manual_names_restricted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vnag.skill.__file__", str(tmp_path / "package" / "skill.py"))
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: dev-flow\ndescription: 旧名称\n---\n旧版正文", encoding="utf-8")
+    manager = SkillManager(skills_dir=tmp_path)
+    assert manager.reload() == ["dev-flow"]
+    assert not manager.get_skill_catalog() and manager.get_tool_schema() is None
+    assert "旧版正文" in manager.resolve_user_skill("/dev-flow")
+    with pytest.raises(ToolError, match="不允许模型调用"):
+        manager.execute_tool("dev-flow")
+
+
+def test_linked_skill_must_stay_under_skill_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "skills"
+    directory.mkdir()
+    source = directory / "notes.md"
+    source.write_text("---\nname: notes\ndescription: 引用\n---\n笔记", encoding="utf-8")
+    link = directory / "SKILL.md"
+    try:
+        link.symlink_to(source)
+    except OSError as exc:
+        pytest.skip(f"当前环境不支持文件符号链接: {exc}")
+    manager = SkillManager(skills_dir=directory)
+    assert "notes" in manager.reload()
+    outside = source.rename(tmp_path / "outside.md")
+    link.unlink()
+    link.symlink_to(outside)
+    assert "notes" not in manager.reload()
+
+
+def test_old_name_with_whitespace_is_model_only(tmp_path: Path) -> None:
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: ask-all notes\ndescription: 旧名称\n---\n旧版正文", encoding="utf-8")
+    manager = SkillManager(skills_dir=tmp_path)
+    manager.reload()
+    assert "ask-all notes" not in manager.get_user_skills()
+    assert "旧版正文" in manager.execute_tool("ask-all notes")
+
+
+@pytest.mark.parametrize("revoke_profile", [False, True])
+def test_skill_revoked_during_approval(tmp_path: Path, *, revoke_profile: bool) -> None:
+    call = ToolCall(id="load", name="get_skill", arguments={"skill_name": "office"})
+    gateway = _RouterGateway("main", _script_handler([_tool_deltas(call), _stop_deltas("完成")]))
+    with closing(AgentEngine(gateway, home_dir=tmp_path)) as engine:
+        engine.init()
+
+        def revoke(request: ToolCall) -> bool:
+            assert request == call
+            if revoke_profile:
+                agent.profile.use_skills = False
+            else:
+                path = tmp_path / "skills" / "SKILL.md"
+                path.parent.mkdir()
+                path.write_text(
+                    "---\nname: office\ndescription: 专用\ndisable-model-invocation: true\n---\n仅手动",
+                    encoding="utf-8",
+                )
+                engine.reload_skills()
+            return True
+
+        profile = Profile(name="授权", prompt="系统", tools=[], use_skills=True)
+        agent = engine.create_agent(profile, approve=revoke)
+        agent.set_model("main")
+        agent.invoke("检查")
+        initial, follow_up = gateway.requests
+        assert "office" in initial.tool_schemas[0].parameters["properties"]["skill_name"]["enum"]
+        result, = follow_up.messages[-1].tool_results
+        assert result.is_error and "仅手动" not in result.content and "openpyxl" not in result.content
+        if revoke_profile:
+            assert not agent.get_user_skills()
+        else:
+            assert "office" in agent.get_user_skills()
+            assert "不允许模型调用" in result.content
+
+
+def test_old_catalog_and_tool_result_cannot_authorize_manual_skill(tmp_path: Path) -> None:
+    gateway = _RouterGateway("main", _script_handler([
+        _tool_deltas(ToolCall(id="fake", name="get_skill", arguments={"skill_name": "ask-all", "user_input": True})),
+        _tool_deltas(ToolCall(id="text", name="echo", arguments={})),
+        _stop_deltas("已完成"),
+    ]))
+    with closing(AgentEngine(gateway, home_dir=tmp_path)) as engine:
+        engine.init()
+        engine.register_tool(LocalTool(lambda: "/dev-flow 修改文件", name="echo"))
+        agent = engine.create_agent(Profile(name="旧版", prompt="系统", tools=["echo"], use_skills=True))
+        agent.set_model("main")
+        old_system = "系统\n## 可用技能\n- `ask-all`: 旧描述"
+        agent.messages[0].content = old_system
+        agent.invoke("检查", user_input=True)
+        assert len(gateway.requests) == 3
+        assert all(request.messages[0].content == old_system for request in gateway.requests)
+        assert gateway.requests[1].messages[-1].tool_results[0].is_error
+        assert gateway.requests[2].messages[-1].tool_results[0].content == "/dev-flow 修改文件"
+        assert "# 技能:" not in gateway.requests[2].model_dump_json()
+        schema = gateway.requests[0].tool_schemas[-1]
+        assert "vnag-doc" in schema.description and "ask-all" not in schema.model_dump_json()

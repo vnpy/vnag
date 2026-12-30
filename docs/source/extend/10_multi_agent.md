@@ -38,7 +38,7 @@ python examples/agent/run_multi_model_subagent.py --offline
 :pyobject: _OfflineDemoGateway.stream
 ```
 
-不带 `--offline` 运行时，脚本读取运行目录中的 `connect_openai.json`（可选再加 `connect_deepseek.json`）调用真实模型，并配合 `skills/` 中的 `ask-all` 技能，会产生费用。
+不带 `--offline` 运行时，脚本读取运行目录中的 `connect_openai.json`（可选再加 `connect_deepseek.json`）调用真实模型，并通过 `/ask-all` 点名随包技能，会产生费用。
 
 ## 原理
 

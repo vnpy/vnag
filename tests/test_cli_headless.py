@@ -875,7 +875,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     err_ro = io.StringIO()
     assert (
         cli_runner.run_headless_cli(
-            prompt="读技能",
+            prompt="/dev-flow 读技能",
             home_dir=str(home_dir),
             cwd=str(ws),
             model="script-model",
@@ -887,6 +887,8 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
         )
         == 0
     )
+    assert gw_ro.requests[0].messages[-1].content == "/dev-flow 读技能"
+    assert "# 技能: dev-flow" in gw_ro.requests[0].messages[1].content
     ro_results = {r.id: r for r in gw_ro.requests[1].messages[-1].tool_results}
     assert ro_results["sk1"].is_error is False and "CLI_SKILL_OK" in ro_results["sk1"].content
     assert ro_results["wr1"].is_error is True

@@ -54,7 +54,7 @@ def _fake_response(
     )
 
 
-def test_skill_manager_loads_repo_skills_with_flat_tool_names(tmp_path: Path) -> None:
+def test_example_skills_keep_flat_tool_names(tmp_path: Path) -> None:
     repo_root: Path = Path(__file__).resolve().parents[1]
     expected_skills: set[str] = {
         "search-then-read",
@@ -63,16 +63,16 @@ def test_skill_manager_loads_repo_skills_with_flat_tool_names(tmp_path: Path) ->
         "plan-and-track",
         "environment-tool-check",
         "mcp-tool-routing",
-        "ask-all",
-        "dev-flow",
     }
 
-    manager = SkillManager(skills_dir=repo_root / "skills")
+    examples = repo_root / "examples" / "skills"
+    assert {path.parent.name for path in examples.rglob("SKILL.md")} == expected_skills
+    manager = SkillManager(skills_dir=examples)
     manager.load_skills()
 
-    assert set(manager.list_skills()) == expected_skills
+    assert set(manager.list_skills()) == expected_skills | {"ask-all", "dev-flow", "office", "vnag-doc"}
 
-    # 全部内置技能均不得残留旧模块前缀长名工具
+    # 全部示例技能均不得残留旧模块前缀长名工具
     for skill_name in expected_skills:
         loaded_skill = manager.get_skill(skill_name)
         assert loaded_skill is not None
@@ -106,9 +106,8 @@ def test_skill_manager_loads_repo_skills_with_flat_tool_names(tmp_path: Path) ->
     assert "先搜索候选来源，再阅读正文并交叉验证" in catalog
     assert "证据来源" in catalog
 
-    manager_without_skills = SkillManager(skills_dir=tmp_path / "skills")
-    manager_without_skills.load_skills()
-    assert manager_without_skills.list_skills() == []
+    manager = SkillManager(skills_dir=tmp_path / "skills")
+    assert expected_skills.isdisjoint(manager.reload())
 
 
 def test_web_tool_descriptions_and_surface() -> None:

@@ -5,6 +5,7 @@ PySide6 单会话交互主控件（SessionHeaderBar + AgentWidget）与公共符
 本模块底部通过 __all__ 保持常用 `from vnag.gui.widget import ...` 公开符号的向后兼容。
 """
 
+
 from collections.abc import Callable, Iterable
 import mimetypes
 from pathlib import Path
@@ -18,7 +19,7 @@ from ..engine import AgentEngine
 from ..catalog import get_model_info
 from ..host.completion import match_workspace_paths
 from ..object import Attachment, Message, ModelInfo
-from ..skill import parse_skill_catalog
+from ..skill import parse_skill_name
 from ..window import WindowAgent, WindowEngine
 from .chat import (
     HistoryPage,
@@ -501,9 +502,8 @@ class AgentWidget(QtWidgets.QWidget):
             lambda cwd, partial: match_workspace_paths(cwd, partial, limit=12),
         )
         if not entries and not self.is_busy and text.startswith("/"):
-            skills: list[tuple[str, str]] = sorted(
-                parse_skill_catalog(self.engine.get_skill_catalog()).items()
-            )
+            # 当前会话的点名目录包含仅限手动调用的技能。
+            skills: list[tuple[str, str]] = list(self.agent.get_user_skills().items())
             entries = invoke_slash_completion(text, cursor_pos, _GUI_SLASH_COMMANDS, skills)
 
         self.composer_widget.completion_popup.show_entries(entries, self.composer_widget.card)
@@ -619,9 +619,14 @@ class AgentWidget(QtWidgets.QWidget):
         return cleared
 
     def _steer_active_stream(self, text: str, attachments: list[Attachment]) -> None:
-        """在活跃流式回复期间排队一条轮中插话转向消息。"""
-        if not attachments and text.strip().lower() in _GUI_SLASH_COMMAND_SET:
+        """轮中可以插话，技能点名必须等到下一轮。"""
+        if not attachments and text.lower() in _GUI_SLASH_COMMAND_SET:
             self._show_transient_notice("运行中暂不支持该斜杠命令，请先停止当前任务")
+            return
+
+        name = parse_skill_name(text)
+        if name and not _is_gui_command_name(name) and name in self.agent.get_user_skills():
+            self._show_transient_notice("运行中暂不支持技能调用，请先停止当前任务")
             return
 
         if not self.agent.steer(text, attachments or None):
@@ -658,7 +663,7 @@ class AgentWidget(QtWidgets.QWidget):
         return self.agent.session.project_source is None or self.agent.project_instructions is not None
 
     def send_message(self) -> None:
-        """校验前置配置并启动后台 StreamWorker；流式运行中发送则自动转为轮中插话转向。"""
+        """校验配置后启动新一轮。运行中允许普通插话，技能点名保留在输入框中。"""
         if self.compact_worker is not None:
             return
 
@@ -668,6 +673,7 @@ class AgentWidget(QtWidgets.QWidget):
             return
 
         self.composer_widget.completion_popup.hide()
+
         if self.worker is not None:
             self._steer_active_stream(text, attachments)
             return
@@ -701,8 +707,10 @@ class AgentWidget(QtWidgets.QWidget):
 
         if not attachments and self._try_execute_gui_slash(text):
             return
+
         if not self._project_instructions_ready():
             return
+
         if self._history_pager is not None and not self._history_pager.prepare_live():
             return
 
@@ -724,9 +732,11 @@ class AgentWidget(QtWidgets.QWidget):
         self.clear_attachments()
         self.history_widget.start_stream()
 
-        # 跨线程生命周期契约：连接 10 路 Queued 信号接收正文/思考/工具/转向/告警/错误；
-        # Worker 收尾固定按 usage -> 可选 title -> finished 发射，由 on_stream_finished 统一解锁界面并清空 self.worker
-        worker: StreamWorker = StreamWorker(self.agent, text, attachments)
+        # 带参数或附件的宿主命令仍作为普通文本发送，不能意外触发同名技能。
+        is_command = _is_gui_command_name(parse_skill_name(text))
+        worker = StreamWorker(self.agent, text, attachments, user_input=not is_command)
+
+        # 后台信号排队投递，统一由 finished 回调解锁界面并清空 self.worker。
         worker.signals.content.connect(self.on_stream_content)
         worker.signals.thinking.connect(self.on_stream_thinking)
         worker.signals.usage.connect(self.on_stream_usage)
@@ -1344,6 +1354,11 @@ class AgentWidget(QtWidgets.QWidget):
                 self.refresh_reasoning_efforts()
         finally:
             self._cached_models_for_efforts = None
+
+
+def _is_gui_command_name(name: str) -> bool:
+    """按宿主命令的大小写规则判断首词是否占用，避免把它当成同名技能。"""
+    return f"/{name.lower()}" in _GUI_SLASH_COMMAND_SET
 
 
 __all__ = [

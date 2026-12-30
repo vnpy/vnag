@@ -1,5 +1,6 @@
 """VNAG 现代全屏 Textual 应用（VnagApp）与交互启动入口 `run_tui()`。"""
 
+
 import asyncio
 from contextlib import suppress
 from pathlib import Path
@@ -36,7 +37,7 @@ from ..policy import PathPolicy
 from ..host.proxy import ProxyError
 from ..tracer import setup_logging
 from ..window import WindowAgent
-from .banner import WelcomeBanner, extract_loaded_skill_names
+from .banner import WelcomeBanner
 from .clipboard import copy_text
 from .commands import (
     DEFAULT_REASONING_EFFORTS,
@@ -46,6 +47,8 @@ from .commands import (
     extract_image_attachments,
     match_command_arguments,
     match_slash_commands_ranked,
+    match_user_skill_invocation,
+    match_user_skills,
     match_workspace_paths,
     parse_slash_command,
     revalidate_image_attachments,
@@ -113,6 +116,10 @@ _NEAR_BOTTOM_TOLERANCE_ROWS: Final[float] = 2.0  # 距底不超过该行数时�
 _QUIT_WAIT_TIMEOUT_SECONDS: Final[float] = 3.0  # 单次等待后台线程排空的超时上限（秒；轮询、卸载与收尾各自适用）
 _QUIT_POLL_INTERVAL_SECONDS: Final[float] = 0.05  # 非阻塞检查后台线程退出的轮询间隔（秒）
 _MAX_HISTORY_LABEL_CHARS: Final[int] = 72  # Ctrl+R 历史检索候选条目的单行最大字符数
+
+# 直接提交的命令或消息被拒绝时，说明草稿仍在输入框中。
+_BUSY_NOTICE: Final[str] = "当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止"
+_BUSY_DRAFT_NOTICE: Final[str] = f"{_BUSY_NOTICE}（输入草稿已保留）"
 
 
 class _WorkerEventMessage(Message):
@@ -720,31 +727,11 @@ class VnagApp(App[None]):
         self._prompt_history.reset_navigation()
         text: str = event.text_area.text
 
-        # 1. 一级斜杠命令补全
-        if "\n" not in text and text.startswith("/") and " " not in text:
-            ranked: list[tuple[SlashCommandSpec, bool]] = match_slash_commands_ranked(
-                text,
-                busy=self._is_busy(),
-            )
-            if ranked:
-                slash_options: list[Option] = []
-                for spec, allowed in ranked:
-                    label = Text()
-                    if allowed:
-                        label.append(f"{spec.name:<12}  ", style="bold")
-                        label.append(spec.description)
-                    else:
-                        label.append(f"{spec.name:<12}  {spec.description} [运行中不可用]", style="dim")
-                    slash_options.append(Option(label))
+        # 斜杠后的首个词同时匹配命令和技能。
+        if self._try_show_slash_popup(text):
+            return
 
-                self._show_popup(
-                    mode="slash",
-                    options=slash_options,
-                    slash_matches=[spec for spec, _ in ranked],
-                )
-                return
-
-        # 2. 二级参数补全，生成中仍可补全后台任务编号
+        # 命令参数独立补全，生成中仍可选择后台任务编号。
         arg_hit = match_command_arguments(
             text,
             gateways=self.engine.list_gateways(),
@@ -767,7 +754,7 @@ class VnagApp(App[None]):
             )
             return
 
-        # 3. 光标前 `@` 工作区路径补全
+        # 路径补全只看光标前的 `@` 片段。
         row, col = composer.cursor_location
         if 0 <= row < composer.document.line_count:
             before_cursor: str = composer.document.get_line(row)[:col]
@@ -834,7 +821,7 @@ class VnagApp(App[None]):
             return
 
         if event.action == "help":
-            await self._handle_slash_command("/help")
+            await dispatch_slash_command(self, "/help")
         elif event.action == "exit":
             await self.action_quit_app()
 
@@ -858,35 +845,14 @@ class VnagApp(App[None]):
 
     @on(OptionList.OptionSelected, "#slash-popup")
     def _on_slash_popup_selected(self, event: OptionList.OptionSelected) -> None:
-        """鼠标点击补全项时执行斜杠命令、二级参数或插入工作区相对路径。"""
+        """鼠标点击补全项时执行斜杠命令、填入技能名、二级参数或插入工作区相对路径。"""
         self._select_popup_item(event.option_index, submit=True)
 
     @on(ComposerArea.Submitted)
     async def _on_composer_submitted(self, event: ComposerArea.Submitted) -> None:
-        """空闲态发起新轮次；对话运行中普通输入直接调用 `steer()` 排队转向，无法受理时保留草稿。"""
+        """收起候选列表，待输入被受理后再清空草稿。"""
         self._hide_slash_popup()
-        cleaned: str = event.text.strip()
-        if not cleaned or self._shutting_down:
-            return
-
-        if cleaned.startswith("/"):
-            if self._accept_slash_command(event.text):
-                await self._dispatch_user_input(event.text)
-            return
-
-        if self._runner.is_chat_running and not self._command_busy:
-            if await self._steer_active_turn(cleaned):
-                self._prompt_history.record(event.text)
-                self.query_one("#composer", ComposerArea).clear()
-            else:
-                self.notify("当前轮次正在初始化或收尾，输入草稿已保留，请稍候重发", severity="warning")
-            return
-
-        if self._is_busy():
-            self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
-            return
-
-        await self._start_chat_turn(cleaned, composer_text=event.text)
+        await self._dispatch_user_input(event.text, from_composer=True)
 
     @on(_SlashCommandSubmitted)
     async def _on_slash_command_submitted(self, event: _SlashCommandSubmitted) -> None:
@@ -902,6 +868,37 @@ class VnagApp(App[None]):
         scroll.scroll_end(animate=False)
 
     # --- 补全面板、输入分派与会话启动 ---
+
+    def _try_show_slash_popup(self, text: str) -> bool:
+        """按一级 `/` 前缀展示宿主命令与用户可调用技能候选；无匹配时返回 False。"""
+        if not text.startswith("/") or any(char.isspace() for char in text):
+            return False
+
+        busy: bool = self._is_busy()
+        ranked: list[tuple[SlashCommandSpec, bool]] = match_slash_commands_ranked(text, busy=busy)
+        for name, description in match_user_skills(text, self.agent.get_user_skills()):
+            spec = SlashCommandSpec(f"/{name}", f"/{name} [问题]", f"[技能] {description}", is_skill=True)
+            ranked.append((spec, not busy))
+
+        if not ranked:
+            return False
+
+        slash_options: list[Option] = []
+        for spec, allowed in ranked:
+            label = Text()
+            if allowed:
+                label.append(f"{spec.name:<12}  ", style="bold")
+                label.append(spec.description)
+            else:
+                label.append(f"{spec.name:<12}  {spec.description} [运行中不可用]", style="dim")
+            slash_options.append(Option(label))
+
+        self._show_popup(
+            mode="slash",
+            options=slash_options,
+            slash_matches=[spec for spec, _ in ranked],
+        )
+        return True
 
     def _show_popup(
         self,
@@ -931,11 +928,13 @@ class VnagApp(App[None]):
         self._update_popup_title()
 
     def _select_popup_item(self, index: int, *, submit: bool) -> None:
-        """按当前补全面板模式与序号应用选中的命令、参数或路径项。"""
+        """按当前补全面板模式与序号应用选中的命令、技能、参数或路径项。"""
         match self._popup_mode:
             case "slash" if 0 <= index < len(self._slash_matches):
-                command = self._slash_matches[index].name
+                spec = self._slash_matches[index]
+                command = spec.name
                 completion = command + " "
+                submit = submit and not spec.is_skill
             case "arg" if 0 <= index < len(self._arg_matches):
                 value, _ = self._arg_matches[index]
                 command = completion = f"{self._arg_cmd} {value}"
@@ -989,7 +988,7 @@ class VnagApp(App[None]):
         match self._popup_mode:
             case "slash":
                 total = len(self._slash_matches)
-                prefix = "命令"
+                prefix = "命令/技能" if any(spec.is_skill for spec in self._slash_matches) else "命令"
             case "arg":
                 total = len(self._arg_matches)
                 prefix = f"{self._arg_cmd} 参数"
@@ -1029,14 +1028,40 @@ class VnagApp(App[None]):
             or self._runner.is_running
         )
 
+    async def _dispatch_user_input(self, text: str, *, from_composer: bool = False) -> None:
+        """输入框与选择器共用分派规则，只有输入框提交时才需要处理当前草稿。"""
+        cleaned = text.strip()
+        if not cleaned or self._shutting_down:
+            return
+
+        # 只有手输的命令需要在这里清空输入框。队列中的命令不能覆盖新草稿。
+        slash_input = cleaned.startswith("/")
+        if slash_input and not match_user_skill_invocation(cleaned, self.agent.get_user_skills()):
+            if not from_composer or self._accept_slash_command(text):
+                await dispatch_slash_command(self, cleaned)
+            return
+
+        # 技能只能在新一轮开始时加载，普通文本才可以转向当前轮次。
+        composer_text = text if from_composer else None
+        if not slash_input and self._runner.is_chat_running and not self._command_busy:
+            await self._steer_active_turn(cleaned, composer_text=composer_text)
+            return
+
+        if self._is_busy():
+            notice = _BUSY_DRAFT_NOTICE if from_composer or slash_input else _BUSY_NOTICE
+            self.notify(notice, severity="warning")
+            return
+
+        await self._start_chat_turn(cleaned, composer_text=composer_text)
+
     def _accept_slash_command(self, raw_text: str) -> bool:
         """手动输入和补全提交共用受理检查，未受理时保留输入框与历史。"""
         if self._shutting_down:
             return False
 
-        command, _ = parse_slash_command(raw_text.strip())
+        command, _ = parse_slash_command(raw_text)
         if command not in LIVE_ALLOWED_COMMANDS and self._is_busy():
-            self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止（输入草稿已保留）", severity="warning")
+            self.notify(_BUSY_DRAFT_NOTICE, severity="warning")
             return False
 
         if command == "/compact" and not project_instructions_ready(self):
@@ -1044,6 +1069,7 @@ class VnagApp(App[None]):
 
         if command != "/exit":
             self._prompt_history.record(raw_text)
+
         self.query_one("#composer", ComposerArea).clear()
         return True
 
@@ -1051,19 +1077,22 @@ class VnagApp(App[None]):
         """扫描输入中的 `@image` 工作区图片引用并展示校验告警。"""
         if "@" not in prompt:
             return None
+
         detected, image_warnings = extract_image_attachments(prompt, policy=policy)
         for warning in image_warnings:
             await self._append_notice(warning, level="warning")
         return detected or None
 
-    async def _steer_active_turn(self, prompt: str) -> bool:
-        """向当前活跃对话轮次排队一条轮中转向消息（支持 `@image` 校验），入队成功返回 True。"""
+    async def _steer_active_turn(self, prompt: str, *, composer_text: str | None) -> None:
+        """将插话与图片交给当前轮次，入队成功后再记录并清空草稿。"""
         policy = PathPolicy(cwd=self.cwd, home_dir=self.home_dir)
         resolved_attachments: list[Attachment] | None = await self._extract_prompt_images(prompt, policy=policy)
 
         queued, remaining = self._runner.steer_current(prompt, attachments=resolved_attachments)
         if not queued:
-            return False
+            draft_hint = "，输入草稿已保留" if composer_text is not None else ""
+            self.notify(f"当前轮次正在初始化或收尾{draft_hint}，请稍候重发", severity="warning")
+            return
 
         self._queued_steer_count = remaining
         self.query_one("#activity-bar", ActivityBar).set_queued_steers(remaining)
@@ -1073,32 +1102,10 @@ class VnagApp(App[None]):
             else "已提交插话转向"
         )
         self.notify(notice, timeout=2.5)
-        return True
 
-    async def _dispatch_user_input(self, text: str) -> None:
-        """将输入按 `/` 前缀分派至斜杠命令、运行中转向或新一轮同步对话。"""
-        cleaned: str = text.strip()
-        if not cleaned or self._shutting_down:
-            return
-
-        if cleaned.startswith("/"):
-            await self._handle_slash_command(cleaned)
-            return
-
-        if self._runner.is_chat_running and not self._command_busy:
-            if not await self._steer_active_turn(cleaned):
-                self.notify("当前轮次正在初始化或收尾，请稍候重发", severity="warning")
-            return
-
-        if self._is_busy():
-            self.notify("当前轮次正在运行，请先按 Esc 或 Ctrl+C 中止", severity="warning")
-            return
-
-        await self._start_chat_turn(cleaned)
-
-    async def _handle_slash_command(self, raw: str) -> None:
-        """分派全部 TUI 斜杠命令到 `handlers.dispatch_slash_command`。"""
-        await dispatch_slash_command(self, raw)
+        if composer_text is not None:
+            self._prompt_history.record(composer_text)
+            self.query_one("#composer", ComposerArea).clear()
 
     async def _start_chat_turn(
         self,
@@ -1266,14 +1273,21 @@ class VnagApp(App[None]):
         await notify_project_instructions(self, only_bound=True)
         self.call_after_refresh(scroll.scroll_end, animate=False)
 
+    def _welcome_skill_names(self) -> list[str]:
+        """欢迎页与斜杠补全使用相同的技能范围和顺序。"""
+        return [name for name, _ in match_user_skills("/", self.agent.get_user_skills())]
+
+    def _refresh_after_skill_reload(self) -> None:
+        """显式刷新后同步状态栏和欢迎页，恢复历史会话时没有欢迎页。"""
+        self._git_branch = detect_git_branch(self.cwd)
+        self._refresh_hud()
+
+        for banner in self.query(WelcomeBanner):
+            banner._refresh_skills(self._welcome_skill_names())
+
     async def _mount_welcome(self) -> None:
         """空会话时在对话流顶部挂载极简 VeighNa 欢迎头（骏马剪影 + 纯文字摘要）。"""
         gateway_name: str = self.agent.gateway_name or self.engine.default_gateway_name
-        skill_names: list[str] = (
-            extract_loaded_skill_names(self.engine.get_skill_catalog())
-            if self.agent.profile.use_skills
-            else []
-        )
         banner = WelcomeBanner(
             cwd=self.cwd,
             git_branch=self._git_branch,
@@ -1281,7 +1295,7 @@ class VnagApp(App[None]):
             gateway_name=gateway_name,
             model_name=self.agent.model,
             reasoning_effort=self.agent.reasoning_effort,
-            skill_names=skill_names,
+            skill_names=self._welcome_skill_names(),
         )
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         await scroll.mount(banner)

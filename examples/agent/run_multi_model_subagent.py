@@ -1,4 +1,4 @@
-"""演示多网关模型发现与并发只读 delegate，实网模式支持 ask-all 和 dev-flow 技能。"""
+"""演示多网关模型发现与并发只读 delegate，通过用户点名加载 ask-all 技能。"""
 
 import argparse
 from collections.abc import Generator
@@ -179,7 +179,7 @@ def run_offline_demo(*, show_progress: bool = False) -> None:
                         "list_models",
                         "delegate",
                     ],
-                    use_skills=False,
+                    use_skills=True,
                     max_iterations=10,
                 )
                 agent = engine.create_agent(
@@ -189,7 +189,7 @@ def run_offline_demo(*, show_progress: bool = False) -> None:
                 )
                 agent.set_model("lead-model")
 
-                for delta in agent.stream("请并行评估 ATR 跟踪止损方案"):
+                for delta in agent.stream("/ask-all 请并行评估 ATR 跟踪止损方案", user_input=True):
                     if delta.content:
                         print(delta.content, end="", flush=True)
                 print()
@@ -198,7 +198,7 @@ def run_offline_demo(*, show_progress: bool = False) -> None:
 
 
 def run_live_demo(model_name: str) -> None:
-    """用配置好的网关演示多模型咨询，运行目录需提供 ask-all 或 dev-flow 技能。"""
+    """用配置好的网关演示多模型咨询，用户点名使用随包的 ask-all 技能。"""
     from vnag.gateways.completion_gateway import CompletionGateway
 
     openai_setting: dict[str, Any] = load_json("connect_openai.json")
@@ -237,7 +237,7 @@ def run_live_demo(model_name: str) -> None:
 
         profile = Profile(
             name="多模型研发与圆桌助手",
-            prompt="你是技术架构助手，可使用 ask-all 或 dev-flow 技能编排多模型只读子代理。",
+            prompt="你是技术架构助手，核实只读咨询的依据并独立裁决。",
             tools=[
                 "list_models",
                 "delegate",
@@ -252,7 +252,7 @@ def run_live_demo(model_name: str) -> None:
         agent = engine.create_agent(profile, save=False)
         agent.set_model(model_name)
 
-        for delta in agent.stream("请使用 ask-all 技能并行对比事件驱动与轮询两套架构方案，并给出结论。"):
+        for delta in agent.stream("/ask-all 并行对比事件驱动与轮询两套架构方案，并给出结论。", user_input=True):
             if delta.content:
                 print(delta.content, end="", flush=True)
         print()

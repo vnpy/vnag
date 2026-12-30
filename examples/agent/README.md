@@ -26,4 +26,4 @@ python examples/agent/run_background_tasks_offline.py
 
 - `python examples/agent/run_task_agent.py` 会列出模型、配置和会话，允许执行 Shell 命令。文件系统 MCP 工具还需配置 `.vnag/mcp_config.json`。
 - `python examples/agent/run_agent_tool.py` 将翻译助手注册为 `agent_translator`，供主智能体调用。
-- `python examples/agent/run_multi_model_subagent.py --model 模型名` 用支持工具调用的主模型向其他模型发起只读咨询。请将所需技能放入工作目录的 `skills/`，可另配 `connect_deepseek.json` 注册第二个网关。
+- `python examples/agent/run_multi_model_subagent.py --model 模型名` 用支持工具调用的主模型向其他模型发起只读咨询。直接使用随包的 `/ask-all`，可另配 `connect_deepseek.json` 注册第二个网关。

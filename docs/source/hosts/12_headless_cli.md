@@ -72,6 +72,8 @@ vnag cli --task "..." --output json          # 输出一行 JSON
 
 不带 `--task` 且 stdin 是终端时，`vnag cli` 进入交互 TUI（第 13 章）。
 
+使用开启技能的 Profile 时，可直接运行 `vnag cli --task "/vnag-doc 如何恢复会话？"`。从标准输入读取任务也支持点名。调用技能不会改变无头审批模式，详见[技能调用与权限](../extend/09_mcp_skills.md#使用技能)。
+
 ### 输出约定
 
 - **stdout**：`text` 模式只写模型正文，逐帧流式输出；`json` 模式在结束时写一行 JSON。

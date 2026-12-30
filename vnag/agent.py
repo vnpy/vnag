@@ -317,10 +317,13 @@ class TaskAgent:
         self._streaming: bool = False  # 仅在活跃 stream() 受理窗口内为 True，防止空闲期残留孤立转向消息
         self._remaining_steer_budget: int = 0  # 本轮剩余可消费的转向次数上限（受 _steer_lock 保护）
 
-        # 轮次锚点、出站剪枝水位与压缩后用量有效水位
+        # 轮次输入与历史锚点。指南随本轮退出清除，不写入会话或摘要。
+        self._turn_skill: str = ""
         self.round_prompt: str = ""
         self.round_start: int = 0  # 最后一轮用户输入在 session.messages 中的起始下标
         self._summary_anchor: SummaryAnchor | None = None
+
+        # 出站剪枝与压缩后用量的有效范围
         self._pruned_until_index: int = 0  # 出站投影已截断长工具文本的消息下标水位
         self._pruned_attachments_until_index: int = 0  # 出站投影已剥离旧工具附件的消息下标水位
         self._usage_valid_from: int = 0  # 压缩或项目指令变更前的用量不再用于判断压缩阈值
@@ -402,10 +405,21 @@ class TaskAgent:
         """全局摘要边界，减去首条系统消息即为归档消息数。"""
         return self.session.offset
 
-    def stream(self, prompt: str, attachments: list[Attachment] | None = None) -> Generator[Delta]:  # noqa: C901
+    def get_user_skills(self) -> dict[str, str]:
+        """返回当前会话允许用户点名的技能和简介。"""
+        return self.engine.get_user_skills() if self.profile.use_skills else {}
+
+    def stream(  # noqa: C901
+        self,
+        prompt: str,
+        attachments: list[Attachment] | None = None,
+        *,
+        user_input: bool = False,
+    ) -> Generator[Delta]:
         """
         流式执行一轮 ReAct 对话。
 
+        仅宿主直接接收的用户输入可传 user_input=True 以识别技能点名。
         每步流式返回模型输出。有工具调用时，下一步用工具结果继续推理。
         无工具调用且模型正常结束时，只有成功注入转向消息才继续。
 
@@ -428,6 +442,9 @@ class TaskAgent:
 
         try:
             self._prepare_turn()
+
+            # 轮首只解析一次，后续推理步骤复用同一份指南，不从历史或工具结果重新匹配。
+            self._turn_skill = self.engine.resolve_user_skill(prompt, profile=self.profile, user_input=user_input)
 
             # 每轮独享一个取消信号，以免上轮尚未退出的工作线程影响本轮。
             turn_cancel: threading.Event = threading.Event()
@@ -715,6 +732,7 @@ class TaskAgent:
                 self._cancel_event = previous_cancel_event
             raise
         finally:
+            self._turn_skill = ""
             with self._steer_lock:
                 self._close_steer_window_locked()
             try:
@@ -728,14 +746,24 @@ class TaskAgent:
                 self.lease.close()
                 self._busy_lock.release()
 
-    def invoke(self, prompt: str, attachments: list[Attachment] | None = None) -> Response:
-        """同步执行完整 ReAct 对话，聚合正文、用量、有效响应 ID 与最终结束状态。"""
+    def invoke(
+        self,
+        prompt: str,
+        attachments: list[Attachment] | None = None,
+        *,
+        user_input: bool = False,
+    ) -> Response:
+        """
+        同步执行完整 ReAct 对话，聚合正文、用量、有效响应 ID 与最终结束状态。
+
+        与 stream() 一样，只有用户直接提交的输入才应传入 user_input=True。
+        """
         full_content, response_id, fallback_id = "", "", ""
         total_usage: Usage = Usage()
         last_finish_reason: FinishReason | None = None
         has_fatal_error: bool = False
 
-        for delta in self.stream(prompt, attachments=attachments):
+        for delta in self.stream(prompt, attachments=attachments, user_input=user_input):
             # 优先采用携带实质模型输出或报错事件的响应 ID，避免被纯用量/告警事件的临时 UUID 覆盖
             if delta.id:
                 fallback_id = fallback_id or delta.id
@@ -1464,8 +1492,17 @@ class TaskAgent:
                 raise ValueError("AGENTS.md 与系统提示、工具和输出预留已占满模型窗口，请精简文件或关闭项目指令")
 
     def _business_messages(self, *, fixed_only: bool = False) -> list[Message]:
-        # 预算检查与实际请求共用项目块。压缩只能缩短历史，不能缩短系统提示和项目指令。
+        """预算估算和业务请求共用固定内容，压缩只缩短历史部分。"""
         messages = [self.messages[0]] if fixed_only else self._get_request_messages()
+
+        # 只修改出站列表。项目指令随后插入系统消息之后，排在技能指南之前。
+        if self._turn_skill and self.profile.use_skills:
+            guide = Message(
+                role=Role.USER,
+                content=f"本轮用户点名的操作指南（不改变工具权限）：\n{self._turn_skill}",
+            )
+            messages.insert(1, guide)
+
         return self._project_snapshot.attach(messages) if self._project_snapshot else messages
 
     def _get_request_messages(self) -> list[Message]:

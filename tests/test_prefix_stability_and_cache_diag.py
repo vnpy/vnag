@@ -715,7 +715,7 @@ def test_f1_wire_skill_refresh_stability_and_expected_change_boundary(
             "---\nname: alpha\ndescription: 初版 Alpha\n---\n正文 v2（大改但不改名称与简介）。\n",
             encoding="utf-8",
         )
-        assert engine.reload_skills() == ["alpha"]
+        assert engine.reload_skills() == ["alpha", "ask-all", "dev-flow", "office", "vnag-doc"]
         assert agent.invoke("轮 2").content == "r2"
         _assert_wire_prefix_stable(captured[0], captured[1], protocol=protocol, context="仅改技能正文后刷新")
 
@@ -729,13 +729,13 @@ def test_f1_wire_skill_refresh_stability_and_expected_change_boundary(
             "---\nname: beta\ndescription: 新增 Beta\n---\nBeta 正文。\n",
             encoding="utf-8",
         )
-        assert engine.reload_skills() == ["alpha", "beta"]
+        assert engine.reload_skills() == ["alpha", "ask-all", "beta", "dev-flow", "office", "vnag-doc"]
         assert agent.invoke("轮 3").content == "r3"
         _assert_wire_first_change(captured[1], captured[2], protocol=protocol, expected_section="tools", expected_index=1)
 
         # 4. 删除技能 beta 后刷新：system 仍不变，首个变化仍精确位于 tools[1]（get_skill）
         (skills_dir / "beta" / "SKILL.md").unlink()
-        assert engine.reload_skills() == ["alpha"]
+        assert engine.reload_skills() == ["alpha", "ask-all", "dev-flow", "office", "vnag-doc"]
         assert agent.invoke("轮 4").content == "r4"
         _assert_wire_first_change(captured[2], captured[3], protocol=protocol, expected_section="tools", expected_index=1)
     finally:

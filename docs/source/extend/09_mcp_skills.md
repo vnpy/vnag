@@ -4,7 +4,7 @@
 
 - 会写 `mcp_config.json` 接入外部 MCP 服务，知道 MCP 工具如何命名、如何被调用。
 - 理解同步内核主干中唯一的 `asyncio` 异步岛 `vnag/mcp.py` 如何对外保持同步接口。TUI 宿主自身的 Textual 事件循环封闭在 `vnag/tui/` 内。
-- 理解 Skills 的两级加载：系统提示词里只放目录，模型需要时再用 `get_skill` 读取正文。
+- 学会点名技能，区分用户直接调用和模型按需加载。
 - 知道 1.0 的热更新边界：显式刷新技能目录、单个 MCP 服务重连，不做文件监听自动重载。
 
 **MCP**（Model Context Protocol）是一个开放协议，让外部进程或远程服务以统一格式向 Agent 暴露工具。**Skill** 是 VNAG 内置的“操作手册”机制：一份 `SKILL.md` 描述完成某类任务的步骤，模型按需加载。前者扩展 Agent 能**做**什么，后者扩展 Agent **知道**怎么做。
@@ -74,46 +74,62 @@ MCP 工具没有 `concurrency_safe` 标记，在第 5 章的调度中总是串�
 
 `AgentEngine.reconnect_mcp_server(name)` 重连单个服务并整表替换工具快照，正在执行的调用读到的是替换前的完整快照，不会看到半张表。TUI 的 `/reload mcp <服务名>` 调用的就是它。1.0 不监听配置文件变化，也不在运行中重新导入 Python 模块。
 
-## 原理：Skills
+## 使用技能
 
-### 目录与格式
+「全能助手」默认开启技能。安装 VNAG 就有四份只读指南，无需复制或逐项启用。GUI、TUI 在输入框键入 `/` 可补全，选择后继续输入问题再发送。CLI 可以运行 `vnag cli --task "/vnag-doc 怎样续接会话？"`，ACP 在新一轮消息中发送相同文本。真实模型请求可能计费。
 
-每个技能是一个包含 `SKILL.md` 的目录，文件开头用 YAML frontmatter 声明 `name` 和 `description`。以仓库自带的 `skills/ask-all/SKILL.md` 为例：
+| 点名示例 | 模型可自主加载 | 用途 |
+| :--- | :--- | :--- |
+| `/ask-all 比较两个缓存方案` | 否 | 多方只读咨询，主会话核查分歧 |
+| `/dev-flow 修复导入错误并验证` | 否 | 规划、实现、只读评审与验收 |
+| `/vnag-doc 如何切换工作区？` | 是 | 使用随安装版本提供的离线速查手册 |
+| `/office 检查明细表 B2 的公式` | 是 | Excel、Word、PowerPoint、PDF 操作与核验 |
 
-```{literalinclude} ../../../skills/ask-all/SKILL.md
+点名必须是输入开头的完整 `/名称`，名称区分大小写，后面留空格或换行再写问题。同名时宿主命令优先。GUI、TUI 正忙或项目指令待确认时，保留技能草稿，待就绪后重新发送。
+
+**指南只提供步骤。** Office 库、重算和渲染软件需在执行环境中另行提供。加载技能不会安装软件或放宽工具授权、审批与路径边界。多模型咨询需要可用的 `delegate` 自由咨询权限，会产生额外请求。绑定 `AGENTS.md` 时只能沿用当前网关和模型。
+
+### 两种调用方式
+
+- **用户点名**。宿主把直接用户输入交给 `agent.stream(text, user_input=True)` 或 `agent.invoke(text, user_input=True)`。首个业务请求就有本轮指南和原问题，附件不变。会话只记录原输入，下一轮不重新展开。集成方可以用 `agent.get_user_skills()` 获取候选。自动任务、历史重放、工具结果与委派文本请保留默认的 `user_input=False`。
+- **模型按需加载**。新会话的系统提示只列出允许模型调用的名称与简介。模型可发起 `get_skill(skill_name="office")`，正文以工具结果进入历史。引擎执行前会核对权限，即使模型记得旧目录，仍不能用这个工具读取仅限点名的技能。
+- **全部关闭**。设置 `Profile.use_skills=False` 后，点名不再注入指南，也不提供 `get_skill`。旧会话的系统消息和历史工具结果不会被删除。
+
+### 添加和覆盖
+
+在用户技能目录下创建子目录，写一份 UTF-8 的 `SKILL.md`。示例中的两个权限字段可以省略，默认允许两种调用。字段必须使用 YAML 布尔值，不给 `true`、`false` 加引号。技能名请使用不含空白的单个词。旧名称中含空白时，仍可按原权限用完整名称通过 `get_skill` 加载，无法用斜杠点名。
+
+```markdown
+---
+name: review-notes
+description: 从会议记录中提取决定、负责人和截止日期。
+user-invocable: true
+disable-model-invocation: true
+---
+
+逐项列出决定、负责人和截止日期。缺少的信息标为“待确认”，不要推测。
+```
+
+- 四个官方宿主默认使用 `~/.vnag/skills/`。显式传入 `home_dir` 时使用其下的 `skills/`。SDK 未指定时使用 `get_working_dir()` 下的 `skills/`，即当前目录已有 `.vnag/` 时用当前目录，否则用用户主目录。
+- 引擎按 YAML 的 `name` 合并。用户同名文件优先，只能进一步收紧权限。旧版 `ask-all` 或 `dev-flow` 副本即使没有权限字段也仅限手动。升级软件包不会改写副本，移走副本并刷新即可恢复随包版。
+- 只加载可信来源的技能。指向技能目录外的文件链接和格式错误的文件会被跳过。加载失败的诊断只给出路径与异常类型，不打印文件内容。
+- 修改后在 GUI 工具页点击「刷新技能」、TUI 输入 `/reload`，或在 SDK 调用 `engine.reload_skills()`。下一轮使用新目录，旧系统消息保持原样。模型工具的名称枚举随之更新，说明只补充新增或变化的简介。
+
+随包技能示例见 `vnag/skills/ask-all/SKILL.md`。
+
+```{literalinclude} ../../../vnag/skills/ask-all/SKILL.md
 :language: markdown
-:end-before: "# 多模型并行"
+:end-before: "# 多模型只读圆桌"
 ```
-
-`SkillManager` 递归扫描技能目录下的全部 `SKILL.md`：
-
-- 构造引擎时显式传了 `home_dir`：扫描 `<home_dir>/skills/`。CLI、TUI、ACP 默认即 `~/.vnag/skills/`。
-- 未传 `home_dir`：扫描 `get_working_dir()` 下的 `skills/`（当前目录存在 `.vnag/` 时为 `./skills/`，否则为用户主目录下的 `skills/`）。
-
-仓库根目录的 `skills/` 下有 8 个内置技能（`answer-with-sources`、`ask-all`、`clarify-before-action`、`dev-flow`、`environment-tool-check`、`mcp-tool-routing`、`plan-and-track`、`search-then-read`），需要复制到上述目录才会被加载。升级软件包不会更新已复制的技能。使用项目指令时，请对照当前版本的 `ask-all` 和 `dev-flow` 更新本地副本，保留自己的修改。
-
-### 两级加载
-
-`Profile.use_skills=True` 时：
-
-1. **目录级**：系统提示词里追加一个“## 可用技能”列表，每个技能只占一行（名称加描述）。这一步开销很小，每次请求都带。
-2. **正文级**：`TaskAgent` 额外向模型暴露 `get_skill` 工具。模型判断某个技能适用时调用 `get_skill(skill_name=...)`，引擎返回完整正文，正文里的相对路径已改写为技能目录下的绝对路径。
-
-```{literalinclude} ../../../vnag/skill.py
-:language: python
-:pyobject: SkillManager.get_tool_schema
-```
-
-`get_skill` 是引擎保留的工具名，用户无法注册同名工具。它在审批层被视为只读。`engine.reload_skills()`（TUI 的 `/reload`）显式重新扫描目录并整表替换缓存。
 
 ## 关键帧：一次技能调用
 
 | 步骤 | 发生了什么 | 历史中的形态 |
 | :--- | :--- | :--- |
-| 会话创建 | 系统提示词包含技能目录 | `SYSTEM` 消息末尾有“## 可用技能”列表 |
-| 模型决定使用 `ask-all` | 返回 `get_skill(skill_name="ask-all")` 工具调用 | `ASSISTANT(tool_calls)` |
-| 引擎执行 | `AgentEngine.execute_tool()` 走技能入口分支 | `USER(tool_results)`，内容为 `Skill.to_prompt()` |
-| 模型按手册行动 | 例如并发发出多个 `delegate` 调用（第 10 章） | 后续工具调用 |
+| 会话创建 | 目录只列出可供模型调用的技能 | 首条系统消息 |
+| 用户输入 `/ask-all 比较方案` | 本轮业务请求附带只读指南，无需工具往返 | 用户原文和附件 |
+| 另一轮请求核对表格 | 模型可请求 `get_skill(skill_name="office")` | `ASSISTANT(tool_calls)` |
+| 引擎执行 | 返回正文或明确的错误 | `USER(tool_results)` |
 
 ## 源码阅读卡片
 

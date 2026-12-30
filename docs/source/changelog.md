@@ -17,6 +17,7 @@
 - `PathPolicy` 路径安全边界与 `auto_edits`、`ask`、`read_only`、`full_auto` 四档权限
 - 超长工具输出溢写、单调剪枝水位与滚动摘要，首帧前上下文溢出自愈与瞬态故障重试
 - 统一命令行 `vnag`：无头 CLI、Textual 全屏终端、PySide6 桌面界面与 ACP v1 stdio 服务端
+- 随包提供四项[离线技能](extend/09_mcp_skills.md)。四个宿主均支持用户点名 `/ask-all`、`/dev-flow`、`/vnag-doc` 和 `/office`，后两项也可由模型按需加载
 - 模型能力静态目录 `vnag/catalog.py`
 - 零 API Key 离线教学示例与对应冒烟测试，官方文档按四篇十八章重写
 

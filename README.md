@@ -19,9 +19,9 @@ vnag是VeighNa团队推出的全新AI Agent开发框架，旨在降低AI Agent�
 
 ### 核心特点
 
-- **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()`，可用 `delegate` 并发发起只读咨询或调用宿主授权的固定角色（源码 `skills/` 目录提供 `ask-all` 与 `dev-flow` 多模型协同技能）。
+- **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()`，可用 `delegate` 并发发起只读咨询或调用宿主授权的固定角色。
 - **🔧 双核工具体系与路径安全**: 内置 14 个简洁扁平核心本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
-- **🧠 技能系统**: 两级加载机制与 `SkillManager.reload()` 热刷新，源码仓库内置 8 个标准运行时技能（位于 `skills/` 目录），按需加载避免上下文膨胀。
+- **🧠 技能系统**: 随包提供四份只读指南。用户可直接输入 `/ask-all`、`/dev-flow`、`/vnag-doc`、`/office`，后两项也可由模型按需加载。用户同名技能优先，`Profile.use_skills` 控制两种入口。详见[技能与刷新](docs/source/extend/09_mcp_skills.md)。
 - **🔌 统一 API 接口**：内置 13 家主流大模型网关（支持流式输出、思考/推理签名安全回传与两级上下文压缩自愈）。
 - **🎨 现代化 UI**：基于 PySide6 的图形化界面，支持会话惰性加载、增量 DOM 渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与「从此处分叉」。
 - **⌨️ 命令行界面**：使用 `vnag tui` 打开 Textual 全屏终端，或用 `vnag cli --task` 运行无头任务。
@@ -224,6 +224,7 @@ vnag/
 │   ├── local.py         # 本地工具管理器与 @tool 装饰器
 │   ├── mcp.py           # MCP 客户端桥接管理器
 │   ├── skill.py         # 技能系统
+│   ├── skills/          # 四份只读随包指南
 │   ├── gateways/        # 大模型网关（13 种）
 │   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 delegate）
 │   ├── host/            # 宿主共用的引导、任务命令、代理检查与路径补全
@@ -232,7 +233,6 @@ vnag/
 │   ├── gui/             # PySide6 桌面图形界面
 │   └── acp/             # ACP stdio 服务端
 ├── examples/            # 功能示例脚本
-├── skills/              # 技能文件目录
 └── docs/                # 项目文档
 ```
 

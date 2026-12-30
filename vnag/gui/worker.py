@@ -1,5 +1,6 @@
 """PySide6 后台流式对话、上下文压缩与异步模型查询工作线程及信号定义。"""
 
+
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -54,6 +55,8 @@ class StreamWorker(QtCore.QRunnable):
         agent: TaskAgent,
         prompt: str,
         attachments: list[Attachment] | None = None,
+        *,
+        user_input: bool = False,
     ) -> None:
         """初始化流式工作线程状态与信号对象。"""
         super().__init__()
@@ -61,6 +64,8 @@ class StreamWorker(QtCore.QRunnable):
         self.agent: TaskAgent = agent
         self.prompt: str = prompt
         self.attachments: list[Attachment] = attachments or []
+        self.user_input: bool = user_input  # 仅在宿主确认本轮允许识别用户点名时开启
+
         self.signals: StreamSignals = StreamSignals()
         self.stopped: bool = False
         self.started: bool = False
@@ -93,7 +98,7 @@ class StreamWorker(QtCore.QRunnable):
             arg_tracker: _ToolArgTracker = _ToolArgTracker(orig_tracer)
             self.agent.tracer = arg_tracker  # type: ignore[assignment]  # 代理转发全部 LogTracer 方法并在 finally 还原
             tracer_wrapped = True
-            for delta in self.agent.stream(self.prompt, self.attachments):
+            for delta in self.agent.stream(self.prompt, self.attachments, user_input=self.user_input):
                 if self.stopped:
                     self.agent.abort_stream()
                     break

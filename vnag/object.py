@@ -175,7 +175,7 @@ class Profile(BaseModel):
     prompt: str
     tools: list[str]  # 允许使用的工具名称白名单
     tool_contract: Literal[1] = 1  # 标识已按统一委派协议授权的工具清单
-    use_skills: bool = False  # 是否启用技能系统（注入目录并开放 get_skill 入口）
+    use_skills: bool = False  # 是否允许用户点名和模型按权限加载技能
 
     temperature: float | None = None
     max_tokens: int | None = None  # 留空按模型自动计算，默认输出预算为 65,536

@@ -969,7 +969,7 @@ class TurnRunner:
 
         try:
             if not self._is_explicitly_aborted():
-                for delta in agent.stream(prompt, attachments=attachments):
+                for delta in agent.stream(prompt, attachments=attachments, user_input=True):
                     if delta.thinking:
                         _queue_text("thinking", delta.thinking)
                     if delta.content:

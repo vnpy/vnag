@@ -233,7 +233,7 @@ def run_headless_agent(  # noqa: C901
         nonlocal error_message, has_streamed_text
         try:
             with redirect_stdout(err_stream):
-                for delta in agent.stream(prompt):
+                for delta in agent.stream(prompt, user_input=True):
                     if delta.thinking:
                         thinking_parts.append(delta.thinking)
 

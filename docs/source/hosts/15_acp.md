@@ -73,6 +73,8 @@ VNAG 的 ACP v1 服务端拒绝同会话并发 `session/prompt`。上一轮仍�
 
 客户端未声明 `elicitation.form` 能力时，`vnag/acp/config.py` 通常先从会话 Profile 的工具列表中移除 `ask_user`。如果仍然调用到提问回调，回调会报错，提示模型改在正文中提问。
 
+在 `session/prompt` 的文本开头发送 `/vnag-doc 如何设置工作目录？` 即可[点名技能](../extend/09_mcp_skills.md#使用技能)。请将这里的文本作为用户指令处理，外部文档放入资源块。历史回放不会再次触发点名。
+
 ### 后台任务
 
 `vnag acp` 默认开启[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。会话新建、加载或恢复后，服务端通过 `session/update` 的 `available_commands_update` 通知客户端。让模型用 `delegate(background=true)` 提交任务后，在 `session/prompt` 的单个纯文本块里输入 `/tasks`、`/tasks <ID>` 或 `/cancel <ID>`。服务端直接返回 `agent_message_chunk`，不调用模型，也不写入会话历史。带附件或多个块的消息按普通提示处理。

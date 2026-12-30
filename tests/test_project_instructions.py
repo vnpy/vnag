@@ -314,9 +314,9 @@ def test_delegate_snapshot_and_route(
 
     def dispatch(request: Request) -> Generator[Delta]:
         gateway.requests.append(request)
-        if request.messages[-1].content == "delegate please":
+        if request.messages[-1].content == "/ask-all delegate please":
             path.write_text("changed-on-disk")
-            arguments: dict[str, object] = {"task": "child"}
+            arguments: dict[str, object] = {"task": "/dev-flow child"}
             if switch:
                 arguments["model"] = "other"
             if background:
@@ -331,11 +331,12 @@ def test_delegate_snapshot_and_route(
         gateway, home_dir=tmp_path / "home", path_policy=PathPolicy(tmp_path), task_manager=manager,
     )) as engine:
         engine.init()
-        profile = Profile(name="test", prompt="base", tools=["delegate", "write"])
+        profile = Profile(name="test", prompt="base", tools=["delegate", "write"], use_skills=True)
         agent = engine.create_agent(profile)
         agent.set_model("parent")
         agent.bind_project_instructions(ProjectInstructions.load(agent))
-        agent.invoke("delegate please")
+        agent.invoke("/ask-all delegate please", user_input=True)
+        assert "# 技能: ask-all" in gateway.requests[0].messages[2].content
         result, = next(m.tool_results for m in agent.messages if m.tool_results)
         if switch:
             assert result.is_error and "AGENTS.md" in result.content
@@ -344,7 +345,8 @@ def test_delegate_snapshot_and_route(
             assert not result.is_error
             if background:
                 assert manager.wait(agent.id, json.loads(result.content)["task_id"], timeout=5).output == "done"
-            child, = [r for r in gateway.requests if r.messages[-1].content == "child"]
+            child, = [r for r in gateway.requests if r.messages[-1].content == "/dev-flow child"]
+            assert "# 技能:" not in child.model_dump_json()
             assert "write" not in {tool.name for tool in child.tool_schemas}
         assert len(gateway.requests) == (2 if switch else 3)
         for request in gateway.requests:

@@ -208,7 +208,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         install_scroll_wheel_guard(self.compaction_turns_spin)
 
         self.skills_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("允许调用")
-        self.skills_check.setToolTip("启用后，智能体可调用 skills/ 目录下的技能")
+        self.skills_check.setToolTip("关闭后，用户不能点名技能，模型也不能通过 get_skill 加载技能")
 
         self.tool_tree: QtWidgets.QTreeWidget = QtWidgets.QTreeWidget()
         self.tool_tree.setHeaderHidden(True)
@@ -270,7 +270,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         capability_card = SettingsCard("能力与工具权限")
         capability_card.add_row(
             "技能调用",
-            "启用后智能体可自动发现并加载 skills/ 目录中的专业技能",
+            "在输入框用 / 点名技能，模型只能按需加载允许自主调用的技能",
             self.skills_check,
         )
         tools_holder = QtWidgets.QWidget()

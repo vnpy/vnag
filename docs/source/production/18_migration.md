@@ -98,13 +98,19 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 更新自定义委派流程
 
-把自定义 Profile 中用于自由咨询的 `subagent` 或 `consult` 手动改为 `delegate`。把 `list_subagent_models` 改为 `list_models`，并删除发现调用的 `model` 参数。同步修改自定义 Skill 与提示词。源码自带的 `ask-all` 和 `dev-flow` 已使用新协议。
+把自定义 Profile 中用于自由咨询的 `subagent` 或 `consult` 手动改为 `delegate`。把 `list_subagent_models` 改为 `list_models`，并删除发现调用的 `model` 参数。同步修改自定义 Skill 与提示词。随包的 `ask-all` 和 `dev-flow` 已使用新协议。
 
 原有固定角色白名单继续填写 `agent_<名称>`。模型调用改成 `delegate(task=..., agent="agent_<名称>")`。自由咨询省略 `agent`，只允许 `task`、`gateway`、`model` 和 `reasoning_effort`。原来通过 `read_only=False` 委派的写操作由主会话执行，或交给宿主注册并授权的可写角色。宿主调用 `engine.execute_tool()` 时，固定角色仍以真实工具名寻址，参数字典改用 `task`。
 
 直接导入工具的 Python 代码改用 `from vnag.tools.subagent_tools import delegate, list_models`。旧工具名无内置别名，旧会话 JSON 显式导入后保留原调用名、参数、结果和 ID。已有对话保留创建时的系统提示。如果模型续聊时仍尝试 `consult`，请在完成重新授权后新建会话，以使用新的工具提示。
 
 引擎加载缺少 `tool_contract` 标记的磁盘 Profile 时，会忽略其中的 `consult`、`subagent`、`list_subagent_models` 和 `delegate`，并通过网关日志提示重新授权。其他权限照常加载，磁盘文件保持原样。请核对实际注册的工具后重新授权并保存 Profile。新 Profile 的 `tool_contract` 默认为 `1`，可显式授权与这三个旧名同名的自定义工具。没有注册同名工具时，新白名单中的旧名会在发出模型请求前报错。
+
+### 技能与旧提示
+
+四个宿主可直接输入 `/ask-all`、`/dev-flow`、`/vnag-doc`、`/office`，前两项只接受用户点名。旧提示中的“调用 get_skill 加载 ask-all”需要改由用户直接发送。SDK 对用户原始输入显式传 `user_input=True`。用户目录同名版本优先，升级不会覆盖，若需恢复新版请先备份并移走旧副本，再刷新技能。旧会话目录可能仍列出原名称，实际执行以当前权限为准。
+
+0.9.1 的 `search-then-read`、`answer-with-sources`、`clarify-before-action`、`environment-tool-check`、`mcp-tool-routing`、`plan-and-track` 保留原名，移到源码 `examples/skills/`。若深度研究助手等旧 Profile 的提示词仍点名这些技能，按需把对应子目录放入用户技能目录，或删去旧提示中的依赖。详见[第 9 章](../extend/09_mcp_skills.md)。
 
 ### 工具参数坏 JSON 不再静默变空字典
 

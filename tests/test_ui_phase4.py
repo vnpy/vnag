@@ -767,11 +767,14 @@ def test_three_state_real_stream_races_composer_and_history_page(
             orig_stream = w1.agent.stream
 
             def _auto_compacting_stream(
-                prompt: str, attachments: list[Any] | None = None
+                prompt: str,
+                attachments: list[Any] | None = None,
+                *,
+                user_input: bool = False,
             ) -> Generator[Delta]:
                 w1.agent.session.summary = "流中自动压缩摘要"
                 w1.agent.session.offset = max(1, len(w1.agent.messages))
-                yield from orig_stream(prompt, attachments=attachments)
+                yield from orig_stream(prompt, attachments=attachments, user_input=user_input)
 
             monkeypatch.setattr(w1.agent, "stream", _auto_compacting_stream)
             w1.input_widget.setPlainText("触发自动压缩")
@@ -1742,9 +1745,17 @@ def test_p0_p1_t3_polish_navigation_file_open_completion_model_picker_and_minima
         "/com",
         4,
         [("/compact", "压缩"), ("/fork", "分叉")],
-        [("code-polish", "代码精修")],
+        [("code-polish", "代码精修"), ("compact", "同名技能")],
     )
     assert [e.label for e in slash_entries] == ["/compact"]
+    skill_entries = invoke_slash_completion(
+        "/code",
+        5,
+        [("/compact", "压缩"), ("/fork", "分叉")],
+        [("code-polish", "代码精修")],
+    )
+    assert [e.label for e in skill_entries] == ["/code-polish"]
+    assert skill_entries[0].insert_text == "/code-polish "
 
     # 4. HistoryPage 默认拒绝未授权相对链接点击，放行 vnag://open 信号
     page = HistoryPage()

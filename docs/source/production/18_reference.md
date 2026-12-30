@@ -60,7 +60,7 @@
 - `task_wait(task_id, timeout=30)` 等待最多 60 秒，超时后任务继续运行。
 - `task_cancel(task_id)` 请求协作取消，任务退出后才释放名额。
 
-`Profile.use_skills=True` 时引擎还会追加保留工具 `get_skill`（第 9 章），它不在上表中。
+`Profile.use_skills=True` 且存在允许模型自主加载的技能时，引擎还会追加保留工具 `get_skill`，它不在上表中。用户点名直接提供本轮指南，详见[第 9 章](../extend/09_mcp_skills.md#使用技能)。
 
 ### 文件读取与内容版本
 

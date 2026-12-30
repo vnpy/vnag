@@ -1,7 +1,8 @@
 """TUI 斜杠命令注册表、二级参数补全、`@` 工作区路径/图片附件解析与帮助文本构造。"""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import Final
@@ -14,6 +15,7 @@ from ..host.completion import (
 )
 from ..object import Attachment
 from ..policy import PathPolicy
+from ..skill import parse_skill_name
 
 # 生成过程中仍允许执行的视图、后台任务管理和退出命令
 LIVE_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({
@@ -55,6 +57,7 @@ class SlashCommandSpec:
     name: str
     usage: str
     description: str
+    is_skill: bool = field(default=False, kw_only=True)  # 选中技能时只填入名称，等待用户补充问题
 
 
 SLASH_COMMANDS: Final[tuple[SlashCommandSpec, ...]] = (
@@ -79,6 +82,9 @@ SLASH_COMMANDS: Final[tuple[SlashCommandSpec, ...]] = (
     SlashCommandSpec("/help", "/help", "显示快捷键与斜杠命令帮助"),
     SlashCommandSpec("/exit", "/exit", "优雅退出 TUI 并释放引擎资源"),
 )
+
+# 命令匹配忽略大小写。补全和提交时都要为同名命令保留入口。
+_HOST_SLASH_COMMANDS: Final[frozenset[str]] = frozenset(spec.name for spec in SLASH_COMMANDS)
 
 
 def parse_slash_command(raw: str) -> tuple[str, str]:
@@ -115,6 +121,24 @@ def match_slash_commands_ranked(prefix: str, *, busy: bool) -> list[tuple[SlashC
             dimmed.append((spec, False))
 
     return [*allowed, *dimmed]
+
+
+def match_user_skills(prefix: str, skills: Mapping[str, str]) -> list[tuple[str, str]]:
+    """按大小写敏感前缀筛选用户可调用技能，排除与宿主命令冲突的名称。"""
+    return [
+        (name, description)
+        for name, description in skills.items()
+        if f"/{name}".startswith(prefix) and f"/{name.lower()}" not in _HOST_SLASH_COMMANDS
+    ]
+
+
+def match_user_skill_invocation(raw: str, skills: Mapping[str, str]) -> str | None:
+    """宿主命令优先，技能必须与用户目录中的名称完全一致。"""
+    name = parse_skill_name(raw)
+    if name in skills and f"/{name.lower()}" not in _HOST_SLASH_COMMANDS:
+        return name
+
+    return None
 
 
 def match_command_arguments(
@@ -265,7 +289,8 @@ def format_help_text() -> str:
         "  Enter                        发送消息 / 确认补全项",
         "  Shift+Enter / Ctrl+J         输入框内换行",
         "  ↑ / ↓                        首行/末行翻阅历史输入（持久保存于 cli_history.txt）",
-        "  / 与 @                       输入 / 补全命令与参数；输入 @ 补全工作区路径或自动挂载图片附件",
+        "  / 与 @                       输入 / 补全命令、技能与参数；输入 @ 补全工作区路径或自动挂载图片附件",
+        "  /技能名 [问题]               点名调用当前可用技能（同名时宿主命令优先）",
         "  Shift+Tab / Ctrl+R           循环切换推理强度档位 / 模糊搜索历史输入",
         "  ? / Ctrl+D                   空输入时快速打开帮助 / 优雅退出",
         "  Ctrl+C                       复制选区 / 中止生成 / 关闭弹窗 / 清空输入 / 连按退出",

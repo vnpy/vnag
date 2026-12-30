@@ -358,16 +358,6 @@
     ]
   },
   {
-    "path": "vnag/tui/app.py",
-    "file_name": "app.py",
-    "functions": [
-      {
-        "name": "VnagApp::_on_composer_changed",
-        "complexity": 19
-      }
-    ]
-  },
-  {
     "path": "vnag/tui/clipboard.py",
     "file_name": "clipboard.py",
     "functions": [
