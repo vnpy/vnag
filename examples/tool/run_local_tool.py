@@ -6,6 +6,7 @@ from typing import Any
 
 from vnag.local import LocalManager, tool
 from vnag.object import ToolOutput, ToolSchema
+from vnag.profile import SHELL_TOOL
 
 
 @tool(
@@ -67,11 +68,11 @@ def run_file_tools(manager: LocalManager) -> None:
 
 
 def run_terminal_and_todo_tools(manager: LocalManager) -> None:
-    """演示 run_shell 与 write_todos 内置工具。"""
+    """演示当前平台的 Shell 与 write_todos 工具。"""
     _run_calls(
         manager,
         (
-            ("run_shell", {"command": "python --version"}),
+            (SHELL_TOOL, {"description": "Print the installed Python version", "command": "python --version"}),
             (
                 "write_todos",
                 {

@@ -21,6 +21,7 @@ from vnag.gateway import BaseGateway
 import vnag.mcp as mcp_mod
 from vnag.mcp import McpManager
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, ToolError, Usage
+from vnag.profile import SHELL_TOOL
 from vnag.tools.subagent_tools import SubagentContext, use_subagent_context
 
 _DUMMY_SDK: mcp_mod.McpSdk = mcp_mod.McpSdk(None, None, None, None, None)
@@ -487,12 +488,12 @@ def test_acp_duplicate_replies_close_race_stale_subagent_and_conflicting_memory(
                 session._pending_permissions[tok_c] = turn_cancel
                 session._pending_permissions[tok_d] = turn_cancel
             assert session._commit_permission_decision(
-                "run_shell", "cc", turn_cancel, {"outcome": {"outcome": "selected", "optionId": "allow_always"}}, token=tok_c
+                SHELL_TOOL, "cc", turn_cancel, {"outcome": {"outcome": "selected", "optionId": "allow_always"}}, token=tok_c
             ) is True
             assert session._commit_permission_decision(
-                "run_shell", "cd", turn_cancel, {"outcome": {"outcome": "selected", "optionId": "reject_always"}}, token=tok_d
+                SHELL_TOOL, "cd", turn_cancel, {"outcome": {"outcome": "selected", "optionId": "reject_always"}}, token=tok_d
             ) is False
-            assert "run_shell" in session._denied_tools and "run_shell" not in session._approved_tools
+            assert SHELL_TOOL in session._denied_tools and SHELL_TOOL not in session._approved_tools
 
             # 2d. 已取消旧轮的子代理上下文在活跃新轮调用 _approve_tool -> 直接拒绝，不发弹窗不写记忆
             stale_sub_ctx = SubagentContext(

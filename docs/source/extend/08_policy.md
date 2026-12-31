@@ -82,7 +82,17 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 `glob`、`grep` 用 `PathPolicy.resolve_search()` 检查路径，读取权限和 `read` 相同。指定工作区外的普通路径也能搜索。搜索路径相对于会话工作目录，开头的 `~` 按字面解释。
 
-`read_image` 与命令工作目录使用 `PathPolicy.resolve()`，其读取范围限于工作区、`read_allowlist` 和本会话溢写目录。这个接口仍禁止写入 `.git/hooks`。它与文本工具的 `resolve_file()` 有不同的授权范围。自定义审批回调需按工具选择对应接口。`run_shell` 的子进程自身访问什么文件不受这两种路径检查限制。
+`read_image` 使用 `PathPolicy.resolve()`，读取范围限于工作区、`read_allowlist` 和本会话溢写目录。自定义审批回调应按工具选择路径校验接口。
+
+### Shell 工作目录与文件沙箱
+
+`bash` 和 `pwsh` 用 `PathPolicy.resolve_search()` 校验 `workdir`，相对路径从会话工作目录起算。命令继承会话的 `sandbox_mode`。在 `read-only` 和 `workspace-write` 下，VNAG 通过系统后端限制子进程的文件写入。Linux 优先使用可用的 Bubblewrap，其次使用 Landlock。较旧的 Landlock ABI 可能仅提供部分限制，执行器会在 stderr 提示。macOS 需要可用的 `sandbox-exec`。Windows 需要预先配置 ACL 执行器。
+
+在 Windows，将 `@deepseek-ai/dsh-sandbox-windows-acl@0.4.0-rc.1` 和它的 npm 依赖安装在当前 Python 环境的 `sys.prefix/node_modules`。Node.js 可放在 `sys.prefix/node.exe`，也可使用注册表 `ProgramFilesDir` 下的 `nodejs/node.exe`。Python 环境必须位于工作区和 `additional_writable_roots` 之外。工具在组件不可用时拒绝受限执行。ACL 执行器按命令创建私有临时目录。正常退出时撤销该目录授权，工作区授权可能保留。强制停止执行器时无法保证临时授权已经清理。Windows 真机验收仍待完成。
+
+`workspace-write` 向命令开放工作区。Linux 和 macOS 后端还支持授权的额外写入根。临时目录的实际范围取决于后端。工作目录校验和子进程的访问控制分别执行。`danger-full-access` 按调用进程自身的系统权限运行命令。
+
+同样可以为一条命令申请更宽的沙箱权限，指定 `sandbox_permissions` 并提供 `justification`。宿主先经上述回调确认，批准的模式只适用于这条命令及其作业。
 
 引擎级策略在 `AgentEngine(..., path_policy=...)` 传入，会话级策略在 `create_agent(..., path_policy=...)` 传入。都没传时，`resolve_path_policy()` 用当前进程目录构造一个默认策略。
 
@@ -97,9 +107,9 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 工具被分成三类（`vnag.host.bootstrap.is_read_only_tool_call` 与 `is_workspace_edit_tool_call`）：
 
-- **只读工具**：CLI、TUI 和 ACP 按实际目标的 `read_only=True` 声明放行，例如 `list_models` 和 `delegate` 的自由咨询。固定角色按自身声明审批，各角色的审批记忆彼此独立。这些宿主也把 `write_todos` 和 `get_skill` 归为只读审批。
+- **只读工具**：CLI、TUI 和 ACP 按实际目标的 `read_only=True` 声明放行，例如 `job_list`、`job_output`、`list_models` 和 `delegate` 的自由咨询。固定角色按自身声明审批，各角色的审批记忆彼此独立。这些宿主也把 `write_todos` 和 `get_skill` 归为只读审批。
 - **工作区编辑**：`write`、`edit`、`apply_patch` 这 3 个本地文件工具，且会话的 `PathPolicy` 工作区与宿主当前目录一致。实际写入范围由路径策略决定，默认还包括系统临时目录。
-- **其他写入与执行**：其余全部，例如 `run_shell`、MCP 工具和默认可写的固定角色。
+- **其他写入与执行**：其余全部，例如 `bash`、`pwsh`、`job_kill`、MCP 工具和默认可写的固定角色。
 
 `ask_user` 无论哪一档都直接放行。ACP 的 Plan 模式另有工具白名单。模型发现 `list_models` 可用，自由咨询和固定角色委派都受 Plan 执行限制。
 

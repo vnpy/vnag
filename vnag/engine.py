@@ -26,6 +26,7 @@ from .profile import (
     BUILTIN_PROFILES, LEGACY_DELEGATION_TOOLS, LEGACY_PROFILES,
     agentic_profile, background_profile, default_profile as default_profile, is_builtin_profile,
 )
+from .shell import ShellJobs
 from .skill import SkillManager
 from .spill import get_active_spill_dir, spill_tool_output, use_spill_dir
 from .storage import SessionLease, SessionStore, session_to_meta, validate_profile_name
@@ -78,6 +79,7 @@ class AgentEngine:
         tools_dir: Path | None = self.home_dir / "tools" if self._explicit_home_dir else None
         skills_dir: Path | None = self.home_dir / "skills" if self._explicit_home_dir else None
 
+        self.shell_jobs: ShellJobs = ShellJobs()
         self._local_manager: LocalManager = LocalManager(tools_dir=tools_dir)
         self.task_manager: TaskManager | None = task_manager
         if task_manager is not None:
@@ -214,6 +216,7 @@ class AgentEngine:
             agents: list[TaskAgent] = list(self._agents.values())
         for agent in agents:
             agent.close()
+        self.shell_jobs.close()
         self._mcp_manager.close()
 
     def get_local_schemas(self) -> dict[str, ToolSchema]:
@@ -602,7 +605,7 @@ class AgentEngine:
             else:
                 raise ToolError(f"工具 [{tool_call.name}] 未找到")
         except ToolError as exc:
-            content = sanitize_diagnostic(str(exc), max_len=exc.max_diagnostic_chars)
+            content = sanitize_diagnostic(str(exc), max_len=exc.max_diagnostic_chars, strip=exc.strip_diagnostic)
         except Exception as exc:
             content = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}")
         else:

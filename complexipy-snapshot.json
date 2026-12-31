@@ -44,16 +44,6 @@
     ]
   },
   {
-    "path": "vnag/acp/updates.py",
-    "file_name": "updates.py",
-    "functions": [
-      {
-        "name": "extract_tool_locations",
-        "complexity": 20
-      }
-    ]
-  },
-  {
     "path": "vnag/agent.py",
     "file_name": "agent.py",
     "functions": [
@@ -340,16 +330,6 @@
       {
         "name": "collect_child_stream",
         "complexity": 24
-      }
-    ]
-  },
-  {
-    "path": "vnag/tools/terminal_tools.py",
-    "file_name": "terminal_tools.py",
-    "functions": [
-      {
-        "name": "run_shell",
-        "complexity": 28
       }
     ]
   },

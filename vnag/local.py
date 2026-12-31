@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import json
 import operator
 from pathlib import Path
 import re
@@ -111,6 +112,31 @@ class LocalTool:
     def get_schema(self) -> ToolSchema:
         """获取工具的 Schema 深拷贝。"""
         return ToolSchema(name=self.name, description=self.description, parameters=copy.deepcopy(self.parameters))
+
+    def _parse_fields(self, arguments: dict[str, Any], *, optional: tuple[str, ...] = ()) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            raise ToolError("invalid arguments: expected an object")
+        values: dict[str, Any] = {}
+        errors = [
+            f'missing required property "{name}"' for name in self.parameters.get("required", ())
+            if name not in arguments and name not in optional
+        ]
+        types = {str: "string", int: "number", float: "number", bool: "boolean"}
+        for name, spec in self.parameters["properties"].items():
+            if name not in arguments:
+                continue
+            value = arguments[name]
+            if types.get(type(value)) != spec["type"]:
+                errors.append(f'"{name}" must be a {spec["type"]}')
+            elif "enum" in spec and value not in spec["enum"]:
+                choices = json.dumps(spec["enum"], separators=(",", ":"))
+                errors.append(f'"{name}" must be one of {choices}')
+            else:
+                values[name] = value
+
+        if errors:
+            raise ToolError("invalid arguments: " + "; ".join(errors))
+        return values
 
     def validate_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """调用前经 Pydantic TypeAdapter 校验并转换入参，失败时抛出脱敏 ToolError。"""

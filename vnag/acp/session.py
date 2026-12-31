@@ -22,7 +22,7 @@ from ..agent import TaskAgent
 from ..host.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
 from ..host.preview import escalation_summary, tool_failed
 from ..host.tasks import background_approval
-from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
+from ..compaction import CONTEXT_UPDATE_PREFIX, is_context_update_message, is_internal_user_message, resolve_model_info
 from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
@@ -882,7 +882,7 @@ class AcpSession:
                             "type": "content",
                             "content": {
                                 "type": "text",
-                                "text": format_tool_output_text(result.content),
+                                "text": format_tool_output_text(result.content, tool_name=result.name),
                             },
                         }
                     ],
@@ -1317,7 +1317,7 @@ def _infer_session_mode(
         else "default"
     )
     for message in messages[1:]:
-        if message.role == Role.USER and is_internal_user_message(message):
+        if is_context_update_message(message):
             body: str = message.content[len(CONTEXT_UPDATE_PREFIX):].strip()
             inferred = mode_markers.get(body, inferred)
     return inferred

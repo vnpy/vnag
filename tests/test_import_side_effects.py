@@ -491,7 +491,7 @@ print(json.dumps({
 """
     payload_empty: dict[str, Any] = _run_probe(work_dir, fake_home, probe_empty)
     assert payload_empty["path_unchanged"] is True
-    assert payload_empty["tool_count"] == 14
+    assert payload_empty["tool_count"] == 17
     assert list(work_dir.iterdir()) == []
     assert list(fake_home.iterdir()) == []
 

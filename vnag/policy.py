@@ -1,7 +1,7 @@
 """
 文件系统路径安全边界校验、工作区归属判定与四档工具权限纯决策策略。
 
-文本文件与检索共用读取权限，附件和命令目录使用 resolve。
+文本文件与检索共用读取权限，附件读取使用 resolve，命令工作目录沿用检索的路径校验。
 """
 
 from collections.abc import Collection, Iterator, Sequence
@@ -14,9 +14,10 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
-from typing import Final, Literal, Self
+from typing import Any, Final, Literal, Self
 
-from .constant import WINDOWS_RESERVED_NAMES
+from .constant import ECMASCRIPT_WHITESPACE, WINDOWS_RESERVED_NAMES
+from .interaction import active_dispatching_call
 from .object import ToolError
 from .utility import DEFAULT_HOME_DIR_NAME, get_default_home_dir, resolve_home_dir
 
@@ -51,7 +52,7 @@ class PathPolicy:
     文件系统与本地搜索工具的路径访问边界控制器。
 
     文本读取和检索默认允许工作区外的普通路径，写入限于工作区和系统临时目录。
-    附件与命令目录沿用工作区和显式读取白名单。凭据、运行目录与越界链接始终受保护。
+    附件读取沿用工作区和显式读取白名单。凭据、运行目录与越界链接始终受保护。
     """
 
     def __init__(
@@ -262,6 +263,38 @@ def use_path_policy(policy: PathPolicy | None) -> Iterator[None]:
         yield
     finally:
         _active_path_policy.reset(token)
+
+
+def resolve_tool_policy(
+    arguments: dict[str, Any], values: dict[str, Any], *, strict_pair: bool = False,
+) -> PathPolicy:
+    """普通放行与单次提权分离，嵌套调用不能借用外层的审批。"""
+    policy = resolve_path_policy()
+    mode = values.pop("sandbox_permissions", None)
+    justification = values.pop("justification", None)
+    if mode is None:
+        if justification is not None and (strict_pair or justification.strip(ECMASCRIPT_WHITESPACE)):
+            raise ToolError("invalid escalation: justification is only valid together with sandbox_permissions")
+        return policy
+
+    if not strict_pair and mode == policy.sandbox_mode:
+        return policy
+    if justification is None:
+        raise ToolError("invalid escalation: sandbox_permissions requires a justification")
+    if not justification.strip(ECMASCRIPT_WHITESPACE):
+        raise ToolError("invalid justification: expected a non-empty sentence")
+    if mode == policy.sandbox_mode or policy.sandbox_mode == "danger-full-access":
+        return policy
+
+    dispatch = active_dispatching_call.get()
+    if not dispatch or dispatch[0].arguments is not arguments or not (approve := dispatch[1].approve_file_escalation):
+        raise ToolError(f'sandbox escalation to "{mode}" requires approval, but no approval service is composed')
+    if approve(dispatch[0].model_copy(deep=True)) is not True:
+        raise ToolError(
+            f'the user rejected escalating this operation to "{mode}"; '
+            "it stays denied, so stop and explain instead of working around it"
+        )
+    return policy.with_file_access(mode)
 
 
 def resolve_path_policy(policy: PathPolicy | None = None) -> PathPolicy:

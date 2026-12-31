@@ -1,6 +1,7 @@
-from contextlib import suppress
+from contextlib import closing, suppress
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import time
@@ -11,8 +12,9 @@ import pytest
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.object import ModelInfo, Request, Response, ToolCall, ToolError
-from vnag import spill
-from vnag.policy import PathAccessError, PathPolicy, use_path_policy
+from vnag import shell, spill
+from vnag.policy import PathPolicy, use_path_policy
+from vnag.profile import SHELL_TOOL
 from vnag.tools import file_tools, terminal_tools
 from vnag.tools.helpers import file_patch as _patch, file_search as _local_search
 
@@ -597,158 +599,127 @@ def test_search_process_limits(workspace: Path, monkeypatch: pytest.MonkeyPatch)
         file_tools.grep_tool.execute({"pattern": "x+", "path": "big"})
 
 
-@pytest.mark.parametrize(
-    ("stdout", "stderr", "budget", "expected", "truncated"),
-    [
-        ("A" * 100, "B" * 100, 21, "AAAAA\n[stderr]\nBBBBBB", (True, True)),
-        ("ok\n", "B" * 100, 20, "ok\n[stderr]\n" + "B" * 8, (False, True)),
-        ("A" * 100, "err", 20, "A" * 7 + "\n[stderr]\nerr", (True, False)),
-        ("A" * 100, "", 5, "AAAAA", (True, False)),
-        ("", "B" * 100, 14, "[stderr]\nBBBBB", (False, True)),
-        ("甲乙丙", "🍎🍏", 21, "乙丙\n[stderr]\n🍏", (True, True)),
-        ("🍎🍏", "B" * 100, 15, "🍏\n[stderr]\nB", (True, True)),
-        ("A" * 100, "🍎🍏", 14, "[stderr]\n🍏", (True, True)),
-        ("甲乙丙", "", 5, "丙", (True, False)),
-        ("ok", "err", 7, "", (True, True)),
-        ("ok", "err", 8, "[stderr]", (True, True)),
-        ("ok", "err", 10, "[stderr]\nr", (True, True)),
-    ],
-)
-def test_run_shell_shared_tail_budget(
-    stdout: str, stderr: str, budget: int, expected: str, truncated: tuple[bool, bool],
-) -> None:
-    preview = terminal_tools._select_output_tail(stdout, stderr, budget)
-    assert preview.text == expected
-    assert (preview.stdout_truncated, preview.stderr_truncated) == truncated
+def _script_command(executable: str, script: Path) -> str:
+    if sys.platform == "win32":
+        program = executable.replace("'", "''")
+        argument = str(script).replace("'", "''")
+        return f"& '{program}' '{argument}'; exit $LASTEXITCODE"
+    return shlex.join([executable, str(script)])
 
 
-def _run_shell_output(
-    workspace: Path,
-    stdout: bytes,
-    stderr: bytes,
-    *,
-    max_output: int,
-) -> str:
+def _execute_shell(workspace: Path, command: str, **arguments: str | float) -> str:
+    with use_path_policy(PathPolicy(cwd=workspace, sandbox_mode="danger-full-access")):
+        result = terminal_tools.shell_tool.execute({"command": command, "timeoutMs": 10_000, **arguments})
+    assert isinstance(result, str)
+    return result
+
+
+def _shell_output(workspace: Path, stdout: bytes, stderr: bytes) -> str:
     (workspace / "out.bin").write_bytes(stdout)
     (workspace / "err.bin").write_bytes(stderr)
-    command: str = (
-        f'"{sys.executable}" -c "import sys; from pathlib import Path; '
-        "sys.stdout.buffer.write(Path('out.bin').read_bytes()); "
-        "sys.stderr.buffer.write(Path('err.bin').read_bytes())\""
+    script = workspace / "emit_streams.py"
+    script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.stdout.buffer.write(Path('out.bin').read_bytes())\n"
+        "sys.stderr.buffer.write(Path('err.bin').read_bytes())\n",
+        encoding="utf-8",
     )
-    if sys.platform == "win32":
-        command = f"& {command}; exit $LASTEXITCODE"
-
-    with use_path_policy(PathPolicy(cwd=workspace)):
-        return terminal_tools.run_shell(command, max_output=max_output, timeout=10)
+    return _execute_shell(workspace, _script_command(sys.executable, script))
 
 
-def test_run_shell_exact_budget_needs_no_spill(workspace: Path) -> None:
-    spill_dir: Path = workspace / "spill"
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "text"),
+    [
+        (b"", b"", "(no output)"),
+        (b"line\n", b"", "line\n"),
+        ("甲\n".encode(), "🍏".encode(), "甲\n[stderr]\n🍏"),
+        (b"a\xffb", b"\xff", "a�b\n[stderr]\n�"),
+    ],
+)
+def test_shell_preserves_output_and_success_status(workspace: Path, stdout: bytes, stderr: bytes, text: str) -> None:
+    spill_dir = workspace / "spill"
     with spill.use_spill_dir(spill_dir):
-        result: str = _run_shell_output(workspace, "甲\n".encode(), "🍏".encode(), max_output=17)
+        assert _shell_output(workspace, stdout, stderr) == text
 
-    assert result == "甲\n[stderr]\n🍏\n[exit code: 0]"
     assert not spill_dir.exists()
 
 
-@pytest.mark.parametrize(("size", "label"), [(64_000, "output"), (64_001, "stdout")])
-def test_run_shell_stream_spill_threshold(workspace: Path, size: int, label: str) -> None:
-    spill_dir: Path = workspace / "spill"
+@pytest.mark.parametrize("size", [64_000, 64_001])
+def test_shell_stream_spill_threshold(workspace: Path, size: int) -> None:
+    spill_dir = workspace / "spill"
+    original = b"A" * size
     with spill.use_spill_dir(spill_dir):
-        result: str = _run_shell_output(workspace, b"A" * size, b"", max_output=50_000)
+        result = _shell_output(workspace, original, b"")
 
-    (saved,) = spill_dir.iterdir()
-    assert f"[{label} truncated to tail; full output: {saved}]" in result
-    assert saved.read_bytes() == b"A" * size
+    if size == 64_000:
+        assert result == original.decode()
+        assert not spill_dir.exists()
+    else:
+        (saved,) = spill_dir.iterdir()
+        assert result == "A" * 64_000 + f"\n[output truncated; full output: {saved}]"
+        assert saved.read_bytes() == original
 
 
-@pytest.mark.parametrize("repeats", [100, 8800], ids=["short-stderr", "both-large"])
-def test_run_shell_spills_complete_streams_and_shares_tail_budget(workspace: Path, repeats: int) -> None:
-    spill_dir: Path = workspace / "spill"
-    # 非 UTF-8 字节和 CRLF 必须原样落盘，跨块错位或重复写入也会改变字节序列。
-    stdout: bytes = b"OUT_HEAD\r\n" + bytes(range(251)) * 8800 + b"OUT_END"
-    stderr: bytes = b"ERR_HEAD\r\n" + bytes(range(253)) * repeats + b"ERR_END"
+@pytest.mark.parametrize("repeats", [100, 8800], ids=["small-stderr", "both-large"])
+def test_shell_keeps_full_raw_streams(workspace: Path, repeats: int) -> None:
+    spill_dir = workspace / "spill"
+    # 无效 UTF-8 和 CRLF 仍按原始字节落盘，双流分别截取尾部。
+    stdout = b"OUT_HEAD\r\n" + bytes(range(251)) * 8800 + b"OUT_END"
+    stderr = b"ERR_HEAD\r\n" + bytes(range(253)) * repeats + b"ERR_END"
     with spill.use_spill_dir(spill_dir):
-        result: str = _run_shell_output(workspace, stdout, stderr, max_output=24)
+        result = _shell_output(workspace, stdout, stderr)
 
-    assert result.startswith("OUT_END\n[stderr]\nERR_END\n")
-    assert result.endswith("[exit code: 0]")
-    assert result.count("full output:") == 2
-    files: list[Path] = list(spill_dir.iterdir())
-    assert len(files) == 2
-    for label, expected in (("stdout", stdout), ("stderr", stderr)):
-        (saved,) = (path for path in files if f"[{label} truncated to tail; full output: {path}]" in result)
-        assert saved.read_bytes() == expected
+    output_text, error_text = result.split("\n[stderr]\n", 1)
+    files = {path.read_bytes(): path for path in spill_dir.iterdir()}
+    assert "OUT_HEAD" not in output_text
+    assert output_text.endswith(f"OUT_END\n[output truncated; full output: {files[stdout]}]")
+    if repeats == 100:
+        assert error_text.endswith("ERR_END")
+        assert "ERR_HEAD" in error_text
+        assert files.keys() == {stdout}
+    else:
+        assert "ERR_HEAD" not in error_text
+        assert error_text.endswith(f"ERR_END\n[output truncated; full output: {files[stderr]}]")
+        assert files.keys() == {stdout, stderr}
 
 
-def test_run_shell_spill_limit_applies_per_stream(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert terminal_tools._MAX_SPILL_BYTES == 64 * 1024 * 1024
-    monkeypatch.setattr(terminal_tools, "_MAX_SPILL_BYTES", 100_000)
-    spill_dir: Path = workspace / "spill"
-    stdout: bytes = b"OUT_END".rjust(100_000, b"A")
-    stderr: bytes = b"ERR_END".rjust(100_001, b"B")
+def test_shell_spill_limit_applies_per_stream(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shell, "_MAX_SPILL_BYTES", 100_000)
+    spill_dir = workspace / "spill"
+    stdout = b"OUT_END".rjust(100_000, b"A")
+    stderr = b"ERR_END".rjust(100_001, b"B")
     with spill.use_spill_dir(spill_dir):
-        result: str = _run_shell_output(workspace, stdout, stderr, max_output=24)
+        result = _shell_output(workspace, stdout, stderr)
 
     (saved,) = spill_dir.iterdir()
     assert saved.read_bytes() == stdout
-    assert result.startswith("OUT_END\n[stderr]\nERR_END\n")
-    assert f"[stdout truncated to tail; full output: {saved}]" in result
-    assert result.count("full output:") == 1
-    assert any(line.startswith("[stderr truncated to tail;") and "limit" in line for line in result.splitlines())
-    assert result.endswith("[exit code: 0]")
+    assert result == (
+        stdout[-64_000:].decode() + f"\n[output truncated; full output: {saved}]\n[stderr]\n"
+        + stderr[-64_000:].decode() + "\n[output truncated; full output: (unavailable)]"
+    )
 
 
-def test_run_shell_keeps_raw_bytes_when_decoding_exceeds_spill_limit(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(terminal_tools, "_MAX_SPILL_BYTES", 100_000)
-    monkeypatch.setattr(terminal_tools, "_get_shell_encoding", lambda: "utf-8")
-    spill_dir = workspace / "spill"
-    original = b"\xff" * 64_000
-    with spill.use_spill_dir(spill_dir):
-        result = _run_shell_output(workspace, original, b"", max_output=64_000)
+@pytest.mark.parametrize("failed_spill", [False, True])
+def test_shell_keeps_both_tails_when_spill_is_unavailable(workspace: Path, failed_spill: bool) -> None:
+    blocked = workspace / "file"
+    directory = None
+    if failed_spill:
+        blocked.touch()
+        directory = blocked
 
-    [saved] = spill_dir.iterdir()
-    assert f"full output: {saved}]" in result
-    assert saved.read_bytes() == original
+    with spill.use_spill_dir(directory):
+        result = _shell_output(workspace, b"A" * 200_000 + b"23", b"B" * 200_000 + b"56")
 
-
-def test_run_shell_without_session_keeps_only_tails(workspace: Path) -> None:
-    with spill.use_spill_dir(None):
-        result: str = _run_shell_output(workspace, b"A" * 200_000 + b"23", b"B" * 200_000 + b"56", max_output=14)
-
-    assert result.startswith("23\n[stderr]\n56\n")
-    assert "truncated to tail" in result
-    assert "full output" not in result
-    assert result.endswith("[exit code: 0]")
-    assert {path.name for path in workspace.iterdir()} == {"out.bin", "err.bin"}
-
-
-def test_run_shell_spill_failure_keeps_both_tails(workspace: Path) -> None:
-    blocked: Path = workspace / "file"
-    blocked.touch()
-    with spill.use_spill_dir(blocked):
-        result: str = _run_shell_output(workspace, b"123", b"456", max_output=14)
-        large: str = _run_shell_output(workspace, b"A" * 200_000 + b"23", b"B" * 200_000 + b"56", max_output=14)
-
-    assert result.startswith("23\n[stderr]\n56\n[output truncated to tail;")
-    assert "kept 14 bytes" in result
-    assert "full output" not in result
-    assert result.endswith("[exit code: 0]")
-
-    assert large.startswith("23\n[stderr]\n56\n")
-    assert large.count("spill failed") == 2
-    assert "full output" not in large
-    assert large.endswith("[exit code: 0]")
-    assert blocked.read_bytes() == b""
-    assert {path.name for path in workspace.iterdir()} == {"out.bin", "err.bin", "file"}
+    unavailable = "\n[output truncated; full output: (unavailable)]"
+    assert result == "A" * 63_998 + "23" + unavailable + "\n[stderr]\n" + "B" * 63_998 + "56" + unavailable
+    if failed_spill:
+        assert blocked.read_bytes() == b""
 
 
 @pytest.mark.parametrize("failure", ["short-write", "close"])
-def test_run_shell_discards_partial_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
-    output = terminal_tools._OutputSpill(tmp_path, "stdout.txt")
+def test_shell_discards_partial_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    output = shell._OutputSpill(tmp_path, "stdout.txt")
     output.write(b"start")
     assert output.path is not None and output.path.is_file()
     write, close = os.write, os.close
@@ -772,170 +743,113 @@ def test_run_shell_discards_partial_spill(tmp_path: Path, monkeypatch: pytest.Mo
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 信号退出状态")
-def test_run_shell_reports_termination_signal(workspace: Path) -> None:
-    with use_path_policy(PathPolicy(cwd=workspace)):
-        output: str = terminal_tools.run_shell("kill -TERM $$")
-
-    assert output == "(no output)\n[killed by signal: SIGTERM]"
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 默认管道退出状态")
-def test_run_shell_reports_pipeline_status(workspace: Path) -> None:
-    with use_path_policy(PathPolicy(cwd=workspace)):
-        output: str = terminal_tools.run_shell("false | printf 'error'")
-
-    assert output == "error\n[exit code: 0]"
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 信号和管道状态")
+@pytest.mark.parametrize(
+    ("command", "result"),
+    [
+        ("kill -TERM $$", "(no output)\n[killed by signal: SIGTERM]"),
+        ("exit 143", "(no output)\n[exit code: 143]"),
+        ("false | printf 'error'", "error"),
+    ],
+)
+def test_shell_reports_signals_and_preserves_pipeline_status(workspace: Path, command: str, result: str) -> None:
+    assert _execute_shell(workspace, command) == result
 
 
-@pytest.mark.parametrize("field", ["timeout", "max_output"])
-def test_run_shell_rejects_non_integer_limits_before_spawn(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch, field: str,
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"command": " \t\n"}, "invalid command"),
+        ({"description": " \t", "command": "echo started"}, "invalid description"),
+        ({"timeoutMs": 0, "command": "echo started"}, "invalid timeoutMs"),
+        ({"timeoutMs": float("nan"), "command": "echo started"}, "invalid timeoutMs"),
+        ({"timeoutMs": "50", "command": "echo started"}, '"timeoutMs" must be a number'),
+    ],
+)
+def test_shell_validates_arguments_before_spawn(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any], message: str,
 ) -> None:
     def unexpected_spawn(*args: Any, **kwargs: Any) -> None:
         pytest.fail("参数无效时不应启动命令")
 
     monkeypatch.setattr(subprocess, "Popen", unexpected_spawn)
-    arguments: dict[str, Any] = {field: float("nan")}
-    with pytest.raises(ToolError, match=field):
-        terminal_tools.run_shell("echo started", **arguments)
+    with use_path_policy(PathPolicy(cwd=workspace, sandbox_mode="danger-full-access")), pytest.raises(ToolError, match=message):
+        terminal_tools.shell_tool.execute(arguments)
 
 
-def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
-    tmp_path: Path,
-) -> None:
-    workspace: Path = (tmp_path / "ws").resolve()
-    outside: Path = (tmp_path / "outside").resolve()
-    home_dir: Path = (tmp_path / "home").resolve()
-    spill_dir: Path = home_dir / "spill" / "s1"
-    workspace.mkdir()
-    outside.mkdir()
-    (workspace / "sub").mkdir()
+@pytest.mark.parametrize("name", ["job_output", "job_kill"])
+def test_job_error_preserves_id_spaces_and_redacts_credentials(tmp_path: Path, name: str) -> None:
+    with closing(AgentEngine(_DummyGateway(), home_dir=tmp_path)) as engine:
+        engine.init()
+        for identifier, expected in [(" ", " "), ("token=private ", "token=*** "), ("x" * 600, "x" * 490 + "...")]:
+            result = engine.execute_tool(ToolCall(id="test", name=name, arguments={"job_id": identifier}))
+            assert result.is_error
+            assert result.content == f"Error: unknown job {expected}"
 
-    argv: list[str] = terminal_tools._resolve_shell_argv("echo hi")
-    if sys.platform == "win32":
-        assert "-Command" in argv
-        assert argv[-1] == "echo hi"
-    else:
-        assert argv[-2:] == ["-c", "echo hi"]
 
-    policy: PathPolicy = PathPolicy(cwd=workspace, home_dir=home_dir, spill_dir=spill_dir)
-    with use_path_policy(policy), spill.use_spill_dir(spill_dir):
-        with pytest.raises(PathAccessError):
-            terminal_tools.run_shell("echo x", cwd=str(outside))
-        with pytest.raises(PathAccessError):
-            terminal_tools.run_shell("echo x", cwd=str(spill_dir))
-        with pytest.raises(ToolError, match="command"):
-            terminal_tools.run_shell("   ")
-        with pytest.raises(ToolError, match="timeout"):
-            terminal_tools.run_shell("echo x", timeout=0)
-
-    # 两条流都未达到按流溢写阈值，合并后超过内联预算时仍只保存一份。
-    engine_spill: Path = home_dir / "spill" / "s_engine"
-    engine: AgentEngine = AgentEngine(
-        _DummyGateway(),
-        home_dir=home_dir,
-        path_policy=PathPolicy(cwd=workspace, home_dir=home_dir),
-    )
-    engine.init()
-    cmd_big: str = (
-        f'"{sys.executable}" -c "import sys; print(\'HEAD_MARK\' + \'A\'*60000 + \'尾部TAIL_END\'); '
-        'print(\'B\'*60000 + \'ERR_LINE\', file=sys.stderr); sys.exit(7)"'
-    )
-    if sys.platform == "win32":
-        cmd_big = f"& {cmd_big}; exit $LASTEXITCODE"
-
-    res = engine.execute_tool(
-        ToolCall(
-            id="sh-1",
-            name="run_shell",
-            arguments={"command": cmd_big, "cwd": "sub"},
-        ),
-        spill_dir=engine_spill,
-    )
-    assert res.is_error is False
-    assert "HEAD_MARK" not in res.content
-    assert "尾部TAIL_END\n[stderr]\nBBB" in res.content
-    assert "ERR_LINE\n[output truncated" in res.content
-    assert "[output truncated to tail; full output:" in res.content
-    assert res.content.endswith("[exit code: 7]")
-
-    # 引擎不得二次 Spill：spill 目录中只应有一个 run-shell.txt
-    (saved,) = engine_spill.glob("*.txt")
-    assert str(saved) in res.content
-    assert saved.read_text(encoding="utf-8") == (
-        "HEAD_MARK" + "A" * 60000 + "尾部TAIL_END\n[stderr]\n" + "B" * 60000 + "ERR_LINE\n"
+def test_shell_workdir_and_engine_spill(tmp_path: Path) -> None:
+    workspace = (tmp_path / "workspace").resolve()
+    workdir = workspace / "sub"
+    home_dir = tmp_path / "host"
+    spill_dir = home_dir / "spill" / "s1"
+    workdir.mkdir(parents=True)
+    script = workspace / "emit.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "sys.stdout.buffer.write(str(Path.cwd()).encode() + b'\\n' + b'A' * 58_000 + b'\\n')\n"
+        "sys.stderr.buffer.write(b'stderr\\n')\n"
+        "sys.exit(7)\n",
+        encoding="utf-8",
     )
 
+    policy = PathPolicy(workspace, home_dir=home_dir, sandbox_mode="danger-full-access")
+    with closing(AgentEngine(_DummyGateway(), home_dir=home_dir, path_policy=policy)) as engine:
+        engine.init()
+        result = engine.execute_tool(
+            ToolCall(id="shell", name=SHELL_TOOL, arguments={
+                "command": _script_command(sys.executable, script),
+                "workdir": "sub",
+            }),
+            spill_dir=spill_dir,
+        )
 
-def test_run_shell_timeout_kills_process_tree_and_background_pipe_holder(
-    workspace: Path,
-) -> None:
-    child_pid_file: Path = workspace / "child.pid"
-    launcher: Path = workspace / "spawn_tree.py"
+    assert not result.is_error
+    assert str(workdir) in result.content
+    assert "[stderr]\nstderr\n[exit code: 7]" in result.content
+    assert "Full formatted result stored at:" in result.content
+    (saved,) = spill_dir.iterdir()
+    assert str(saved) in result.content
+    assert saved.read_text(encoding="utf-8") == str(workdir) + "\n" + "A" * 58_000 + "\n[stderr]\nstderr\n[exit code: 7]"
+
+
+def test_shell_unmanaged_timeout_kills_process_tree(workspace: Path) -> None:
+    child_pid_file = workspace / "child.pid"
+    launcher = workspace / "spawn_tree.py"
     launcher.write_text(
         "import pathlib, subprocess, sys, time\n"
         f"pid_file = pathlib.Path({str(child_pid_file)!r})\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
-        "print('CAPTURED_TAIL_BEFORE_TIMEOUT', flush=True)\n"
+        "sys.stdout.buffer.write(b'CAPTURED_TAIL_BEFORE_TIMEOUT\\n')\n"
+        "sys.stdout.buffer.flush()\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
 
-    cmd: str = (
-        f'& "{sys.executable}" "{launcher}"'
-        if sys.platform == "win32"
-        else f'"{sys.executable}" "{launcher}"'
-    )
-    child_pid: int | None = None
     try:
-        with use_path_policy(PathPolicy(cwd=workspace)):
-            output: str = terminal_tools.run_shell(cmd, timeout=3)
-
-        assert "[timed out after 3s; process tree terminated]" in output
-        assert "CAPTURED_TAIL_BEFORE_TIMEOUT" in output
-        assert child_pid_file.is_file()
-        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-
-        deadline: float = time.monotonic() + 3.0
+        result = _execute_shell(workspace, _script_command(sys.executable, launcher), timeoutMs=3_000)
+        assert "CAPTURED_TAIL_BEFORE_TIMEOUT\n[timed out after 3000ms]" in result
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 3
         while _pid_alive(child_pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not _pid_alive(child_pid)
     finally:
-        if child_pid is not None and _pid_alive(child_pid):
-            _force_kill_pid(child_pid)
-
-    # 父进程立即退出、派生子进程继承 stdout 管道时，不得突破超时预算永久阻塞
-    bg_pid_file: Path = workspace / "bg_child.pid"
-    bg_launcher: Path = workspace / "spawn_bg.py"
-    bg_launcher.write_text(
-        "import pathlib, subprocess, sys\n"
-        f"pid_file = pathlib.Path({str(bg_pid_file)!r})\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-        "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
-        "print('PARENT_EXITED_OK', flush=True)\n",
-        encoding="utf-8",
-    )
-    bg_cmd: str = (
-        f'& "{sys.executable}" "{bg_launcher}"'
-        if sys.platform == "win32"
-        else f'"{sys.executable}" "{bg_launcher}"'
-    )
-    bg_pid: int | None = None
-    try:
-        start_ts: float = time.monotonic()
-        with use_path_policy(PathPolicy(cwd=workspace)):
-            bg_out: str = terminal_tools.run_shell(bg_cmd, timeout=4)
-        elapsed: float = time.monotonic() - start_ts
-
-        assert "PARENT_EXITED_OK" in bg_out
-        assert elapsed < 10.0
-        if bg_pid_file.is_file():
-            bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
-    finally:
-        if bg_pid is not None and _pid_alive(bg_pid):
-            _force_kill_pid(bg_pid)
+        if child_pid_file.is_file():
+            child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+            if _pid_alive(child_pid):
+                _force_kill_pid(child_pid)
 
 
 def test_spill_helpers_session_redirection_guard_and_path_policy(
@@ -1031,15 +945,6 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
             large,
             spill_dir=spill_a,
             tool_name="read",
-            max_inline_tokens=160,
-        )
-        == large
-    )
-    assert (
-        spill.spill_tool_output(
-            large,
-            spill_dir=spill_a,
-            tool_name="run_shell",
             max_inline_tokens=160,
         )
         == large

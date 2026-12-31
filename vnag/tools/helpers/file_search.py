@@ -15,6 +15,7 @@ import subprocess
 import time
 from typing import IO, Final
 
+from ...constant import ECMASCRIPT_WHITESPACE
 from ...gateway import redact_diagnostic_text
 from ...interaction import get_cancel_check
 from ...object import ToolError
@@ -35,9 +36,6 @@ _MAX_PRUNING_BYTES: Final[int] = 8 * 1024  # 额外目录剪枝参数的总字�
 _SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0
 _MAX_STDOUT_BYTES: Final[int] = 20_000_000
 _MAX_STDERR_BYTES: Final[int] = 64 * 1024
-
-# ECMAScript trim 包括 BOM，但不把 U+0085 当作空白。
-_WHITESPACE: Final[str] = "\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _PARTIAL_NOTE: Final[str] = "(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)"
 
 
@@ -58,16 +56,16 @@ class _GrepMatch:
 
 def _validate_args(pattern: str, path: str | None, *, glob: bool) -> None:
     """正则可以匹配纯空白，文件名模式和路径则不可全为空白。"""
-    if not isinstance(pattern, str) or not pattern or (glob and not pattern.strip(_WHITESPACE)):
+    if not isinstance(pattern, str) or not pattern or (glob and not pattern.strip(ECMASCRIPT_WHITESPACE)):
         raise ToolError("invalid arguments: pattern must be a non-empty string")
 
-    if path is not None and (not isinstance(path, str) or not path.strip(_WHITESPACE)):
+    if path is not None and (not isinstance(path, str) or not path.strip(ECMASCRIPT_WHITESPACE)):
         raise ToolError("invalid arguments: path must be a non-empty string when given")
 
 
 def _validate_include(include: str) -> None:
     """空串等价于省略过滤器。只接受一个正向 glob，允许花括号内逗号。"""
-    if not isinstance(include, str) or not include.strip(_WHITESPACE):
+    if not isinstance(include, str) or not include.strip(ECMASCRIPT_WHITESPACE):
         raise ToolError("invalid arguments: include must be a non-empty glob when given")
 
     if include.startswith("!"):
@@ -244,7 +242,7 @@ def _run_rg_process(rg_bin: str, argv: list[str], *, cwd: Path) -> tuple[int, st
     if "\ufffd" in text and (size := len(text.encode())) > _MAX_STDOUT_BYTES:
         raise ToolError(f"{name} produced {size} bytes of raw output, over the {_MAX_STDOUT_BYTES}-byte cap; {narrow}")
 
-    detail = stderr.decode(errors="replace").strip(_WHITESPACE)
+    detail = stderr.decode(errors="replace").strip(ECMASCRIPT_WHITESPACE)
     if truncated and detail:
         detail += " [stderr truncated]"
     return proc.returncode, text, detail

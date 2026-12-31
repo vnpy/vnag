@@ -347,35 +347,24 @@ def test_openai_gateway_content_filter_does_not_trigger_auto_continuation(
     assert warnings[0]["code"] == "unexpected_finish_reason"
 
 
-def test_run_shell_injects_non_interactive_env_without_mutating_parent(
+def test_shell_injects_non_interactive_env_without_mutating_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace: Path = (tmp_path / "ws").resolve()
     workspace.mkdir()
 
-    monkeypatch.setenv("PAGER", "less")
-    monkeypatch.setenv("GIT_PAGER", "delta")
-    monkeypatch.setenv("MANPAGER", "more")
-    monkeypatch.setenv("LESS", "-FRX")
-    monkeypatch.setenv("PIP_PROGRESS_BAR", "on")
-    monkeypatch.setenv("TQDM_DISABLE", "0")
-
-    built: dict[str, str] = terminal_tools._build_shell_env()
-    assert built is not os.environ
-    assert built["PAGER"] == "cat"
-    assert built["GIT_PAGER"] == "cat"
-    assert built["MANPAGER"] == "cat"
-    assert built["LESS"] == "-R"
-    assert built["PIP_PROGRESS_BAR"] == "off"
-    assert built["TQDM_DISABLE"] == "1"
-    assert os.environ["PAGER"] == "less"
-    assert os.environ["GIT_PAGER"] == "delta"
+    parent_env = {
+        "PAGER": "less", "GIT_PAGER": "delta", "TERM": "ansi", "NO_COLOR": "0",
+        "MANPAGER": "more", "LESS": "-FRX", "PIP_PROGRESS_BAR": "on", "TQDM_DISABLE": "0",
+    }
+    for key, value in parent_env.items():
+        monkeypatch.setenv(key, value)
 
     probe_script: Path = workspace / "probe_env.py"
     probe_script.write_text(
         "import json, os\n"
-        "keys = ['PAGER', 'GIT_PAGER', 'MANPAGER', 'LESS', 'PIP_PROGRESS_BAR', 'TQDM_DISABLE']\n"
+        f"keys = {list(parent_env)!r}\n"
         "print(json.dumps({k: os.environ.get(k) for k in keys}, sort_keys=True))\n",
         encoding="utf-8",
     )
@@ -385,25 +374,15 @@ def test_run_shell_injects_non_interactive_env_without_mutating_parent(
         else f'"{sys.executable}" "{probe_script}"'
     )
 
-    with use_path_policy(PathPolicy(cwd=workspace)):
-        output: str = terminal_tools.run_shell(cmd)
+    with use_path_policy(PathPolicy(cwd=workspace, sandbox_mode="danger-full-access")):
+        output = terminal_tools.shell_tool.execute({"command": cmd})
 
-    assert output.endswith("[exit code: 0]")
-    payload_line: str = output.splitlines()[0]
-    assert json.loads(payload_line) == {
-        "GIT_PAGER": "cat",
-        "LESS": "-R",
-        "MANPAGER": "cat",
-        "PAGER": "cat",
-        "PIP_PROGRESS_BAR": "off",
-        "TQDM_DISABLE": "1",
-    }
-    assert os.environ["PAGER"] == "less"
-    assert os.environ["GIT_PAGER"] == "delta"
-    assert os.environ["MANPAGER"] == "more"
-    assert os.environ["LESS"] == "-FRX"
-    assert os.environ["PIP_PROGRESS_BAR"] == "on"
-    assert os.environ["TQDM_DISABLE"] == "0"
+    assert isinstance(output, str)
+    expected = {**parent_env, "GIT_PAGER": "cat", "PAGER": "cat", "NO_COLOR": "1"}
+    if sys.platform != "win32":
+        expected["TERM"] = "dumb"
+    assert json.loads(output) == expected
+    assert {key: os.environ[key] for key in parent_env} == parent_env
 
 
 def test_consecutive_protocol_error_breaker_triggers_and_resets_precisely(

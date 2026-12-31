@@ -23,6 +23,7 @@ from vnag.policy import (
     use_path_policy,
 )
 from vnag.utility import get_default_home_dir
+from vnag.profile import SHELL_TOOL
 
 
 class _DummyGateway(BaseGateway):
@@ -567,9 +568,9 @@ def test_unified_permission_evaluation_directory_matching_and_warning_codes(
         "full_auto", is_read_only=False, is_workspace_edit=True, tool_name="edit", denied_tools={"edit"}
     ) == "deny"
     # full_auto 与会话级永久允许放行
-    assert evaluate_tool_permission("full_auto", is_read_only=False, is_workspace_edit=False, tool_name="run_shell") == "allow"
+    assert evaluate_tool_permission("full_auto", is_read_only=False, is_workspace_edit=False, tool_name=SHELL_TOOL) == "allow"
     assert evaluate_tool_permission(
-        "ask", is_read_only=False, is_workspace_edit=False, tool_name="run_shell", approved_tools={"run_shell"}
+        "ask", is_read_only=False, is_workspace_edit=False, tool_name=SHELL_TOOL, approved_tools={SHELL_TOOL}
     ) == "allow"
     # auto_edits 仅放行命中同工作区 PathPolicy 的本地编辑工具
     assert evaluate_tool_permission(
@@ -579,7 +580,7 @@ def test_unified_permission_evaluation_directory_matching_and_warning_codes(
         "auto_edits", is_read_only=False, is_workspace_edit=True, workspace_matched=False, tool_name="write"
     ) == "ask"
     assert evaluate_tool_permission(
-        "auto_edits", is_read_only=False, is_workspace_edit=False, workspace_matched=True, tool_name="run_shell"
+        "auto_edits", is_read_only=False, is_workspace_edit=False, workspace_matched=True, tool_name=SHELL_TOOL
     ) == "ask"
     assert evaluate_tool_permission(
         "ask", is_read_only=False, is_workspace_edit=True, workspace_matched=True, tool_name="write"

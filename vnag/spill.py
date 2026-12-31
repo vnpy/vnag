@@ -16,9 +16,10 @@ from .constant import WINDOWS_RESERVED_NAMES
 # 回读单行上限、溢写触发阈值与豁免工具
 READ_MAX_LINE_CHARS: Final[int] = 2000  # read 以 UTF-16 码元计数，不含其显示行号
 DEFAULT_MAX_INLINE_TOKENS: Final[int] = 12_500  # 超过此估算 token 数触发落盘溢写
-DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read", "run_shell"})  # read 须直读溢写文件、run_shell 自带截断，故跳过
+DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read"})  # 回读溢写文件时避免再次溢写
 
 # 预览分隔符、文件名安全约束与上下文状态
+SHELL_RETRIEVAL_HINT: Final[str] = "Use read with offset/limit, or grep this path to search within it."
 _SPILL_GAP: Final[str] = "\n\n[...]\n\n"
 _MAX_SEGMENT_CHARS: Final[int] = 64  # 编码后溢写文件名片段最大字符数
 
@@ -146,6 +147,31 @@ def _format_notice(omitted_bytes: int, saved_path: Path) -> str:
     return f"(Omitted {omitted_bytes} bytes. Full output stored at: {saved_path}. Use read or grep to inspect it.)"
 
 
+def _text_block_tokens(text: str) -> int:
+    """命令回执按 UTF-16 码元估算正文，每个文本块另占 4 个 token。"""
+    return 4 + (len(text.encode("utf-16-le")) + 7) // 8
+
+
+def _shell_preview(content: str, saved_path: Path, total_bytes: int, limit: int) -> str:
+    """为两端正文、间隔、回看提示分别预留块开销，省略量仍以原始 UTF-8 字节计算。"""
+    def notice(omitted: int) -> str:
+        return (
+            f"(Omitted {omitted} bytes. Full formatted result stored at: {saved_path}. "
+            f"{SHELL_RETRIEVAL_HINT})"
+        )
+
+    budget = limit - _text_block_tokens(_SPILL_GAP) - _text_block_tokens("\n\n" + notice(total_bytes))
+    head_bytes = max(0, (budget + 1) // 2 - 4) * 8
+    tail_bytes = max(0, budget // 2 - 4) * 8
+    data = content.encode("utf-16-le")
+    head = data[:head_bytes].decode("utf-16-le", errors="ignore")
+    tail = data[-tail_bytes:].decode("utf-16-le", errors="ignore") if tail_bytes else ""
+    if not (head or tail):
+        return notice(total_bytes)
+    omitted = total_bytes - len(head.encode()) - len(tail.encode())
+    return f"{head}{_SPILL_GAP}{tail}\n\n{notice(omitted)}"
+
+
 def spill_tool_output(
     content: str,
     *,
@@ -163,7 +189,9 @@ def spill_tool_output(
         raise ValueError(f"max_inline_tokens 必须为非负整数，实际为 {max_inline_tokens!r}")
 
     skip_set: frozenset[str] | set[str] = skip_tools if isinstance(skip_tools, frozenset | set) else set(skip_tools)
-    if spill_dir is None or tool_name in skip_set or estimate_tokens(content) <= max_inline_tokens:
+    shell = tool_name in {"bash", "pwsh", "job_output", "job_list", "job_kill"}
+    price = _text_block_tokens if shell else estimate_tokens
+    if spill_dir is None or tool_name in skip_set or price(content) <= max_inline_tokens:
         return content
 
     try:
@@ -171,6 +199,9 @@ def spill_tool_output(
     except OSError as exc:
         _logger.warning("溢写工具 [%s] 输出到 [%s] 失败，降级保留原文: %s", tool_name, spill_dir, exc)
         return content
+
+    if shell:
+        return _shell_preview(content, saved_path, total_bytes, max_inline_tokens)
 
     # 预留分隔符与提示文本的 Token 预算，剩余预算按首尾均分截取预览
     worst_notice: str = _format_notice(total_bytes, saved_path)  # 按最大省略字节数预估提示开销，防预算倒挂

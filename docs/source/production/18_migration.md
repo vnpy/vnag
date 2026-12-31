@@ -28,8 +28,8 @@
 | 0.9.1 | 交互终端 `python -m vnag.cli`（基于 prompt_toolkit 与 rich） | `vnag cli` / `vnag tui`（基于 `textual>=8.0.0`），`vnag cli --task` 为无头模式 | 需安装 `vnag[tui]`；旧的 `vnag/cli/` 交互模块已重写 |
 | 0.9.1 | RAG 模块 `vnag.segmenter`、`vnag.segmenters.*`、`vnag.embedder`、`vnag.embedders.*`、`vnag.vector`、`vnag.vectors.*`（ChromaDB、Qdrant、DuckDB），数据目录 `chroma_db/`、`qdrant_db/`，`[rag]` extra | 已移除，无内置替代 | 需要检索能力时，以本地工具或 MCP 服务的形式接入 |
 | 0.9.1 | `DashscopeGateway`、`LitellmGateway` | 已移除 | 阿里云百炼改用 `BaiLian`，LiteLLM 代理改用 `Completion` |
-| 0.9.1 | 本地工具自动命名 `<模块名>_<函数名>`（下划线转连字符，如 `file-tools_read-file`） | 默认取函数名，内置工具为扁平名称 `read`、`write`、`run_shell` 等 | 旧 Profile 的 `tools` 白名单不会自动映射，需要改写 |
-| 0.9.1 | 内置工具模块 `code_tools`、`datetime_tools`、`network_tools`、`search_tools` | 已移除；联网搜索改为 `web_tools` 中的 `web_search` | 当前 14 个内置工具见第 18 章工具表 |
+| 0.9.1 | 本地工具自动命名 `<模块名>_<函数名>`（下划线转连字符，如 `file-tools_read-file`） | 默认取函数名，内置工具为扁平名称 `read`、`write`、`bash` 等 | 旧 Profile 的 `tools` 白名单不会自动映射，需要改写 |
+| 0.9.1 | 内置工具模块 `code_tools`、`datetime_tools`、`network_tools`、`search_tools` | 已移除；联网搜索改为 `web_tools` 中的 `web_search` | 当前 17 个内置工具见第 18 章工具表 |
 | 0.9.1 | MCP 客户端依赖 `fastmcp` | 官方 `mcp` SDK（`vnag[mcp]`） | `mcp_config.json` 的 `mcpServers` 格式不变 |
 | 0.9.1 | 导入 `vnag.utility` 时自动创建 `.vnag/profile/`、`.vnag/session/` | 导入无副作用；`WORKING_DIR`、`TEMP_DIR`、`PROFILE_DIR`、`SESSION_DIR` 仍可导入，访问时才解析路径 | 目录在首次写入时创建 |
 | 0.9.1 | `.vnag/tool_filesystem.json` 中的 `read_allowed`、`write_allowed` | `PathPolicy(cwd=..., read_allowlist=...)` | 不再读取旧配置，额外目录只可授权读取 |
@@ -118,7 +118,14 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 文件工具的读写范围
 
-文本文件默认采用 `workspace-write`，允许读取工作区外的普通文件，允许写入工作区与系统临时目录。`glob` 和 `grep` 现在也可显式搜索工作区外的普通路径。`read_allowlist` 仍用于附件读取，无法限制文本读取或检索。请检查应用的权限需求及 [PathPolicy 设置](../extend/08_policy.md)。`run_shell` 只校验工作目录，文件策略不能限制命令进程的文件访问。
+文本文件默认采用 `workspace-write`，允许读取工作区外的普通文件，允许写入工作区与系统临时目录。`glob` 和 `grep` 现在也可显式搜索工作区外的普通路径。`read_allowlist` 仍用于附件读取，无法限制文本读取或检索。请检查应用的权限需求及 [PathPolicy 设置](../extend/08_policy.md)。命令进程使用平台文件沙箱，执行策略见[工具参考](18_reference.md)。
+
+### 更新命令与后台作业
+
+移除 `run_shell`。自定义 Profile、审批回调和技能改用 `vnag.profile.SHELL_TOOL` 指定的平台工具，或直接使用包含作业控制的 `CODING_CORE_TOOLS`。旧白名单不会自动增加权限。已有记录仍可在 TUI 和 ACP 中查看。
+
+- `cwd` 改为 `workdir`，原 `timeout` 秒数乘以 1,000 后传给 `timeoutMs`，移除 `max_output`。成功回执不再追加退出码 0。
+- 长命令到期后可能仍在运行。启用 `job_list`、`job_output`、`job_kill` 后，使用返回的 `job_id` 收取结果或请求停止，避免重复启动。作业控制与 `delegate` 返回的 `task_id` 互不通用。
 
 ### 更新文件工具调用
 
@@ -130,7 +137,7 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 工具白名单与内置 Profile
 
-- 新的内置 Profile “全能助手”是 GUI、CLI、TUI、ACP 的默认配置，启用 14 个内置工具与技能系统。
+- 新的内置 Profile “全能助手”是 GUI、CLI、TUI、ACP 的默认配置，启用 17 个内置工具与技能系统。
 - 旧的“聊天助手”仍是零工具配置，旧会话可以继续打开。
 - 自定义 Profile 中的旧工具名不会自动映射为新名称。实测白名单只含 `file-tools_read-file` 的旧 Profile 可以恢复会话，但下一轮发给模型的工具列表为空。请按第 18 章工具表改写 `tools` 字段。
 

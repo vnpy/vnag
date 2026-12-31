@@ -6,7 +6,7 @@ from datetime import date
 from pathlib import Path
 import platform
 import re
-import shutil
+import os
 import sys
 from typing import Final
 
@@ -32,7 +32,9 @@ LEGACY_DELEGATION_TOOLS: Final[dict[str, str]] = {
 }
 
 # 内置工具集与契约文案片段
-CODING_CORE_TOOLS: Final[tuple[str, ...]] = ("run_shell", "read", "write", "edit", "apply_patch", "glob", "grep")
+SHELL_TOOL: Final[str] = "pwsh" if sys.platform == "win32" else "bash"
+_FILE_TOOLS: Final[tuple[str, ...]] = ("read", "write", "edit", "apply_patch", "glob", "grep")
+CODING_CORE_TOOLS: Final[tuple[str, ...]] = (SHELL_TOOL, *_FILE_TOOLS, "job_list", "job_output", "job_kill")
 IMAGE_READ_TOOL: Final[str] = "read_image"
 AGENTIC_TOOLS: Final[tuple[str, ...]] = (
     *CODING_CORE_TOOLS,
@@ -45,7 +47,7 @@ AGENTIC_TOOLS: Final[tuple[str, ...]] = (
     "list_models",
 )
 _TASK_CONTROLS: Final[tuple[str, ...]] = ("task_status", "task_wait", "task_cancel")
-_FS_TOOLS: Final[frozenset[str]] = frozenset({*CODING_CORE_TOOLS[1:], IMAGE_READ_TOOL})  # 受 PathPolicy 约束的全部文件工具（排除 run_shell）
+_FS_TOOLS: Final[frozenset[str]] = frozenset({*_FILE_TOOLS, IMAGE_READ_TOOL})  # 受 PathPolicy 约束的全部文件工具
 
 _INSPECT_HINTS: Final[tuple[tuple[str, str], ...]] = (
     ("read", "`read`（代 `cat`/`sed`）"),
@@ -56,7 +58,10 @@ _TOOL_CONTRACTS: Final[dict[str, str]] = {
     "write": "- `write` 创建或完整替换文件，覆盖已有文件前先读取。",
     "edit": "- `edit` 局部精确替换。除非刚创建或修改过文件，先读取原文。",
     "apply_patch": "- `apply_patch` 适用于跨文件或多处修改。提供充分的上下文。预检拒绝时不写入，提交中途失败即停止，重试前重读受影响的文件。",
-    "run_shell": "- 用 `run_shell` 构建和测试。核查 stderr 和外层退出码，管道可能掩盖失败。后台服务重定向 `</dev/null >/tmp/svc.log 2>&1 &`。",
+    SHELL_TOOL: f"- `{SHELL_TOOL}` 构建测试，记下作业编号。",
+    "job_list": "- `job_list` 列出作业。",
+    "job_kill": "- `job_kill` 停止多余作业。",
+    "job_output": "- 完成会通知，勿轮询或重跑。答复前用 `job_output` 取结果，受阻才设 `wait=true`。",
     IMAGE_READ_TOOL: "- 查看本地图片用 `read_image`。",
     "write_todos": "- 复杂多阶段任务用 `write_todos` 维护进度，简单任务勿建待办。",
     "ask_user": "- 仅在实质歧义、高风险确认或无法自行探查时调用 `ask_user`。",
@@ -89,7 +94,10 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
 
     if enabled & _FS_TOOLS:
         lines.append("- 路径被拒属安全策略，勿绕过。")
-    lines.extend(_TOOL_CONTRACTS[tool_name] for tool_name in ("run_shell", IMAGE_READ_TOOL) if tool_name in enabled)
+    lines.extend(
+        _TOOL_CONTRACTS[name] for name in (SHELL_TOOL, "job_list", "job_output", "job_kill", IMAGE_READ_TOOL)
+        if name in enabled
+    )
 
     if web_names := [tool_name for tool_name in ("web_search", "web_fetch") if tool_name in enabled]:
         extra: str = "，需全文用 `web_fetch`" if len(web_names) == 2 else ""
@@ -107,13 +115,19 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
 # --- 静态运行环境 ---
 
 
-def _detect_shell_name() -> str:
-    """按平台和可用性选择 Shell，仅返回可执行文件名。"""
-    if sys.platform == "win32":
-        resolved: str = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
-    else:
-        resolved = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
-    return Path(resolved).name
+def shell_program() -> str:
+    """按平台选择实际执行程序，环境说明与子进程复用同一查找规则。"""
+    if SHELL_TOOL == "bash":
+        return "bash"
+
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    candidates = [program_files / "PowerShell" / "7" / "pwsh.exe"]
+    for entry in os.environ.get("PATH", "").split(";"):
+        if directory := entry.strip().strip('"'):
+            candidates.append(Path(directory) / "pwsh.exe")
+    candidates.append(system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    return next((str(path) for path in candidates if path.is_file() or path.is_symlink()), "pwsh")
 
 
 def build_runtime_context(cwd: str | Path | None = None, *, include_date: bool = True) -> str:
@@ -124,7 +138,7 @@ def build_runtime_context(cwd: str | Path | None = None, *, include_date: bool =
         "运行环境:",
         f"- cwd: {resolved_cwd}",
         f"- os: {os_label}",
-        f"- shell: {_detect_shell_name()}",
+        f"- shell: {Path(shell_program()).name}",
         f"- python: {platform.python_version()} ({sys.executable})",
     ]
     if include_date:

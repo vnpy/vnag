@@ -70,9 +70,11 @@
 
 联网搜索与网页抓取工具分别在 `tool_search.json`、`tool_web.json` 中配置 `proxy`。
 
-### Windows 上 `run_shell` 执行的是什么？
+### Windows 上可用的 Shell 工具是什么？
 
-是 PowerShell（优先 `pwsh`，其次 Windows PowerShell）。工具名保持 `run_shell` 不变，系统提示词的“运行环境”块会写明当前操作系统。
+Windows 注册 `pwsh`，优先启动 PowerShell 7，找不到时尝试 Windows PowerShell。Linux 和 macOS 注册 `bash`。Python 调用方可从 `vnag.profile.SHELL_TOOL` 获取当前工具名。
+
+Windows 的 `read-only` 和 `workspace-write` 需要 Node.js 与预装的 `@deepseek-ai/dsh-sandbox-windows-acl@0.4.0-rc.1`。后端不可用时，工具会拒绝命令并返回诊断。安装目录和权限要求见[Shell 工作目录与文件沙箱](../extend/08_policy.md#shell-工作目录与文件沙箱)。
 
 ### 自定义工具和技能放在哪里？
 

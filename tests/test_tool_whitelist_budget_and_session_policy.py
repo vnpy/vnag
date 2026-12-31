@@ -47,7 +47,8 @@ from vnag.object import (
     ToolResult,
     Usage,
 )
-from vnag.policy import PathPolicy, get_active_path_policy, use_path_policy
+from vnag.policy import FileSandboxMode, PathPolicy, get_active_path_policy, use_path_policy
+from vnag.profile import SHELL_TOOL
 from vnag.tools import terminal_tools
 from vnag.tools.subagent_tools import DELEGATE_TOOL_NAME, SubagentContext, use_subagent_context
 
@@ -475,7 +476,7 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
     ]
 
 
-def test_length_truncated_tool_parse_error_hint_and_run_shell_timeout_hint(
+def test_length_truncated_tool_parse_error_hint_and_shell_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -568,7 +569,7 @@ def test_length_truncated_tool_parse_error_hint_and_run_shell_timeout_hint(
     assert "JSON 解析失败" in step2_results[0].content
     assert TOOL_ARG_LENGTH_HINT not in step2_results[0].content
 
-    # 2. run_shell 超时尾标保留既有标记并补充增大 timeout 与重定向后台运行建议
+    # 2. 未接入作业注册表的 Shell 调用超时后终止命令，保留超时前输出。
     ws: Path = (tmp_path / "shell_ws").resolve()
     ws.mkdir()
     sleep_cmd: str = (
@@ -581,16 +582,14 @@ def test_length_truncated_tool_parse_error_hint_and_run_shell_timeout_hint(
         if sys.platform == "win32"
         else f'"{sys.executable}" -c "print(\'QUICK_OK\')"'
     )
-    with use_path_policy(PathPolicy(cwd=ws)):
-        timeout_out: str = terminal_tools.run_shell(sleep_cmd, timeout=1)
-        ok_out: str = terminal_tools.run_shell(ok_cmd, timeout=5)
+    with use_path_policy(PathPolicy(cwd=ws, sandbox_mode="danger-full-access")):
+        timeout_out = terminal_tools.shell_tool.execute({"command": sleep_cmd, "timeoutMs": 1000})
+        ok_out = terminal_tools.shell_tool.execute({"command": ok_cmd, "timeoutMs": 5000})
 
+    assert isinstance(timeout_out, str) and isinstance(ok_out, str)
     assert "BEFORE_TO" in timeout_out
-    assert "[timed out after 1s; process tree terminated]" in timeout_out
-    assert "larger timeout" in timeout_out
-    assert "redirected" in timeout_out
-    assert "larger timeout" not in ok_out
-    assert ok_out.endswith("[exit code: 0]")
+    assert "[timed out after 1000ms]" in timeout_out.splitlines()
+    assert ok_out.splitlines() == ["QUICK_OK"]
 
 
 def test_session_path_policy_binding_property_fallback_fork_and_engine_apis(
@@ -748,11 +747,18 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     (ws_a / "chart.png").write_bytes(img_a_bytes)
     (ws_b / "chart.png").write_bytes(img_b_bytes)
 
-    policy_default = PathPolicy(cwd=ws_default, home_dir=engine_home)
-    policy_a = PathPolicy(cwd=ws_a, home_dir=engine_home).with_denied_root(ws_b).with_denied_root(ws_default)
-    policy_b = PathPolicy(cwd=ws_b, home_dir=engine_home).with_denied_root(ws_a).with_denied_root(ws_default)
+    sandbox_mode: FileSandboxMode = "danger-full-access" if SHELL_TOOL == "pwsh" else "workspace-write"
+    policy_default = PathPolicy(cwd=ws_default, home_dir=engine_home, sandbox_mode=sandbox_mode)
+    policy_a = (
+        PathPolicy(cwd=ws_a, home_dir=engine_home, sandbox_mode=sandbox_mode)
+        .with_denied_root(ws_b).with_denied_root(ws_default)
+    )
+    policy_b = (
+        PathPolicy(cwd=ws_b, home_dir=engine_home, sandbox_mode=sandbox_mode)
+        .with_denied_root(ws_a).with_denied_root(ws_default)
+    )
 
-    # 1. 同一引擎上双会话真并发：文件读写/检索/run_shell/read_image/delegate 互不越界、互不串台
+    # 1. 同一引擎上双会话真并发：文件读写/检索/Shell/read_image/delegate 互不越界、互不串台
     overlap_barrier = threading.Barrier(2, timeout=5.0)
     sub_barrier = threading.Barrier(2, timeout=5.0)
     py_pwd_cmd: str = (
@@ -776,7 +782,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
                     ToolCall(id=f"{name}-grep", name="grep", arguments={"pattern": "ONLY", "path": "."}),
                     ToolCall(id=f"{name}-img", name="read_image", arguments={"path": "chart.png"}),
                     ToolCall(id=f"{name}-write", name="write", arguments={"file_path": "out.txt", "content": f"written-by-{name}"}),
-                    ToolCall(id=f"{name}-shell", name="run_shell", arguments={"command": py_pwd_cmd}),
+                    ToolCall(id=f"{name}-shell", name=SHELL_TOOL, arguments={"command": py_pwd_cmd}),
                     ToolCall(
                         id=f"{name}-sub",
                         name=DELEGATE_TOOL_NAME,
@@ -834,7 +840,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     work_profile = Profile(
         name="多工作区并发",
         prompt="系统",
-        tools=["read", "write", "grep", "read_image", "run_shell", DELEGATE_TOOL_NAME],
+        tools=["read", "write", "grep", "read_image", SHELL_TOOL, DELEGATE_TOOL_NAME],
     )
     agent_a = engine.create_agent(work_profile, save=False, gateway_name="A", path_policy=policy_a)
     agent_b = engine.create_agent(work_profile, save=False, gateway_name="B", path_policy=policy_b)

@@ -1640,27 +1640,27 @@ def test_ollama_gateway_rejects_tool_result_attachments_explicitly(tmp_path: Pat
         OllamaGateway()._convert_messages(msgs)
 
 
-def test_coding_profile_include_image_read_option_preserves_default_core7(
+def test_coding_profile_include_image_read_option_preserves_default_core(
     tmp_path: Path,
 ) -> None:
     ws: Path = (tmp_path / "ws").resolve()
     ws.mkdir()
 
     default_before: dict[str, Any] = default_profile.model_dump()
-    core7: Profile = build_coding_profile(ws)
-    core7_img: Profile = build_coding_profile(ws, include_image_read=True)
+    coding: Profile = build_coding_profile(ws)
+    coding_with_image: Profile = build_coding_profile(ws, include_image_read=True)
 
-    assert len(CODING_CORE_TOOLS) == 7
+    assert len(CODING_CORE_TOOLS) == 10
     assert IMAGE_READ_TOOL == "read_image"
     assert IMAGE_READ_TOOL not in CODING_CORE_TOOLS
 
-    assert core7.tools == list(CODING_CORE_TOOLS)
-    assert core7_img.tools == [*CODING_CORE_TOOLS, IMAGE_READ_TOOL]
-    assert CODING_SYSTEM_PROMPT in core7_img.prompt
+    assert coding.tools == list(CODING_CORE_TOOLS)
+    assert coding_with_image.tools == [*CODING_CORE_TOOLS, IMAGE_READ_TOOL]
+    assert CODING_SYSTEM_PROMPT in coding_with_image.prompt
     assert default_profile.model_dump() == default_before
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
-    for tool_name in core7_img.tools:
+    for tool_name in coding_with_image.tools:
         assert tool_name in mgr.tools
 
 

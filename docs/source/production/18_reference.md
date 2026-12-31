@@ -33,17 +33,20 @@
 
 ## 内置工具
 
-`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool` 或其子类，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约。`run_shell` 在 Windows 上调用 PowerShell，工具 ID 同样为 `run_shell`。
+`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 17 个内置工具里，15 个显式构造 `LocalTool` 或其子类，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。模型收到工具名、说明和参数表。Linux 与 macOS 注册 `bash`，Windows 注册 `pwsh`，两者只启用其一。
 
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
-| `run_shell` | `vnag/tools/terminal_tools.py` | 否 | 仅校验工作目录 | 在工作区执行 Shell 命令，返回尾部输出和进程状态 |
+| `bash` / `pwsh` | `vnag/tools/terminal_tools.py` | 否 | 平台文件沙箱 | 前台执行命令或启动后台作业 |
 | `read` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 1-based 行号分页读取 UTF-8 文本，每次最多 2000 行、50 KiB |
 | `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 创建 UTF-8 文件或整篇覆盖已有文件 |
 | `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 精确替换字面片段，零命中或意外多处命中时报错 |
 | `apply_patch` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 按 `*** Begin Patch` 格式执行多文件增删改移，整批预检后顺序提交，失败时保留先前的修改 |
 | `glob` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 glob 模式查找文件 |
 | `grep` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按正则搜索文件内容 |
+| `job_list` | `vnag/shell.py` | 是 | 当前会话 | 列出运行中和已结束的 Shell 作业 |
+| `job_output` | `vnag/shell.py` | 否 | 当前会话 | 消费未读输出和查询状态，可等待结束 |
+| `job_kill` | `vnag/shell.py` | 否 | 当前会话 | 请求停止后台作业 |
 | `read_image` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 读取 PNG、JPEG、GIF、WebP 图片并以附件回传，单图上限 5 MiB |
 | `web_search` | `vnag/tools/web_tools.py` | 是 | 无 | 联网搜索，提供方在 `tool_search.json` 配置 |
 | `web_fetch` | `vnag/tools/web_tools.py` | 是 | 无 | 经 Jina Reader 抓取网页并转为 Markdown |
@@ -54,7 +57,7 @@
 
 表中的并发标记描述前台执行。`delegate` 选中固定角色时沿用角色的串行声明。配置 `TaskManager` 后，顶层会话可以传 `background=true` 提交独立任务，同一工作区的后台写任务互斥。
 
-后台管理工具仅在启用 `TaskManager` 的引擎中注册。TUI 和 ACP 默认启用，内置全能助手自动获得这三项工具。自定义 Profile 仍按名称分别授权，子代理不能使用。三者仅接受本会话的任务编号，返回 JSON 状态和可用的结果。详见[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。
+后台委派的 `task_*` 管理工具仅在启用 `TaskManager` 的引擎中注册。TUI 和 ACP 默认启用，内置全能助手自动获得这三项工具。自定义 Profile 仍按名称分别授权，子代理不能使用。三者仅接受本会话的任务编号，返回 JSON 状态和可用的结果。详见[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。
 
 - `task_status(task_id)` 立即查询任务状态。
 - `task_wait(task_id, timeout=30)` 等待最多 60 秒，超时后任务继续运行。
@@ -62,15 +65,19 @@
 
 `Profile.use_skills=True` 且存在允许模型自主加载的技能时，引擎还会追加保留工具 `get_skill`，它不在上表中。用户点名直接提供本轮指南，详见[第 9 章](../extend/09_mcp_skills.md#使用技能)。
 
-### Shell 输出与退出状态
+### Shell 输出与后台作业
 
-`run_shell` 默认超时 300 秒。`timeout` 和 `max_output` 都须为正整数。启动前检测到取消时，工具会报错并跳过命令。stdout 和 stderr 分别保留尾部，共享 `max_output` 的 UTF-8 字节预算，默认 50,000 字节。短的一侧会让出剩余额度。有标准错误时优先保留 `[stderr]` 标记，预算不足 8 字节时省略正文。截断提示和状态行单独追加。
+每次调用都启动新进程。模型按顺序提供 `description` 和 `command`，执行接口也接受仅含 `command` 的调用。`workdir` 默认使用会话工作目录，相对路径按该目录解释。受限模式要求平台沙箱可用，无法隔离时明确拒绝。可以通过 `sandbox_permissions` 和 `justification` 申请单次扩大权限，宿主须单独批准。Windows 受限执行依赖预装的 ACL 启动器，部署条件见[路径和权限](../extend/08_policy.md)。
 
-会话中，stdout 和 stderr 各自保留最近的 64,000 字节。若 `max_output` 更大，按该值保留。单条流超过这个范围时，工具从开头起保存该流的原始字节，并持续追加后续输出。若两条流都能放进各自的缓冲区，只有合并预览超限，通常保存一份文本。只有 stderr 非空时才添加 `[stderr]` 标记。
+`timeoutMs` 为正数，单位毫秒，`bash` 默认 60,000，`pwsh` 默认 120,000，最多 600,000。到期后，仍在运行的命令会返回已有输出和作业编号。传入 `run_in_background=true` 可立即获得编号，不设执行时限。同一会话最多同时登记 10 个活动作业。达到上限时，显式后台请求会失败，新的前台命令到期后会终止。脱离引擎直接执行本地工具时也没有可移交的作业表。
 
-`full output` 后给出可回看的文件路径。带 `stdout` 或 `stderr` 前缀的路径只对应这一条流。可在同一会话中用 `read` 或 `grep` 查看文本。每条流最多保存 64 MiB。若转成文本会超出上限，工具会改为按流保存原始字节。原始字节超限或写入失败时，该流只保留尾部。未绑定会话溢写目录时不保存文件。
+- 用 `job_list` 查看作业，再用 `job_output(job_id=...)` 收取上次读取以来的新输出。移交时已返回的部分不会重复出现。设置 `wait=true` 可等候结束，`timeout_ms` 默认 30,000，最多 600,000。等待超时或用户通过 `steer()` 转向时会返回当前状态，作业继续运行。
+- `job_kill(job_id=..., reason=...)` 请求停止。收到请求回执后，可用 `job_output` 核实最终状态。Shell 作业不依赖后台委派的 `TaskManager`。
+- 作业结束后，已启用 `job_output` 的会话在后续推理前接收完成通知。可放入 2,048 字节通知的短输出会随通知一起交付。完成通知可以随会话记录保存。作业本身只在当前会话实例中有效，关闭会话或引擎会停止其仍在运行的命令。
 
-正常结束时，末行 `[exit code: N]` 给出外层 Shell 的退出码。非零退出码仍作为命令结果返回。管道末段成功可能掩盖前段失败，验收时可分开执行并核对每一步的输出。POSIX 下若外层 Shell 直接被信号终止，末行显示信号，如 `[killed by signal: SIGTERM]`。超时或取消时会尝试终止进程树并返回相应提示。
+前台 stdout、stderr 各保留最近的 64,000 字节。有标准错误时，返回内容用 `[stderr]` 分隔。会话中超长的流可分别保存原始字节，单流上限 64 MiB，超限或写入失败时提示 `(unavailable)`。结果文本仍受[通用溢写规则](../core/07_context.md)约束。可用同一会话的 `read` 分页查看溢写文件。
+
+成功且无输出时返回 `(no output)`。仅非零退出码附加 `[exit code: N]`，它代表外层 Shell，管道末段可能掩盖前段失败。POSIX 信号退出用 `[killed by signal: SIGTERM]` 等标记。非零退出仍返回命令结果，启动失败或取消则报告工具错误。
 
 ### 文件读取
 

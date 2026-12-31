@@ -2,7 +2,6 @@
 
 
 import codecs
-import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,10 +11,10 @@ from pydantic.json_schema import SkipJsonSchema
 
 from .. import image
 from ..gateway import sanitize_diagnostic
-from ..interaction import active_dispatching_call, get_cancel_check
+from ..interaction import get_cancel_check
 from ..local import LocalTool
 from ..object import ToolError, ToolOutput
-from ..policy import PathAccessError, PathPolicy, ensure_regular_file, resolve_path_policy, use_path_policy
+from ..policy import PathAccessError, ensure_regular_file, resolve_path_policy, resolve_tool_policy, use_path_policy
 from ..spill import READ_MAX_LINE_CHARS
 from .helpers import file_patch, file_search
 
@@ -309,36 +308,6 @@ def _format_read(display_path: str, page: _ReadPage, *, offset: int) -> str:
     return _format_file(display_path, footer)
 
 
-def _file_policy(arguments: dict[str, Any], values: dict[str, Any]) -> PathPolicy:
-    """普通放行与单次提权分离，嵌套调用不能借用外层的审批。"""
-    policy = resolve_path_policy()
-    mode = values.pop("sandbox_permissions", None)
-    justification = values.pop("justification", None)
-    if mode is None:
-        if justification and justification.strip():
-            raise ToolError("invalid escalation: justification is only valid together with sandbox_permissions")
-        return policy
-
-    if mode == policy.sandbox_mode:
-        return policy
-    if justification is None:
-        raise ToolError("invalid escalation: sandbox_permissions requires a justification")
-    if not justification.strip():
-        raise ToolError("invalid justification: expected a non-empty sentence")
-    if policy.sandbox_mode == "danger-full-access":
-        return policy
-
-    dispatch = active_dispatching_call.get()
-    if not dispatch or dispatch[0].arguments is not arguments or not (approve := dispatch[1].approve_file_escalation):
-        raise ToolError(f'sandbox escalation to "{mode}" requires approval, but no approval service is composed')
-    if approve(dispatch[0].model_copy(deep=True)) is not True:
-        raise ToolError(
-            f'the user rejected escalating this operation to "{mode}"; '
-            "it stays denied, so stop and explain instead of working around it"
-        )
-    return policy.with_file_access(mode)
-
-
 class _FileTool(LocalTool):
     """文件和检索工具仅传递声明的参数，并按 JSON 类型向模型报告输入错误。"""
 
@@ -369,30 +338,6 @@ class _FileTool(LocalTool):
                 ),
             }
 
-    def _parse_fields(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(arguments, dict):
-            raise ToolError("invalid arguments: expected an object")
-        values: dict[str, Any] = {}
-        errors = [
-            f'missing required property "{name}"' for name in self.parameters["required"] if name not in arguments
-        ]
-        types = {str: "string", int: "number", float: "number", bool: "boolean"}
-        for name, spec in self.parameters["properties"].items():
-            if name not in arguments:
-                continue
-            value = arguments[name]
-            if types.get(type(value)) != spec["type"]:
-                errors.append(f'"{name}" must be a {spec["type"]}')
-            elif "enum" in spec and value not in spec["enum"]:
-                choices = json.dumps(spec["enum"], separators=(",", ":"))
-                errors.append(f'"{name}" must be one of {choices}')
-            else:
-                values[name] = value
-
-        if errors:
-            raise ToolError("invalid arguments: " + "; ".join(errors))
-        return values
-
     def validate_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """先汇总缺失字段和类型错误，再检查文件路径与分页窗口。"""
         values = self._parse_fields(arguments)
@@ -411,7 +356,7 @@ class _FileTool(LocalTool):
             if self.name in ("glob", "grep") and (cancelled := get_cancel_check()) is not None and cancelled():
                 raise ToolError("tool call aborted before dispatch")
             values = self.validate_arguments(arguments)
-            with use_path_policy(_file_policy(arguments, values)):
+            with use_path_policy(resolve_tool_policy(arguments, values)):
                 return str(self.function(**values))
         except file_search.SearchCommandError as exc:
             raise file_search.SearchCommandError(f"Error: {exc}") from exc

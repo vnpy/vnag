@@ -33,6 +33,7 @@ class Message(BaseModel):
     source_gateway: str = ""  # 产出该助手消息的网关注册名，用于跨网关推理签名隔离
     source_model: str = ""  # 产出该助手消息的模型 ID，用于跨模型推理签名隔离
     history_epoch: int = 0  # 产出该消息时的会话代际，换模型/压缩/删轮后旧签名失效
+    job_notice: bool = False  # 后台命令完成通知，沿用 USER 传输但不代表用户发言
 
 
 class Usage(BaseModel):
@@ -140,6 +141,7 @@ class ToolSchema(BaseModel):
 class ToolError(RuntimeError):
     """工具业务或参数错误，统一由引擎转换为 is_error=True 的 ToolResult。"""
 
+    strip_diagnostic: ClassVar[bool] = True  # 回显原始参数的协议允许保留首尾空格
     max_diagnostic_chars: ClassVar[int] = 512  # 有独立输出预算的工具可在错误子类中指定上限
 
 

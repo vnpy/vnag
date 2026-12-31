@@ -147,8 +147,8 @@ def is_context_update_message(message: Message) -> bool:
 
 
 def is_internal_user_message(message: Message) -> bool:
-    """判断消息是否为框架内部注入的 USER 消息（运行期上下文覆盖通知）。"""
-    return is_context_update_message(message)
+    """判断消息是否为内部用户上下文更新或后台命令完成通知。"""
+    return message.job_notice or is_context_update_message(message)
 
 
 def has_user_input(message: Message) -> bool:

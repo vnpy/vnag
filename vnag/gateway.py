@@ -141,12 +141,14 @@ def has_secret_value(text: str) -> bool:
     )
 
 
-def redact_diagnostic_text(text: str) -> str:
+def redact_diagnostic_text(text: str, *, strip: bool = True) -> str:
     """清理控制字符并对常见认证头、凭据键值与公开密钥格式执行脱敏（不截断长度）。"""
     # 替换孤立代理码位，保证后续 Pydantic JSON 序列化不会因非法 UTF-8 失败
     safe_text: str = text.encode("utf-8", errors="replace").decode("utf-8")
     cleaned: str = _PEM_PRIVATE_KEY_PATTERN.sub("[PRIVATE KEY REDACTED]", safe_text)
-    cleaned = _CONTROL_CHAR_PATTERN.sub(" ", cleaned).strip()
+    cleaned = _CONTROL_CHAR_PATTERN.sub(" ", cleaned)
+    if strip:
+        cleaned = cleaned.strip()
     cleaned = _URL_CREDENTIAL_PATTERN.sub(r"\1***\3", cleaned)
     cleaned = _AUTH_SCHEME_PATTERN.sub(r"\1***", cleaned)
     cleaned = _CREDENTIAL_KV_PATTERN.sub(r"\1***", cleaned)
@@ -156,9 +158,11 @@ def redact_diagnostic_text(text: str) -> str:
     )
 
 
-def sanitize_diagnostic(text: str, *, max_len: int = ToolError.max_diagnostic_chars) -> str:
+def sanitize_diagnostic(
+    text: str, *, max_len: int = ToolError.max_diagnostic_chars, strip: bool = True,
+) -> str:
     """脱敏并截断错误诊断文本，确保合法 UTF-8 且避免凭据泄露或日志膨胀。"""
-    cleaned: str = redact_diagnostic_text(text)
+    cleaned: str = redact_diagnostic_text(text, strip=strip)
 
     if len(cleaned) <= max_len:
         return cleaned

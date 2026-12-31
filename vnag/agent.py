@@ -356,6 +356,11 @@ class TaskAgent:
         return self.session.id
 
     @property
+    def task_owner(self) -> TaskOwner:
+        """当前会话实例的后台作业归属，重载同一会话也不会接管旧进程。"""
+        return self._task_owner
+
+    @property
     def parent_id(self) -> str | None:
         """父会话 ID（非分叉会话为 None）。"""
         return self.session.parent_id
@@ -507,6 +512,9 @@ class TaskAgent:
                     self._remaining_steer_budget = max(0, self.profile.max_iterations - iteration)
                     if self._remaining_steer_budget == 0:
                         self._streaming = False
+
+                self._append_job_notices(tool_schemas)
+                checkpoint = len(self.session.messages)
 
                 # 步间检查需要窗口预算。另设固定阈值时，取两个阈值中较小的一个。
                 compaction_fail_streak, compact_deltas = self._run_proactive_compaction(
@@ -926,6 +934,7 @@ class TaskAgent:
         """撤销所属后台任务并幂等释放当前会话的日志和临时标记。"""
         if self.engine.task_manager is not None:
             self.engine.task_manager.discard_session(self._task_owner)
+        self.engine.shell_jobs.discard(self._task_owner)
         self._tracer = None
         remove_file_sink(self.session.id, log_dir=self.engine.log_dir)
         self.engine._clear_ephemeral_session(self.session.id)
@@ -1172,6 +1181,12 @@ class TaskAgent:
         self.log_content = False
         if isinstance(self._tracer, LogTracer):
             self._tracer.include_content = False
+
+    def _append_job_notices(self, tools: list[ToolSchema]) -> None:
+        """只在仍能查收作业的会话中投递完成通知，避免估算窗口或生成标题时消费结果。"""
+        if any(schema.name == "job_output" for schema in tools):
+            for notice in self.engine.shell_jobs.notices(self._task_owner):
+                self.session.messages.append(Message(role=Role.USER, content=notice, job_notice=True))
 
     def _append_user_message(self, message: Message) -> None:
         """提交轮首输入或转向消息，保存失败时回滚内存追加。"""

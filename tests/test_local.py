@@ -15,6 +15,7 @@ from vnag.local import (
     tool,
 )
 from vnag.object import ToolError, ToolSchema
+from vnag.profile import SHELL_TOOL
 from vnag.skill import SkillManager
 from vnag.tools import file_tools
 from vnag.gui.dialog.tree import (
@@ -492,7 +493,7 @@ def test_local_tool_pre_call_validation_coerces_valid_and_rejects_invalid() -> N
     assert "api_key=***" in str(biz_exc.value)
 
 
-def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_path: Path) -> None:
+def test_builtin_tools_exact_flat_names_and_concurrency_classification(tmp_path: Path) -> None:
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
 
     expected_safe: set[str] = {
@@ -501,6 +502,7 @@ def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_pa
         "glob",
         "grep",
         "read_image",
+        "job_list",
         # 联网检索与抓取
         "web_search",
         "web_fetch",
@@ -515,7 +517,8 @@ def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_pa
         "edit",
         "apply_patch",
         # 终端执行
-        "run_shell",
+        SHELL_TOOL,
+        "job_kill",
         # 状态写入与用户交互
         "write_todos",
         "ask_user",
@@ -528,12 +531,13 @@ def test_builtin_tools_exact_14_flat_names_and_concurrency_classification(tmp_pa
         name for name, item in mgr.tools.items() if not item.concurrency_safe
     }
 
-    assert len(mgr.tools) == 14
+    assert len(mgr.tools) == 17
     assert actual_safe == expected_safe
-    assert actual_unsafe == expected_unsafe
-    assert set(mgr.tools.keys()) == expected_safe | expected_unsafe
+    assert actual_unsafe == expected_unsafe | {"job_output"}
+    assert set(mgr.tools.keys()) == expected_safe | expected_unsafe | {"job_output"}
     assert all(mgr.tools[name].read_only for name in expected_safe)
     assert all(not mgr.tools[name].read_only for name in expected_unsafe)
+    assert mgr.tools["job_output"].read_only
 
     mgr.register_function(lambda: "snapshot", name="snapshot", read_only=True)
     registered = mgr.tools["snapshot"]
@@ -631,10 +635,10 @@ def test_ui_tool_tree_helpers_support_flat_local_and_grouped_mcp_tools(tmp_path:
 
     sorted_local: list[ToolSchema] = sort_local_tool_schemas(local_map)
     names: list[str] = [s.name for s in sorted_local]
-    assert len(names) == 14
+    assert len(names) == 17
     assert names == sorted(names)
     assert "read" in names
-    assert "run_shell" in names
+    assert SHELL_TOOL in names
     assert "apply_patch" in names
     assert {"delegate", "list_models"} <= set(names)
 
@@ -700,8 +704,8 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     assert local_root.text(0) == "本地工具"
     local_labels = [local_root.child(i).text(0) for i in range(local_root.childCount())]
     assert "read" in local_labels
-    assert "run_shell" in local_labels
-    assert len(local_labels) == 14
+    assert SHELL_TOOL in local_labels
+    assert len(local_labels) == 17
 
     tool_dialog = ToolDialog(engine)
     browser_local_root = tool_dialog.tree_widget.topLevelItem(0)
@@ -728,7 +732,7 @@ def test_ui_profile_and_tool_dialogs_with_flat_tools(tmp_path: Path) -> None:
     tool_dialog.tree_widget.setCurrentItem(role_item)
     assert "调用智能体 [代码审查员] 处理任务" in tool_dialog.detail_widget.toPlainText()
 
-    enabled_tools = ["read", "run_shell", "srv_ping", "agent_reviewer"]
+    enabled_tools = ["read", SHELL_TOOL, "srv_ping", "agent_reviewer"]
     engine.add_profile(Profile(name="开发", prompt="提示", tools=enabled_tools))
     profile_dialog.load_profiles()
     for i in range(profile_dialog.profile_list.count()):

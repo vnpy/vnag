@@ -94,7 +94,11 @@ def test_example_skills_keep_flat_tool_names(tmp_path: Path) -> None:
 
     env_skill = manager.get_skill("environment-tool-check")
     assert env_skill is not None
-    assert "`run_shell`" in env_skill.content
+    assert "`bash`" in env_skill.content and "`pwsh`" in env_skill.content
+    dev_flow = manager.get_skill("dev-flow")
+    assert dev_flow is not None
+    assert "`bash`" in dev_flow.content and "`pwsh`" in dev_flow.content
+    assert all("`run_shell`" not in item.content for item in (env_skill, dev_flow))
 
     clarify_skill = manager.get_skill("clarify-before-action")
     assert clarify_skill is not None

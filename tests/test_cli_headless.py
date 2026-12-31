@@ -32,6 +32,7 @@ from vnag.object import (
     ToolCall,
     Usage,
 )
+from vnag.profile import SHELL_TOOL
 
 
 class _ScriptGateway(BaseGateway):
@@ -842,7 +843,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="4", name="write", arguments={})) is True
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="5", name="edit", arguments={})) is True
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="6", name="apply_patch", arguments={})) is True
-        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="7", name="run_shell", arguments={})) is False
+        assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="7", name=SHELL_TOOL, arguments={})) is False
         assert cli_bootstrap.is_workspace_edit_tool_call(eng_probe, ToolCall(id="8", name="mcp_write", arguments={})) is False
     finally:
         eng_probe.close()
@@ -895,7 +896,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     assert "--permission-mode auto_edits" in err_ro.getvalue()
     assert not (ws / "blocked.txt").exists()
 
-    # 3. 无头 auto_edits 放行工作区 write/edit/apply_patch，拦截运行目录补丁、run_shell 与真实挂载的 MCP 工具
+    # 3. 无头 auto_edits 放行工作区 write/edit/apply_patch，拦截运行目录补丁、Shell 与真实挂载的 MCP 工具
     from vnag.mcp import McpManager
     from vnag.object import ToolSchema
 
@@ -947,7 +948,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
                         ToolCall(id="p_ok", name="apply_patch", arguments={"input": valid_patch}),
                         ToolCall(id="p_esc", name="apply_patch", arguments={"input": escape_patch}),
                         ToolCall(id="esc", name="write", arguments={"file_path": ".vnag/outside.txt", "content": "bad"}),
-                        ToolCall(id="sh1", name="run_shell", arguments={"command": "echo nope"}),
+                        ToolCall(id="sh1", name=SHELL_TOOL, arguments={"command": "echo nope"}),
                         ToolCall(id="mcp1", name="demo_mcp_action", arguments={}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -964,7 +965,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
             Profile(
                 name="MCP编辑测试",
                 prompt="系统",
-                tools=["read", "write", "edit", "apply_patch", "run_shell", "demo_mcp_action"],
+                tools=["read", "write", "edit", "apply_patch", SHELL_TOOL, "demo_mcp_action"],
             )
         )
         view = eng.with_mcp(_FakeMcpManager())

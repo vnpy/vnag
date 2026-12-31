@@ -26,6 +26,7 @@ from vnag.profile import (
     CODING_SYSTEM_PROMPT,
     CORE_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
+    SHELL_TOOL,
     agentic_profile,
     build_agentic_profile,
     build_coding_profile,
@@ -43,14 +44,17 @@ from vnag.profile import (
 from vnag.spill import spill_tool_output
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
-_EXPECTED_14_TOOLS: tuple[str, ...] = (
-    "run_shell",
+_EXPECTED_AGENTIC_TOOLS: tuple[str, ...] = (
+    SHELL_TOOL,
     "read",
     "write",
     "edit",
     "apply_patch",
     "glob",
     "grep",
+    "job_list",
+    "job_output",
+    "job_kill",
     "read_image",
     "web_search",
     "web_fetch",
@@ -59,7 +63,7 @@ _EXPECTED_14_TOOLS: tuple[str, ...] = (
     "delegate",
     "list_models",
 )
-_ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_14_TOOLS, "get_skill")
+_ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_AGENTIC_TOOLS, "get_skill")
 
 
 def _mentions_tool(text: str, name: str) -> bool:
@@ -109,7 +113,7 @@ class _MockGateway(BaseGateway):
 def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     tmp_path: Path,
 ) -> None:
-    assert AGENTIC_TOOLS == _EXPECTED_14_TOOLS
+    assert AGENTIC_TOOLS == _EXPECTED_AGENTIC_TOOLS
     assert [p.name for p in BUILTIN_PROFILES] == ["全能助手"]
     assert BUILTIN_PROFILE_NAMES == frozenset({"全能助手"})
     assert is_builtin_profile(default_profile) is False
@@ -136,7 +140,7 @@ def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     assert engine_empty.delete_profile("全能助手") is False
     assert engine_empty.get_profile("开发助手") is coding_profile
     assert agentic_profile.use_skills
-    assert agentic_profile.tools == list(_EXPECTED_14_TOOLS)
+    assert agentic_profile.tools == list(_EXPECTED_AGENTIC_TOOLS)
     custom = Profile(name="全能助手", prompt="仅对话", tools=[])
     assert engine_empty.update_profile(custom)
     assert engine_empty.get_all_profiles() == [custom]
@@ -291,12 +295,12 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
     assert build_system_prompt(["custom_ext"], include_runtime_context=False) == CORE_SYSTEM_PROMPT
     assert _mentioned_known_tools(CORE_SYSTEM_PROMPT) == set()
 
-    for single in _EXPECTED_14_TOOLS:
+    for single in _EXPECTED_AGENTIC_TOOLS:
         prompt_text: str = build_system_prompt([single], include_runtime_context=False)
         assert _mentioned_known_tools(prompt_text) == {single}
 
     subsets: list[tuple[str, ...]] = [
-        ("read", "run_shell"),
+        ("read", SHELL_TOOL),
         ("web_search",),
         ("web_fetch",),
         ("web_search", "web_fetch"),
@@ -306,7 +310,7 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
         ("delegate", "list_models"),
         CODING_CORE_TOOLS,
         (*CODING_CORE_TOOLS, IMAGE_READ_TOOL),
-        _EXPECTED_14_TOOLS,
+        _EXPECTED_AGENTIC_TOOLS,
     ]
     for subset in subsets:
         prompt_text = build_system_prompt(subset, include_runtime_context=False)
@@ -328,7 +332,7 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
     ws.mkdir()
     ap = build_agentic_profile(ws)
     assert ap.name == "agentic"
-    assert ap.tools == list(_EXPECTED_14_TOOLS)
+    assert ap.tools == list(_EXPECTED_AGENTIC_TOOLS)
     assert ap.use_skills is True
     assert ap.max_iterations == 200
     assert ap.compaction_ratio == 0.8
@@ -494,10 +498,10 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
         parent_wr.close()
 
     req_w1, req_r2 = gw_wr.requests[1], gw_wr.requests[2]
-    assert _mentioned_known_tools(req_w1.messages[0].content) == set(_EXPECTED_14_TOOLS)
+    assert _mentioned_known_tools(req_w1.messages[0].content) == set(_EXPECTED_AGENTIC_TOOLS)
     r2_schemas: set[str] = {s.name for s in req_r2.tool_schemas if s.name != "get_skill"}
     assert _mentioned_known_tools(req_r2.messages[0].content) == r2_schemas
-    assert r2_schemas.isdisjoint({"run_shell", "write", "edit", "apply_patch", "write_todos", "ask_user"})
+    assert r2_schemas.isdisjoint({SHELL_TOOL, "job_kill", "write", "edit", "apply_patch", "write_todos", "ask_user"})
 
 
 def test_cross_workspace_fork_cold_load_and_policy_precedence(

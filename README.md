@@ -20,7 +20,7 @@ vnag是VeighNa团队推出的全新AI Agent开发框架，旨在降低AI Agent�
 ### 核心特点
 
 - **🤖 可定制智能体与多模型协同**: 支持单引擎多 Gateway 注册表、会话级 `reasoning_effort` 动态切换、一等分支 `fork()`，可用 `delegate` 并发发起只读咨询或调用宿主授权的固定角色。
-- **🔧 双核工具体系与路径安全**: 内置 14 个简洁扁平核心本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
+- **🔧 双核工具体系与路径安全**: 内置 17 个简洁扁平核心本地工具（含 `@tool` 装饰器、Pydantic 校验、只读工具线程池并行与 `PathPolicy` 路径/凭据边界），并基于官方 `mcp` SDK 支持 MCP 远程工具及单服务显式重连刷新。
 - **🧠 技能系统**: 随包提供四份只读指南。用户可直接输入 `/ask-all`、`/dev-flow`、`/vnag-doc`、`/office`，后两项也可由模型按需加载。用户同名技能优先，`Profile.use_skills` 控制两种入口。详见[技能与刷新](docs/source/extend/09_mcp_skills.md)。
 - **🔌 统一 API 接口**：内置 13 家主流大模型网关（支持流式输出、思考/推理签名安全回传与两级上下文压缩自愈）。
 - **🎨 现代化 UI**：基于 PySide6 的图形化界面，支持会话惰性加载、增量 DOM 渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与「从此处分叉」。
@@ -118,7 +118,7 @@ vnag gui
 
 ### 自定义您的 Agent
 
-VNAG 自带一个 Profile「全能助手」，作为图形界面、命令行、终端界面和 ACP 的默认配置，提供 14 个核心工具和技能系统。您可以创建自定义 Profile 来调整系统提示词、可用工具和模型参数。
+VNAG 自带一个 Profile「全能助手」，作为图形界面、命令行、终端界面和 ACP 的默认配置，提供 17 个核心工具和技能系统。您可以创建自定义 Profile 来调整系统提示词、可用工具和模型参数。
 
 **核心概念:**
 
@@ -226,7 +226,7 @@ vnag/
 │   ├── skill.py         # 技能系统
 │   ├── skills/          # 四份只读随包指南
 │   ├── gateways/        # 大模型网关（13 种）
-│   ├── tools/           # 内置本地工具（14 个核心扁平工具，含 delegate）
+│   ├── tools/           # 内置本地工具（17 个核心扁平工具，含 delegate）
 │   ├── host/            # 宿主共用的引导、任务命令、代理检查与路径补全
 │   ├── cli/             # 统一命令入口与无头 CLI
 │   ├── tui/             # Textual 全屏终端界面
@@ -240,9 +240,13 @@ vnag/
 
 ### 内置工具
 
-vnag 内置了 14 个简洁扁平核心本地工具，覆盖文件与代码检索（`read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`）、终端执行（`run_shell`）、联网检索与抓取（`web_search`/`web_fetch`）、待办与交互（`write_todos`/`ask_user`）以及子代理委派与模型发现（`delegate`/`list_models`），开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与随包安装的 ripgrep 检索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。工具定义与使用示例见 `vnag/tools/` 与 `examples/tool/run_local_tool.py`。
+VNAG 的 17 个内置工具覆盖文件与检索（`read`、`write`、`edit`、`apply_patch`、`glob`、`grep`、`read_image`）、终端执行与作业（`bash` 或 `pwsh`、`job_list`、`job_output`、`job_kill`）、联网搜索与抓取（`web_search`、`web_fetch`）、待办与交互（`write_todos`、`ask_user`），以及子代理委派与模型发现（`delegate`、`list_models`）。
 
-`vnag tui` 和 `vnag acp` 默认启用进程内后台任务。可以告诉全能助手“在后台审查配置，先返回任务编号”，然后继续当前对话。用 `/tasks` 查看任务列表，`/tasks <ID>` 查看结果，`/cancel <ID>` 请求取消。完成提示只显示状态，不会自动调用模型。
+文件与检索工具使用 `PathPolicy`，支持分页读取、精确编辑和随包安装的 ripgrep。凭据文件、运行目录和工作区越界链接受保护。终端命令以 `workdir` 指定目录，执行权限由宿主的 Shell 沙箱策略决定。Linux 和 macOS 使用 `bash`，Windows 使用 `pwsh`。系统后端无法提供受限沙箱时，工具会拒绝命令并返回诊断。
+
+前台命令超过等待时间后可以转为后台作业。用 `job_output` 继续读取新输出，用 `job_kill` 停止作业。每条输出流在前台回执中保留自己的尾部，超过内联上限时尝试保存到会话溢写目录。详见[工具参考](docs/source/production/18_reference.md)和示例 `examples/tool/run_local_tool.py`。
+
+`vnag tui` 和 `vnag acp` 还支持后台子代理任务。可以告诉全能助手“在后台审查配置，先返回任务编号”，然后继续当前对话。用 `/tasks` 查看任务列表，`/tasks <ID>` 查看结果，`/cancel <ID>` 请求取消。完成提示只显示状态，不会自动调用模型。
 
 Python 宿主可在构造 `AgentEngine` 时传入 `task_manager=TaskManager()`。后台派发仍使用 `delegate`，默认等待结果，指定 `background=true` 时立即返回任务编号。自定义 Profile 需要分别授权管理工具。详见[多 Agent 协作](docs/source/extend/10_multi_agent.md#跨轮后台委派)。
 
@@ -252,7 +256,7 @@ Python 宿主可在构造 `AgentEngine` 时传入 `task_manager=TaskManager()`�
 |------|------|
 | **Agent 引擎** | 纯同步 ReAct 循环、多 Gateway 注册表、两级上下文压缩自愈、一等 `fork()`、Rust JSON 持久化与惰性元数据索引、技能与 MCP 极简 L1 刷新 |
 | **LLM 网关** | 13 家网关（OpenAI、Anthropic、Ollama、DeepSeek、智谱、火山引擎、Moonshot、MiniMax、百炼、OpenRouter、Bedrock、Gemini 及通用 Completion），支持流式输出、动态 `reasoning_effort` 与思维链签名保护 |
-| **工具系统** | `@tool` 装饰器 + Pydantic 校验、只读工具线程池并行、Spill 输出溢写、官方 `mcp` SDK 远程工具、14 个内置扁平核心工具与 `PathPolicy` 路径安全边界 |
+| **工具系统** | `@tool` 装饰器 + Pydantic 校验、只读工具线程池并行、Spill 输出溢写、官方 `mcp` SDK 远程工具、17 个内置扁平核心工具与 `PathPolicy` 路径安全边界 |
 | **图形界面** | 基于 PySide6 的聊天 UI，支持惰性会话加载、WebEngine 增量渲染、非阻塞会话级提问、多 Gateway / 推理强度切换与从此处分叉 |
 | **命令行界面** | Textual 全屏 TUI 支持交互式提问，CLI 支持无头任务 |
 

@@ -18,7 +18,9 @@ from ..agent import TaskAgent
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..host.preview import (
+    SHELL_TOOL_NAMES,
     SUBAGENT_PROGRESS_LABELS,
+    TERMINAL_TAIL_PREVIEW_CHARS,
     format_preview_value,
     patch_paths,
     sanitize_tool_mapping,
@@ -54,10 +56,21 @@ _TOOL_KINDS: Final[dict[str, str]] = {
     "edit": "edit",
     "apply_patch": "edit",
     "run_shell": "execute",
+    "bash": "execute",
+    "pwsh": "execute",
+    "job_list": "read",
+    "job_output": "read",
+    "job_kill": "execute",
     "web_search": "fetch",
     "web_fetch": "fetch",
     "write_todos": "think",
     "delegate": "think",
+}
+
+_JOB_TITLES: Final[dict[str, str]] = {
+    "job_list": "列出后台作业",
+    "job_output": "读取后台作业 {job_id} 输出",
+    "job_kill": "停止后台作业 {job_id}",
 }
 
 _MAX_TOOL_OUTPUT_CHARS: Final[int] = 16_000  # 单条 tool_call_update 回传文本上限
@@ -79,26 +92,26 @@ def extract_tool_locations(
     cwd: Path,
 ) -> list[dict[str, Any]]:
     """从工具参数中提取受影响的文件路径列表（覆盖 `apply_patch` 多文件头）。"""
-    paths: list[str] = []
-
     if tool_name == "apply_patch":
-        patch_text: Any = arguments.get("input", arguments.get("patch"))
-        if isinstance(patch_text, str):
-            for path in patch_paths(patch_text):
-                if resolved := _resolve_display_path(path, cwd):
-                    paths.append(resolved)
-    elif tool_name == "run_shell":
-        target_cwd: Any = arguments.get("cwd")
-        if resolved := _resolve_display_path(target_cwd or ".", cwd):
-            paths.append(resolved)
-    else:
-        for key in ("file_path", "path"):
-            if resolved := _resolve_display_path(arguments.get(key), cwd):
-                paths.append(resolved)
-                break
+        patch_text = arguments.get("input", arguments.get("patch"))
+        if not isinstance(patch_text, str):
+            return []
+        paths = dict.fromkeys(
+            resolved for path in patch_paths(patch_text)
+            if (resolved := _resolve_display_path(path, cwd))
+        )
+        return [{"path": path} for path in paths]
 
-    deduped: list[str] = list(dict.fromkeys(paths))
-    return [{"path": item} for item in deduped]
+    if tool_name in SHELL_TOOL_NAMES:
+        legacy = tool_name == "run_shell"
+        target_cwd = arguments.get("cwd" if legacy else "workdir") or "."
+        resolved = _resolve_display_path(target_cwd, cwd, expand_home=legacy)
+        return [{"path": resolved}] if resolved else []
+
+    for key in ("file_path", "path"):
+        if resolved := _resolve_display_path(arguments.get(key), cwd):
+            return [{"path": resolved}]
+    return []
 
 
 def describe_tool_call(
@@ -108,11 +121,12 @@ def describe_tool_call(
     cwd: Path,
 ) -> str:
     """构造人类可读的工具标题，明确呈现操作目标、作用范围与预期副作用。"""
+    if title := _JOB_TITLES.get(tool_name):
+        return title.format(job_id=_preview_text(arguments.get("job_id", "")))
+
     match tool_name:
-        case "run_shell":
-            command: str = _preview_text(arguments.get("command", ""))
-            scope: str = _preview_text(arguments.get("cwd") or cwd.name or ".")
-            return f"执行命令 (cwd={scope}): {command} [副作用: 进程执行/工作区变更]"
+        case "bash" | "pwsh" | "run_shell":
+            return _describe_shell_call(tool_name, arguments, cwd)
         case "write":
             target: str = _preview_text(arguments.get("file_path", arguments.get("path", "")))
             content: Any = arguments.get("content")
@@ -176,14 +190,19 @@ def build_usage_payload(total_usage: Usage) -> dict[str, int] | None:
     }
 
 
-def format_tool_output_text(content: str) -> str:
-    """对工具输出文本执行脱敏与限长，避免超大输出阻塞 NDJSON 通道。"""
+def format_tool_output_text(content: str, *, tool_name: str = "") -> str:
+    """脱敏并限制结果长度，为终端和作业结果保留状态尾部。"""
     cleaned: str = redact_diagnostic_text(content)
     if len(cleaned) <= _MAX_TOOL_OUTPUT_CHARS:
         return cleaned
 
+    notice = f"\n...[输出已截断，总长 {len(cleaned)} 字符]"
+    if tool_name in SHELL_TOOL_NAMES or tool_name == "job_output":
+        head_limit = _MAX_TOOL_OUTPUT_CHARS - len(notice) - TERMINAL_TAIL_PREVIEW_CHARS - 1
+        return cleaned[:head_limit] + notice + "\n" + cleaned[-TERMINAL_TAIL_PREVIEW_CHARS:]
+
     head: str = cleaned[: _MAX_TOOL_OUTPUT_CHARS - 80]
-    return f"{head}\n...[输出已截断，总长 {len(cleaned)} 字符]"
+    return head + notice
 
 
 def extract_plan_entries(arguments: Mapping[str, Any]) -> list[dict[str, str]] | None:
@@ -324,9 +343,9 @@ class RecoverySummary:
         if result.name in ("write", "edit", "apply_patch"):
             for location in extract_tool_locations(result.name, call.arguments, cwd=self._cwd):
                 self._files[location["path"]] = None
-        elif result.name == "run_shell":
+        elif result.name in SHELL_TOOL_NAMES:
             command = _preview_text(call.arguments.get("command", ""), max_len=60)
-            status = shell_status(result.content) or "done"
+            status = shell_status(result.content, legacy=result.name == "run_shell") or "done"
             self._checks.append(f"`{command}` ({status})")
         elif result.name == "write_todos":
             self._plan = extract_plan_entries(call.arguments)
@@ -510,7 +529,7 @@ class AcpTurnTracer(LogTracer):
             if origin_call is None:
                 return
 
-        output_text: str = format_tool_output_text(result.content)
+        output_text: str = format_tool_output_text(result.content, tool_name=result.name)
         self._safe_emit({
             "sessionUpdate": "tool_call_update",
             "toolCallId": acp_id,
@@ -567,15 +586,28 @@ class AcpTurnTracer(LogTracer):
 # --- 私有格式化与脱敏辅助 ---
 
 
-def _resolve_display_path(raw: Any, cwd: Path) -> str | None:
+def _describe_shell_call(tool_name: str, arguments: Mapping[str, Any], cwd: Path) -> str:
+    """审批标题同时显示实际命令和用于说明用途的描述。"""
+    command = _preview_text(arguments.get("command", ""))
+    directory_key = "cwd" if tool_name == "run_shell" else "workdir"
+    scope = _preview_text(arguments.get(directory_key) or cwd.name or ".")
+    title = f"执行命令 ({directory_key}={scope}): {command} [副作用: 进程执行/工作区变更]"
+    if tool_name != "run_shell" and (description := _preview_text(arguments.get("description", ""))):
+        return f"{title} · {description}"
+    return title
+
+
+def _resolve_display_path(raw: Any, cwd: Path, *, expand_home: bool = True) -> str | None:
     """将相对或绝对路径规范化为用于 ACP `locations` 的绝对路径字符串。"""
     if not isinstance(raw, str) or not raw.strip():
         return None
 
     candidate = Path(raw)
-    if candidate.parts and candidate.parts[0] == "~":
-        candidate = candidate.expanduser()
-    return str((cwd / candidate).resolve(strict=False))
+    with suppress(OSError, RuntimeError, ValueError):
+        if expand_home and candidate.parts and candidate.parts[0] == "~":
+            candidate = candidate.expanduser()
+        return str((cwd / candidate).resolve(strict=False))
+    return None
 
 
 def _preview_text(value: Any, *, max_len: int = _MAX_TITLE_PREVIEW_CHARS) -> str:

@@ -4,6 +4,7 @@ import base64
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, wait
 from contextlib import closing
+from functools import partial
 from hashlib import sha256
 import io
 import json
@@ -64,6 +65,7 @@ from vnag.object import (
     Usage,
 )
 from vnag.policy import PathPolicy
+from vnag.profile import SHELL_TOOL
 from vnag.window import WindowAgent, WindowEngine
 
 
@@ -1275,15 +1277,28 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         engine.close()
 
 
-# 6. session/cancel 中断长耗时 run_shell 进程树及阻塞中的 ask 审批请求
-def test_cancel_aborts_long_shell_command_and_blocked_permission(tmp_path: Path) -> None:
+def _use_temporary_windows_shell_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 进程生命周期测试使用隔离工作目录，Windows ACL 适配由专用测试覆盖。
+    if SHELL_TOOL == "pwsh":
+        monkeypatch.setattr("vnag.acp.session.PathPolicy", partial(PathPolicy, sandbox_mode="danger-full-access"))
+
+
+# 6. session/cancel 中断长耗时 Shell 进程树及阻塞中的 ask 审批请求
+def test_cancel_aborts_long_shell_command_and_blocked_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_temporary_windows_shell_policy(monkeypatch)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     ready_file = workspace / "shell_ready.flag"
-    sleep_cmd = (
-        f'"{sys.executable}" -c '
-        f'"from pathlib import Path; import time; Path({str(ready_file)!r}).write_text(\'1\'); time.sleep(15)"'
+    script = workspace / "long_command.py"
+    script.write_text(
+        f"from pathlib import Path\nimport time\nPath({str(ready_file)!r}).write_text('1')\ntime.sleep(15)\n",
+        encoding="utf-8",
     )
+    sleep_cmd = f'"{sys.executable}" "{script}"'
+    if SHELL_TOOL == "pwsh":
+        sleep_cmd = "& " + sleep_cmd
 
     # 场景 A：真正启动后的长命令被 session/cancel 迅速终止
     engine_a, _, _ = _build_engine(
@@ -1292,7 +1307,7 @@ def test_cancel_aborts_long_shell_command_and_blocked_permission(tmp_path: Path)
             [
                 Delta(
                     id="sh1",
-                    tool_calls=[ToolCall(id="sh-call", name="run_shell", arguments={"command": sleep_cmd})],
+                    tool_calls=[ToolCall(id="sh-call", name=SHELL_TOOL, arguments={"command": sleep_cmd})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ]
@@ -1889,6 +1904,7 @@ def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachment
                 ],
             ),
             Message(role=Role.USER, content=f"{CONTEXT_UPDATE_PREFIX}\n内部上下文更新"),
+            Message(role=Role.USER, content="background job bash-finished", job_notice=True),
             Message(
                 role=Role.USER,
                 content="缺图消息",
@@ -1929,6 +1945,7 @@ def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachment
         texts = [c["text"] for c in user_chunks if c.get("type") == "text"]
         images = [c for c in user_chunks if c.get("type") == "image"]
         assert not any(CONTEXT_UPDATE_PREFIX in t for t in texts)
+        assert "background job bash-finished" not in texts
         assert len(images) == 1 and images[0]["data"] == png_b64
         assert any("图片附件不可用" in t for t in texts)
 
@@ -1936,6 +1953,7 @@ def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachment
         harness2.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "继续"}]})
         sent = gw.requests[-1]
         assert "ask_user" not in [s.name for s in sent.tool_schemas]
+        assert any(message.job_notice and message.content == "background job bash-finished" for message in sent.messages)
         assert sent.messages[0].role == Role.SYSTEM
     finally:
         harness2.close()
@@ -2458,7 +2476,10 @@ def test_close_timeout_silences_late_tracer_updates_and_returns_cancelled(
 
 
 # 20. 默认 auto_edits、四档 permission configOption、get_skill 只读豁免与 Plan/PathPolicy/deny_always 边界
-def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) -> None:
+def test_acp_default_auto_edits_permission_config_and_get_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_temporary_windows_shell_policy(monkeypatch)
     from vnag.acp import cli as acp_cli
 
     assert acp_cli.parse_args([]).permission_mode == "auto_edits"
@@ -2476,8 +2497,11 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
         encoding="utf-8",
     )
 
+    shell_command = f'"{sys.executable}" -c "print(\'SHELL_OK\')"'
+    if SHELL_TOOL == "pwsh":
+        shell_command = "& " + shell_command
     scripts = [
-        # 第 1 轮（默认 auto_edits）：write + edit + get_skill 免弹窗；向运行目录 write 仍受 PathPolicy 阻断；run_shell 仍弹窗
+        # 第 1 轮（默认 auto_edits）：write + edit + get_skill 免弹窗；向运行目录 write 仍受 PathPolicy 阻断；Shell 仍弹窗
         [
             Delta(
                 id="r1-1",
@@ -2494,7 +2518,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                     ),
                     ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
                     ToolCall(id="esc1", name="write", arguments={"file_path": ".vnag/escape.txt", "content": "bad"}),
-                    ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"}),
+                    ToolCall(id="sh1", name=SHELL_TOOL, arguments={"command": "echo hi"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -2543,7 +2567,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
             )
         ],
         [Delta(id="r4-2", content="第四轮完成", finish_reason=FinishReason.STOP)],
-        # 第 5 轮（mode=default + permission=full_auto）：reject_always 永久拒绝仍高于 full_auto，未拒绝的 run_shell 自动放行
+        # 第 5 轮（mode=default + permission=full_auto）：reject_always 永久拒绝仍高于 full_auto，未拒绝的 Shell 自动放行
         [
             Delta(
                 id="r5-1",
@@ -2551,8 +2575,8 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                     ToolCall(id="w5", name="write", arguments={"file_path": "full_auto_denied.txt", "content": "no"}),
                     ToolCall(
                         id="sh5",
-                        name="run_shell",
-                        arguments={"command": f'"{sys.executable}" -c "print(\'SHELL_OK\')"'},
+                        name=SHELL_TOOL,
+                        arguments={"command": shell_command},
                     ),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -2576,7 +2600,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
     # 传入 permission_mode=None 以真实测试 AcpServer 默认权限模式（auto_edits）
     harness = _AcpTestHarness(engine, default_profile="全能助手", permission_mode=None)
     perm_replies: list[dict[str, Any]] = [
-        {"outcome": {"outcome": "selected", "optionId": "reject_once"}},  # r1 run_shell
+        {"outcome": {"outcome": "selected", "optionId": "reject_once"}},  # r1 Shell
         {"outcome": {"outcome": "selected", "optionId": "reject_always"}},  # r2 write
     ]
     harness.on_permission = lambda _p: perm_replies.pop(0)
@@ -2587,7 +2611,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
         opts = {opt["id"]: opt for opt in new_res["configOptions"]}
         assert opts["permission"]["currentValue"] == "auto_edits"
 
-        # 第 1 轮：仅 run_shell 触发 1 次审批；write/edit/get_skill 全部免弹窗成功；.vnag/escape.txt 被 PathPolicy 拦截
+        # 第 1 轮：仅 Shell 触发 1 次审批；write/edit/get_skill 全部免弹窗成功；.vnag/escape.txt 被 PathPolicy 拦截
         r1 = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "/ask-all 第一轮"}]})
         assert r1["stopReason"] == "end_turn"
         assert gw.requests[0].messages[-1].content == "/ask-all 第一轮"
@@ -2635,7 +2659,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
         assert r4_results["sk4"].is_error is False
         assert r4_results["e4"].is_error is True and "只读权限模式" in r4_results["e4"].content
 
-        # 第 5 轮：mode=default + permission=full_auto，已被 reject_always 的 write 仍须拒绝，run_shell 自动放行
+        # 第 5 轮：mode=default + permission=full_auto，已被 reject_always 的 write 仍须拒绝，Shell 自动放行
         harness.request(
             "session/set_config_option",
             {"sessionId": sid, "configId": "permission", "value": "full_auto"},
@@ -3047,10 +3071,14 @@ def test_acp_legacy_replay_closes_only_matched_cards_and_limits_output(tmp_path:
                     "input": "*** Update File: a.txt\n*** Move to: b.txt\n*** Update File: a.txt\n",
                 }),
                 ToolCall(id="check-b", name="run_shell", arguments={"command": "python -m pytest -q"}),
+                ToolCall(id="check-c", name=SHELL_TOOL, arguments={
+                    "command": "build-sample", "workdir": "build", "description": "Check sample build",
+                }),
             ]),
             Message(role=Role.USER, tool_results=[
                 ToolResult(id="old-id", name="run_shell", content="[exit code: 0]"),
                 ToolResult(id="write-a", name="apply_patch", content=result_body),
+                ToolResult(id="check-c", name=SHELL_TOOL, content=result_body + "\n[exit code: 3]"),
                 ToolResult(id="orphan", name="grep", content="orphan result"),
             ]),
             Message(role=Role.ASSISTANT, content="旧回复"),
@@ -3063,17 +3091,23 @@ def test_acp_legacy_replay_closes_only_matched_cards_and_limits_output(tmp_path:
         assert gateway.requests == []
         updates = [item["update"] for item in harness.updates if item["sessionId"] == agent.id]
         starts = [item for item in updates if item["sessionUpdate"] == "tool_call"]
-        assert [item["toolCallId"] for item in starts] == ["replay-1", "replay-2"]
+        assert [item["toolCallId"] for item in starts] == ["replay-1", "replay-2", "replay-3"]
         assert starts[0]["locations"] == [{"path": str(tmp_path / name)} for name in ("a.txt", "b.txt")]
+        assert starts[2]["locations"] == [{"path": str(tmp_path / "build")}]
+        assert starts[2]["kind"] == "execute" and "Check sample build" in starts[2]["title"]
         endings = [item for item in updates if item["sessionUpdate"] == "tool_call_update"]
         assert [(item["toolCallId"], item["status"]) for item in endings] == [
-            ("replay-2", "completed"), ("replay-1", "completed"),
+            ("replay-2", "completed"), ("replay-1", "completed"), ("replay-3", "completed"),
         ]
         shown = endings[1]["content"][0]["content"]["text"]
         assert "synthetic-legacy-output" not in shown and "输出已截断" in shown and len(shown) <= 16_000
+        shell_shown = endings[2]["content"][0]["content"]["text"]
+        assert "synthetic-legacy-output" not in shell_shown and len(shell_shown) <= 16_000
+        assert shell_shown.endswith("\n[exit code: 3]")
         assert any(item.get("content") == {"type": "text", "text": "[附件: 合成附件.txt]"} for item in updates)
         recovery = next(item["content"]["text"] for item in updates if item["sessionUpdate"] == "agent_thought_chunk")
         assert "已修改文件 (2)" in recovery and "python -m pytest -q" in recovery and "exit=0" in recovery
+        assert "`build-sample` (exit=3)" in recovery
         restored = engine.export_session(agent.id)
         assert restored.messages[:len(before.messages)] == before.messages
         notice, = restored.messages[len(before.messages):]

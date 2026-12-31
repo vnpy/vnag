@@ -10,6 +10,7 @@ from vnag.agent import TaskAgent
 from vnag.engine import AgentEngine
 from vnag.gateways.completion_gateway import CompletionGateway
 from vnag.object import ModelInfo, Profile, SessionMeta, ToolSchema
+from vnag.profile import SHELL_TOOL
 from vnag.utility import load_json
 
 
@@ -73,7 +74,10 @@ def main() -> None:
             tools=[
                 "glob",
                 "read",
-                "run_shell",
+                SHELL_TOOL,
+                "job_list",
+                "job_output",
+                "job_kill",
                 "filesystem_list_directory",
             ],
             temperature=0,

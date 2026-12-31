@@ -16,7 +16,9 @@ from ..host.bootstrap import (
     is_workspace_edit_tool_call,
 )
 from ..host.preview import (
+    SHELL_TOOL_NAMES,
     SUBAGENT_PROGRESS_LABELS,
+    TERMINAL_TAIL_PREVIEW_CHARS,
     escalation_summary,
     format_preview_value,
     patch_paths,
@@ -81,7 +83,7 @@ def sanitize_tool_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
 def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Path) -> str:
     """生成工具卡片标题所需的 1 行操作摘要。"""
     match tool_name:
-        case "run_shell":
+        case "bash" | "pwsh" | "run_shell":
             return _preview_one_line(arguments.get("command", ""))
         case "read" | "read_image" | "write" | "edit":
             target: str = _display_path(arguments.get("file_path", arguments.get("path", "")), cwd)
@@ -132,7 +134,9 @@ def summarize_tool_result(tool_name: str, result: ToolResult) -> str:
     """显示补丁中止或命令进程的退出状态。"""
     if patch_stopped(tool_name, result.content):
         return "[stopped]"
-    status = shell_status(result.content) if tool_name == "run_shell" else ""
+    if tool_name not in SHELL_TOOL_NAMES or result.is_error:
+        return ""
+    status = shell_status(result.content, legacy=tool_name == "run_shell")
     return f"[{status}]" if status else ""
 
 
@@ -164,25 +168,31 @@ def build_tool_card_input(
 
 
 def _format_special_tool_input(tool_name: str, args: Mapping[str, Any], *, cwd: Path) -> str | None:
-    """为 `run_shell` 与 `write` 构造专用输入预览；字段类型不符时返回 None 回退到脱敏 JSON。"""
-    if tool_name == "run_shell":
-        command: Any = args.get("command", "")
-        raw_cwd: Any = args.get("cwd", "")
-        if not isinstance(command, str) or not isinstance(raw_cwd, str | None):
-            return None
-        scope: str = _display_path(raw_cwd or "", cwd)
-        return f"$ {command}" if not scope else f"[{scope}] $ {command}"
+    """构造 Shell 和写入工具的输入预览，遇到畸形参数时回退到 JSON。"""
+    if tool_name in SHELL_TOOL_NAMES:
+        return _format_shell_input(args, cwd=cwd, legacy=tool_name == "run_shell")
 
-    if tool_name == "write":
-        raw_path: Any = args.get("file_path", args.get("path", ""))
-        content: Any = args.get("content", "")
-        if not isinstance(raw_path, str) or not isinstance(content, str | None):
-            return None
-        target: str = _display_path(raw_path, cwd)
-        body: str = content or ""
-        return f"文件: {target} ({len(body)} 字符)\n\n{body}"
+    if tool_name != "write":
+        return None
+    raw_path = args.get("file_path", args.get("path", ""))
+    content = args.get("content", "")
+    if not isinstance(raw_path, str) or not isinstance(content, str | None):
+        return None
+    target: str = _display_path(raw_path, cwd)
+    body: str = content or ""
+    return f"文件: {target} ({len(body)} 字符)\n\n{body}"
 
-    return None
+
+def _format_shell_input(args: Mapping[str, Any], *, cwd: Path, legacy: bool) -> str | None:
+    """保留实际命令和工作目录，描述仅补充到详情。"""
+    command = args.get("command", "")
+    raw_cwd = args.get("cwd" if legacy else "workdir", "")
+    description = "" if legacy else args.get("description", "")
+    if not isinstance(command, str) or not isinstance(raw_cwd, str | None) or not isinstance(description, str):
+        return None
+    scope = _display_path(raw_cwd or "", cwd)
+    preview = f"[{scope}] $ {command}" if scope else f"$ {command}"
+    return f"{preview}\n{description}" if description else preview
 
 
 def format_tool_card_input(tool_call: ToolCall, *, cwd: Path) -> tuple[str, bool]:
@@ -196,7 +206,11 @@ def format_tool_card_output(result: ToolResult) -> str:
     text: str = result.content.strip()
     if not text:
         return "(无输出)"
-    return _truncate_block(text, max_chars=_MAX_OUTPUT_PREVIEW_CHARS)
+    terminal_tail = result.name in SHELL_TOOL_NAMES or result.name == "job_output"
+    return _truncate_block(
+        text, max_chars=_MAX_OUTPUT_PREVIEW_CHARS,
+        tail_chars=TERMINAL_TAIL_PREVIEW_CHARS if terminal_tail else 0,
+    )
 
 
 def count_diff_changes(diff_text: str) -> tuple[int, int] | None:
@@ -1119,13 +1133,16 @@ def _preview_one_line(value: Any, *, max_len: int = _MAX_SUMMARY_CHARS) -> str:
     return redacted[: max_len - 1] + "…"
 
 
-def _truncate_block(text: str, *, max_chars: int) -> str:
+def _truncate_block(text: str, *, max_chars: int, tail_chars: int = 0) -> str:
     """对多行预览做脱敏与长度截断。"""
     redacted: str = redact_diagnostic_text(text)
     if len(redacted) <= max_chars:
         return redacted
     omitted: int = len(redacted) - max_chars
-    return f"{redacted[:max_chars]}\n... (已截断 {omitted} 字符)"
+    notice = f"\n... (已截断 {omitted} 字符)"
+    if tail_chars:
+        return redacted[:max_chars - tail_chars] + notice + "\n" + redacted[-tail_chars:]
+    return redacted[:max_chars] + notice
 
 
 def _truncate_arg_text(value: str) -> str:

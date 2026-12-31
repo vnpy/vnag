@@ -18,6 +18,7 @@ from vnag.gateway import BaseGateway
 from vnag.local import LocalTool
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, ToolError, ToolResult
 from vnag.policy import PathPolicy
+from vnag.profile import SHELL_TOOL
 
 
 _WAIT_SECONDS: Final[int] = 5
@@ -124,12 +125,12 @@ def test_host_background_approval_honours_workspace_and_denials_without_interact
         edits = background_approval(agent, permission_mode="auto_edits", cwd=tmp_path)
         assert edits(_call("write"))
         with pytest.raises(ToolError, match="交互审批"):
-            edits(_call("run_shell"))
+            edits(_call(SHELL_TOOL))
         other = background_approval(agent, permission_mode="auto_edits", cwd=tmp_path / "home")
         with pytest.raises(ToolError, match="交互审批"):
             other(_call("write"))
         full = background_approval(agent, permission_mode="full_auto", cwd=tmp_path, denied_tools=frozenset({"write"}))
-        assert not full(_call("write")) and full(_call("run_shell"))
+        assert not full(_call("write")) and full(_call(SHELL_TOOL))
         with pytest.raises(ToolError, match="提问"):
             full(_call("ask_user"))
 

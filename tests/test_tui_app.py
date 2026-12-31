@@ -29,6 +29,7 @@ from vnag.object import (
     Usage,
 )
 from vnag.policy import PathPolicy
+from vnag.profile import SHELL_TOOL
 from vnag.tui import clipboard as clipboard_mod
 from vnag.tui.clipboard import copy_text, extract_code_blocks
 from vnag.tui.commands import (
@@ -224,7 +225,7 @@ def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp
     assert "-a = 1" in preview and "+a = 2" in preview
 
     tracer.on_tool_start(edit_call)
-    shell_call = ToolCall(id="sh1", name="run_shell", arguments={"command": "pytest"})
+    shell_call = ToolCall(id="sh1", name=SHELL_TOOL, arguments={"command": "pytest"})
     tracer.on_tool_start(shell_call)
     tracer.on_tool_end(ToolResult(id="e1", name="edit", content="已修改", is_error=False))
     tracer.close_unfinished_cards(reason="已中止")
@@ -239,6 +240,7 @@ def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp
 
 
 def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_path: Path) -> None:
+    job_id = f"{SHELL_TOOL}-7"
     session = Session(
         id="hist-1",
         profile="开发助手",
@@ -257,6 +259,7 @@ def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_pat
                 tool_calls=[
                     ToolCall(id="r1", name="read", arguments={"file_path": "foo.py"}),
                     ToolCall(id="legacy", name="list_subagent_models", arguments={"gateway": "peer"}),
+                    ToolCall(id="shell", name=SHELL_TOOL, arguments={"command": "run-check", "workdir": "src"}),
                 ],
             ),
             Message(
@@ -264,6 +267,11 @@ def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_pat
                 tool_results=[
                     ToolResult(id="r1", name="read", content="1: x = 1", is_error=False),
                     ToolResult(id="legacy", name="list_subagent_models", content="旧模型清单"),
+                    ToolResult(
+                        id="shell",
+                        name=SHELL_TOOL,
+                        content=f"partial\n[still running after 250ms; moved to background job {job_id}]",
+                    ),
                 ],
             ),
             Message(role=Role.ASSISTANT, content="文件内容为 `x = 1`。"),
@@ -274,12 +282,16 @@ def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_pat
     assert [e.kind for e in entries] == ["summary", "user", "assistant", "assistant"]
     assert "已压缩前 2 条" in entries[0].content
     assert entries[2].thinking == "先读文件"
-    assert len(entries[2].tools) == 2
+    assert len(entries[2].tools) == 3
     assert entries[2].tools[0].status == "completed"
     assert "1: x = 1" in entries[2].tools[0].output_preview
     legacy = entries[2].tools[1]
     assert legacy.name == "list_subagent_models" and legacy.status == "completed"
     assert "旧模型清单" in legacy.output_preview
+    terminal = entries[2].tools[2]
+    assert terminal.status == "completed" and terminal.summary == f"run-check [background={job_id}]"
+    assert terminal.input_preview == "[src] $ run-check"
+    assert terminal.output_preview.endswith(f"moved to background job {job_id}]")
 
 
 async def _wait_for(predicate: Any, pilot: Any, *, timeout: float = 4.0) -> None:
@@ -1910,10 +1922,10 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         assert events == []
 
         # 命令与可写固定角色要经过审批。
-        assert approve(ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"})) is False
+        assert approve(ToolCall(id="sh1", name=SHELL_TOOL, arguments={"command": "echo hi"})) is False
         assert approve(ToolCall(id="role", name=worker.name, arguments={"task": "edit"})) is False
         assert len(events) == 2
-        assert isinstance(events[0], ApproveRequested) and events[0].tool_name == "run_shell"
+        assert isinstance(events[0], ApproveRequested) and events[0].tool_name == SHELL_TOOL
         assert isinstance(events[1], ApproveRequested) and events[1].tool_name == worker.name
 
         # 切到 ask 对 write 选 deny_always 后，再切回 auto_edits 或 full_auto 仍须尊重显式永久拒绝
@@ -1925,7 +1937,7 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         assert len(events) == 3
         gate.permission_mode = "full_auto"
         assert approve(ToolCall(id="w4", name="write", arguments={"file_path": "d.txt", "content": "x"})) is False
-        assert approve(ToolCall(id="sh2", name="run_shell", arguments={"command": "echo ok"})) is True
+        assert approve(ToolCall(id="sh2", name=SHELL_TOOL, arguments={"command": "echo ok"})) is True
         assert len(events) == 3
 
         # 外部直接构造的 Agent 若未绑定 PathPolicy 或工作区与 TUI cwd 不一致，auto_edits 不得静默放行

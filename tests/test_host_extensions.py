@@ -24,6 +24,7 @@ def test_host_compatibility_imports(tmp_path: Path) -> None:
     from vnag.cli import bootstrap as legacy_bootstrap
     from vnag.host import bootstrap, completion
     from vnag.local import LocalManager
+    from vnag.profile import SHELL_TOOL
     from vnag.tools import subagent_tools
     from vnag.tui import commands, events, worker
 
@@ -42,7 +43,9 @@ def test_host_compatibility_imports(tmp_path: Path) -> None:
 
     manager = LocalManager(tools_dir=tmp_path / "tools")
     names = [schema.name for schema in manager.list_tools()]
-    assert len(names) == 14
+    assert len(names) == 17
+    assert {"job_list", "job_output", "job_kill", SHELL_TOOL} <= set(names)
+    assert "run_shell" not in names
     assert names.index("list_models") < names.index("delegate")
 
 
@@ -140,6 +143,125 @@ def test_shell_status_uses_final_marker_across_hosts(tmp_path: Path, marker: str
     assert summarize_tool_result(call.name, result) == f"[{status}]"
 
 
+@pytest.mark.parametrize("tool_name", ["bash", "pwsh"])
+@pytest.mark.parametrize(
+    ("content", "status"),
+    [
+        ("hi\n\n", "exit=0"),
+        ("[exit code: 5]", "exit=0"),
+        ("[killed by signal: SIGKILL]", "exit=0"),
+        ("start\n[exit code: 3]\nfinish\n", "exit=0"),
+        ("oops\n[exit code: 3]", "exit=3"),
+        ("gone\n[killed by signal: SIGKILL]", "signal=SIGKILL"),
+        ("slow\n[timed out after 100ms]\n[killed by signal: SIGTERM]", "timed out"),
+        ("(no output)\n[timed out after 100ms]\n[exit code: null]", "timed out"),
+        ("(no output)\n[timed out after 1000ms]", "timed out"),
+        ("(no output)\n[stopped: cancelled by the user]\n[killed by signal: SIGTERM]", "stopped"),
+        ("started background job bash-7", "background=bash-7"),
+        ("partial\n[still running after 250ms; moved to background job pwsh-7]", "background=pwsh-7"),
+    ],
+)
+def test_dsh_shell_status_matches_tui_and_acp_history(
+    tmp_path: Path, tool_name: str, content: str, status: str,
+) -> None:
+    _assert_shell_status(tmp_path, tool_name, content, status)
+
+
+def _assert_shell_status(tmp_path: Path, tool_name: str, content: str, status: str) -> None:
+    from vnag.acp.updates import RecoverySummary
+    from vnag.constant import Role
+    from vnag.object import Message, ToolCall, ToolResult
+    from vnag.tui.worker import summarize_tool_result
+
+    call = ToolCall(id="check", name=tool_name, arguments={"command": "run-check"})
+    result = ToolResult(id=call.id, name=call.name, content=content)
+    summary = RecoverySummary(tmp_path)
+    summary.add(Message(role=Role.ASSISTANT, tool_calls=[call]))
+    summary.add(Message(role=Role.USER, tool_results=[result]))
+    assert f"`run-check` ({status})" in summary.render("")
+    assert summarize_tool_result(call.name, result) == f"[{status}]"
+    assert summarize_tool_result(call.name, result.model_copy(update={"is_error": True})) == ""
+
+
+@pytest.mark.parametrize(("marker", "status"), [
+    ("[exit code: 7]", "exit=7"),
+    ("[still running after 200ms; moved to background job bash-42]", "background=bash-42"),
+])
+def test_shell_status_precedes_generated_spill_footer(tmp_path: Path, marker: str, status: str) -> None:
+    from vnag.spill import spill_tool_output
+
+    preview = spill_tool_output("X" * 58_000 + "\n" + marker, spill_dir=tmp_path, tool_name="bash")
+    assert "Full formatted result stored at:" in preview
+    _assert_shell_status(tmp_path, "bash", preview, status)
+
+
+@pytest.mark.parametrize("tool_name", ["bash", "pwsh"])
+def test_dsh_shell_previews_command_description_and_workdir(tmp_path: Path, tool_name: str) -> None:
+    from vnag.acp.updates import classify_tool_kind, describe_tool_call, extract_tool_locations
+    from vnag.object import ToolCall
+    from vnag.tui.worker import format_tool_card_input, summarize_tool_call
+
+    args = {
+        "command": "run-check",
+        "description": "Verify generated files token=synthetic-preview-value",
+        "workdir": "sub",
+    }
+    call = ToolCall(id="shell", name=tool_name, arguments=args)
+    title = describe_tool_call(tool_name, args, cwd=tmp_path)
+    preview, is_diff = format_tool_card_input(call, cwd=tmp_path)
+
+    assert classify_tool_kind(call) == "execute"
+    assert extract_tool_locations(tool_name, args, cwd=tmp_path) == [{"path": str(tmp_path / "sub")}]
+    assert extract_tool_locations(tool_name, {"workdir": "~/sub"}, cwd=tmp_path) == [
+        {"path": str(tmp_path / "~" / "sub")},
+    ]
+    assert extract_tool_locations(tool_name, {"workdir": "\0"}, cwd=tmp_path) == []
+    assert summarize_tool_call(tool_name, args, cwd=tmp_path) == "run-check"
+    assert not is_diff
+    assert "[sub] $ run-check" in preview
+    assert "workdir=sub" in title and "run-check" in title
+    for rendered in (title, preview):
+        assert "Verify generated files token=***" in rendered
+        assert "synthetic-preview-value" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "status"),
+    [("bash", "[exit code: 3]"), ("job_output", "[status: completed, exit code: 0]")],
+)
+def test_host_output_preview_preserves_tail_status(tool_name: str, status: str) -> None:
+    from vnag.acp.updates import format_tool_output_text
+    from vnag.object import ToolResult
+    from vnag.tui.worker import format_tool_card_output
+
+    body = f"token=synthetic-output-value\n{'x' * 16_200}\n{status}"
+    acp = format_tool_output_text(body, tool_name=tool_name)
+    tui = format_tool_card_output(ToolResult(id="terminal", name=tool_name, content=body))
+    assert len(acp) <= 16_000 and len(tui) < 6_100
+    for preview in (acp, tui):
+        assert preview.startswith("token=***\n")
+        assert "synthetic-output-value" not in preview and "已截断" in preview
+        assert preview.endswith("\n" + status)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "kind", "title"),
+    [
+        ("job_list", "read", "列出后台作业"),
+        ("job_output", "read", "读取后台作业 bash-7 输出"),
+        ("job_kill", "execute", "停止后台作业 bash-7"),
+    ],
+)
+def test_acp_job_tool_kinds_and_titles(tmp_path: Path, tool_name: str, kind: str, title: str) -> None:
+    from vnag.acp.updates import classify_tool_kind, describe_tool_call
+    from vnag.object import ToolCall
+
+    arguments = {} if tool_name == "job_list" else {"job_id": "bash-7"}
+    call = ToolCall(id="job", name=tool_name, arguments=arguments)
+    assert classify_tool_kind(call) == kind
+    assert describe_tool_call(tool_name, arguments, cwd=tmp_path) == title
+
+
 def test_partial_patch_does_not_mark_all_requested_paths_complete(tmp_path: Path) -> None:
     from vnag.acp.updates import RecoverySummary, extract_tool_locations
     from vnag.constant import Role
@@ -172,6 +294,11 @@ def test_malformed_structured_tool_args_redacted_across_hosts(tmp_path: Path) ->
             "run_shell",
             {"command": {"webhook": "shell-cmd-secret"}, "cwd": {"api_key": "shell-cwd-secret"}},
             ("shell-cmd-secret", "shell-cwd-secret"),
+        ),
+        (
+            "bash",
+            {"command": {"token": "bash-cmd-secret"}, "workdir": {"api_key": "bash-dir-secret"}},
+            ("bash-cmd-secret", "bash-dir-secret"),
         ),
         (
             "write",

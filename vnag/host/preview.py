@@ -9,6 +9,7 @@ from typing import Any, Final
 from ..gateway import redact_diagnostic_text
 from ..object import ToolCall, ToolError, ToolResult
 from ..patch import parse_patch
+from ..spill import SHELL_RETRIEVAL_HINT
 
 # 递归脱敏默认上限
 DEFAULT_SANITIZE_MAX_DEPTH: Final[int] = 6   # 嵌套字典或列表的最大递归深度，超限时折叠为 "..."
@@ -19,7 +20,10 @@ SENSITIVE_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:(?:api|private|access|session)[_-]?key|token|secret|password|passwd|authorization|cookie|credential|webhook)",
     re.IGNORECASE,
 )  # 统一匹配三宿主工具预览与审批中的敏感凭据字段名
-EXIT_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")  # 提取 run_shell 输出中的退出码标记
+SHELL_TOOL_NAMES: Final[frozenset[str]] = frozenset({"bash", "pwsh", "run_shell"})  # 旧会话仍须展示 run_shell
+TERMINAL_TAIL_PREVIEW_CHARS: Final[int] = 1_024  # 在宿主限长后保留状态尾标和附近输出
+EXIT_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"\[exit code:\s*(-?\d+)\]")  # 旧回执允许负退出码
+_SHELL_JOB_ID: Final[str] = r"(?:bash|pwsh)-[A-Za-z0-9_-]+"
 PATCH_PATH_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
     re.MULTILINE,
@@ -71,7 +75,41 @@ def tool_failed(result: ToolResult) -> bool:
     return result.is_error or patch_stopped(result.name, result.content)
 
 
-def shell_status(content: str) -> str:
+def shell_status(content: str, *, legacy: bool = True) -> str:
+    """从 Shell 回执末尾恢复退出、超时、停止与后台作业状态。"""
+    if legacy:
+        return _legacy_shell_status(content)
+
+    if content.endswith(f". {SHELL_RETRIEVAL_HINT})"):
+        preview, _, footer = content.rpartition("\n\n")
+        if preview and re.match(r"\(Omitted [0-9]+ bytes\. Full formatted result stored at: ", footer):
+            content = preview
+    if match := re.fullmatch(rf"started background job ({_SHELL_JOB_ID})", content):
+        return f"background={match[1]}"
+    body, newline, marker = content.rpartition("\n")
+    if match := re.fullmatch(rf"\[still running after [\d.]+ms; moved to background job ({_SHELL_JOB_ID})\]", marker):
+        return f"background={match[1]}"
+    if not newline:
+        return "exit=0"
+
+    # 超时和停止可以附带底层退出状态。摘要优先解释命令为什么中断。
+    status = "exit=0"
+    if match := re.fullmatch(r"\[killed by signal: ([^\]\n]+)\]", marker):
+        status = f"signal={match[1]}"
+        marker = body.rpartition("\n")[2]
+    elif match := re.fullmatch(r"\[exit code: (\d+|null)\]", marker):
+        if match[1] != "null":
+            status = f"exit={match[1]}"
+        marker = body.rpartition("\n")[2]
+
+    if re.fullmatch(r"\[timed out after [\d.]+ms\]", marker):
+        return "timed out"
+    if re.fullmatch(r"\[stopped: .+\]", marker):
+        return "stopped"
+    return status
+
+
+def _legacy_shell_status(content: str) -> str:
     """解析 run_shell 追加的状态尾标，超时回执的末行是重试提示。"""
     marker = content[content.rfind("\n") + 1:]
     if match := EXIT_CODE_PATTERN.fullmatch(marker):
