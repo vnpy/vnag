@@ -19,6 +19,7 @@ from typing import Final, Literal
 
 from ...interaction import get_cancel_check
 from ...object import ToolError
+from ...observation import observed_version, record_file_versions
 from ...policy import PathAccessError, PathPolicy, ensure_regular_file
 
 # 三个文件修改工具共用一把锁，避免另一会话在预检和回滚之间插入写入。
@@ -98,14 +99,24 @@ def apply_patch(patch_text: str, policy: PathPolicy) -> str:
     with write_lock() as check_cancelled:
         planned, files = _preflight_patch(operations, policy)
         check_cancelled()
-        _commit_patch(planned, files)
+        versions = _commit_patch(planned, files)
 
+    # 只登记整批提交后的最终状态。删除和移动留下的源路径没有版本。
+    record_file_versions({path: versions.get(path) for path in files})
     summary = ["补丁应用成功，已更新以下文件:"]
     for kind, prefix in (("add", "A"), ("update", "M"), ("delete", "D")):
         summary.extend(
             f"{prefix} {_format_relative_display(item.destination or item.source, policy.cwd)}"
             for item in planned if item.kind == kind
         )
+
+    if versions:
+        summary.append("本次写入的文件版本:")
+        summary.extend(
+            f"version: {version}  {_format_relative_display(path, policy.cwd)}"
+            for path, version in versions.items()
+        )
+
     return "\n".join(summary)
 
 
@@ -540,7 +551,7 @@ def apply_hunks(before: str, hunks: list[PatchHunk]) -> str:
             )
             if found_ctx is None:
                 raise ToolError(
-                    f"未定位到上下文 '@@ {hunk.context}'（补丁第 {hunk.line_number} 行）"
+                    f"未定位到上下文 '@@ {hunk.context}'（补丁第 {hunk.line_number} 行），请重新读取并核对锚点和块顺序。"
                 )
             line_index = found_ctx + 1
 
@@ -571,7 +582,8 @@ def apply_hunks(before: str, hunks: list[PatchHunk]) -> str:
         if found is None:
             snippet: str = pattern[0] if pattern else ""
             raise ToolError(
-                f"补丁第 {hunk.line_number} 行 hunk 匹配失败（起始行附近: '{snippet}'）"
+                f"补丁第 {hunk.line_number} 行 hunk 匹配失败（起始行附近: '{snippet}'），"
+                "请重新读取并核对上下文、删除行和块顺序。"
             )
 
         rebuilt: list[str] = _build_replacement_lines(
@@ -600,11 +612,13 @@ def apply_hunks(before: str, hunks: list[PatchHunk]) -> str:
 
 
 def _format_relative_display(path: Path, cwd: Path) -> str:
-    """将路径格式化为相对工作区的 POSIX 显示路径。"""
+    """将操作清单与版本行中的路径显示为单行。"""
     try:
-        return path.relative_to(cwd).as_posix()
+        display = path.relative_to(cwd).as_posix()
     except ValueError:
-        return str(path)
+        display = str(path)
+
+    return display.replace("\r", r"\r").replace("\n", r"\n")
 
 
 def _preflight_patch(
@@ -670,14 +684,24 @@ def _plan_operation(
         files[source] = _PatchFile(operation.content)
         return _PlannedPatchOperation(operation.kind, source, after=operation.content)
 
-    if (state := files.get(source)) is not None:
-        check_version(source, operation.expected_version, state.version)
-    else:
-        if operation.expected_version is None:
-            raise ToolError("缺少版本，请重新读取并在文件头后添加 *** Expected Version: <version>")
+    state = files.get(source)
+    expected = operation.expected_version
+    # 本批新增或移入的路径没有原始版本，不能套用会话中旧文件的版本。
+    if (
+        expected is None
+        and operation.kind == "update"
+        and destination is None
+        and (state is None or state.version is not None)
+    ):
+        expected = observed_version(source)
 
-        data, text = read_for_update(source, operation.expected_version)
-        state = _PatchFile(text, data, operation.expected_version, _get_posix_mode(source))
+    if state is not None:
+        check_version(source, expected, state.version)
+    elif expected is None:
+        raise ToolError("缺少版本，请重新读取并在文件头后添加 *** Expected Version: <version>")
+    else:
+        data, text = read_for_update(source, expected)
+        state = _PatchFile(text, data, expected, _get_posix_mode(source))
         files[source] = state
 
     if state.text is None:
@@ -696,28 +720,38 @@ def _plan_operation(
     return _PlannedPatchOperation(operation.kind, source, destination, updated)
 
 
-def _commit_patch(planned: list[_PlannedPatchOperation], files: dict[Path, _PatchFile]) -> None:
-    """提交开始后即使取消也要完成整批写入或回滚。"""
+def _commit_patch(
+    planned: list[_PlannedPatchOperation], files: dict[Path, _PatchFile],
+) -> dict[Path, str]:
+    """提交开始后完成整批写入或回滚，成功时只返回最终存留路径的版本。"""
     modified: dict[Path, _PatchFile] = {}
+    versions: dict[Path, str] = {}
     try:
         for item in planned:
             target = item.destination or item.source
             if item.kind != "delete":
                 # 移动目标一律按新文件创建，不能按路径相等性推断是否允许覆盖。
                 create_only = item.kind == "add" or item.destination is not None
-                atomic_write_text(target, item.after, mode=files[item.source].mode, create_only=create_only)
+                data = atomic_write_text(target, item.after, mode=files[item.source].mode, create_only=create_only)
                 modified[target] = files[target]
+
+                # 回读可能拿到外部写入者的内容。同一路径只保留最后一次发布的版本。
+                versions[target] = hashlib.sha256(data).hexdigest()
 
             # 移动先登记已创建的目标，删除源文件失败时才能撤销目标写入。
             if item.kind == "delete" or target != item.source:
                 item.source.unlink()
                 modified[item.source] = files[item.source]
+                versions.pop(item.source, None)
     except (OSError, UnicodeEncodeError) as exc:
         if isinstance(exc, _PublishedFileError):
             modified[exc.target] = files[exc.target]
         rollback_note = _rollback_patch(modified)
+        record_file_versions(dict.fromkeys(files))
         # 工具诊断有长度上限，优先保留未能恢复的路径。
-        raise ToolError(f"补丁写盘失败。{rollback_note} 原因: {exc}") from exc
+        raise ToolError(f"补丁写盘失败。{rollback_note} 原因: {exc}。请重新读取相关文件，确认磁盘内容后再修改。") from exc
+
+    return versions
 
 
 def _rollback_patch(modified: dict[Path, _PatchFile]) -> str:

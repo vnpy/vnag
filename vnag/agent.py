@@ -42,6 +42,7 @@ from .object import (
     Attachment, Delta, Message, ModelInfo, Profile, Request, Response,
     Session, SubagentProgressCallback, ToolCall, ToolError, ToolResult, ToolSchema, Usage,
 )
+from .observation import EditTool, FileAccess, visible_versions
 from .policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .profile import (
     build_runtime_context,
@@ -295,6 +296,7 @@ class TaskAgent:
         self.session: Session = session
         self.storage_revision: str | None = storage_revision
         self.lease: SessionLease = SessionLease(engine.session_store, session.id)
+        self._file_versions: dict[Path, str] = {}
         self._task_owner: TaskOwner = TaskOwner(session.id)
         self.save: bool = save  # 是否在关键状态节点将 session 原子落盘
 
@@ -1311,6 +1313,8 @@ class TaskAgent:
             step_has_error: bool = False
 
             try:
+                # 宿主追踪回调可能裁剪请求。以最终出站消息为准，本步执行期间不推进版本。
+                self._file_versions = visible_versions(prepared.request, self.id)
                 delta_stream = self._stream_request(prepared.request, prepared.requested_gateway_name)
                 try:
                     for delta in delta_stream:
@@ -1861,7 +1865,7 @@ class TaskAgent:
         if denied is not None:
             return denied
 
-        token = active_dispatching_call.set((tool_call, self))
+        token = active_dispatching_call.set((tool_call, self, FileAccess(self._file_versions)))
         try:
             context = active_tool_context.get()
             scope = nullcontext if context else tool_scope(
@@ -1892,6 +1896,9 @@ class TaskAgent:
         if is_task_notice(self.id):
             return []
         schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
+        edit = self.engine.get_local_tool("edit")
+        if isinstance(edit, EditTool):
+            schemas = [edit.session_schema() if item.name == "edit" else item for item in schemas]
         if not self.save:
             schemas = [item for item in schemas if not self.engine.tool_requires_history(item.name)]
 

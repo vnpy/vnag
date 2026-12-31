@@ -22,6 +22,7 @@ from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
 # 输出截断与后台环形缓冲上限
 _MAX_OUTPUT_DEFAULT: Final[int] = 50_000  # 单位：字节
 _MIN_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024  # 单位：字节（2 MiB）
+_STDERR_MARKER: Final[str] = "[stderr]"  # 来源标记与分隔换行计入输出预算
 
 # 后台进程残留占管道时的恢复指引
 _BACKGROUND_STDIO_HINT: Final[str] = (
@@ -211,17 +212,61 @@ def _combine_streams(stdout: str, stderr: str) -> str:
     """按 stdout 在前、单个 [stderr] 区块在后的约定合并输出文本。"""
     if not stderr:
         return stdout
-    return _append_line(stdout, f"[stderr]\n{stderr}")
+
+    separator: str = "\n" if stdout and not stdout.endswith("\n") else ""
+    return "".join((stdout, separator, _STDERR_MARKER, "\n", stderr))
+
+
+def _stream_tail(text: str, budget: int) -> str:
+    """UTF-8 每个字符至少占一字节，只编码可能进入预览的后缀。"""
+    tail, _ = slice_utf8_tail(text[-budget:], budget)
+    return tail
+
+
+def _select_output_tail(stdout: str, stderr: str, max_output: int) -> tuple[str, bool]:
+    """在同一字节预算内截取两条流的尾部，返回预览及是否发生截断。"""
+    if not stderr:
+        tail: str = _stream_tail(stdout, max_output)
+        return tail, len(tail) < len(stdout)
+
+    # 预算不足时只显示完整标记，连标记都放不下时省略正文。
+    if max_output < len(_STDERR_MARKER):
+        return "", True
+
+    available: int = max_output - len(_STDERR_MARKER) - 1
+    stderr_min: int = len(stderr[-1].encode())
+    if available < stderr_min:
+        return _STDERR_MARKER, True
+
+    # 两条流尽量各留一个完整字符，无法兼顾时优先 stderr。
+    separator_bytes: int = int(bool(stdout) and not stdout.endswith("\n"))
+    budget: int = available - separator_bytes
+    stdout_min: int = len(stdout[-1:].encode())
+    if not stdout or budget < stdout_min + stderr_min:
+        stderr_tail: str = _stream_tail(stderr, available)
+        return _combine_streams("", stderr_tail), bool(stdout) or len(stderr_tail) < len(stderr)
+
+    # 先平分正文预算，再将短流和字符边界省下的字节让给另一条流。
+    stderr_budget: int = min(max((budget + 1) // 2, stderr_min), budget - stdout_min)
+    stderr_tail = _stream_tail(stderr, stderr_budget)
+    stdout_tail: str = _stream_tail(stdout, budget - len(stderr_tail.encode()))
+    remaining: int = budget - len(stdout_tail.encode())
+    if remaining > stderr_budget and len(stderr_tail) < len(stderr):
+        stderr_tail = _stream_tail(stderr, remaining)
+
+    truncated: bool = len(stdout_tail) < len(stdout) or len(stderr_tail) < len(stderr)
+    return _combine_streams(stdout_tail, stderr_tail), truncated
 
 
 def _format_tail_output(
-    combined: str,
+    stdout: str,
+    stderr: str,
     *,
     max_output: int,
     ring_dropped: bool,
 ) -> str:
     """按 UTF-8 字节上限保留尾部截断；超限时按需落盘会话 spill_dir 并附加诚实提示。"""
-    tail, truncated = slice_utf8_tail(combined, max_output)
+    tail, truncated = _select_output_tail(stdout, stderr, max_output)
     notices: list[str] = []
 
     if truncated:
@@ -230,7 +275,7 @@ def _format_tail_output(
         if spill_dir is not None:
             with suppress(OSError):
                 spilled_path, _ = save_spill_text(
-                    spill_dir, "run-shell.txt", combined
+                    spill_dir, "run-shell.txt", _combine_streams(stdout, stderr)
                 )
 
         if spilled_path is not None:
@@ -240,7 +285,7 @@ def _format_tail_output(
             notices.append(f"[output truncated to tail; {label}: {spilled_path}]")
         else:
             notices.append(
-                f"[output truncated to tail; kept last {max_output} bytes]"
+                f"[output truncated to tail; kept {len(tail.encode())} bytes]"
             )
 
     if ring_dropped:
@@ -270,12 +315,12 @@ def run_shell(  # noqa: C901
     max_output: int = _MAX_OUTPUT_DEFAULT,
 ) -> str:
     """
-    在工作区目录中执行 Shell 命令，返回尾部输出与末尾退出码 `[exit code: N]`。
+    在工作区执行可信 Shell 命令，用于构建、测试或运行脚本。以宿主权限执行，无系统沙箱。
 
-    适用于构建、测试、运行脚本、环境检查与启动服务；文件读写、检索与编辑请优先使用专用文件工具。
-    以宿主权限直接执行，无系统沙箱，仅运行可信命令。非零退出码正常返回而非工具异常；超时会终止进程树并
-    返回已捕获输出。启动常驻后台服务时请重定向标准输入输出（如 `</dev/null >/tmp/out.log 2>&1 &`），
-    避免子进程占管道而在命令结束后被清理。
+    stdout 和 stderr 分别保留尾部，共享 max_output 字节。有 stderr 时优先保留 `[stderr]`，不足 8 字节则省略正文。
+    正常结束时末行 `[exit code: N]` 是外层 Shell 的退出码，非零也正常返回。管道可能只反映末段状态，需确认前段成功时请分开执行。
+    超时会终止进程树并返回已捕获输出。启动常驻服务请重定向标准输入输出（如 `</dev/null >/tmp/out.log 2>&1 &`），避免服务占用管道被清理。
+    文件操作请优先使用专用工具。
     """
     # 参数校验与 PathPolicy 工作目录写入边界检查
     if not command or not command.strip():
@@ -369,15 +414,12 @@ def run_shell(  # noqa: C901
             )
             lingering_pipe_notice = f"[{status_prefix}; {_BACKGROUND_STDIO_HINT}]"
 
-    # 读取尾部快照、按 max_output 截尾落盘并正交追加状态尾标
+    # 两条流共享正文预算，截断提示和进程状态单独追加。
     stdout_raw, stdout_dropped = stdout_capture.snapshot()
     stderr_raw, stderr_dropped = stderr_capture.snapshot()
-    combined: str = _combine_streams(
+    body: str = _format_tail_output(
         _decode_shell_bytes(stdout_raw),
         _decode_shell_bytes(stderr_raw),
-    )
-    body: str = _format_tail_output(
-        combined,
         max_output=max_output,
         ring_dropped=stdout_dropped or stderr_dropped,
     )

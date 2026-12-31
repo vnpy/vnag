@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -463,7 +464,7 @@ def _grep_python_fallback(  # noqa: C901
     *,
     timeout: float = _SEARCH_TIMEOUT_SECONDS,
 ) -> tuple[list[_GrepMatch], bool]:
-    """无 ripgrep 时的有界 Python 正则检索降级，返回 `(命中列表, 是否触发扫描/耗时上限)`。"""
+    """无 ripgrep 时用 Python 正则检索，返回命中列表及结果是否因资源限制而不完整。"""
     try:
         regex: re.Pattern[str] = re.compile(pattern)
     except re.error as exc:
@@ -473,12 +474,16 @@ def _grep_python_fallback(  # noqa: C901
         _glob_to_regex(include) if include is not None else None
     )
     matches: list[_GrepMatch] = []
+
+    # 单个文件或行超限只跳过该项，耗尽全局预算才停止遍历。
+    skipped_oversized: bool = False
     capped: bool = False
     deadline: float = time.monotonic() + timeout
 
     def _scan_file(file_path: Path, rel_root: Path) -> None:
         """在耗时与命中上限内校验并逐行正则扫描单个文本文件。"""
-        nonlocal capped
+        nonlocal capped, skipped_oversized
+
         if len(matches) >= _MAX_FALLBACK_MATCHES or time.monotonic() >= deadline:
             capped = True
             return
@@ -489,57 +494,51 @@ def _grep_python_fallback(  # noqa: C901
         except PathAccessError:
             return
 
-        # 按相对路径执行可选 include glob 过滤
-        if include_matcher is not None:
-            try:
-                rel_key: str = file_path.relative_to(rel_root).as_posix()
-            except ValueError:
-                rel_key = file_path.name
-            if not include_matcher.match(rel_key):
+        # 用遍历得到的相对路径匹配 include，不能改用解析符号链接后的目标路径。
+        if include_matcher is not None and not include_matcher.match(file_path.relative_to(rel_root).as_posix()):
+            return
+
+        try:
+            metadata = resolved.stat()
+            if not stat.S_ISREG(metadata.st_mode):
                 return
 
-        # 跳过非普通文件、超大文件以及头部含 NUL 字节的二进制文件
-        try:
-            st = resolved.stat()
-            if not resolved.is_file() or st.st_size > _MAX_FILE_BYTES:
+            if metadata.st_size > _MAX_FILE_BYTES:
+                skipped_oversized = True
                 return
+
             with resolved.open("rb") as fb:
                 head: bytes = fb.read(4096)
             if b"\x00" in head:
                 return
 
-            # 逐行扫描文本内容并记录命中
             with resolved.open("r", encoding="utf-8", errors="replace") as ft:
                 display: str = _to_display_path(resolved, cwd)
                 for line_no, raw_line in enumerate(ft, start=1):
                     if time.monotonic() >= deadline:
                         capped = True
                         return
+
                     line_text: str = raw_line.rstrip("\r\n")
-                    # 限制单行参与正则匹配的长度，缓解无 rg 降级时的超长行回溯风险
-                    scan_text: str = (
-                        line_text[:_MAX_LINE_CHARS]
-                        if len(line_text) > _MAX_LINE_CHARS
-                        else line_text
-                    )
-                    if regex.search(scan_text):
-                        matches.append(
-                            _GrepMatch(
-                                path=display,
-                                line_number=line_no,
-                                line=line_text,
-                            )
-                        )
-                        if len(matches) >= _MAX_FALLBACK_MATCHES:
-                            capped = True
-                            return
+                    # 在行前缀上匹配会让 $ 等锚点误把截断处当作真实行尾。
+                    if len(line_text) > _MAX_LINE_CHARS:
+                        skipped_oversized = True
+                        continue
+
+                    if not regex.search(line_text):
+                        continue
+
+                    matches.append(_GrepMatch(path=display, line_number=line_no, line=line_text))
+                    if len(matches) >= _MAX_FALLBACK_MATCHES:
+                        capped = True
+                        return
         except OSError:
             return
 
     # 单文件直接扫描；目录则有序遍历并在进入前剪枝 VCS、junction 与受限子目录
     if target.is_file():
         _scan_file(target, target.parent)
-        return matches, capped
+        return matches, capped or skipped_oversized
 
     scanned: int = 0
     for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
@@ -554,11 +553,11 @@ def _grep_python_fallback(  # noqa: C901
         for filename in sorted(filenames):
             scanned += 1
             if scanned > _MAX_SCAN_FILES or capped or time.monotonic() >= deadline:
-                capped = True
                 return matches, True
+
             _scan_file(current_dir / filename, target)
 
-    return matches, capped
+    return matches, capped or skipped_oversized
 
 
 def _parse_rg_matches(
@@ -569,7 +568,8 @@ def _parse_rg_matches(
 ) -> list[_GrepMatch]:
     """解析 ripgrep --json 输出行，按实际搜索根还原路径并经 PathPolicy 二次过滤。"""
     matches: list[_GrepMatch] = []
-    for raw_line in stdout.splitlines():
+    # rg 用 LF 分隔 JSON 记录，字符串中的 U+0085、U+2028、U+2029 是合法正文。
+    for raw_line in stdout.split("\n"):
         if not raw_line:
             continue
         try:
@@ -800,14 +800,14 @@ def run_grep(
             "grep", exit_code, stderr, has_results=bool(matches)
         )
     else:
-        matches, scan_capped = _grep_python_fallback(
+        matches, incomplete = _grep_python_fallback(
             target,
             pattern,
             normalized_include,
             policy,
             policy.cwd,
         )
-        if scan_capped:
+        if incomplete:
             partial_note = "Scan limit reached; results may be incomplete."
 
     # 阶段 2：按文件分组渲染命中预览，超限时落盘完整结果并返回恢复指引

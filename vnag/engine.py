@@ -21,6 +21,7 @@ from .object import (
     Attachment, Delta, Message, ModelInfo, Profile, Request, Response, Session, SessionMeta,
     SubagentProgressCallback, ToolCall, ToolError, ToolOutput, ToolResult, ToolSchema,
 )
+from .observation import FileTool, attach_file_versions
 from .policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
 from .profile import (
     BUILTIN_PROFILES, LEGACY_DELEGATION_TOOLS, LEGACY_PROFILES,
@@ -569,6 +570,7 @@ class AgentEngine:
         validated_policy: PathPolicy | None = validate_path_policy(path_policy)
         requested_spill = spill_dir if spill_dir is not None else get_active_spill_dir()
         attachments: list[Attachment] = []
+        original: str | None = None
 
         try:
             # 坏 JSON 也有一个空参数字典。先处理解析错误，避免误调允许无参执行的工具。
@@ -601,20 +603,20 @@ class AgentEngine:
             else:
                 raise ToolError(f"工具 [{tool_call.name}] 未找到")
         except ToolError as exc:
-            error_message = str(exc)
+            content = sanitize_diagnostic(str(exc))
         except Exception as exc:
-            error_message = f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}"
+            content = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}")
         else:
-            # 仅溢写成功结果的文本。附件保留原始结构，溢写异常仍由调用方处理。
+            # 只有完整回执可用于下一步。附件保留原始结构，溢写异常仍由调用方处理。
+            original = content
             if policy.spill_dir is not None:
                 content = spill_tool_output(content, spill_dir=policy.spill_dir, tool_name=tool_call.name)
-            return ToolResult(
-                id=tool_call.id, name=tool_call.name, content=content, is_error=False, attachments=attachments,
-            )
 
-        return ToolResult(
-            id=tool_call.id, name=tool_call.name, content=sanitize_diagnostic(error_message), is_error=True,
+        result = ToolResult(
+            id=tool_call.id, name=tool_call.name, content=content, is_error=original is None, attachments=attachments,
         )
+        attach_file_versions(tool_call, result, original)
+        return result
 
     def invoke(
         self, request: Request, *, gateway_name: str | None = None, path_policy: PathPolicy | None = None,
@@ -662,7 +664,7 @@ class AgentEngine:
         # 本地工具注册后不能换绑。在选定本地分支后核对，避免新工具接手旧 MCP 调用。
         turn = active_tool_context.get()
         dispatch = active_dispatching_call.get()
-        agent = dispatch[1] if dispatch and dispatch[0] is call else None
+        agent, files = dispatch[1:] if dispatch and dispatch[0] is call else (None, None)
         local = self.get_local_tool(call.name)
         history = None
         if agent and turn and turn.engine is self and turn.permits:
@@ -672,7 +674,10 @@ class AgentEngine:
             if local is not None and local.requires_history and agent.save and agent.storage_revision:
                 history = (agent.id, agent.storage_revision)
 
-        context = ToolContext(self, explicit_policy, get_cancel_check(), history=history, local_tool=local)
+        context = ToolContext(
+            self, explicit_policy, get_cancel_check(), history=history, local_tool=local,
+            files=files if isinstance(local, FileTool) else None,
+        )
         with (
             use_home_dir(self.home_dir) if self._explicit_home_dir else nullcontext(),
             use_path_policy(policy), use_spill_dir(policy.spill_dir), use_tool_context(context),

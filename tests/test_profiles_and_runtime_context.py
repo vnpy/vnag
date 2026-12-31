@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ from vnag.profile import (
     resolve_session_prompt,
     sync_runtime_context,
 )
+from vnag.spill import spill_tool_output
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 _EXPECTED_14_TOOLS: tuple[str, ...] = (
@@ -225,10 +227,66 @@ def test_legacy_session_restores_original_tools_without_listing_profile(tmp_path
         restored.close()
 
 
+@pytest.mark.parametrize("version", ["", "bad", "0" * 64, None])
+def test_explicit_edit_version_cannot_fall_back_to_observation(tmp_path: Path, version: str | None) -> None:
+    target = tmp_path / "config"
+    target.write_bytes(b"old")
+    read = ToolCall(id="read", name="read", arguments={"path": "config"})
+    edit = ToolCall(
+        id="edit", name="edit",
+        arguments={"path": "config", "old_string": "old", "new_string": "new", "expected_version": version},
+    )
+    gateway = _MockGateway(streams=[
+        [Delta(id="one", tool_calls=[read], finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="two", tool_calls=[edit], finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="three", tool_calls=[ToolCall(
+            id="retry", name="edit", arguments={"path": "config", "old_string": "old", "new_string": "ok"},
+        )], finish_reason=FinishReason.TOOL_CALLS)],
+    ])
+    home = tmp_path / "home"
+    engine = AgentEngine(gateway, home_dir=home, path_policy=PathPolicy(cwd=tmp_path, home_dir=home))
+    engine.init()
+    try:
+        agent = engine.create_agent(Profile(name="edit", prompt="修改文件", tools=["read", "edit"]))
+        agent.set_model("mock-model")
+        agent.invoke("验证显式版本优先。")
+    finally:
+        engine.close()
+    read_result, rejected, retry = [request.messages[-1].tool_results[0] for request in gateway.requests[1:]]
+    assert not read_result.is_error
+    assert rejected.is_error and ("版本" in rejected.content or "expected_version" in rejected.content)
+    assert not retry.is_error
+    assert target.read_bytes() == b"ok"
+
+
+def test_spilled_write_receipt_does_not_authorize_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vnag.engine.spill_tool_output", partial(spill_tool_output, max_inline_tokens=1))
+    write = ToolCall(id="write", name="write", arguments={"path": "config", "content": "old"})
+    edit = ToolCall(id="edit", name="edit", arguments={"path": "config", "old_string": "old", "new_string": "new"})
+    gateway = _MockGateway(streams=[
+        [Delta(id="one", tool_calls=[write], finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="two", tool_calls=[edit], finish_reason=FinishReason.TOOL_CALLS)],
+    ])
+    home = tmp_path / "home"
+    engine = AgentEngine(gateway, home_dir=home, path_policy=PathPolicy(cwd=tmp_path, home_dir=home))
+    engine.init()
+    try:
+        agent = engine.create_agent(Profile(name="edit", prompt="修改文件", tools=["write", "edit"]))
+        agent.set_model("mock-model")
+        agent.invoke("测试写入回执被截断。")
+    finally:
+        engine.close()
+    [written] = gateway.requests[1].messages[-1].tool_results
+    assert not written.is_error and "Full output stored at" in written.content
+    [rejected] = gateway.requests[2].messages[-1].tool_results
+    assert rejected.is_error and "expected_version" in rejected.content
+    assert (tmp_path / "config").read_bytes() == b"old"
+
+
 def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> None:
     assert build_tool_contracts([]) == ""
-    assert "写后版本" not in build_tool_contracts(["read", "apply_patch"])
-    for tool in ("write", "edit"):
+    assert "写后版本" not in build_tool_contracts(["read"])
+    for tool in ("write", "edit", "apply_patch"):
         assert "写后版本" in build_tool_contracts([tool])
     assert build_system_prompt([], include_runtime_context=False) == CORE_SYSTEM_PROMPT
     assert build_system_prompt(["custom_ext"], include_runtime_context=False) == CORE_SYSTEM_PROMPT

@@ -54,9 +54,9 @@ _INSPECT_HINTS: Final[tuple[tuple[str, str], ...]] = (
 )
 _TOOL_CONTRACTS: Final[dict[str, str]] = {
     "write": "- `write` 无版本仅新建，覆盖传 expected_version。",
-    "edit": "- `edit` 必传 expected_version。",
-    "apply_patch": "- `apply_patch` 更新或删除时逐项加 *** Expected Version: <摘要>。",
-    "run_shell": "- 用 `run_shell` 构建、测试与执行命令，每次核查 `[exit code: N]` 与 stderr；后台服务须重定向（如 `</dev/null >/tmp/svc.log 2>&1 &`）。",
+    "edit": "- `edit` 局部精确替换。",
+    "apply_patch": "- `apply_patch` 批量修改，移动或删除须附 *** Expected Version: <摘要>。",
+    "run_shell": "- 用 `run_shell` 构建和测试。核查 stderr 和外层退出码，管道可能掩盖失败。后台服务重定向 `</dev/null >/tmp/svc.log 2>&1 &`。",
     IMAGE_READ_TOOL: "- 查看本地图片用 `read_image`。",
     "write_todos": "- 复杂多阶段任务用 `write_todos` 维护进度，简单任务勿建待办。",
     "ask_user": "- 仅在实质歧义、高风险确认或无法自行探查时调用 `ask_user`。",
@@ -87,10 +87,7 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
 
     if changes := [_TOOL_CONTRACTS[name] for name in ("write", "edit", "apply_patch") if name in enabled]:
         lines.extend(changes)
-        if enabled & {"write", "edit"}:
-            lines.append("- 可按写后版本续改，无需例行回读，冲突重读重做。")
-        else:
-            lines.append("- 用读取时的版本，冲突后重读重做。")
+        lines.append("- 下一步可沿用完整读取或写后版本。同一步内不自动更新版本，冲突后重读重做。")
 
     if enabled & _FS_TOOLS:
         lines.append("- 路径被拒属安全策略，勿绕过。")

@@ -481,3 +481,56 @@ def test_glob_python_output_count_and_order(tmp_path: Path, monkeypatch: pytest.
     assert output.splitlines()[:2] == ["first.txt", "second.txt"]
     assert "(Showing 2 of 3 paths." in output
     assert "third.txt" not in output
+
+
+def test_grep_rg_keeps_unicode_separators_inside_json(allowed_root: Path) -> None:
+    path = allowed_root / "note"
+    text = "needle\u0085before\u2028middle\u2029after"
+    path.write_text(text, encoding="utf-8")
+    record = {
+        "type": "match",
+        "data": {"path": {"text": "note"}, "line_number": 1, "lines": {"text": text + "\n"}},
+    }
+    output = json.dumps(record, ensure_ascii=False) + '\n{"type":"summary"}\n'
+    policy = PathPolicy(cwd=allowed_root)
+    matches = file_search._parse_rg_matches(output, policy, base_dir=allowed_root)
+    assert [(item.path, item.line_number, item.line) for item in matches] == [("note", 1, text)]
+
+    with pytest.raises(ToolError, match="解析 ripgrep"):
+        file_search._parse_rg_matches(output + "{", policy, base_dir=allowed_root)
+
+
+def test_grep_python_reports_skipped_files_and_keeps_scanning(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(allowed_root))
+    monkeypatch.setattr(file_search, "_MAX_FILE_BYTES", 6)
+    (allowed_root / "a.txt").write_bytes(b"needle\n")
+    (allowed_root / "b.txt").write_bytes(b"needle")
+
+    skipped = file_tools.grep("needle", "a.txt")
+    assert "results may be incomplete" in skipped
+    assert "Line 1:" not in skipped
+    found = file_tools.grep("needle")
+    assert "results may be incomplete" in found
+    assert "b.txt\nLine 1: needle" in found
+    assert "a.txt" not in found
+    assert file_tools.grep("absent", include="b.txt") == "No matches found"
+
+
+def test_grep_python_never_matches_a_truncated_line_as_complete(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(allowed_root))
+    monkeypatch.setattr(file_search, "_MAX_LINE_CHARS", 3)
+    (allowed_root / "note").write_bytes("开头Aextra\r\n中文A\r\n".encode())
+
+    found = file_tools.grep("A$", "note")
+    assert "Line 1:" not in found
+    assert "Line 2: 中文A" in found
+    assert "results may be incomplete" in found
+
+    for pattern in ("^开头", "extra"):
+        skipped = file_tools.grep(pattern, "note")
+        assert skipped.startswith("No matches found")
+        assert "results may be incomplete" in skipped

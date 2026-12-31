@@ -33,7 +33,7 @@
 
 ## 内置工具
 
-`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool`，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约。`run_shell` 在 Windows 上调用 PowerShell，工具 ID 同样为 `run_shell`。
+`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 14 个内置工具里，12 个显式构造 `LocalTool` 或其子类，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。工具名与 docstring 是发给模型的契约。`run_shell` 在 Windows 上调用 PowerShell，工具 ID 同样为 `run_shell`。
 
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -41,7 +41,7 @@
 | `read` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 1-based 行号分页读取 UTF-8 文本并返回内容版本，默认最多 2000 行、50 KiB |
 | `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 创建 UTF-8 文件或按指定版本整篇覆盖，成功后返回内容版本 |
 | `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 核对版本后精确替换字面片段，成功后返回内容版本，零命中或意外多处命中时报错 |
-| `apply_patch` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 按 `*** Begin Patch` 格式执行多文件增删改移，核对已有文件的版本后逐文件提交 |
+| `apply_patch` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 按 `*** Begin Patch` 格式执行多文件增删改移，核对版本后逐文件提交，返回补丁完成后仍保留的各文件版本 |
 | `glob` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 glob 模式查找文件 |
 | `grep` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按正则搜索文件内容 |
 | `read_image` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 读取 PNG、JPEG、GIF、WebP 图片并以附件回传，单图上限 5 MiB |
@@ -62,13 +62,29 @@
 
 `Profile.use_skills=True` 且存在允许模型自主加载的技能时，引擎还会追加保留工具 `get_skill`，它不在上表中。用户点名直接提供本轮指南，详见[第 9 章](../extend/09_mcp_skills.md#使用技能)。
 
+### Shell 输出与退出状态
+
+`run_shell` 默认超时 300 秒。stdout 和 stderr 分别保留尾部，共享 `max_output` 的 UTF-8 字节预算，默认 50,000 字节。短的一侧会让出剩余额度。有标准错误时优先保留 `[stderr]` 标记，预算不足 8 字节时省略正文。截断提示和状态行单独追加。若提示 `captured tail`，保存的文件也只含捕获到的尾部。
+
+正常结束时，末行 `[exit code: N]` 给出外层 Shell 的退出码。非零退出码仍作为命令结果返回。管道末段成功可能掩盖前段失败，验收时可分开执行并核对每一步的输出。超时会尝试终止进程树并返回超时提示。
+
 ### 文件读取与内容版本
 
 `read` 首行显示绝对路径，路径中的回车和换行以 `\r` 和 `\n` 显示。第二行是 `version: <摘要>`，随后是带行号的正文及页脚。用整个文件的原始字节（包括 BOM 和换行）计算 SHA-256 版本，显示为 64 个小写十六进制字符。工具扫描到文件末尾，统计总行数、校验 UTF-8 并计算版本。内容相同的各页返回同一版本，若续读期间版本变化，应重新读取相关内容。
 
 续读请使用页脚给出的 `offset`。路径、版本、行号、换行和页脚都计入 50 KiB 输出预算。一页可能少于 `limit` 行，超过 2000 字符的单行会截断，下一行仍按原文件行号计数。
 
+### 搜索结果的范围
+
+`grep` 优先使用 ripgrep（`rg`）。找不到 `rg` 时，内置搜索会跳过大于 2 MiB 的文件和超过 65,536 个字符的整行，继续搜索其他内容。即使只在行首匹配，超长行也会跳过。若看到 `results may be incomplete`，当前结果只覆盖已搜索的范围，不能据此断定没有匹配。可缩小搜索范围，或在装有 `rg` 的环境下重试。
+
 ### 修改已有文件
+
+**通过 TaskAgent 调用。** 同一会话中，如果模型当前收到的上下文里有完整的 `read` 结果或成功写入的回执，`edit` 可以省略 `expected_version`，普通 `*** Update File:` 也可以省略版本行。框架沿用该回执的版本，写入前仍会核对磁盘内容。显式传入的版本始终优先。整篇覆盖、移动和删除已有文件仍须指定版本。
+
+一次模型回复中的所有调用共用回复前的版本。同一步先读后改、连续两次修改同一文件时，后一个调用不能沿用前一个调用的新版本。请等工具结果返回后再继续。同一路径后续的分页、截行、回执被截断或写盘失败会使之前的版本失效。搜索和 Shell 输出也不能作为省略版本的依据。切换到分支会话、从存档恢复或相关回执已移出上下文时，请重新读取或显式提供所依据的版本。
+
+**直接调用 Python 函数或 `AgentEngine.execute_tool`。** 下列版本参数仍须由调用方管理。
 
 同一 Python 进程的 `write`、`edit` 和 `apply_patch` 共用一把写锁，跨会话、跨引擎和不同目录的修改也会排队。等待时可以取消。开始写盘后，工具会完成本次修改，补丁中途失败时会尽力回滚。普通读取不排队，可能看到多文件补丁的中间状态。
 
@@ -91,7 +107,9 @@ edit("sample.txt", "mode=off", "mode=on", expected_version=version)
 
 ### 多文件补丁
 
-`apply_patch` 仍接收单个 `patch` 字符串。更新、删除或移动批次开始时已存在的文件，在对应的 `*** Update File:` 或 `*** Delete File:` 行后紧跟 `*** Expected Version: <摘要>`。移动时，版本行放在 `*** Move to:` 前。同一路径有多条修改时，使用该批次开始前的同一版本，工具核对基线后按顺序推演各操作。任一必需版本缺失、矛盾或过期，预检会拒绝整批修改。补丁成功时返回操作摘要。需要修改补丁写出的文件时，先用 `read` 获取内容版本。
+`apply_patch` 仍接收单个 `patch` 字符串。直接调用时，更新、删除或移动批次开始时已存在的文件，在对应的 `*** Update File:` 或 `*** Delete File:` 行后紧跟 `*** Expected Version: <摘要>`。移动时，版本行放在 `*** Move to:` 前。同一路径有多条修改时，使用该批次开始前的同一版本，工具核对基线后按顺序推演各操作。任一必需版本缺失、矛盾或过期，预检会拒绝整批修改。
+
+成功后，操作清单下方按 `version: <摘要>  <路径>` 列出写入版本。摘要和路径之间有两个空格。同一路径只列最后一次写入的版本，移动后只列目标路径，已删除的文件不列版本。若掌握补丁写出的内容，可直接用相应版本继续修改。若文件已被其他进程改写，下一次修改仍会检查版本。
 
 假设工作区内的 `settings.ini` 包含一行 `mode=off`，且 `renamed.ini` 尚不存在。以下示例读取设置、更新该行并移动文件。
 
@@ -100,7 +118,7 @@ from vnag.tools.file_tools import apply_patch, read
 
 snapshot = read("settings.ini")
 version = snapshot.split("\n", 2)[1].removeprefix("version: ")
-apply_patch(f"""*** Begin Patch
+result = apply_patch(f"""*** Begin Patch
 *** Update File: settings.ini
 *** Expected Version: {version}
 *** Move to: renamed.ini
@@ -108,6 +126,7 @@ apply_patch(f"""*** Begin Patch
 -mode=off
 +mode=on
 *** End Patch""")
+print(result)  # 版本行对应 renamed.ini
 ```
 
 补丁新增和移动目标必须不存在，不能先删除已有路径再新增同一路径。创建文件时，工具使用同目录的临时文件和硬链接发布。目标被抢先创建或文件系统不支持硬链接时会报错。

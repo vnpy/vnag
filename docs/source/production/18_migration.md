@@ -122,9 +122,11 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 文件工具调用携带内容版本
 
-请同步更新手写工具调用和自定义 Skill。`read` 多返回一行 `version: <摘要>`，解析正文的脚本应从第三行起寻找编号行。创建文件继续使用 `write(path, content)`。若之前用它覆盖已有文件，改为 `write(path, content, expected_version=version)`，`edit` 同样需要 `expected_version=version`。成功的 `write` 和 `edit` 会在成功消息末尾追加一行 `version: <摘要>`，原先按完整成功消息匹配的脚本需适配这一行。继续修改时使用生成改动所依据的版本，可来自读取结果或自己已掌握内容的成功写入。
+直接调用 Python 函数或 `AgentEngine.execute_tool` 时，请同步更新手写调用。`read` 多返回一行 `version: <摘要>`，解析正文的脚本应从第三行起寻找编号行。创建文件继续使用 `write(path, content)`。若之前用它覆盖已有文件，改为 `write(path, content, expected_version=version)`，`edit` 同样需要 `expected_version=version`。成功的 `write` 和 `edit` 会在成功消息末尾追加一行 `version: <摘要>`，原先按完整成功消息匹配的脚本需适配这一行。继续修改时使用生成改动所依据的版本，可来自读取结果或自己已掌握内容的成功写入。
 
 补丁中对已有文件执行更新、删除或移动时，在操作头之后添加 `*** Expected Version: <摘要>`。旧会话保留原始历史，若需重做历史里的旧格式操作，请重新读取并生成带版本的新调用。冲突时使用新内容重做修改。工具拒绝省略版本的覆盖，也拒绝新增或移动到已存在的目标。调用示例见[第 18 章参考手册](18_reference.md)。
+
+模型通过 `TaskAgent` 调用时，同一会话中仍可见的完整读取或成功写入结果允许下一步的 `edit` 和普通补丁更新省略版本。显式版本仍会校验。整篇覆盖、移动、删除已有文件仍需指定版本。补丁成功后会在操作清单下追加存留文件的版本，解析清单时请按行区分。
 
 ### 工具白名单与内置 Profile
 

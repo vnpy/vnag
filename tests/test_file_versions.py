@@ -14,8 +14,20 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.fixture
+def recorded(monkeypatch: pytest.MonkeyPatch) -> list[dict[Path, str | None]]:
+    batches: list[dict[Path, str | None]] = []
+    monkeypatch.setattr(file_tools, "record_file_versions", batches.append)
+    monkeypatch.setattr(file_tools.file_patch, "record_file_versions", batches.append)
+    return batches
+
+
 def _patch(*lines: str) -> str:
     return "\n".join(("*** Begin Patch", *lines, "*** End Patch"))
+
+
+def _version_lines(result: str) -> list[str]:
+    return [line for line in result.split("\n") if line.startswith("version: ")]
 
 
 @pytest.mark.parametrize("data", [b"", b"\n", b"\r\n", b"\xef\xbb\xbftext\r\n", ("a" * 65_535 + "汉\nend").encode()])
@@ -30,8 +42,26 @@ def test_read_version_covers_original_bytes(workspace: Path, data: bytes) -> Non
     assert target.read_bytes() == b"ok"
 
 
+def test_read_records_only_complete_untruncated_pages(workspace: Path, recorded: list[dict[Path, str | None]]) -> None:
+    target = workspace / "note"
+    for data in (b"", b"... (line truncated to 2000 chars)", b"x" * 2000 + b"\r\nlast"):
+        target.write_bytes(data)
+        file_tools.read("./note", limit=2)
+        assert recorded.pop() == {target: sha256(data).hexdigest()}
+
+    file_tools.read("note", limit=1)
+    file_tools.read("note", offset=2)
+    target.write_bytes(b"x" * 2001)
+    assert "End of file" in file_tools.read("note")
+    target.write_bytes((b"x" * 1000 + b"\n") * 60)
+    assert "Output capped" in file_tools.read("note")
+    assert recorded == [{target: None}] * 4
+
+
 @pytest.mark.parametrize("replace_all", [False, True])
-def test_successful_write_and_edit_return_versions_for_follow_up(workspace: Path, replace_all: bool) -> None:
+def test_successful_write_and_edit_return_versions_for_follow_up(
+    workspace: Path, replace_all: bool, recorded: list[dict[Path, str | None]],
+) -> None:
     target = workspace / "note"
     count = 2 if replace_all else 1
     original = "\ufeff" + "旧\r\n" * count
@@ -56,6 +86,16 @@ def test_successful_write_and_edit_return_versions_for_follow_up(workspace: Path
     overwritten = file_tools.write("note", "", expected_version=next_version)
     assert overwritten.split("\n")[-1] == f"version: {sha256(b'').hexdigest()}"
     assert target.read_bytes() == b""
+    assert recorded == [{target: version}, {target: next_version}, {target: sha256(b"").hexdigest()}]
+
+
+def test_edit_reports_crlf_without_converting_input(workspace: Path) -> None:
+    target = workspace / "note"
+    data = b"one\r\ntwo\r\n"
+    target.write_bytes(data)
+    with pytest.raises(ToolError, match=r"重新读取.*CRLF.*\\r\\n"):
+        file_tools.edit("note", "one\ntwo", "other", expected_version=sha256(data).hexdigest())
+    assert target.read_bytes() == data
 
 
 def test_write_returns_version_of_its_own_publication(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,8 +168,100 @@ def test_patch_reuses_original_version_and_simulates_in_order(workspace: Path) -
         with pytest.raises(ToolError):
             file_tools.apply_patch(_patch(*first, "*** Update File: ./note", *wrong, *second))
         assert source.read_bytes() == b"initial\n"
-    file_tools.apply_patch(_patch(*first, "*** Update File: ./note", version, *second))
+    result = file_tools.apply_patch(_patch(*first, "*** Update File: ./note", version, *second))
     assert source.read_bytes() == b"final\n"
+    assert _version_lines(result) == [f"version: {sha256(source.read_bytes()).hexdigest()}  note"]
+
+
+def test_patch_only_fills_missing_versions_for_plain_updates(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, recorded: list[dict[Path, str | None]],
+) -> None:
+    source = workspace / "note"
+    source.write_bytes(b"old\n")
+    baseline = {source: sha256(b"old\n").hexdigest()}
+    monkeypatch.setattr(file_tools.file_patch, "observed_version", baseline.get)
+    update = "*** Update File: ./note"
+    hunk = ("@@", "-old", "+middle")
+    for operation in (
+        ("*** Delete File: note",),
+        (update, "*** Move to: moved", *hunk),
+        (update, "*** Expected Version: ", *hunk),
+        (update, "*** Expected Version: invalid", *hunk),
+        (update, "*** Expected Version: " + "0" * 64, *hunk),
+    ):
+        with pytest.raises(ToolError, match="版本.*重新读取"):
+            file_tools.apply_patch(_patch(*operation))
+        assert source.read_bytes() == b"old\n"
+    assert not recorded
+
+    file_tools.apply_patch(_patch(update, *hunk, "*** Update File: note", "@@", "-middle", "+final"))
+    with pytest.raises(ToolError, match="版本.*重新读取"):
+        file_tools.apply_patch(_patch(update, "@@", "-final", "+late"))
+    assert source.read_bytes() == b"final\n"
+    assert recorded == [{source: sha256(b"final\n").hexdigest()}]
+
+
+def test_patch_versions_follow_final_paths_and_support_edit(
+    workspace: Path, recorded: list[dict[Path, str | None]],
+) -> None:
+    created = file_tools.write("note", "旧\r\n")
+    version = created.split("\n")[1].removeprefix("version: ")
+    result = file_tools.apply_patch(_patch(
+        "*** Update File: note", f"*** Expected Version: {version}", "@@", "-旧", "+新",
+        "*** Add File: extra", "+one",
+        "*** Update File: extra", "*** Move to: new name", "@@", "-one", "+two",
+        "*** Add File: transient", "+temporary", "*** Delete File: transient",
+    ))
+
+    assert result.split("\n")[:6] == [
+        "补丁应用成功，已更新以下文件:", "A extra", "A transient", "M note", "M new name", "D transient",
+    ]
+    assert not (workspace / "extra").exists()
+    assert not (workspace / "transient").exists()
+    assert (workspace / "new name").read_bytes() == b"two\n"
+    assert (workspace / "note").read_bytes() == "新\r\n".encode()
+    lines = _version_lines(result)
+    assert lines == [
+        f"version: {sha256('新\r\n'.encode()).hexdigest()}  note",
+        f"version: {sha256(b'two\n').hexdigest()}  new name",
+    ]
+    assert recorded == [
+        {workspace / "note": version},
+        {
+            workspace / "note": sha256("新\r\n".encode()).hexdigest(),
+            workspace / "new name": sha256(b"two\n").hexdigest(),
+            workspace / "extra": None,
+            workspace / "transient": None,
+        },
+    ]
+
+    next_version = lines[0].split(" ", 2)[1]
+    file_tools.edit("note", "新", "最终", expected_version=next_version)
+    assert (workspace / "note").read_bytes() == "最终\r\n".encode()
+
+
+def test_patch_returns_version_of_its_own_publication(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = workspace / "note"
+    target.write_bytes(b"old\n")
+    version = sha256(target.read_bytes()).hexdigest()
+    replace = os.replace
+
+    def replace_then_modify(source: Path, destination: Path) -> None:
+        replace(source, destination)
+        assert destination.read_bytes() == b"ours\n"
+        destination.write_bytes(b"theirs\n")
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "replace", replace_then_modify)
+        result = file_tools.apply_patch(_patch(
+            "*** Update File: note", f"*** Expected Version: {version}", "@@", "-old", "+ours",
+        ))
+
+    published = sha256(b"ours\n").hexdigest()
+    assert _version_lines(result) == [f"version: {published}  note"]
+    with pytest.raises(ToolError, match="版本.*重新读取"):
+        file_tools.write("note", "late", expected_version=published)
+    assert target.read_bytes() == b"theirs\n"
 
 
 def test_patch_no_recreation_or_move_to_vacated_path(workspace: Path) -> None:
@@ -147,7 +279,7 @@ def test_patch_no_recreation_or_move_to_vacated_path(workspace: Path) -> None:
 
 @pytest.mark.parametrize("action", ["write", "add", "move"])
 def test_publish_never_overwrites_a_late_creator(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, action: str, recorded: list[dict[Path, str | None]],
 ) -> None:
     source = workspace / "source"
     source.write_bytes(b"initial\n")
@@ -173,6 +305,12 @@ def test_publish_never_overwrites_a_late_creator(
     assert source.read_bytes() == b"initial\n"
     assert dest.read_bytes() == b"theirs\n"
     assert set(workspace.iterdir()) == {source, dest}
+    affected = {dest}
+    if action != "write":
+        affected.add(workspace / "staged")
+    if action == "move":
+        affected.add(source)
+    assert recorded == [dict.fromkeys(affected)]
 
 
 def test_no_overwrite_fallback_without_hard_links(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -214,7 +352,9 @@ def test_link_cleanup_failure_preserves_publication_status(
     assert temporary.read_bytes() == b"text\n"
 
 
-def test_patch_new_files_have_no_baseline_version(workspace: Path) -> None:
+def test_patch_new_files_have_no_baseline_version(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = {workspace / "moved": sha256(b"previous").hexdigest()}
+    monkeypatch.setattr(file_tools.file_patch, "observed_version", baseline.get)
     file_tools.apply_patch(_patch(
         "*** Add File: created", "+one",
         "*** Update File: created", "*** Move to: moved", "@@", "-one", "+two",

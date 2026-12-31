@@ -9,6 +9,7 @@ from typing import Final
 from .. import image
 from ..local import LocalTool
 from ..object import ToolError, ToolOutput
+from ..observation import EditTool, FileTool, observed_version, record_file_versions
 from ..policy import ensure_regular_file, resolve_path_policy
 from ..spill import slice_utf8_head
 from .helpers import file_patch, file_search
@@ -27,11 +28,11 @@ def read(
     limit: int = READ_DEFAULT_LIMIT,
 ) -> str:
     """
-    按 1-based 行号分页读取工作区内的 UTF-8 文本文件片段（默认第 1 行起最多 2000 行，输出上限 50 KiB）。
+    按行读取工作区 UTF-8 文本。大文件先用 grep 定位，再按 offset 和 limit 查看原文。
 
-    第二行 version 是原文件全部字节的 SHA-256。修改已有文件时使用本次版本，冲突后重新读取并重做修改。
-    输出带行号及续读 `offset` 提示，单行超 2000 字符会截断。
-    不支持读取二进制文件、目录或越界路径；查看超大文件请结合 `offset`/`limit` 或先用 `grep` 定位。
+    默认从第 1 行起最多读 2000 行，整页最多 50 KiB，单行最多显示 2000 字符。按页尾 offset 续读。
+    第二行 version 是整个文件的 SHA-256。仅当本次从首行读到文件尾且没有截断时，
+    同一会话下一步的 edit 或不含移动的 Update File 才能沿用本次读取的版本。
     """
     if isinstance(offset, bool) or offset < 1:
         raise ToolError("offset 必须为大于等于 1 的整数。")
@@ -44,6 +45,11 @@ def read(
     ensure_regular_file(target, display_path)
 
     page = _read_lines(target, display_path, offset=offset, limit=limit)
+    complete = (
+        offset == 1 and len(page.lines) == page.total_lines
+        and not page.truncated_by_bytes and not page.truncated_line
+    )
+    record_file_versions({target: page.version if complete else None})
     return _format_read(display_path, page, offset=offset)
 
 
@@ -51,8 +57,8 @@ def write(path: str, content: str, *, expected_version: str | None = None) -> st
     """
     新建 UTF-8 文件或按版本整篇覆盖，自动创建缺失父目录。
 
-    省略 expected_version 仅可新建。覆盖时传入生成本次修改所依据的 version，冲突后重新读取并重做修改。
-    成功时第二行返回写后 version，可用于基于本次内容的后续修改。
+    省略 expected_version 只能新建。覆盖时必须显式传入所依据的 version，冲突后重新读取再修改。
+    成功时第二行返回写后 version。局部替换用 edit，多文件或分散修改用 apply_patch。
     """
     policy = resolve_path_policy()
 
@@ -71,9 +77,10 @@ def write(path: str, content: str, *, expected_version: str | None = None) -> st
             check_cancelled()
             data = file_patch.atomic_write_text(target, content, create_only=expected_version is None)
         except OSError as exc:
+            record_file_versions({target: None})
             raise ToolError(f"写入文件 '{path}' 失败: {exc}") from exc
 
-    return _write_result(f"成功将内容写入到文件 '{path}'。", data)
+    return _write_result(target, f"成功将内容写入到文件 '{path}'。", data)
 
 
 def edit(
@@ -85,13 +92,19 @@ def edit(
     replace_all: bool = False,
 ) -> str:
     """
-    精确替换工作区内单个 UTF-8 文本文件中的字面片段并原子写盘。
+    精确替换单个 UTF-8 文件的局部文本。多文件或分散修改用 apply_patch。
 
-    expected_version 必须是生成本次修改所依据的 version，冲突后重新读取并重做修改。
-    成功时第二行返回写后 version，可用于基于本次内容的后续修改。
-    `old_string` 必须与原内容完全一致（含缩进与换行）。
-    默认要求唯一匹配，匹配 0 处或未设 `replace_all=True` 出现多处匹配时均会报错；多文件改动请使用 `apply_patch`。
+    old_string 须与原文一致，包括缩进和换行，不含 read 显示的行号。默认须唯一匹配，全部替换用 replace_all=True。
+    expected_version 填所依据的 version。同一会话完整读取或成功写入后，下一步可省略。Python 直接调用仍须传入。
+    成功时第二行返回写后 version。版本冲突或匹配失败时重新读取并核对原文。
     """
+    return _edit(path, old_string, new_string, expected_version=expected_version, replace_all=replace_all)
+
+
+def _edit(
+    path: str, old_string: str, new_string: str, *, expected_version: str | None = None, replace_all: bool = False,
+) -> str:
+    """在同一写锁内解析目标、取得基线、核对内容并写回。"""
     if not old_string:
         raise ToolError("old_string 不能为空。")
 
@@ -102,11 +115,16 @@ def edit(
 
     with file_patch.write_lock() as check_cancelled:
         target = policy.resolve(path, "write")
+        if expected_version is None:
+            expected_version = observed_version(target)
+            if expected_version is None:
+                raise ToolError("缺少 expected_version，请重新读取完整文件，或显式传入所依据的版本。")
         _, before = file_patch.read_for_update(target, expected_version)
 
         count = before.count(old_string)
         if count == 0:
-            raise ToolError(f'未在文件 "{target}" 中找到 old_string，请重新读取文件核对缩进与内容。')
+            hint = r"原文含 CRLF 换行，跨行匹配请核对 \r\n。" if "\r\n" in before else ""
+            raise ToolError(f'未在文件 "{target}" 中找到 old_string，请重新读取并核对内容、缩进与换行。{hint}')
 
         if count > 1 and not replace_all:
             raise ToolError(
@@ -120,44 +138,48 @@ def edit(
         try:
             data = file_patch.atomic_write_text(target, after)
         except OSError as exc:
+            record_file_versions({target: None})
             raise ToolError(f'写入文件失败 "{target}": {exc}') from exc
 
     summary = f"已替换全部 {count} 处匹配" if replace_all else "已唯一替换 1 处匹配"
-    return _write_result(f"成功更新文件 '{target}'（{summary}）。", data)
+    return _write_result(target, f"成功更新文件 '{target}'（{summary}）。", data)
 
 
-def _write_result(message: str, data: bytes) -> str:
-    """固定第二行为本次写入的版本，不回读可能已被其他写入者修改的文件。"""
+def _write_result(target: Path, message: str, data: bytes) -> str:
+    """登记并返回本次写入的版本，不回读可能已被其他写入者修改的文件。"""
+    version = hashlib.sha256(data).hexdigest()
+    record_file_versions({target: version})
     first_line = message.replace("\r", r"\r").replace("\n", r"\n")
-    return f"{first_line}\nversion: {hashlib.sha256(data).hexdigest()}"
+    return f"{first_line}\nversion: {version}"
 
 
 def apply_patch(patch: str) -> str:
     """
-    按 `*** Begin Patch` ... `*** End Patch` 格式一次性完成多文件新增、修改、移动或删除。
+    多文件或分散修改用 *** Begin Patch ... *** End Patch，局部替换用 edit。
 
-    已有文件的每个 Update File 或 Delete File 头后紧跟一行 *** Expected Version: <version>，
-    放在 Move to 或 @@ 之前。同一路径用补丁开始时的同一读取版本。Add 和移动目标必须是新路径。
-    预检失败整批拒绝。版本冲突后重新读取并重做修改。
+    *** Add File: <path> 后每行以 + 开头。新增和移动目标须为新路径。
+    已有文件在 *** Update File: <path> 或 *** Delete File: <path> 后紧跟 *** Expected Version: <version>，
+    放在 *** Move to: <path> 或 @@ 之前。同一路径用补丁开始时的版本。
+    同一会话完整读取或成功写入后，下一步普通更新可省版本行，移动和删除仍须显式指定。
+    预检失败整批不写入。冲突或匹配失败时重新读取并修正补丁。
     """
     return file_patch.apply_patch(patch, resolve_path_policy())
 
 
 def glob(pattern: str, path: str = ".") -> str:
     """
-    按 glob 模式在工作区内查找匹配文件路径（仅返回普通文件，按修改时间排序，默认最多展示 100 条）。
+    按文件名或目录结构查找工作区文件，pattern 用 glob 模式，如 **/*.py 或 src/*.json。
 
-    适用于按文件名、扩展名或目录结构定位文件（如 `**/*.py`、`src/*.json`）；
-    按文件内容搜索请使用 `grep`。
+    仅返回普通文件路径，按修改时间排序，默认最多展示 100 条。搜索内容用 grep，查看原文用 read。
     """
     return file_search.run_glob(pattern, path, resolve_path_policy())
 
 
 def grep(pattern: str, path: str = ".", include: str = "") -> str:
     """
-    使用正则表达式搜索工作区文本文件内容，按文件分组返回行号与命中预览（默认最多展示 250 条）。
+    用正则表达式搜索工作区文本，定位定义、调用点或报错信息。可用 include 指定相对 glob，如 *.py。
 
-    适用于定位符号定义、调用点或报错信息；可通过 `include` 指定单个相对 glob 过滤文件（如 `*.py`）。
+    按文件分组返回行号与命中预览，默认最多展示 250 条。修改前用 read 核对原文和版本。
     """
     return file_search.run_grep(pattern, path, include, resolve_path_policy())
 
@@ -185,6 +207,7 @@ class _ReadPage:
     # 页内行号与显示文本，以及跨块残行的有限前缀。
     lines: list[tuple[int, str]] = field(default_factory=list)
     truncated_by_bytes: bool = False
+    truncated_line: bool = False
     pending: str = ""
 
     # 整份文件的统计不受页长限制。
@@ -216,6 +239,7 @@ class _ReadPage:
         text = (self.pending + tail).removesuffix("\r")
         self.pending = ""
         if len(text) > self.max_line_length:
+            self.truncated_line = True
             text = f"{text[:self.max_line_length]}... (line truncated to {self.max_line_length} chars)"
 
         # 行间换行占一个字节，首行前的换行已计入路径开销。
@@ -325,13 +349,13 @@ def _format_read(display_path: str, page: _ReadPage, *, offset: int) -> str:
     return f"{header}\n{footer}"
 
 
-read_tool: LocalTool = LocalTool(read, concurrency_safe=True, read_only=True)
+read_tool: FileTool = FileTool(read, concurrency_safe=True, read_only=True)
 
-write_tool: LocalTool = LocalTool(write)
+write_tool: FileTool = FileTool(write)
 
-edit_tool: LocalTool = LocalTool(edit)
+edit_tool: EditTool = EditTool(edit, _edit)
 
-apply_patch_tool: LocalTool = LocalTool(apply_patch)
+apply_patch_tool: FileTool = FileTool(apply_patch)
 
 glob_tool: LocalTool = LocalTool(glob, concurrency_safe=True, read_only=True)
 

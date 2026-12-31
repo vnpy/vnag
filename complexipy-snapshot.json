@@ -601,7 +601,7 @@
       },
       {
         "name": "_grep_python_fallback",
-        "complexity": 47
+        "complexity": 44
       }
     ]
   },

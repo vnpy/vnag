@@ -1,8 +1,9 @@
 """框架核心数据模型定义（消息、请求/响应、流式块、工具、配置与会话）。"""
 
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
@@ -159,6 +160,23 @@ class ToolResult(BaseModel):
     content: str
     is_error: bool = False  # 标记业务或参数失败，由支持错误语义的协议（如 Anthropic）原生透传
     attachments: list["Attachment"] = Field(default_factory=list)
+
+    # 仅在原会话的内存回执上有效，不接受 JSON 输入，不随存档恢复。
+    _file_versions: tuple[str, str, dict[Path, str | None]] | None = PrivateAttr(default=None)
+
+    def record_file_versions(self, session_id: str, versions: dict[Path, str | None]) -> None:
+        """关联当前会话的回执正文，供出站时检查剪枝和替换。"""
+        self._file_versions = (session_id, self.content, versions)
+
+    def file_versions(self, session_id: str) -> Iterable[tuple[Path, str | None]]:
+        """只向原会话提供仍然可见的文件版本。"""
+        receipt = self._file_versions
+        if receipt is None or receipt[0] != session_id:
+            return ()
+        _, content, versions = receipt
+        if self.is_error or self.content != content:
+            return dict.fromkeys(versions).items()
+        return versions.items()
 
 
 class ToolOutput(BaseModel):

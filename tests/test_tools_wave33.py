@@ -378,6 +378,8 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
     assert "M keep.txt" in summary
     assert "M moved/renamed.txt" in summary
     assert "D drop.txt" in summary
+    created_version = sha256(b"hello\nworld\n").hexdigest()
+    assert f"version: {created_version}  created/new.txt" in summary.split("\n")
     assert (workspace / "created" / "new.txt").read_bytes() == b"hello\nworld\n"
     assert (workspace / "keep.txt").read_bytes() == b"line1\r\nline2-updated\r\nline3\r\n"
     assert not (workspace / "old.txt").exists()
@@ -409,12 +411,13 @@ def test_apply_patch_edge_cases_preflight_and_rollback(
     restored_targets: list[str] = []
     in_rollback: bool = False
 
-    def _flaky_write(target: Path, content: str, **kwargs: Any) -> None:
+    def _flaky_write(target: Path, content: str, **kwargs: Any) -> bytes:
         nonlocal in_rollback
         if target.name == "second.txt":
             in_rollback = True
             raise OSError("simulated disk full")
-        real_atomic_write_text(target, content, **kwargs)
+
+        return real_atomic_write_text(target, content, **kwargs)
 
     def _spy_restore(target: Path, data: bytes, **kwargs: Any) -> None:
         if in_rollback:
@@ -677,6 +680,57 @@ def test_real_rg_subdirectory_and_single_file_include(workspace: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "budget", "expected"),
+    [
+        ("A" * 100, "B" * 100, 21, "AAAAA\n[stderr]\nBBBBBB"),
+        ("ok\n", "B" * 100, 20, "ok\n[stderr]\n" + "B" * 8),
+        ("A" * 100, "err", 20, "A" * 7 + "\n[stderr]\nerr"),
+        ("A" * 100, "", 5, "AAAAA"),
+        ("", "B" * 100, 14, "[stderr]\nBBBBB"),
+        ("甲乙丙", "🍎🍏", 21, "乙丙\n[stderr]\n🍏"),
+        ("🍎🍏", "B" * 100, 15, "🍏\n[stderr]\nB"),
+        ("A" * 100, "🍎🍏", 14, "[stderr]\n🍏"),
+        ("甲乙丙", "", 5, "丙"),
+        ("ok", "err", 7, ""),
+        ("ok", "err", 8, "[stderr]"),
+        ("ok", "err", 10, "[stderr]\nr"),
+    ],
+)
+def test_run_shell_shared_tail_budget(stdout: str, stderr: str, budget: int, expected: str) -> None:
+    with spill.use_spill_dir(None):
+        result: str = terminal_tools._format_tail_output(stdout, stderr, max_output=budget, ring_dropped=False)
+
+    body, _, notice = result.partition("[output truncated to tail;")
+    assert body == (expected + "\n" if expected else "")
+    assert notice == f" kept {len(expected.encode())} bytes]"
+
+
+def test_run_shell_exact_budget_needs_no_spill(tmp_path: Path) -> None:
+    with spill.use_spill_dir(tmp_path):
+        result: str = terminal_tools._format_tail_output("甲\n", "🍏", max_output=17, ring_dropped=False)
+
+    assert result == "甲\n[stderr]\n🍏"
+    assert not list(tmp_path.iterdir())
+
+
+def test_run_shell_spill_failure_keeps_both_tails(tmp_path: Path) -> None:
+    blocked: Path = tmp_path / "file"
+    blocked.touch()
+    with spill.use_spill_dir(blocked):
+        result: str = terminal_tools._format_tail_output("123", "456", max_output=14, ring_dropped=False)
+
+    assert result == "23\n[stderr]\n56\n[output truncated to tail; kept 14 bytes]"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 默认管道退出状态")
+def test_run_shell_reports_pipeline_status(workspace: Path) -> None:
+    with use_path_policy(PathPolicy(cwd=workspace)):
+        output: str = terminal_tools.run_shell("false | printf 'error'")
+
+    assert output == "error\n[exit code: 0]"
+
+
 def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
     tmp_path: Path,
 ) -> None:
@@ -709,6 +763,7 @@ def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
         # 环形缓冲发生丢弃时，诚实标注 captured tail 而非 full output
         dropped_text: str = terminal_tools._format_tail_output(
             "X" * 120,
+            "Y" * 120,
             max_output=32,
             ring_dropped=True,
         )
@@ -716,7 +771,7 @@ def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
         assert "full output" not in dropped_text
         assert "exceeded memory capture buffer" in dropped_text
 
-    # 经 AgentEngine 执行 60,000 字节输出 + 退出码 7：只发生一次终端 Spill 且 [exit code: 7] 保持在末尾
+    # 两条流各自超过内联上限，仍需同时看见尾部、来源和外层退出码。
     engine_spill: Path = home_dir / "spill" / "s_engine"
     engine: AgentEngine = AgentEngine(
         _DummyGateway(),
@@ -724,17 +779,12 @@ def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
         path_policy=PathPolicy(cwd=workspace, home_dir=home_dir),
     )
     engine.init()
-    py_exe: str = sys.executable
+    cmd_big: str = (
+        f'"{sys.executable}" -c "import sys; print(\'HEAD_MARK\' + \'A\'*60000 + \'尾部TAIL_END\'); '
+        'print(\'B\'*60000 + \'ERR_LINE\', file=sys.stderr); sys.exit(7)"'
+    )
     if sys.platform == "win32":
-        cmd_big: str = (
-            f'& "{py_exe}" -c "import sys; print(\'HEAD_MARK\' + \'A\'*60000 + \'尾部TAIL_END\'); '
-            f'print(\'ERR_LINE\', file=sys.stderr); sys.exit(7)"; exit $LASTEXITCODE'
-        )
-    else:
-        cmd_big = (
-            f'"{py_exe}" -c "import sys; print(\'HEAD_MARK\' + \'A\'*60000 + \'尾部TAIL_END\'); '
-            f'print(\'ERR_LINE\', file=sys.stderr); sys.exit(7)"'
-        )
+        cmd_big = f"& {cmd_big}; exit $LASTEXITCODE"
 
     res = engine.execute_tool(
         ToolCall(
@@ -746,12 +796,17 @@ def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
     )
     assert res.is_error is False
     assert "HEAD_MARK" not in res.content
-    assert "尾部TAIL_END" in res.content
-    assert "[stderr]\nERR_LINE" in res.content
+    assert "尾部TAIL_END\n[stderr]\nBBB" in res.content
+    assert "ERR_LINE\n[output truncated" in res.content
     assert "[output truncated to tail; full output:" in res.content
     assert res.content.endswith("[exit code: 7]")
+
     # 引擎不得二次 Spill：spill 目录中只应有一个 run-shell.txt
-    assert len(list(engine_spill.glob("*.txt"))) == 1
+    (saved,) = engine_spill.glob("*.txt")
+    assert str(saved) in res.content
+    assert saved.read_text(encoding="utf-8") == (
+        "HEAD_MARK" + "A" * 60000 + "尾部TAIL_END\n[stderr]\n" + "B" * 60000 + "ERR_LINE\n"
+    )
 
 
 def test_run_shell_timeout_kills_process_tree_and_background_pipe_holder(
