@@ -116,6 +116,30 @@ def test_host_preview_redaction_parity_across_tui_and_acp(tmp_path: Path) -> Non
     assert "省略其余 1 项，共 51 项" in preview_51
 
 
+@pytest.mark.parametrize(
+    ("marker", "status"),
+    [
+        ("[killed by signal: SIGTERM]", "signal=SIGTERM"),
+        ("[exit code: 143]", "exit=143"),
+        ("[cancelled; process tree terminated]", "cancelled"),
+        ("[timed out after 1s; process tree terminated]\n[hint: for long-running commands, ...]", "timed out"),
+    ],
+)
+def test_shell_status_uses_final_marker_across_hosts(tmp_path: Path, marker: str, status: str) -> None:
+    from vnag.acp.updates import RecoverySummary
+    from vnag.constant import Role
+    from vnag.object import Message, ToolCall, ToolResult
+    from vnag.tui.worker import summarize_tool_result
+
+    call = ToolCall(id="check", name="run_shell", arguments={"command": "run-check"})
+    result = ToolResult(id=call.id, name=call.name, content=f"[exit code: 0]\n{marker}")
+    summary = RecoverySummary(tmp_path)
+    summary.add(Message(role=Role.ASSISTANT, tool_calls=[call]))
+    summary.add(Message(role=Role.USER, tool_results=[result]))
+    assert f"`run-check` ({status})" in summary.render("")
+    assert summarize_tool_result(call.name, result) == f"[{status}]"
+
+
 def test_malformed_structured_tool_args_redacted_across_hosts(tmp_path: Path) -> None:
     from vnag.acp.updates import describe_tool_call, sanitize_tool_input
     from vnag.object import ToolCall

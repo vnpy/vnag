@@ -693,46 +693,186 @@ def test_real_rg_subdirectory_and_single_file_include(workspace: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("stdout", "stderr", "budget", "expected"),
+    ("stdout", "stderr", "budget", "expected", "truncated"),
     [
-        ("A" * 100, "B" * 100, 21, "AAAAA\n[stderr]\nBBBBBB"),
-        ("ok\n", "B" * 100, 20, "ok\n[stderr]\n" + "B" * 8),
-        ("A" * 100, "err", 20, "A" * 7 + "\n[stderr]\nerr"),
-        ("A" * 100, "", 5, "AAAAA"),
-        ("", "B" * 100, 14, "[stderr]\nBBBBB"),
-        ("甲乙丙", "🍎🍏", 21, "乙丙\n[stderr]\n🍏"),
-        ("🍎🍏", "B" * 100, 15, "🍏\n[stderr]\nB"),
-        ("A" * 100, "🍎🍏", 14, "[stderr]\n🍏"),
-        ("甲乙丙", "", 5, "丙"),
-        ("ok", "err", 7, ""),
-        ("ok", "err", 8, "[stderr]"),
-        ("ok", "err", 10, "[stderr]\nr"),
+        ("A" * 100, "B" * 100, 21, "AAAAA\n[stderr]\nBBBBBB", (True, True)),
+        ("ok\n", "B" * 100, 20, "ok\n[stderr]\n" + "B" * 8, (False, True)),
+        ("A" * 100, "err", 20, "A" * 7 + "\n[stderr]\nerr", (True, False)),
+        ("A" * 100, "", 5, "AAAAA", (True, False)),
+        ("", "B" * 100, 14, "[stderr]\nBBBBB", (False, True)),
+        ("甲乙丙", "🍎🍏", 21, "乙丙\n[stderr]\n🍏", (True, True)),
+        ("🍎🍏", "B" * 100, 15, "🍏\n[stderr]\nB", (True, True)),
+        ("A" * 100, "🍎🍏", 14, "[stderr]\n🍏", (True, True)),
+        ("甲乙丙", "", 5, "丙", (True, False)),
+        ("ok", "err", 7, "", (True, True)),
+        ("ok", "err", 8, "[stderr]", (True, True)),
+        ("ok", "err", 10, "[stderr]\nr", (True, True)),
     ],
 )
-def test_run_shell_shared_tail_budget(stdout: str, stderr: str, budget: int, expected: str) -> None:
+def test_run_shell_shared_tail_budget(
+    stdout: str, stderr: str, budget: int, expected: str, truncated: tuple[bool, bool],
+) -> None:
+    preview = terminal_tools._select_output_tail(stdout, stderr, budget)
+    assert preview.text == expected
+    assert (preview.stdout_truncated, preview.stderr_truncated) == truncated
+
+
+def _run_shell_output(
+    workspace: Path,
+    stdout: bytes,
+    stderr: bytes,
+    *,
+    max_output: int,
+) -> str:
+    (workspace / "out.bin").write_bytes(stdout)
+    (workspace / "err.bin").write_bytes(stderr)
+    command: str = (
+        f'"{sys.executable}" -c "import sys; from pathlib import Path; '
+        "sys.stdout.buffer.write(Path('out.bin').read_bytes()); "
+        "sys.stderr.buffer.write(Path('err.bin').read_bytes())\""
+    )
+    if sys.platform == "win32":
+        command = f"& {command}; exit $LASTEXITCODE"
+
+    with use_path_policy(PathPolicy(cwd=workspace)):
+        return terminal_tools.run_shell(command, max_output=max_output, timeout=10)
+
+
+def test_run_shell_exact_budget_needs_no_spill(workspace: Path) -> None:
+    spill_dir: Path = workspace / "spill"
+    with spill.use_spill_dir(spill_dir):
+        result: str = _run_shell_output(workspace, "甲\n".encode(), "🍏".encode(), max_output=17)
+
+    assert result == "甲\n[stderr]\n🍏\n[exit code: 0]"
+    assert not spill_dir.exists()
+
+
+@pytest.mark.parametrize(("size", "label"), [(64_000, "output"), (64_001, "stdout")])
+def test_run_shell_stream_spill_threshold(workspace: Path, size: int, label: str) -> None:
+    spill_dir: Path = workspace / "spill"
+    with spill.use_spill_dir(spill_dir):
+        result: str = _run_shell_output(workspace, b"A" * size, b"", max_output=50_000)
+
+    (saved,) = spill_dir.iterdir()
+    assert f"[{label} truncated to tail; full output: {saved}]" in result
+    assert saved.read_bytes() == b"A" * size
+
+
+@pytest.mark.parametrize("repeats", [100, 8800], ids=["short-stderr", "both-large"])
+def test_run_shell_spills_complete_streams_and_shares_tail_budget(workspace: Path, repeats: int) -> None:
+    spill_dir: Path = workspace / "spill"
+    # 非 UTF-8 字节和 CRLF 必须原样落盘，跨块错位或重复写入也会改变字节序列。
+    stdout: bytes = b"OUT_HEAD\r\n" + bytes(range(251)) * 8800 + b"OUT_END"
+    stderr: bytes = b"ERR_HEAD\r\n" + bytes(range(253)) * repeats + b"ERR_END"
+    with spill.use_spill_dir(spill_dir):
+        result: str = _run_shell_output(workspace, stdout, stderr, max_output=24)
+
+    assert result.startswith("OUT_END\n[stderr]\nERR_END\n")
+    assert result.endswith("[exit code: 0]")
+    assert result.count("full output:") == 2
+    files: list[Path] = list(spill_dir.iterdir())
+    assert len(files) == 2
+    for label, expected in (("stdout", stdout), ("stderr", stderr)):
+        (saved,) = (path for path in files if f"[{label} truncated to tail; full output: {path}]" in result)
+        assert saved.read_bytes() == expected
+
+
+def test_run_shell_spill_limit_applies_per_stream(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert terminal_tools._MAX_SPILL_BYTES == 64 * 1024 * 1024
+    monkeypatch.setattr(terminal_tools, "_MAX_SPILL_BYTES", 100_000)
+    spill_dir: Path = workspace / "spill"
+    stdout: bytes = b"OUT_END".rjust(100_000, b"A")
+    stderr: bytes = b"ERR_END".rjust(100_001, b"B")
+    with spill.use_spill_dir(spill_dir):
+        result: str = _run_shell_output(workspace, stdout, stderr, max_output=24)
+
+    (saved,) = spill_dir.iterdir()
+    assert saved.read_bytes() == stdout
+    assert result.startswith("OUT_END\n[stderr]\nERR_END\n")
+    assert f"[stdout truncated to tail; full output: {saved}]" in result
+    assert result.count("full output:") == 1
+    assert any(line.startswith("[stderr truncated to tail;") and "limit" in line for line in result.splitlines())
+    assert result.endswith("[exit code: 0]")
+
+
+def test_run_shell_keeps_raw_bytes_when_decoding_exceeds_spill_limit(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(terminal_tools, "_MAX_SPILL_BYTES", 100_000)
+    monkeypatch.setattr(terminal_tools, "_get_shell_encoding", lambda: "utf-8")
+    spill_dir = workspace / "spill"
+    original = b"\xff" * 64_000
+    with spill.use_spill_dir(spill_dir):
+        result = _run_shell_output(workspace, original, b"", max_output=64_000)
+
+    [saved] = spill_dir.iterdir()
+    assert f"full output: {saved}]" in result
+    assert saved.read_bytes() == original
+
+
+def test_run_shell_without_session_keeps_only_tails(workspace: Path) -> None:
     with spill.use_spill_dir(None):
-        result: str = terminal_tools._format_tail_output(stdout, stderr, max_output=budget, ring_dropped=False)
+        result: str = _run_shell_output(workspace, b"A" * 200_000 + b"23", b"B" * 200_000 + b"56", max_output=14)
 
-    body, _, notice = result.partition("[output truncated to tail;")
-    assert body == (expected + "\n" if expected else "")
-    assert notice == f" kept {len(expected.encode())} bytes]"
+    assert result.startswith("23\n[stderr]\n56\n")
+    assert "truncated to tail" in result
+    assert "full output" not in result
+    assert result.endswith("[exit code: 0]")
+    assert {path.name for path in workspace.iterdir()} == {"out.bin", "err.bin"}
 
 
-def test_run_shell_exact_budget_needs_no_spill(tmp_path: Path) -> None:
-    with spill.use_spill_dir(tmp_path):
-        result: str = terminal_tools._format_tail_output("甲\n", "🍏", max_output=17, ring_dropped=False)
+def test_run_shell_spill_failure_keeps_both_tails(workspace: Path) -> None:
+    blocked: Path = workspace / "file"
+    blocked.touch()
+    with spill.use_spill_dir(blocked):
+        result: str = _run_shell_output(workspace, b"123", b"456", max_output=14)
+        large: str = _run_shell_output(workspace, b"A" * 200_000 + b"23", b"B" * 200_000 + b"56", max_output=14)
 
-    assert result == "甲\n[stderr]\n🍏"
+    assert result.startswith("23\n[stderr]\n56\n[output truncated to tail;")
+    assert "kept 14 bytes" in result
+    assert "full output" not in result
+    assert result.endswith("[exit code: 0]")
+
+    assert large.startswith("23\n[stderr]\n56\n")
+    assert large.count("spill failed") == 2
+    assert "full output" not in large
+    assert large.endswith("[exit code: 0]")
+    assert blocked.read_bytes() == b""
+    assert {path.name for path in workspace.iterdir()} == {"out.bin", "err.bin", "file"}
+
+
+@pytest.mark.parametrize("failure", ["short-write", "close"])
+def test_run_shell_discards_partial_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    output = terminal_tools._OutputSpill(tmp_path, "stdout.txt")
+    output.write(b"start")
+    assert output.path is not None and output.path.is_file()
+    write, close = os.write, os.close
+
+    def short_write(fd: int, chunk: bytes) -> int:
+        return write(fd, chunk[:-1])
+
+    def failed_close(fd: int) -> None:
+        close(fd)
+        raise OSError("delayed write error")
+
+    with monkeypatch.context() as patch:
+        if failure == "short-write":
+            patch.setattr(os, "write", short_write)
+        else:
+            patch.setattr(os, "close", failed_close)
+        output.write(b"end")
+        output.finish()
+
+    assert output.error == "spill failed" and output.path is None
     assert not list(tmp_path.iterdir())
 
 
-def test_run_shell_spill_failure_keeps_both_tails(tmp_path: Path) -> None:
-    blocked: Path = tmp_path / "file"
-    blocked.touch()
-    with spill.use_spill_dir(blocked):
-        result: str = terminal_tools._format_tail_output("123", "456", max_output=14, ring_dropped=False)
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 信号退出状态")
+def test_run_shell_reports_termination_signal(workspace: Path) -> None:
+    with use_path_policy(PathPolicy(cwd=workspace)):
+        output: str = terminal_tools.run_shell("kill -TERM $$")
 
-    assert result == "23\n[stderr]\n56\n[output truncated to tail; kept 14 bytes]"
+    assert output == "(no output)\n[killed by signal: SIGTERM]"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX 默认管道退出状态")
@@ -772,18 +912,7 @@ def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
         with pytest.raises(ToolError, match="timeout"):
             terminal_tools.run_shell("echo x", timeout=0)
 
-        # 环形缓冲发生丢弃时，诚实标注 captured tail 而非 full output
-        dropped_text: str = terminal_tools._format_tail_output(
-            "X" * 120,
-            "Y" * 120,
-            max_output=32,
-            ring_dropped=True,
-        )
-        assert "captured tail saved at:" in dropped_text
-        assert "full output" not in dropped_text
-        assert "exceeded memory capture buffer" in dropped_text
-
-    # 两条流各自超过内联上限，仍需同时看见尾部、来源和外层退出码。
+    # 两条流都未达到按流溢写阈值，合并后超过内联预算时仍只保存一份。
     engine_spill: Path = home_dir / "spill" / "s_engine"
     engine: AgentEngine = AgentEngine(
         _DummyGateway(),

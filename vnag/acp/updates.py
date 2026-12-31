@@ -18,11 +18,11 @@ from ..agent import TaskAgent
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..host.preview import (
-    EXIT_CODE_PATTERN,
     PATCH_PATH_PATTERN,
     SUBAGENT_PROGRESS_LABELS,
     format_preview_value,
     sanitize_tool_mapping,
+    shell_status,
 )
 from ..object import Delta, Message, Request, SubagentProgress, ToolCall, ToolResult, Usage
 from ..subagent import get_active_subagent_context
@@ -325,9 +325,8 @@ class RecoverySummary:
                 self._files[location["path"]] = None
         elif result.name == "run_shell":
             command = _preview_text(call.arguments.get("command", ""), max_len=60)
-            match = EXIT_CODE_PATTERN.search(result.content)
-            code = f"exit={match.group(1)}" if match else "done"
-            self._checks.append(f"`{command}` ({code})")
+            status = shell_status(result.content) or "done"
+            self._checks.append(f"`{command}` ({status})")
         elif result.name == "write_todos":
             self._plan = extract_plan_entries(call.arguments)
 

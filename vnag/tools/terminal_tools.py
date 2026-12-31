@@ -1,6 +1,8 @@
 """终端执行工具函数，支持显式 argv、PathPolicy 工作目录校验与进程树超时强杀。"""
 
+
 from contextlib import suppress
+from dataclasses import dataclass
 import locale
 import os
 from pathlib import Path
@@ -9,20 +11,22 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import IO, Any, Final
+from typing import IO, Any, Final, Literal
 
 from ..interaction import get_cancel_check
 from ..local import LocalTool
 from ..object import ToolError
 from ..policy import PathPolicy, resolve_path_policy
-from ..spill import get_active_spill_dir, save_spill_text, slice_utf8_tail
+from ..spill import get_active_spill_dir, slice_utf8_tail
 
-# 输出截断与后台环形缓冲上限
-_MAX_OUTPUT_DEFAULT: Final[int] = 50_000  # 单位：字节
-_MIN_CAPTURE_BYTES: Final[int] = 2 * 1024 * 1024  # 单位：字节（2 MiB）
-_STDERR_MARKER: Final[str] = "[stderr]"  # 来源标记与分隔换行计入输出预算
+# 两条流共享预览预算，各自保留原始字节尾部和完整文件。
+_MAX_OUTPUT_DEFAULT: Final[int] = 50_000          # 默认预览字节数
+_MIN_CAPTURE_BYTES: Final[int] = 64_000          # 每流最小尾部缓冲
+_MAX_SPILL_BYTES: Final[int] = 64 * 1024 * 1024  # 每流最多保存 64 MiB
+_STDERR_MARKER: Final[str] = "[stderr]"          # 标记及分隔换行计入预览预算
 
 # 后台进程残留占管道时的恢复指引
 _BACKGROUND_STDIO_HINT: Final[str] = (
@@ -47,28 +51,136 @@ def _build_shell_env() -> dict[str, str]:
     return env
 
 
-class _TailPipeCapture:
-    """线程安全的单管道有界尾部字节收集器，允许主线程在读线程未退出时无阻塞读取快照。"""
+@dataclass(slots=True)
+class _OutputSpill:
+    """按需独占创建会话文件，写入或关闭失败后不再尝试补写。"""
 
-    def __init__(self, max_buffer_bytes: int) -> None:
-        """初始化尾部缓冲上限与同步锁。"""
+    directory: Path | None
+    name: str
+    descriptor: int | None = None
+    path: Path | None = None
+    error: str = ""
+
+    def write(self, chunk: bytes) -> None:
+        """首次写入以 0600 独占创建随机文件，短写同样视为失败。"""
+        if self.directory is None or self.error:
+            return
+
+        try:
+            if self.descriptor is None:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                self.descriptor, filename = tempfile.mkstemp(dir=self.directory, suffix=f"-{self.name}")
+                self.path = Path(filename)
+
+            if os.write(self.descriptor, chunk) != len(chunk):
+                self.finish(error="spill failed")
+        except OSError:
+            self.finish(error="spill failed")
+
+    def finish(self, *, error: str = "") -> None:
+        """关闭失败也不能保证输出完整，发生错误时一律撤下路径并尽力删除残件。"""
+        if self.descriptor is not None:
+            try:
+                os.close(self.descriptor)
+            except OSError:
+                error = "spill failed"
+            self.descriptor = None
+
+        if error:
+            self.error = error
+            if self.path is not None:
+                with suppress(OSError):
+                    self.path.unlink()
+                self.path = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedStream:
+    """单条管道的尾部快照，路径仅指向已完整写出的文件。"""
+
+    raw: bytes
+    dropped: bool
+    path: Path | None = None
+    error: str = ""
+
+
+class _TailPipeCapture:
+    """每条管道由一个读线程排空，主线程只在取尾部快照时短暂持锁。"""
+
+    def __init__(self, max_buffer_bytes: int, spill_dir: Path | None, name: str) -> None:
+        """绑定调用线程的会话目录，读线程不继承调用方的上下文。"""
         self._max_bytes: int = max_buffer_bytes
-        self._buf: bytearray = bytearray()
-        self._dropped: bool = False
+        self._tail: bytearray = bytearray()
+        self._total: int = 0
+        self._spill: _OutputSpill = _OutputSpill(spill_dir, f"run-shell-{name}.txt")
+
         self._lock: threading.Lock = threading.Lock()
+        # 读线程阻塞在管道上时，主线程可以接管闲置的溢写文件。
+        self._state: Literal["reading", "writing", "finished", "abandoned"] = "reading"
 
     def append(self, chunk: bytes) -> None:
-        """追加最新字节块并在超过缓冲上限时滑动丢弃最旧头部。"""
+        """第一次溢出时保留即将移出的前缀，此后只追加新块。"""
         with self._lock:
-            self._buf.extend(chunk)
-            if len(self._buf) > self._max_bytes:
-                del self._buf[: len(self._buf) - self._max_bytes]
-                self._dropped = True
+            if self._state == "abandoned":
+                return
+            had_full_stream: bool = self._total <= self._max_bytes
+            self._total += len(chunk)
+            self._tail.extend(chunk)
+            if self._total <= self._max_bytes:
+                return
 
-    def snapshot(self) -> tuple[bytes, bool]:
-        """无阻塞返回当前已捕获尾部字节快照与是否发生过环形丢弃。"""
+            # 此前未丢过字节时，缓冲恰好是包含当前块的完整前缀。
+            can_spill = self._spill.directory is not None and not self._spill.error
+            over_limit = self._total > _MAX_SPILL_BYTES
+            pending = bytes(self._tail) if had_full_stream and can_spill and not over_limit else chunk
+            del self._tail[:-self._max_bytes]
+            if not can_spill:
+                return
+            self._state = "writing"
+
+        if over_limit:
+            self._spill.finish(error="spill limit exceeded")
+        else:
+            self._spill.write(pending)
+        self._release_spill(finished=False)
+
+    def finish(self, *, complete: bool) -> None:
+        """仅读到 EOF 且关闭成功后才发布文件。"""
         with self._lock:
-            return bytes(self._buf), self._dropped
+            if self._state == "abandoned":
+                return
+            self._state = "writing"
+
+        self._spill.finish(error="" if complete else "read failed")
+        self._release_spill(finished=True)
+
+    def _release_spill(self, *, finished: bool) -> None:
+        """磁盘操作期间若调用方停止等待，由读线程负责清理。"""
+        with self._lock:
+            if self._state != "abandoned":
+                self._state = "finished" if finished else "reading"
+                return
+
+        self._spill.finish(error="capture incomplete")
+
+    def abandon(self) -> None:
+        """撤销回看路径，清理闲置文件，不等待管道或正在进行的写入。"""
+        with self._lock:
+            writing = self._state == "writing"
+            self._state = "abandoned"
+        if not writing:
+            self._spill.finish(error="capture incomplete")
+
+    def snapshot(self) -> _CapturedStream:
+        """截止时间已到时只取内存快照，不与读线程争用文件句柄。"""
+        with self._lock:
+            dropped: bool = self._total > self._max_bytes
+            raw = bytes(self._tail)
+            if self._state == "finished":
+                return _CapturedStream(raw, dropped, self._spill.path, self._spill.error)
+
+        self.abandon()
+        return _CapturedStream(raw, dropped, error="capture incomplete")
 
 
 def _get_shell_encoding() -> str:
@@ -78,12 +190,17 @@ def _get_shell_encoding() -> str:
     return "utf-8"
 
 
-def _decode_shell_bytes(raw: bytes) -> str:
+def _decode_shell_bytes(stream: _CapturedStream) -> str:
     """优先按 UTF-8 严格解码子进程输出，失败时回退平台编码并规范化换行。"""
-    if not raw:
-        return ""
+    raw: bytes = stream.raw
+    start: int = 0
+    if stream.dropped:
+        # 尾部可能从 UTF-8 续字节开始，避免半个字符使整段文本回退到平台编码。
+        while start < min(3, len(raw)) and 0x80 <= raw[start] <= 0xBF:
+            start += 1
+
     try:
-        text: str = raw.decode("utf-8")
+        text: str = raw[start:].decode("utf-8")
     except UnicodeDecodeError:
         text = raw.decode(_get_shell_encoding(), errors="replace")
     return text.replace("\r\n", "\n")
@@ -113,20 +230,19 @@ def _resolve_shell_argv(command: str) -> list[str]:
 def _drain_pipe(pipe: IO[bytes] | None, capture: _TailPipeCapture) -> None:
     """在后台 daemon 线程持续单次非凑整读取管道直至 EOF，确保超时前输出即时入缓冲。"""
     if pipe is None:
+        capture.finish(complete=False)
         return
-    # 优先使用 read1 单次底层读，避免 BufferedReader.read(n) 为凑满缓冲区而阻塞并丢失超时前的已产出输出
+
+    # read1 只做一次底层读取，避免等待凑满缓冲区时错过超时前的输出。
     read_once = getattr(pipe, "read1", pipe.read)
     try:
-        while True:
-            chunk: bytes = read_once(65_536)
-            if not chunk:
-                break
-            capture.append(chunk)
+        with pipe:
+            while chunk := read_once(65_536):
+                capture.append(chunk)
     except (OSError, ValueError):
-        pass
-    finally:
-        with suppress(OSError):
-            pipe.close()
+        capture.finish(complete=False)
+    else:
+        capture.finish(complete=True)
 
 
 def _posix_group_alive(pgid: int) -> bool:
@@ -223,20 +339,29 @@ def _stream_tail(text: str, budget: int) -> str:
     return tail
 
 
-def _select_output_tail(stdout: str, stderr: str, max_output: int) -> tuple[str, bool]:
-    """在同一字节预算内截取两条流的尾部，返回预览及是否发生截断。"""
+@dataclass(frozen=True, slots=True)
+class _TailPreview:
+    """保留两条流各自的截断状态，避免从正文反查来源标记。"""
+
+    text: str
+    stdout_truncated: bool
+    stderr_truncated: bool
+
+
+def _select_output_tail(stdout: str, stderr: str, max_output: int) -> _TailPreview:
+    """按 UTF-8 字节在两条流之间分配共享预算。"""
     if not stderr:
         tail: str = _stream_tail(stdout, max_output)
-        return tail, len(tail) < len(stdout)
+        return _TailPreview(tail, len(tail) < len(stdout), False)
 
     # 预算不足时只显示完整标记，连标记都放不下时省略正文。
     if max_output < len(_STDERR_MARKER):
-        return "", True
+        return _TailPreview("", bool(stdout), True)
 
     available: int = max_output - len(_STDERR_MARKER) - 1
     stderr_min: int = len(stderr[-1].encode())
     if available < stderr_min:
-        return _STDERR_MARKER, True
+        return _TailPreview(_STDERR_MARKER, bool(stdout), True)
 
     # 两条流尽量各留一个完整字符，无法兼顾时优先 stderr。
     separator_bytes: int = int(bool(stdout) and not stdout.endswith("\n"))
@@ -244,7 +369,7 @@ def _select_output_tail(stdout: str, stderr: str, max_output: int) -> tuple[str,
     stdout_min: int = len(stdout[-1:].encode())
     if not stdout or budget < stdout_min + stderr_min:
         stderr_tail: str = _stream_tail(stderr, available)
-        return _combine_streams("", stderr_tail), bool(stdout) or len(stderr_tail) < len(stderr)
+        return _TailPreview(_combine_streams("", stderr_tail), bool(stdout), len(stderr_tail) < len(stderr))
 
     # 先平分正文预算，再将短流和字符边界省下的字节让给另一条流。
     stderr_budget: int = min(max((budget + 1) // 2, stderr_min), budget - stdout_min)
@@ -254,46 +379,80 @@ def _select_output_tail(stdout: str, stderr: str, max_output: int) -> tuple[str,
     if remaining > stderr_budget and len(stderr_tail) < len(stderr):
         stderr_tail = _stream_tail(stderr, remaining)
 
-    truncated: bool = len(stdout_tail) < len(stdout) or len(stderr_tail) < len(stderr)
-    return _combine_streams(stdout_tail, stderr_tail), truncated
+    return _TailPreview(
+        _combine_streams(stdout_tail, stderr_tail),
+        len(stdout_tail) < len(stdout),
+        len(stderr_tail) < len(stderr),
+    )
+
+
+def _stream_notice(name: str, stream: _CapturedStream, spill_dir: Path | None) -> str:
+    """已有溢写时复用其结果，短流被共享预览截断时才补存原始字节。"""
+    path: Path | None = stream.path
+    error: str = stream.error
+    if not stream.dropped and not error and spill_dir is not None:
+        if len(stream.raw) > _MAX_SPILL_BYTES:
+            error = "spill limit exceeded"
+        else:
+            spill = _OutputSpill(spill_dir, f"run-shell-{name}.txt")
+            spill.write(stream.raw)
+            spill.finish()
+            path = spill.path
+            error = spill.error
+
+    if path is not None:
+        return f"[{name} truncated to tail; full output: {path}]"
+
+    reason: str = f"; {error}" if error else ""
+    return f"[{name} truncated to tail; kept tail only{reason}]"
+
+
+def _can_merge_stream(stream: _CapturedStream, text: str) -> bool:
+    """合并文本前逐流核对预算，替换无效字节或转换编码可能扩大输出。"""
+    if stream.dropped or stream.error or len(stream.raw) > _MAX_SPILL_BYTES:
+        return False
+    return len(text) <= _MAX_SPILL_BYTES // 4 or len(text.encode()) <= _MAX_SPILL_BYTES
 
 
 def _format_tail_output(
-    stdout: str,
-    stderr: str,
-    *,
-    max_output: int,
-    ring_dropped: bool,
+    stdout: _CapturedStream, stderr: _CapturedStream, max_output: int, spill_dir: Path | None,
 ) -> str:
-    """按 UTF-8 字节上限保留尾部截断；超限时按需落盘会话 spill_dir 并附加诚实提示。"""
-    tail, truncated = _select_output_tail(stdout, stderr, max_output)
-    notices: list[str] = []
+    """内存中仍有全部输出时合并保存，否则按流报告各自的回看路径或缺失原因。"""
+    stdout_text: str = _decode_shell_bytes(stdout)
+    stderr_text: str = _decode_shell_bytes(stderr)
+    preview = _select_output_tail(stdout_text, stderr_text, max_output)
+    body = preview.text
 
-    if truncated:
-        spilled_path: Path | None = None
-        spill_dir: Path | None = get_active_spill_dir()
-        if spill_dir is not None:
-            with suppress(OSError):
-                spilled_path, _ = save_spill_text(
-                    spill_dir, "run-shell.txt", _combine_streams(stdout, stderr)
-                )
+    if not _can_merge_stream(stdout, stdout_text) or not _can_merge_stream(stderr, stderr_text):
+        if stdout.dropped or stdout.error or preview.stdout_truncated:
+            body = _append_line(body, _stream_notice("stdout", stdout, spill_dir))
+        if stderr.dropped or stderr.error or preview.stderr_truncated:
+            body = _append_line(body, _stream_notice("stderr", stderr, spill_dir))
+        return body
 
-        if spilled_path is not None:
-            label: str = (
-                "captured tail saved at" if ring_dropped else "full output"
-            )
-            notices.append(f"[output truncated to tail; {label}: {spilled_path}]")
-        else:
-            notices.append(
-                f"[output truncated to tail; kept {len(tail.encode())} bytes]"
-            )
+    if not preview.stdout_truncated and not preview.stderr_truncated:
+        return body
 
-    if ring_dropped:
-        notices.append("[earlier output exceeded memory capture buffer and was dropped]")
+    spill = _OutputSpill(spill_dir, "run-shell.txt")
+    if spill_dir is not None:
+        spill.write(_combine_streams(stdout_text, stderr_text).encode())
+    spill.finish()
+    if spill.path is not None:
+        return _append_line(body, f"[output truncated to tail; full output: {spill.path}]")
 
-    if not notices:
-        return tail
-    return _append_line(tail, "\n".join(notices))
+    reason: str = f"; {spill.error}" if spill.error else ""
+    return _append_line(body, f"[output truncated to tail; kept {len(body.encode())} bytes{reason}]")
+
+
+def _exit_marker(exit_code: int) -> str:
+    """POSIX 仅负返回码表示外层进程被信号终止，普通退出码不推断信号。"""
+    if os.name == "posix" and exit_code < 0:
+        try:
+            name: str = signal.Signals(-exit_code).name
+        except ValueError:
+            name = str(-exit_code)  # 部分实时信号没有枚举名。
+        return f"[killed by signal: {name}]"
+    return f"[exit code: {exit_code}]"
 
 
 def _join_readers_until(
@@ -357,10 +516,11 @@ def run_shell(  # noqa: C901
     except OSError as exc:
         raise ToolError(f"启动命令失败 ({argv[0]}): {exc}") from exc
 
-    # 环形缓冲至少保留 4 倍返回上限（且不低于 2 MiB），减少超长输出过早丢失尾部
-    capture_limit: int = max(max_output * 4, _MIN_CAPTURE_BYTES)
-    stdout_capture: _TailPipeCapture = _TailPipeCapture(capture_limit)
-    stderr_capture: _TailPipeCapture = _TailPipeCapture(capture_limit)
+    # 在调用线程取得会话目录，两条管道各自延迟到首次溢出才创建文件。
+    capture_limit: int = max(max_output, _MIN_CAPTURE_BYTES)
+    spill_dir: Path | None = get_active_spill_dir()
+    stdout_capture = _TailPipeCapture(capture_limit, spill_dir, "stdout")
+    stderr_capture = _TailPipeCapture(capture_limit, spill_dir, "stderr")
 
     stdout_thread = threading.Thread(
         target=_drain_pipe, args=(proc.stdout, stdout_capture), daemon=True
@@ -395,6 +555,8 @@ def run_shell(  # noqa: C901
                 continue
     except BaseException:
         _terminate_process_tree(proc)
+        stdout_capture.abandon()
+        stderr_capture.abandon()
         raise
 
     lingering_pipe_notice: str = ""
@@ -415,14 +577,7 @@ def run_shell(  # noqa: C901
             lingering_pipe_notice = f"[{status_prefix}; {_BACKGROUND_STDIO_HINT}]"
 
     # 两条流共享正文预算，截断提示和进程状态单独追加。
-    stdout_raw, stdout_dropped = stdout_capture.snapshot()
-    stderr_raw, stderr_dropped = stderr_capture.snapshot()
-    body: str = _format_tail_output(
-        _decode_shell_bytes(stdout_raw),
-        _decode_shell_bytes(stderr_raw),
-        max_output=max_output,
-        ring_dropped=stdout_dropped or stderr_dropped,
-    )
+    body: str = _format_tail_output(stdout_capture.snapshot(), stderr_capture.snapshot(), max_output, spill_dir)
 
     if cancelled:
         return _append_line(body, "[cancelled; process tree terminated]")
@@ -439,8 +594,7 @@ def run_shell(  # noqa: C901
         body = _append_line(body, lingering_pipe_notice)
 
     exit_code: int = 0 if proc.returncode is None else proc.returncode
-    exit_marker: str = f"[exit code: {exit_code}]"
-    return _append_line(body or "(no output)", exit_marker)
+    return _append_line(body or "(no output)", _exit_marker(exit_code))
 
 
 # 注册工具

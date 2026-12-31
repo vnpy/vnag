@@ -37,6 +37,22 @@ def is_sensitive_key(key: str) -> bool:
     return bool(SENSITIVE_KEY_PATTERN.search(key))
 
 
+def shell_status(content: str) -> str:
+    """解析 run_shell 追加的状态尾标，超时回执的末行是重试提示。"""
+    marker = content[content.rfind("\n") + 1:]
+    if match := EXIT_CODE_PATTERN.fullmatch(marker):
+        return f"exit={match[1]}"
+    if match := re.fullmatch(r"\[killed by signal: (SIG[A-Z0-9]+|\d+)\]", marker):
+        return f"signal={match[1]}"
+    if marker == "[cancelled; process tree terminated]":
+        return "cancelled"
+    if marker.startswith("[hint:") and re.search(
+        r"(?:^|\n)\[timed out after \d+s; process tree terminated\]\n\[hint: [^\n]*\]\Z", content,
+    ):
+        return "timed out"
+    return ""
+
+
 def sanitize_tool_mapping(
     arguments: Mapping[str, Any],
     *,

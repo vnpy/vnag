@@ -90,7 +90,7 @@ summary=已复核两份报告 offset=11
 :pyobject: spill_tool_output
 ```
 
-- 估算 token 数超过 `DEFAULT_MAX_INLINE_TOKENS`（12,500）才溢写。`read` 和 `run_shell` 不溢写：前者本身是读取溢写文件的工具，后者自带输出截断。
+- 估算 token 数超过 `DEFAULT_MAX_INLINE_TOKENS`（12,500）才触发通用溢写。`read` 用于回读结果，`run_shell` 自行保存超长输出，两者都跳过这一步。
 - 原文写入 `<home_dir>/spill/<会话ID>/` 下的文件，模型拿到首尾预览和一行提示，提示里写明完整文件路径和“用 `read` 或 `grep` 查看”。
 - `PathPolicy.with_spill_dir()` 把这个目录加入**只读**白名单，所以 Demo 里 `read=True write=False`。溢写目录位于受保护的运行目录内，第 8 章会讲这个例外为什么安全。
 - 写盘失败时降级为返回原文，不让工具调用失败。

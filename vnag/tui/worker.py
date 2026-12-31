@@ -16,11 +16,11 @@ from ..host.bootstrap import (
     is_workspace_edit_tool_call,
 )
 from ..host.preview import (
-    EXIT_CODE_PATTERN,
     PATCH_PATH_PATTERN,
     SUBAGENT_PROGRESS_LABELS,
     format_preview_value,
     sanitize_tool_mapping,
+    shell_status,
 )
 from ..host.tasks import background_approval
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
@@ -126,12 +126,9 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
 
 
 def summarize_tool_result(tool_name: str, result: ToolResult) -> str:
-    """从工具执行结果中提取紧凑状态尾标（如 `run_shell` 退出码）。"""
-    if tool_name == "run_shell":
-        match = EXIT_CODE_PATTERN.search(result.content)
-        if match:
-            return f"[exit={match.group(1)}]"
-    return ""
+    """在 Shell 工具卡片中显示退出码、终止信号或中止原因。"""
+    status = shell_status(result.content) if tool_name == "run_shell" else ""
+    return f"[{status}]" if status else ""
 
 
 def build_tool_card_input(

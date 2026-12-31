@@ -159,16 +159,19 @@ def test_run_shell_reports_lingering_pipe_termination_notice(workspace: Path) ->
             "    start_new_session=True,\n"
             ")\n"
             "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
-            "print('DETACHED_MAIN_DONE', flush=True)\n",
+            "print('X' * 80000 + 'DETACHED_MAIN_DONE', flush=True)\n",
             encoding="utf-8",
         )
+        spill_dir = workspace / "spill"
         try:
-            with use_path_policy(PathPolicy(cwd=workspace)):
+            with use_path_policy(PathPolicy(cwd=workspace)), spill.use_spill_dir(spill_dir):
                 detached_out: str = terminal_tools.run_shell(
                     f'"{sys.executable}" "{detached_launcher}"',
                     timeout=5,
                 )
             assert "DETACHED_MAIN_DONE" in detached_out
+            assert "capture incomplete" in detached_out and "full output" not in detached_out
+            assert not list(spill_dir.iterdir())
             assert "attempted to terminate lingering background processes" in detached_out
             assert "pipes remained open" in detached_out
             assert detached_out.endswith("[exit code: 0]")
