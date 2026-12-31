@@ -11,7 +11,6 @@ if TYPE_CHECKING:
     from .engine import AgentEngine
     from .local import LocalTool
     from .object import ToolCall
-    from .observation import FileAccess
     from .policy import PathPolicy
 
 
@@ -25,13 +24,12 @@ class ToolContext:
     permits: Callable[[str], bool] | None = None
     history: tuple[str, str] | None = None  # 当前会话编号与已提交版本
     local_tool: "LocalTool | None" = None  # 本次派发的实例，嵌套调用不能借用其回查授权
-    files: "FileAccess | None" = None
 
 
 active_tool_context: ContextVar[ToolContext | None] = ContextVar("vnag_tool_context", default=None)
 
 # 宿主可在审批期间自行调用工具，只有待分发的原始调用受本轮绑定约束。
-active_dispatching_call: ContextVar[tuple["ToolCall", "TaskAgent", "FileAccess"] | None] = ContextVar(
+active_dispatching_call: ContextVar[tuple["ToolCall", "TaskAgent"] | None] = ContextVar(
     "vnag_dispatching_call",
     default=None,
 )

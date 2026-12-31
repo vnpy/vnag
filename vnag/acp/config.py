@@ -420,7 +420,7 @@ def _build_permission_option(current_permission: PermissionMode) -> _ConfigOptio
             {
                 "value": "auto_edits",
                 "name": "Auto-Accept Edits",
-                "description": "工作区内文件编辑自动放行，Shell 与外部工具需审批",
+                "description": "文件编辑自动放行（默认含系统临时目录），Shell 与外部工具需审批",
             },
             {
                 "value": "ask",

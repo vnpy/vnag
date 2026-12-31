@@ -58,8 +58,8 @@ def test_prompt_history_fresh_lock_preserves_disk_and_stale_lock_recovers(
 
 def test_history_and_live_cards_pair_legacy_empty_ids_in_order(tmp_path: Path) -> None:
     calls = [
-        ToolCall(id="", name="read", arguments={"path": "一.txt"}),
-        ToolCall(id="", name="read", arguments={"path": "二.txt"}),
+        ToolCall(id="", name="read", arguments={"file_path": "一.txt"}),
+        ToolCall(id="", name="read", arguments={"file_path": "二.txt"}),
         ToolCall(id="pending", name="glob", arguments={"pattern": "*.txt"}),
     ]
     completed = [
@@ -112,7 +112,7 @@ def test_cancel_pending_interactions_and_ignore_late_approval(tmp_path: Path) ->
     answers: Queue[str] = Queue()
     gate = InteractionGate(cwd=workspace, permission_mode="ask", post_event=events.put)
     prompt = AskPayload(question="是否继续本轮操作？")
-    call = ToolCall(id="write-1", name="write", arguments={"path": "test.txt", "content": "离线样本"})
+    call = ToolCall(id="write-1", name="write", arguments={"file_path": "test.txt", "content": "离线样本"})
     gateway = Mock(spec=BaseGateway)
 
     with closing(AgentEngine(gateway, gateway_name="Offline", home_dir=home, mcp_configs={})) as engine:
@@ -193,7 +193,7 @@ def test_undeliverable_worker_events_release_both_waiters(tmp_path: Path, monkey
         result: Queue[tuple[bool, str]] = Queue()
 
         def request_interaction() -> None:
-            allowed = approve(ToolCall(id="edit", name="write", arguments={"path": "a", "content": "内容"}))
+            allowed = approve(ToolCall(id="edit", name="write", arguments={"file_path": "a", "content": "内容"}))
             answer = gate.ask_user(AskPayload(question="下一步？"))
             result.put((allowed, answer))
 
@@ -255,14 +255,14 @@ def test_history_and_live_cards_project_edit_and_apply_patch_diff_stats(
         ToolCall(
             id="e1",
             name="edit",
-            arguments={"path": "note.txt", "old_string": old_line, "new_string": f"{new_line}\ngamma"},
+            arguments={"file_path": "note.txt", "old_string": old_line, "new_string": f"{new_line}\ngamma"},
         ),
-        ToolCall(id="p1", name="apply_patch", arguments={"patch": patch_text}),
-        ToolCall(id="r1", name="read", arguments={"path": "note.txt"}),
+        ToolCall(id="p1", name="apply_patch", arguments={"input": patch_text}),
+        ToolCall(id="r1", name="read", arguments={"file_path": "note.txt"}),
     ]
     results = [
         ToolResult(id="e1", name="edit", content="已修改"),
-        ToolResult(id="p1", name="apply_patch", content="补丁失败", is_error=True),
+        ToolResult(id="p1", name="apply_patch", content="Patch stopped after 1 of 2 operations."),
         ToolResult(id="r1", name="read", content="alpha"),
     ]
     session = Session(
@@ -317,3 +317,28 @@ def test_diff_stats_skip_unified_diff_file_headers_between_changes() -> None:
         "+++",
     ])
     assert count_diff_changes(diff_text) == (2, 2)
+
+
+def test_tui_file_escalation_requires_explicit_one_time_confirmation(tmp_path: Path) -> None:
+    events: Queue[WorkerEvent] = Queue()
+    gate = InteractionGate(cwd=tmp_path, permission_mode="auto_edits", post_event=events.put)
+    call = ToolCall(id="x", name="write", arguments={
+        "file_path": "../note", "content": "ok", "sandbox_permissions": "danger-full-access", "justification": "导出文件",
+    })
+    decisions: Queue[bool] = Queue()
+    with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline", home_dir=tmp_path / "home")) as engine:
+        engine.init()
+        profile = engine.get_profile("聊天助手")
+        assert profile is not None
+        agent = engine.create_agent(profile, path_policy=PathPolicy(cwd=tmp_path))
+        approve = gate.create_approve_callback(agent, escalation=True)
+        for answer in ("deny", "allow_once", "allow_always"):
+            worker = Thread(target=lambda: decisions.put(approve(call)), daemon=True)
+            worker.start()
+            event = events.get(timeout=2)
+            assert isinstance(event, ApproveRequested) and event.single_use
+            assert "danger-full-access" in event.summary and "../note" in event.summary
+            assert "导出文件" in event.summary
+            assert gate.resolve_approve(event.request_id, call.name, answer)
+            worker.join(timeout=2)
+            assert decisions.get(timeout=2) is (answer == "allow_once")

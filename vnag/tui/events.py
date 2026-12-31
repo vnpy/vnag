@@ -117,6 +117,7 @@ class ApproveRequested:
     summary: str
     input_preview: str
     is_diff: bool
+    single_use: bool = False
 
 
 @dataclass(frozen=True, slots=True)

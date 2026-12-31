@@ -110,7 +110,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--permission-mode",
         choices=VALID_PERMISSION_MODES,
         default="auto_edits",
-        help="权限审批模式（默认 auto_edits 工作区编辑自动放行；可选 ask / read_only / full_auto）",
+        help="权限审批模式（默认 auto_edits 文件编辑自动放行，默认含系统临时目录；可选 ask / read_only / full_auto）",
     )
     parser.add_argument(
         "--enable-image",

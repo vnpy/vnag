@@ -28,10 +28,6 @@
     "file_name": "session.py",
     "functions": [
       {
-        "name": "AcpSession::_approve_tool",
-        "complexity": 16
-      },
-      {
         "name": "AcpSession::execute_reserved_turn",
         "complexity": 51
       }
@@ -353,7 +349,7 @@
     "functions": [
       {
         "name": "run_shell",
-        "complexity": 34
+        "complexity": 28
       }
     ]
   },
@@ -532,10 +528,6 @@
       {
         "name": "_validate_raw_path",
         "complexity": 19
-      },
-      {
-        "name": "PathPolicy::resolve",
-        "complexity": 21
       }
     ]
   },
@@ -558,16 +550,8 @@
     "file_name": "file_patch.py",
     "functions": [
       {
-        "name": "_preflight_patch",
-        "complexity": 18
-      },
-      {
-        "name": "_read_update_line",
-        "complexity": 25
-      },
-      {
         "name": "apply_hunks",
-        "complexity": 27
+        "complexity": 16
       }
     ]
   },

@@ -458,7 +458,7 @@ def test_local_tool_pre_call_validation_coerces_valid_and_rejects_invalid() -> N
         file_tools.read_tool.execute({"path": "a.txt", "limit": False})
     with pytest.raises(ToolError, match="replace_all"):
         file_tools.edit_tool.execute(
-            {"path": "a.txt", "old_string": "a", "new_string": "b", "replace_all": 1, "expected_version": "0" * 64}
+            {"file_path": "a.txt", "old_string": "a", "new_string": "b", "replace_all": 1}
         )
 
     # validate_default=True 拦截违背 Field 约束的默认值

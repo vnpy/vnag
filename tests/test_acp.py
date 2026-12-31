@@ -782,7 +782,7 @@ def test_background_approval_handles_plan_transition_and_permission_snapshot(
     def child(_request: Request) -> Generator[Delta]:
         started.set()
         assert release.wait(5)
-        yield _call_delta("write", "write", path="result.txt", content="越权后台写入")
+        yield _call_delta("write", "write", file_path="result.txt", content="越权后台写入")
 
     delegated_role = _call_delta("editor", "delegate", task="写文件", agent="agent_editor", background=True)
     forged_delegate = _call_delta("plan", "delegate", task="继续写", agent="agent_editor", background=True)
@@ -851,7 +851,7 @@ def test_prompt_streaming_permissions_plan_and_empty_tool_id(tmp_path: Path) -> 
             Delta(
                 id="s1",
                 tool_calls=[
-                    ToolCall(id="", name="write", arguments={"path": "hello.txt", "content": "hi acp"}),
+                    ToolCall(id="", name="write", arguments={"file_path": "hello.txt", "content": "hi acp"}),
                     ToolCall(
                         id="todo-1",
                         name="write_todos",
@@ -866,7 +866,7 @@ def test_prompt_streaming_permissions_plan_and_empty_tool_id(tmp_path: Path) -> 
             Delta(
                 id="s2",
                 tool_calls=[
-                    ToolCall(id="w-2", name="write", arguments={"path": "second.txt", "content": "ok"}),
+                    ToolCall(id="w-2", name="write", arguments={"file_path": "second.txt", "content": "ok"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
                 usage=Usage(input_tokens=150, output_tokens=20),
@@ -1064,14 +1064,14 @@ def test_permission_options_matrix_and_fail_closed(
         [
             Delta(
                 id="m1",
-                tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "f1.txt", "content": "v1"})],
+                tool_calls=[ToolCall(id="w1", name="write", arguments={"file_path": "f1.txt", "content": "v1"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
         [
             Delta(
                 id="m2",
-                tool_calls=[ToolCall(id="w2", name="write", arguments={"path": "f2.txt", "content": "v2"})],
+                tool_calls=[ToolCall(id="w2", name="write", arguments={"file_path": "f2.txt", "content": "v2"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -1216,13 +1216,13 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
             Delta(
                 id="p1",
                 tool_calls=[
-                    ToolCall(id="c1", name="read", arguments={"path": "note.txt"}),
+                    ToolCall(id="c1", name="read", arguments={"file_path": "note.txt"}),
                     ToolCall(
                         id="c-todo",
                         name="write_todos",
                         arguments={"todos": [{"content": "调研模块", "status": "in_progress"}]},
                     ),
-                    ToolCall(id="c2", name="write", arguments={"path": "hack.txt", "content": "bad"}),
+                    ToolCall(id="c2", name="write", arguments={"file_path": "hack.txt", "content": "bad"}),
                     ToolCall(id="c-models", name="list_models", arguments={}),
                     ToolCall(id="c-delegate", name="delegate", arguments={"task": "分析改动"}),
                 ],
@@ -1329,7 +1329,7 @@ def test_cancel_aborts_long_shell_command_and_blocked_permission(tmp_path: Path)
             [
                 Delta(
                     id="perm1",
-                    tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "x.txt", "content": "x"})],
+                    tool_calls=[ToolCall(id="w1", name="write", arguments={"file_path": "x.txt", "content": "x"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ]
@@ -1414,7 +1414,7 @@ def test_mid_turn_config_change_rejected_while_turn_active(tmp_path: Path) -> No
             [
                 Delta(
                     id="c1",
-                    tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "ok.txt", "content": "v"})],
+                    tool_calls=[ToolCall(id="w1", name="write", arguments={"file_path": "ok.txt", "content": "v"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1519,7 +1519,7 @@ def test_session_lifecycle_list_load_resume_delete_and_cold_approval(tmp_path: P
             [
                 Delta(
                     id="m3",
-                    tool_calls=[ToolCall(id="w-cold", name="write", arguments={"path": "cold.txt", "content": "x"})],
+                    tool_calls=[ToolCall(id="w-cold", name="write", arguments={"file_path": "cold.txt", "content": "x"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1800,7 +1800,7 @@ def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> Non
     parent_id = tracer.current_tool_call_id(parent_call)
 
     # 子会话里的新调用获得独立 ID。
-    child_read = ToolCall(id="child-r1", name="read", arguments={"path": "a.py"})
+    child_read = ToolCall(id="child-r1", name="read", arguments={"file_path": "a.py"})
     child_id = tracer.current_tool_call_id(child_read)
     assert child_id != parent_id
     assert "-sub" in child_id
@@ -1870,8 +1870,8 @@ def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachment
                 role=Role.ASSISTANT,
                 content="",
                 tool_calls=[
-                    ToolCall(id="", name="read", arguments={"path": "a.txt"}),
-                    ToolCall(id="", name="read", arguments={"path": "b.txt"}),
+                    ToolCall(id="", name="read", arguments={"file_path": "a.txt"}),
+                    ToolCall(id="", name="read", arguments={"file_path": "b.txt"}),
                     ToolCall(id="", name="delegate", arguments={"task": "分析"}),
                     ToolCall(id="", name="delegate", arguments={"task": "修订", "agent": "agent_editor"}),
                     ToolCall(id="legacy", name="subagent", arguments={"task": "旧分析", "read_only": True}),
@@ -2418,7 +2418,7 @@ def test_close_timeout_silences_late_tracer_updates_and_returns_cancelled(
             [
                 Delta(
                     id="s1",
-                    tool_calls=[ToolCall(id="tc-1", name="write", arguments={"path": "x.txt", "content": "x"})],
+                    tool_calls=[ToolCall(id="tc-1", name="write", arguments={"file_path": "x.txt", "content": "x"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ]
@@ -2477,24 +2477,23 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
     )
 
     scripts = [
-        # 第 1 轮（默认 auto_edits）：write + edit + get_skill 免弹窗；越界 write 仍受 PathPolicy 阻断；run_shell 仍弹窗
+        # 第 1 轮（默认 auto_edits）：write + edit + get_skill 免弹窗；向运行目录 write 仍受 PathPolicy 阻断；run_shell 仍弹窗
         [
             Delta(
                 id="r1-1",
                 tool_calls=[
-                    ToolCall(id="w1", name="write", arguments={"path": "created.txt", "content": "ok"}),
+                    ToolCall(id="w1", name="write", arguments={"file_path": "created.txt", "content": "ok"}),
                     ToolCall(
                         id="e1",
                         name="edit",
                         arguments={
-                            "path": "edit_me.txt",
+                            "file_path": "edit_me.txt",
                             "old_string": "alpha",
                             "new_string": "beta",
-                            "expected_version": sha256(b"alpha\n").hexdigest(),
                         },
                     ),
                     ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
-                    ToolCall(id="esc1", name="write", arguments={"path": "../escape.txt", "content": "bad"}),
+                    ToolCall(id="esc1", name="write", arguments={"file_path": ".vnag/escape.txt", "content": "bad"}),
                     ToolCall(id="sh1", name="run_shell", arguments={"command": "echo hi"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -2507,7 +2506,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                 id="r2-1",
                 tool_calls=[
                     ToolCall(id="sk2", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
-                    ToolCall(id="w2", name="write", arguments={"path": "denied.txt", "content": "no"}),
+                    ToolCall(id="w2", name="write", arguments={"file_path": "denied.txt", "content": "no"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -2518,7 +2517,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
             Delta(
                 id="r3-1",
                 tool_calls=[
-                    ToolCall(id="w3", name="write", arguments={"path": "still_denied.txt", "content": "no"}),
+                    ToolCall(id="w3", name="write", arguments={"file_path": "still_denied.txt", "content": "no"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -2534,10 +2533,9 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                         id="e4",
                         name="edit",
                         arguments={
-                            "path": "edit_me.txt",
+                            "file_path": "edit_me.txt",
                             "old_string": "beta",
                             "new_string": "gamma",
-                            "expected_version": sha256(b"beta\n").hexdigest(),
                         },
                     ),
                 ],
@@ -2550,7 +2548,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
             Delta(
                 id="r5-1",
                 tool_calls=[
-                    ToolCall(id="w5", name="write", arguments={"path": "full_auto_denied.txt", "content": "no"}),
+                    ToolCall(id="w5", name="write", arguments={"file_path": "full_auto_denied.txt", "content": "no"}),
                     ToolCall(
                         id="sh5",
                         name="run_shell",
@@ -2567,7 +2565,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
                 id="r6-1",
                 tool_calls=[
                     ToolCall(id="sk6", name="get_skill", arguments={"skill_name": "perm-demo-skill"}),
-                    ToolCall(id="w6", name="write", arguments={"path": "plan_blocked.txt", "content": "no"}),
+                    ToolCall(id="w6", name="write", arguments={"file_path": "plan_blocked.txt", "content": "no"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -2589,14 +2587,14 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(tmp_path: Path) 
         opts = {opt["id"]: opt for opt in new_res["configOptions"]}
         assert opts["permission"]["currentValue"] == "auto_edits"
 
-        # 第 1 轮：仅 run_shell 触发 1 次审批；write/edit/get_skill 全部免弹窗成功；../escape.txt 被 PathPolicy 拦截
+        # 第 1 轮：仅 run_shell 触发 1 次审批；write/edit/get_skill 全部免弹窗成功；.vnag/escape.txt 被 PathPolicy 拦截
         r1 = harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "/ask-all 第一轮"}]})
         assert r1["stopReason"] == "end_turn"
         assert gw.requests[0].messages[-1].content == "/ask-all 第一轮"
         assert "# 技能: ask-all" in gw.requests[0].messages[1].content
         assert (workspace / "created.txt").read_text(encoding="utf-8") == "ok"
         assert (workspace / "edit_me.txt").read_text(encoding="utf-8") == "beta\n"
-        assert not (tmp_path / "escape.txt").exists()
+        assert not (workspace / ".vnag/escape.txt").exists()
         assert len(harness.permission_requests) == 1
         assert harness.permission_requests[0]["toolCall"]["kind"] == "execute"
         r1_results = {r.id: r for r in gw.requests[1].messages[-1].tool_results}
@@ -2997,7 +2995,7 @@ def test_acp_prompt_terminal_states_keep_partial_history(
     match case:
         case "iteration":
             (tmp_path / "example.txt").write_text("合成数据", encoding="utf-8")
-            terminal = _call_delta("once", "read", path="example.txt")
+            terminal = _call_delta("once", "read", file_path="example.txt")
         case "length":
             terminal = Delta(id="reply", finish_reason=FinishReason.LENGTH)
         case "error_event":
@@ -3046,7 +3044,7 @@ def test_acp_legacy_replay_closes_only_matched_cards_and_limits_output(tmp_path:
             ),
             Message(role=Role.ASSISTANT, tool_calls=[
                 ToolCall(id="write-a", name="apply_patch", arguments={
-                    "patch": "*** Update File: a.txt\n*** Move to: b.txt\n*** Update File: a.txt\n",
+                    "input": "*** Update File: a.txt\n*** Move to: b.txt\n*** Update File: a.txt\n",
                 }),
                 ToolCall(id="check-b", name="run_shell", arguments={"command": "python -m pytest -q"}),
             ]),
@@ -3109,8 +3107,8 @@ def test_acp_permission_grant_arriving_after_cancel_does_not_apply_to_next_promp
 
     monkeypatch.setattr(AcpSession, "_commit_permission_decision", pause_decision)
     engine, gateway, _ = _build_engine(tmp_path, scripts_a=[
-        [_call_delta("before-cancel", "write", path="first.txt", content="不得写入")],
-        [_call_delta("next-turn", "write", path="second.txt", content="未经确认")],
+        [_call_delta("before-cancel", "write", file_path="first.txt", content="不得写入")],
+        [_call_delta("next-turn", "write", file_path="second.txt", content="未经确认")],
     ])
     with closing(engine), closing(_AcpTestHarness(engine, permission_mode="ask")) as harness:
         sid = _new_config_session(harness, tmp_path)
@@ -3309,7 +3307,7 @@ def test_acp_notifications_cancel_only_matching_inflight_prompt(tmp_path: Path) 
     engine, gateway, _ = _build_engine(
         tmp_path,
         scripts_a=[
-            [_call_delta("hold-write", "write", path="hold.txt", content="不得写入")],
+            [_call_delta("hold-write", "write", file_path="hold.txt", content="不得写入")],
             [Delta(id="next", content="下一轮", finish_reason=FinishReason.STOP)],
         ],
     )
@@ -3388,7 +3386,7 @@ def test_acp_permission_error_reply_is_fail_closed_and_next_prompt_works(tmp_pat
     engine, gateway, _ = _build_engine(
         tmp_path,
         scripts_a=[
-            [_call_delta("deny-write", "write", path="denied.txt", content="不得写入")],
+            [_call_delta("deny-write", "write", file_path="denied.txt", content="不得写入")],
             [Delta(id="after-deny", content="已拒绝", finish_reason=FinishReason.STOP)],
             [Delta(id="next", content="下一轮", finish_reason=FinishReason.STOP)],
         ],
@@ -3419,7 +3417,7 @@ def test_acp_eof_cancels_blocked_prompt_and_releases_session(tmp_path: Path) -> 
     perm_seen = threading.Event()
     engine, _, _ = _build_engine(
         tmp_path,
-        scripts_a=[[_call_delta("eof-write", "write", path="eof.txt", content="不得写入")]],
+        scripts_a=[[_call_delta("eof-write", "write", file_path="eof.txt", content="不得写入")]],
     )
     harness = _AcpTestHarness(engine, permission_mode="ask")
     harness.on_permission = lambda _params: perm_seen.set()
@@ -3706,7 +3704,7 @@ def test_acp_plan_mode_persists_across_cold_reload_and_restores_guard(tmp_path: 
             Delta(
                 id="a2-tc",
                 tool_calls=[
-                    ToolCall(id="w-blocked", name="write", arguments={"path": "plan_blocked.txt", "content": "nope"}),
+                    ToolCall(id="w-blocked", name="write", arguments={"file_path": "plan_blocked.txt", "content": "nope"}),
                     ToolCall(id="d-blocked", name="delegate", arguments={"task": "子任务"}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -3716,7 +3714,7 @@ def test_acp_plan_mode_persists_across_cold_reload_and_restores_guard(tmp_path: 
         [
             Delta(
                 id="a3-tc",
-                tool_calls=[ToolCall(id="w-ok", name="write", arguments={"path": "after_exit.txt", "content": "ok"})],
+                tool_calls=[ToolCall(id="w-ok", name="write", arguments={"file_path": "after_exit.txt", "content": "ok"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3726,7 +3724,7 @@ def test_acp_plan_mode_persists_across_cold_reload_and_restores_guard(tmp_path: 
         [
             Delta(
                 id="b2-tc",
-                tool_calls=[ToolCall(id="w-b2", name="write", arguments={"path": "pre_plan.txt", "content": "nope"})],
+                tool_calls=[ToolCall(id="w-b2", name="write", arguments={"file_path": "pre_plan.txt", "content": "nope"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3737,7 +3735,7 @@ def test_acp_plan_mode_persists_across_cold_reload_and_restores_guard(tmp_path: 
         [
             Delta(
                 id="c3-tc",
-                tool_calls=[ToolCall(id="w-c3", name="write", arguments={"path": "compacted_plan.txt", "content": "nope"})],
+                tool_calls=[ToolCall(id="w-c3", name="write", arguments={"file_path": "compacted_plan.txt", "content": "nope"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3928,7 +3926,7 @@ def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_pat
         [
             Delta(
                 id="d1-tc",
-                tool_calls=[ToolCall(id="dw1", name="write", arguments={"path": "d1.txt", "content": "one"})],
+                tool_calls=[ToolCall(id="dw1", name="write", arguments={"file_path": "d1.txt", "content": "one"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3936,7 +3934,7 @@ def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_pat
         [
             Delta(
                 id="d2-tc",
-                tool_calls=[ToolCall(id="dw2", name="write", arguments={"path": "d2.txt", "content": "two"})],
+                tool_calls=[ToolCall(id="dw2", name="write", arguments={"file_path": "d2.txt", "content": "two"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3944,7 +3942,7 @@ def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_pat
         [
             Delta(
                 id="d3-tc",
-                tool_calls=[ToolCall(id="dw3", name="write", arguments={"path": "d3.txt", "content": "three"})],
+                tool_calls=[ToolCall(id="dw3", name="write", arguments={"file_path": "d3.txt", "content": "three"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3954,7 +3952,7 @@ def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_pat
         [
             Delta(
                 id="p2-tc",
-                tool_calls=[ToolCall(id="pw1", name="write", arguments={"path": "blocked1.txt", "content": "no"})],
+                tool_calls=[ToolCall(id="pw1", name="write", arguments={"file_path": "blocked1.txt", "content": "no"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -3962,7 +3960,7 @@ def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_pat
         [
             Delta(
                 id="p3-tc",
-                tool_calls=[ToolCall(id="pw2", name="write", arguments={"path": "blocked2.txt", "content": "no"})],
+                tool_calls=[ToolCall(id="pw2", name="write", arguments={"file_path": "blocked2.txt", "content": "no"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -4035,6 +4033,69 @@ def test_acp_custom_profile_quoting_plan_suffix_restores_mode_accurately(tmp_pat
         harness.request("session/close", {"sessionId": sid_empty_plan})
         resumed_empty_plan = harness.request("session/resume", {"sessionId": sid_empty_plan, "cwd": str(workspace), "mcpServers": []})
         assert {opt["id"]: opt["currentValue"] for opt in resumed_empty_plan["configOptions"]}["mode"] == "plan"
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_load_replays_stopped_patch_as_failed(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    engine, _, _ = _build_engine(tmp_path)
+    harness = _AcpTestHarness(engine)
+    try:
+        profile = engine.get_profile(DEFAULT_PROFILE_NAME)
+        assert profile is not None
+        agent = engine.create_agent(profile, save=True, path_policy=PathPolicy(cwd=workspace, home_dir=engine.home_dir))
+        call = ToolCall(id="patch", name="apply_patch", arguments={"input": "*** Begin Patch\n*** End Patch"})
+        result = ToolResult(id=call.id, name=call.name, content="Patch stopped after 1 of 2 operations.")
+        agent.messages.extend([
+            Message(role=Role.USER, content="修改文件"),
+            Message(role=Role.ASSISTANT, tool_calls=[call]),
+            Message(role=Role.USER, tool_results=[result]),
+        ])
+        agent.save_session()
+        session_id = agent.id
+        assert engine.release_agent(session_id)
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        harness.request("session/load", {"sessionId": session_id, "cwd": str(workspace), "mcpServers": []})
+        updates = [frame["update"] for frame in harness.updates]
+        assert [u["status"] for u in updates if u["sessionUpdate"] == "tool_call_update"] == ["failed"]
+    finally:
+        harness.close()
+        engine.close()
+
+
+def test_acp_file_escalation_is_always_one_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setattr("vnag.policy._temporary_roots", lambda: ())
+    calls: list[ToolCall] = []
+    for index in range(4):
+        args = {"file_path": str(tmp_path / f"outside-{index}"), "content": str(index)}
+        if index != 1:
+            args.update(sandbox_permissions="danger-full-access", justification="导出文件")
+        calls.append(ToolCall(id=f"write-{index}", name="write", arguments=args))
+    engine, gateway, _ = _build_engine(tmp_path, scripts_a=[
+        [Delta(id="m1", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)],
+        [Delta(id="m2", content="done", finish_reason=FinishReason.STOP)],
+    ])
+    harness = _AcpTestHarness(engine, permission_mode="auto_edits")
+    replies = iter(["allow_once", "allow_always", "reject_once"])
+    harness.on_permission = lambda _p: {"outcome": {"outcome": "selected", "optionId": next(replies)}}
+    try:
+        harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
+        harness.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "导出"}]})
+        assert len(harness.permission_requests) == 3
+        for request in harness.permission_requests:
+            assert [option["optionId"] for option in request["options"]] == ["allow_once", "reject_once"]
+            assert "danger-full-access" in request["toolCall"]["title"]
+            assert "导出文件" in request["toolCall"]["title"]
+        results = gateway.requests[-1].messages[-1].tool_results
+        assert [result.is_error for result in results] == [False, True, True, True]
+        assert (tmp_path / "outside-0").read_bytes() == b"0"
+        assert not any((tmp_path / f"outside-{index}").exists() for index in (1, 2, 3))
     finally:
         harness.close()
         engine.close()

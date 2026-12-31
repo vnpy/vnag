@@ -51,6 +51,7 @@ class ApproveModal(ModalScreen[ApproveDecision]):
         summary: str,
         input_preview: str,
         is_diff: bool = False,
+        single_use: bool = False,
     ) -> None:
         """初始化工具审批弹窗内容。"""
         super().__init__()
@@ -58,6 +59,7 @@ class ApproveModal(ModalScreen[ApproveDecision]):
         self._summary: str = summary
         self._input_preview: str = input_preview
         self._is_diff: bool = is_diff
+        self._single_use = single_use
 
     def compose(self) -> ComposeResult:
         """构建工具审批弹窗布局。"""
@@ -76,13 +78,15 @@ class ApproveModal(ModalScreen[ApproveDecision]):
 
             with Horizontal(classes="modal-actions"):
                 yield Button("允许本次 (Y)", id="btn-allow-once", variant="primary")
-                yield Button("本会话始终允许 (A)", id="btn-allow-always", variant="success")
+                if not self._single_use:
+                    yield Button("本会话始终允许 (A)", id="btn-allow-always", variant="success")
                 yield Button("拒绝 (N/Esc)", id="btn-deny", variant="warning")
-                yield Button("始终拒绝 (D)", id="btn-deny-always", variant="error")
+                if not self._single_use:
+                    yield Button("始终拒绝 (D)", id="btn-deny-always", variant="error")
 
     def on_mount(self) -> None:
-        """默认聚焦允许本次按钮，方便键盘直接确认或 Esc 拒绝。"""
-        self.query_one("#btn-allow-once", Button).focus()
+        """扩大权限时默认聚焦拒绝按钮。"""
+        self.query_one("#btn-deny" if self._single_use else "#btn-allow-once", Button).focus()
 
     def action_allow_once(self) -> None:
         """快捷键允许本次执行。"""
@@ -90,7 +94,8 @@ class ApproveModal(ModalScreen[ApproveDecision]):
 
     def action_allow_always(self) -> None:
         """快捷键本会话始终允许该工具。"""
-        self.dismiss("allow_always")
+        if not self._single_use:
+            self.dismiss("allow_always")
 
     def action_deny(self) -> None:
         """快捷键拒绝本次执行。"""
@@ -98,7 +103,8 @@ class ApproveModal(ModalScreen[ApproveDecision]):
 
     def action_deny_always(self) -> None:
         """快捷键本会话始终拒绝该工具。"""
-        self.dismiss("deny_always")
+        if not self._single_use:
+            self.dismiss("deny_always")
 
     @on(Button.Pressed)
     def _on_button_pressed(self, event: Button.Pressed) -> None:

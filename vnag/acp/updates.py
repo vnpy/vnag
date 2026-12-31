@@ -18,11 +18,12 @@ from ..agent import TaskAgent
 from ..constant import Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..host.preview import (
-    PATCH_PATH_PATTERN,
     SUBAGENT_PROGRESS_LABELS,
     format_preview_value,
+    patch_paths,
     sanitize_tool_mapping,
     shell_status,
+    tool_failed,
 )
 from ..object import Delta, Message, Request, SubagentProgress, ToolCall, ToolResult, Usage
 from ..subagent import get_active_subagent_context
@@ -81,17 +82,17 @@ def extract_tool_locations(
     paths: list[str] = []
 
     if tool_name == "apply_patch":
-        patch_text: Any = arguments.get("patch")
+        patch_text: Any = arguments.get("input", arguments.get("patch"))
         if isinstance(patch_text, str):
-            for match in PATCH_PATH_PATTERN.finditer(patch_text):
-                if resolved := _resolve_display_path(match.group(1), cwd):
+            for path in patch_paths(patch_text):
+                if resolved := _resolve_display_path(path, cwd):
                     paths.append(resolved)
     elif tool_name == "run_shell":
         target_cwd: Any = arguments.get("cwd")
         if resolved := _resolve_display_path(target_cwd or ".", cwd):
             paths.append(resolved)
     else:
-        for key in ("path", "file_path"):
+        for key in ("file_path", "path"):
             if resolved := _resolve_display_path(arguments.get(key), cwd):
                 paths.append(resolved)
                 break
@@ -113,12 +114,12 @@ def describe_tool_call(
             scope: str = _preview_text(arguments.get("cwd") or cwd.name or ".")
             return f"执行命令 (cwd={scope}): {command} [副作用: 进程执行/工作区变更]"
         case "write":
-            target: str = _preview_text(arguments.get("path", ""))
+            target: str = _preview_text(arguments.get("file_path", arguments.get("path", "")))
             content: Any = arguments.get("content")
             size_hint: str = f" ({len(content)} 字符)" if isinstance(content, str) else ""
             return f"写入文件: {target}{size_hint} [副作用: 创建或覆盖工作区文件]"
         case "edit":
-            target = _preview_text(arguments.get("path", ""))
+            target = _preview_text(arguments.get("file_path", arguments.get("path", "")))
             return f"编辑文件: {target} [副作用: 局部修改工作区文件]"
         case "apply_patch":
             locations: list[dict[str, Any]] = extract_tool_locations(tool_name, arguments, cwd=cwd)
@@ -127,7 +128,7 @@ def describe_tool_call(
             file_desc: str = ", ".join(names) + suffix if names else "补丁内容"
             return f"应用补丁: {file_desc} [副作用: 增删改工作区文件]"
         case "read" | "read_image":
-            return f"读取文件: {_preview_text(arguments.get('path', ''))}"
+            return f"读取文件: {_preview_text(arguments.get('file_path', arguments.get('path', '')))}"
         case "glob":
             return f"查找文件: {_preview_text(arguments.get('pattern', ''))}"
         case "grep":
@@ -288,7 +289,7 @@ class RecoverySummary:
 
         for result in message.tool_results:
             matched = pop_matching_tool_call(self._pending, result)
-            if result.is_error:
+            if tool_failed(result):
                 self._errors.append(f"{result.name}: {_preview_text(result.content, max_len=100)}")
             elif matched is not None:
                 self._record_success(matched[1], result)
@@ -513,7 +514,7 @@ class AcpTurnTracer(LogTracer):
         self._safe_emit({
             "sessionUpdate": "tool_call_update",
             "toolCallId": acp_id,
-            "status": "failed" if result.is_error else "completed",
+            "status": "failed" if tool_failed(result) else "completed",
             "content": [{"type": "content", "content": {"type": "text", "text": output_text}}],
         })
 
@@ -571,10 +572,10 @@ def _resolve_display_path(raw: Any, cwd: Path) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
 
-    candidate: Path = Path(raw.strip())
-    if not candidate.is_absolute():
-        candidate = cwd / candidate
-    return str(candidate.resolve(strict=False))
+    candidate = Path(raw)
+    if candidate.parts and candidate.parts[0] == "~":
+        candidate = candidate.expanduser()
+    return str((cwd / candidate).resolve(strict=False))
 
 
 def _preview_text(value: Any, *, max_len: int = _MAX_TITLE_PREVIEW_CHARS) -> str:

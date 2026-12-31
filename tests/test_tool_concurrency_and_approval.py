@@ -373,12 +373,12 @@ def test_concurrent_wave_propagates_home_dir_and_path_policy_contextvars(
                 Delta(
                     id="ctx-1",
                     tool_calls=[
-                        ToolCall(id="f1", name="read", arguments={"path": "a.txt"}),
-                        ToolCall(id="f2", name="read", arguments={"path": "b.txt"}),
+                        ToolCall(id="f1", name="read", arguments={"file_path": "a.txt"}),
+                        ToolCall(id="f2", name="read", arguments={"file_path": "b.txt"}),
                         ToolCall(
                             id="f3",
                             name="read",
-                            arguments={"path": str(outside / "secret.txt")},
+                            arguments={"file_path": str(outside / "secret.txt")},
                         ),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -402,8 +402,7 @@ def test_concurrent_wave_propagates_home_dir_and_path_policy_contextvars(
     res1: list[ToolResult] = gw1.requests[1].messages[-1].tool_results
     assert res1[0].is_error is False and "1: alpha" in res1[0].content
     assert res1[1].is_error is False and "1: beta" in res1[1].content
-    assert res1[2].is_error is True
-    assert "路径访问被拒绝" in res1[2].content
+    assert not res1[2].is_error and "1: outside-secret" in res1[2].content
 
     # 场景 2：调用方外层 use_home_dir + use_path_policy 通过 copy_context() 透传到工作线程
     outer_policy: PathPolicy = PathPolicy(cwd=workspace, home_dir=outer_home)

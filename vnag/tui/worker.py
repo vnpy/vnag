@@ -16,11 +16,14 @@ from ..host.bootstrap import (
     is_workspace_edit_tool_call,
 )
 from ..host.preview import (
-    PATCH_PATH_PATTERN,
     SUBAGENT_PROGRESS_LABELS,
+    escalation_summary,
     format_preview_value,
+    patch_paths,
+    patch_stopped,
     sanitize_tool_mapping,
     shell_status,
+    tool_failed,
 )
 from ..host.tasks import background_approval
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
@@ -81,18 +84,18 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
         case "run_shell":
             return _preview_one_line(arguments.get("command", ""))
         case "read" | "read_image" | "write" | "edit":
-            target: str = _display_path(arguments.get("path", ""), cwd)
+            target: str = _display_path(arguments.get("file_path", arguments.get("path", "")), cwd)
             if tool_name == "write" and isinstance(arguments.get("content"), str):
                 return _preview_one_line(f"{target} ({len(arguments['content'])} 字符)")
             if tool_name == "edit" and arguments.get("replace_all"):
                 return _preview_one_line(f"{target} [全部替换]")
             return _preview_one_line(target)
         case "apply_patch":
-            patch_text: Any = arguments.get("patch")
+            patch_text: Any = arguments.get("input", arguments.get("patch"))
             if isinstance(patch_text, str):
                 files: list[str] = [
-                    _display_path(match.group(1), cwd)
-                    for match in PATCH_PATH_PATTERN.finditer(patch_text)
+                    _display_path(path, cwd)
+                    for path in patch_paths(patch_text)
                 ]
                 if files:
                     unique_files: list[str] = list(dict.fromkeys(files))
@@ -126,7 +129,9 @@ def summarize_tool_call(tool_name: str, arguments: Mapping[str, Any], *, cwd: Pa
 
 
 def summarize_tool_result(tool_name: str, result: ToolResult) -> str:
-    """在 Shell 工具卡片中显示退出码、终止信号或中止原因。"""
+    """显示补丁中止或命令进程的退出状态。"""
+    if patch_stopped(tool_name, result.content):
+        return "[stopped]"
     status = shell_status(result.content) if tool_name == "run_shell" else ""
     return f"[{status}]" if status else ""
 
@@ -169,7 +174,7 @@ def _format_special_tool_input(tool_name: str, args: Mapping[str, Any], *, cwd: 
         return f"$ {command}" if not scope else f"[{scope}] $ {command}"
 
     if tool_name == "write":
-        raw_path: Any = args.get("path", "")
+        raw_path: Any = args.get("file_path", args.get("path", ""))
         content: Any = args.get("content", "")
         if not isinstance(raw_path, str) or not isinstance(content, str | None):
             return None
@@ -419,7 +424,7 @@ class TuiTurnTracer(LogTracer):
                 name=result.name,
                 summary_suffix=summarize_tool_result(result.name, result),
                 output_preview=format_tool_card_output(result),
-                success=not result.is_error,
+                success=not tool_failed(result),
                 elapsed_seconds=elapsed,
             )
         )
@@ -485,7 +490,7 @@ class InteractionGate:
         self._turn_id: int = 0
         self._approved_tools: set[str] = set()
         self._denied_tools: set[str] = set()
-        self._pending_approves: dict[str, Future[bool]] = {}
+        self._pending_approves: dict[str, tuple[Future[bool], bool]] = {}
         self._pending_asks: dict[str, Future[str]] = {}
 
     @property
@@ -519,7 +524,9 @@ class InteractionGate:
             denied_tools = frozenset(self._denied_tools)
         return background_approval(agent, permission_mode=mode, cwd=self._cwd, denied_tools=denied_tools)
 
-    def create_approve_callback(self, agent: TaskAgent) -> Callable[[ToolCall], bool]:
+    def create_approve_callback(
+        self, agent: TaskAgent, *, escalation: bool = False,
+    ) -> Callable[[ToolCall], bool]:
         """构造绑定到指定会话引擎的同步 `TaskAgent.approve` 回调。"""
         def _approve(tool_call: ToolCall) -> bool:
             is_read_only: bool = is_read_only_tool_call(agent.engine, tool_call)
@@ -549,14 +556,14 @@ class InteractionGate:
                 )
                 if decision == "deny":
                     return False
-                if decision == "allow":
+                if decision == "allow" and not escalation:
                     return True
 
                 self._seq += 1
                 request_id: str = f"approve-{self._seq}"
                 turn_id: int = self._turn_id
                 future: Future[bool] = Future()
-                self._pending_approves[request_id] = future
+                self._pending_approves[request_id] = (future, escalation)
 
             try:
                 summary: str = summarize_tool_call(
@@ -570,9 +577,10 @@ class InteractionGate:
                         turn_id=turn_id,
                         request_id=request_id,
                         tool_name=tool_call.name,
-                        summary=summary,
+                        summary=escalation_summary(tool_call, summary) if escalation else summary,
                         input_preview=input_preview,
                         is_diff=is_diff,
+                        single_use=escalation,
                     )
                 )
                 return future.result()
@@ -620,10 +628,15 @@ class InteractionGate:
         """
         allow: bool = decision in ("allow_once", "allow_always")
         with self._lock:
-            future: Future[bool] | None = self._pending_approves.pop(request_id, None)
-            if future is None or future.done() or self._cancelled:
+            pending = self._pending_approves.pop(request_id, None)
+            if pending is None or self._cancelled:
                 return False
-            if decision == "allow_always":
+            future, single_use = pending
+            if future.done():
+                return False
+            if single_use:
+                allow = decision == "allow_once" and self.permission_mode != "read_only"
+            elif decision == "allow_always":
                 self._approved_tools.add(tool_name)
             elif decision == "deny_always":
                 self._denied_tools.add(tool_name)
@@ -645,7 +658,7 @@ class InteractionGate:
         """置位取消标志并以拒绝/空串结算全部挂起 Future，唤醒阻塞在交互弹窗上的工具线程。"""
         with self._lock:
             self._cancelled = True
-            approves: list[Future[bool]] = list(self._pending_approves.values())
+            approves: list[Future[bool]] = [future for future, _ in self._pending_approves.values()]
             asks: list[Future[str]] = list(self._pending_asks.values())
             self._pending_approves.clear()
             self._pending_asks.clear()
@@ -1072,7 +1085,7 @@ def _build_raw_tool_diff(tool_call: ToolCall, *, cwd: Path) -> str | None:
     if tool_call.name == "edit":
         old_str: Any = args.get("old_string")
         new_str: Any = args.get("new_string")
-        raw_path: Any = args.get("path", "file")
+        raw_path: Any = args.get("file_path", args.get("path", "file"))
         if isinstance(old_str, str) and isinstance(new_str, str) and isinstance(raw_path, str):
             target: str = _display_path(raw_path, cwd) or "file"
             diff_lines: list[str] = list(
@@ -1091,7 +1104,7 @@ def _build_raw_tool_diff(tool_call: ToolCall, *, cwd: Path) -> str | None:
         return None
 
     if tool_call.name == "apply_patch":
-        patch_text: Any = args.get("patch")
+        patch_text: Any = args.get("input", args.get("patch"))
         if isinstance(patch_text, str) and patch_text.strip():
             return patch_text
 

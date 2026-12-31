@@ -14,6 +14,7 @@ from ..agent import TaskAgent
 from ..compaction import is_internal_user_message
 from ..constant import Role
 from ..gateway import redact_diagnostic_text
+from ..host.preview import tool_failed
 from ..object import Session, ToolCall, ToolResult
 from ..utility import write_text_atomic
 from .worker import (
@@ -511,7 +512,7 @@ def _attach_tool_result(
         summary=summary,
         input_preview=old_item.input_preview,
         output_preview=format_tool_card_output(result),
-        status="failed" if result.is_error else "completed",
+        status="failed" if tool_failed(result) else "completed",
         is_diff=old_item.is_diff,
         diff_stats=old_item.diff_stats,
     )

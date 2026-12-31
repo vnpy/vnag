@@ -58,23 +58,29 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 ## 原理
 
-### 路径层：`PathPolicy.resolve()` 的 6 步
+### 文本文件的读写权限
 
-```{literalinclude} ../../../vnag/policy.py
-:language: python
-:pyobject: PathPolicy.resolve
-```
+`read`、`write`、`edit` 和 `apply_patch` 使用 `PathPolicy.resolve_file()`。相对路径从会话的 `cwd` 起算。**三个模式均可读取工作区外的普通文本文件**。写入权限由宿主创建 `PathPolicy` 时指定。
 
-1. 展开 `~`，相对路径锚定到 `cwd`，再用 `realpath` 解析符号链接与 Windows junction，按解析后的真实位置判定。
-2. 路径任意一层名为 `connect_*.json` 一律拒绝，解析前后各查一次，防止用符号链接改名绕过。
-3. 写入 `.git/hooks` 一律拒绝，防止植入 Git 钩子。
-4. 当前会话的溢写目录只读放行（第 7 章）。这一步必须在第 5 步之前，因为溢写目录本身位于受保护的运行目录内。
-5. 用户的 `~/.vnag/`、工作区下的 `.vnag/`、引擎的 `home_dir` 一律拒绝，显式白名单也无法覆盖。
-6. 写入必须落在 `cwd` 内；读取可以落在 `cwd` 或构造时传入的 `read_allowlist` 内。
+| `sandbox_mode` | 允许写入的范围 |
+|---|---|
+| `read-only` | 禁止写入 |
+| `workspace-write`（默认） | 工作区、系统临时目录和 `additional_writable_roots` 中授权的目录 |
+| `danger-full-access` | 不限制写入根目录，仍受操作系统权限和下述保护约束 |
 
-在这 6 步之前，`_validate_raw_path()` 已经在接触文件系统前拦截了空路径、NUL 字节、UNC 共享路径、NTFS 备用数据流和 `CON`、`NUL` 等 Windows 保留设备名。
+额外写入目录须为已存在的绝对物理目录。例如 `PathPolicy(cwd=project, additional_writable_roots=(output.resolve(),))`。工作区内的 `.git/hooks` 也在默认写入范围内。对不受信任的任务，请使用只读模式或要求逐次审批。
 
-内置的 `read`、`write`、`edit`、`apply_patch`、`glob`、`grep`、`read_image` 都经过这道检查。`run_shell` 只校验命令的工作目录，子进程自身访问什么文件不在沙箱内，因此它在审批层被当作高风险工具。
+凭据文件 `connect_*.json`、用户和工作区的 `.vnag/`、引擎运行目录与额外禁用目录受保护。当前会话的溢写目录只读。禁止借工作区内的符号链接或 Windows junction 越界。补丁提交前会重新解析实际路径。工作区内的末级悬空链接指向区内缺失文件时，写入会将链接本身替换为普通文件。
+
+### 一次性扩大文件写入范围
+
+注册的 `write`、`edit` 和 `apply_patch` 可以用 `sandbox_permissions` 指定 `workspace-write` 或 `danger-full-access`。扩大范围时还要用 `justification` 说明本次需要访问哪些文件及原因。TUI 和 ACP 单独请求一次确认，用户同意后只对这一条工具调用生效，结束时恢复原策略。`auto_edits` 和工具级长期授权都不能代替这次确认。
+
+自定义宿主可以为 `agent.approve_file_escalation` 设置同步回调。回调收到 `ToolCall` 副本，只有明确返回 `True` 才能扩大范围。无头运行或未接入该回调时，扩大范围的请求会被拒绝。凭据、运行目录以及越界链接的限制始终有效。
+
+### 其他路径检查
+
+`glob`、`grep`、`read_image` 与命令工作目录使用 `PathPolicy.resolve()`，其读取范围限于工作区、`read_allowlist` 和本会话溢写目录。这个接口仍禁止写入 `.git/hooks`。它与文本工具的 `resolve_file()` 有不同的授权范围。自定义审批回调需按工具选择对应接口。`run_shell` 的子进程自身访问什么文件不受这两种路径检查限制。
 
 引擎级策略在 `AgentEngine(..., path_policy=...)` 传入，会话级策略在 `create_agent(..., path_policy=...)` 传入。都没传时，`resolve_path_policy()` 用当前进程目录构造一个默认策略。
 
@@ -90,7 +96,7 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 工具被分成三类（`vnag.host.bootstrap.is_read_only_tool_call` 与 `is_workspace_edit_tool_call`）：
 
 - **只读工具**：CLI、TUI 和 ACP 按实际目标的 `read_only=True` 声明放行，例如 `list_models` 和 `delegate` 的自由咨询。固定角色按自身声明审批，各角色的审批记忆彼此独立。这些宿主也把 `write_todos` 和 `get_skill` 归为只读审批。
-- **工作区编辑**：`write`、`edit`、`apply_patch` 这 3 个本地文件工具，且会话的 `PathPolicy` 工作区与宿主当前目录一致。
+- **工作区编辑**：`write`、`edit`、`apply_patch` 这 3 个本地文件工具，且会话的 `PathPolicy` 工作区与宿主当前目录一致。实际写入范围由路径策略决定，默认还包括系统临时目录。
 - **其他写入与执行**：其余全部，例如 `run_shell`、MCP 工具和默认可写的固定角色。
 
 `ask_user` 无论哪一档都直接放行。ACP 的 Plan 模式另有工具白名单。模型发现 `list_models` 可用，自由咨询和固定角色委派都受 Plan 执行限制。
@@ -147,7 +153,7 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 ## 断点观察点
 
-- 在 `PathPolicy.resolve` 第 1 步之后观察 `candidate` 与 `resolved`，尤其是在工作区里建一个指向外部的符号链接时。
+- 在 `PathPolicy.resolve_file` 解析路径之后观察 `candidate` 与 `resolved`，尤其是在工作区里建一个指向外部的符号链接时。
 - 在 Demo 的 `approve` 内观察 `is_read_only`、`is_workspace_edit` 的取值。
 
 ## 对应离线测试

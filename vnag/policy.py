@@ -1,7 +1,7 @@
 """
 文件系统路径安全边界校验、工作区归属判定与四档工具权限纯决策策略。
 
-初读建议先看 PathPolicy.resolve 的 6 步判定，再看上下文解析与四档权限评估。
+文本文件由 resolve_file 执行读写策略，附件、检索和命令目录使用 resolve。
 """
 
 from collections.abc import Collection, Iterator, Sequence
@@ -13,12 +13,14 @@ import os
 from pathlib import Path
 import stat
 import sys
+import tempfile
 from typing import Final, Literal, Self
 
 from .constant import WINDOWS_RESERVED_NAMES
 from .object import ToolError
 from .utility import DEFAULT_HOME_DIR_NAME, get_default_home_dir, resolve_home_dir
 
+FileSandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 PathMode = Literal["read", "write"]
 PermissionMode = Literal["ask", "auto_edits", "read_only", "full_auto"]
 PermissionDecision = Literal["allow", "deny", "ask"]
@@ -48,10 +50,8 @@ class PathPolicy:
     """
     文件系统与本地搜索工具的路径访问边界控制器。
 
-    基于 realpath 解析强制校验路径归属：写入严格限定在 cwd，读取限定在 cwd、
-    显式读取白名单以及当前会话只读 spill_dir；对用户与工作区 `.vnag` 运行目录、
-    引擎 home_dir、connect_*.json 凭据文件、越界符号链接与 Windows junction、
-    UNC/设备路径、NTFS ADS 以及 .git/hooks 写入执行硬拒绝。
+    文本文件默认允许读取工作区外文件，写入限于工作区和系统临时目录。
+    附件、检索与命令目录沿用工作区和显式读取白名单。凭据、运行目录与越界链接始终受保护。
     """
 
     def __init__(
@@ -61,11 +61,21 @@ class PathPolicy:
         spill_dir: str | Path | None = None,
         home_dir: str | Path | None = None,
         read_allowlist: Sequence[str | Path] = (),
+        sandbox_mode: FileSandboxMode = "workspace-write",
+        additional_writable_roots: Sequence[str | Path] = (),
     ) -> None:
         """初始化路径安全策略并规范化全部基准目录。"""
         if isinstance(read_allowlist, str | bytes | Path):
             raise TypeError("read_allowlist 必须为路径序列（如 tuple/list），不能直接传入单个字符串或路径")
 
+        if sandbox_mode not in ("read-only", "workspace-write", "danger-full-access"):
+            raise ValueError(f"不支持的文件沙箱模式: {sandbox_mode}")
+        if isinstance(additional_writable_roots, str | bytes | Path):
+            raise TypeError("additional_writable_roots 必须为路径序列")
+        self._sandbox_mode: FileSandboxMode = sandbox_mode
+        self.additional_writable_roots: Final[tuple[Path, ...]] = _deduplicate_roots(
+            [_writable_root(root) for root in additional_writable_roots]
+        )
         self.cwd: Final[Path] = _coerce_dir_input(cwd, "cwd")
         self._spill_dir: Path | None = _coerce_dir_input(spill_dir, "spill_dir") if spill_dir is not None else None
         self.default_home_dir: Final[Path] = _canonicalize_path(get_default_home_dir())  # 用户默认 ~/.vnag 目录，始终受保护
@@ -81,6 +91,19 @@ class PathPolicy:
         self._denied_roots: tuple[Path, ...] = _deduplicate_roots(denied_candidates)
 
         _check_spill_dir(self._spill_dir, self._denied_roots)  # 防止 spill_dir 覆盖受保护根目录导致白名单越权
+
+    @property
+    def sandbox_mode(self) -> FileSandboxMode:
+        """当前文本写入范围。"""
+        return self._sandbox_mode
+
+    def with_file_access(self, mode: Literal["workspace-write", "danger-full-access"]) -> Self:
+        """为本次已获授权的文件操作复制策略，保留全部禁用目录和溢写边界。"""
+        if mode not in ("workspace-write", "danger-full-access"):
+            raise ValueError(f"不支持的写入模式: {mode}")
+        derived = copy.copy(self)
+        derived._sandbox_mode = mode
+        return derived
 
     @property
     def spill_dir(self) -> Path | None:
@@ -101,6 +124,9 @@ class PathPolicy:
 
         derived: Self = copy.copy(self)
         derived._spill_dir = resolved_spill
+        # 子会话卸载父会话的私有目录后，普通文件读取也不能访问该目录。
+        if self._spill_dir is not None and resolved_spill is None:
+            return derived.with_denied_root(self._spill_dir)
         return derived
 
     def with_denied_root(self, root: str | Path) -> Self:
@@ -133,26 +159,14 @@ class PathPolicy:
         candidate: Path = expanded if expanded.is_absolute() else self.cwd / expanded
         resolved: Path = _canonicalize_path(candidate)
 
-        # 2. 解析前后双检 connect_*.json，防止通过符号链接别名绕过文件名拦截
-        if _contains_connect_credential(candidate) or _contains_connect_credential(resolved):
-            raise PathAccessError(raw, "禁止访问凭据配置文件 connect_*.json")
-
-        # 3. 写入模式下硬拒绝 .git/hooks
+        self._check_protected(candidate, resolved, mode)
         if mode == "write" and (_contains_git_hooks(candidate) or _contains_git_hooks(resolved)):
             raise PathAccessError(raw, "禁止写入 .git/hooks 目录")
 
-        # 4. 须先于第 5 步放行只读 spill_dir（其通常位于受保护运行目录内），且严禁写入
-        if self._spill_dir is not None and _is_within(resolved, self._spill_dir):
-            if mode == "read":
-                return resolved
-            raise PathAccessError(raw, "会话 spill 目录仅允许只读访问，禁止写入")
+        if mode == "read" and self._spill_dir and _is_within(resolved, self._spill_dir):
+            return resolved
 
-        # 5. 硬拒绝 ~/.vnag、工作区 .vnag 与当前引擎 home_dir（不受显式白名单覆盖）
-        for denied_root in self._denied_roots:
-            if _is_within(resolved, denied_root):
-                raise PathAccessError(raw, f"禁止访问运行目录 {denied_root}")
-
-        # 6. 校验是否落在 cwd（或读取模式的显式白名单）内
+        # 其它工具只允许访问工作区和显式只读白名单。
         if mode == "write":
             if _is_within(resolved, self.cwd):
                 return resolved
@@ -161,6 +175,51 @@ class PathPolicy:
         if _is_within(resolved, self.cwd) or any(_is_within(resolved, root) for root in self.read_allowlist):
             return resolved
         raise PathAccessError(raw, f"读取路径越界：目标 {resolved} 不在允许的工作区或只读白名单内")
+
+    def _check_protected(self, candidate: Path, resolved: Path, mode: PathMode) -> None:
+        """解析前后都校验凭据名称，运行目录只开放当前会话的只读溢写文件。"""
+        if _contains_connect_credential(candidate) or _contains_connect_credential(resolved):
+            raise PathAccessError(str(candidate), "禁止访问凭据配置文件 connect_*.json")
+        if self._spill_dir and _is_within(resolved, self._spill_dir):
+            if mode == "read":
+                return
+            raise PathAccessError(str(candidate), "会话 spill 目录仅允许只读访问，禁止写入")
+        for root in self._denied_roots:
+            if _is_within(resolved, root):
+                raise PathAccessError(str(candidate), f"禁止访问运行目录 {root}")
+
+    def file_path(self, path: str | Path) -> Path:
+        """以会话目录为基准展开文本工具路径，保留符号链接拼写供补丁诊断使用。"""
+        if not isinstance(path, str | Path) or not str(path).strip() or "\x00" in str(path):
+            raise PathAccessError(str(path), "file_path must be a non-empty string")
+        if os.name == "nt":
+            _validate_raw_path(str(path))
+        candidate = Path(path)
+        if candidate.parts and candidate.parts[0] == "~":
+            candidate = candidate.expanduser()
+        return self.cwd / candidate
+
+    def resolve_file(self, path: str | Path, mode: PathMode) -> Path:
+        """解析文本文件的实际路径。写入时按本次沙箱模式检查物理目录。"""
+        if mode not in ("read", "write"):
+            raise ValueError(f"不支持的路径访问模式: {mode!r}")
+        candidate = self.file_path(path)
+        resolved = _resolve_file_target(candidate)
+        self._check_protected(candidate, resolved, mode)
+        if _escapes_workspace(candidate, resolved, self.cwd):
+            raise PathAccessError(str(path), "禁止通过越界符号链接或 junction 访问工作区外文件")
+        if mode == "read" or self.sandbox_mode == "danger-full-access":
+            return resolved
+        if self.sandbox_mode == "workspace-write":
+            roots = (self.cwd, *self.additional_writable_roots, *_temporary_roots())
+            if any(_is_within(resolved, root) for root in roots):
+                return resolved
+        raise PathAccessError(
+            str(path),
+            f"[sandbox: file access denied under {self.sandbox_mode} mode]\n"
+            "[sandbox: escalation available — retry this exact operation once with sandbox_permissions "
+            "(the narrowest wider mode that suffices) + justification; the approval prompt asks the user]",
+        )
 
     def is_allowed(self, path: str | Path, mode: PathMode = "read") -> bool:
         """判断路径是否被当前策略放行；被拒绝时返回 False，非法 mode 仍抛出 ValueError。"""
@@ -212,15 +271,24 @@ def ensure_regular_file(
     display_path: str,
     *,
     missing_hint: str = "",
+    operation: str = "",
 ) -> os.stat_result:
     """检查已获准访问的路径是否指向普通文件，返回打开前的文件状态。"""
     try:
         file_stat: os.stat_result = target.stat()
     except FileNotFoundError as exc:
+        if operation == "edit":
+            raise ToolError(
+                f'cannot edit "{display_path}": file changed since it was read — re-read the file, then retry'
+            ) from exc
+        if operation:
+            raise ToolError(f'cannot {operation} "{display_path}": not found') from exc
         raise ToolError(f'文件不存在: "{display_path}"{missing_hint}') from exc
     except OSError as exc:
         raise ToolError(f'无法访问文件 "{display_path}": {exc}') from exc
 
+    if operation and not stat.S_ISREG(file_stat.st_mode):
+        raise ToolError(f'cannot {operation} "{display_path}": not a regular file')
     if stat.S_ISDIR(file_stat.st_mode):
         raise ToolError(f'路径 "{display_path}" 是目录而非文件。')
 
@@ -291,6 +359,58 @@ def _strip_win32_prefix(path_str: str) -> str:
         body: str = path_str[4:]
         return "\\\\" + body[4:] if body.upper().startswith("UNC\\") else body
     return path_str
+
+
+def _resolve_file_target(candidate: Path) -> Path:
+    """用最深的现有父目录拼接缺失段。末级悬空链接由写入直接替换。"""
+    ancestor = candidate
+    while True:
+        try:
+            resolved = ancestor.resolve(strict=True)
+            break
+        except FileNotFoundError:
+            if ancestor.name == ".." or ancestor == ancestor.parent:
+                raise PathAccessError(str(candidate), f'cannot resolve "{candidate}": parent traversal crosses a missing directory') from None
+            ancestor = ancestor.parent
+        except NotADirectoryError as exc:
+            raise PathAccessError(str(candidate), f'cannot resolve "{candidate}": a parent path segment is not a directory') from exc
+
+    if ancestor == candidate:
+        return resolved
+    if not resolved.is_dir():
+        raise PathAccessError(str(candidate), f'cannot resolve "{candidate}": a parent path segment is not a directory')
+    return resolved / candidate.relative_to(ancestor)
+
+
+def _escapes_workspace(candidate: Path, resolved: Path, cwd: Path) -> bool:
+    """允许直接指定外部文件，但不能用工作区内的链接跳出边界。"""
+    if _is_within(resolved, cwd) and not candidate.is_symlink():
+        return False
+
+    # 不能先用 abspath 折叠 “链接/..”，它可能并不指向链接所在目录。
+    for segment in (candidate, *candidate.parents):
+        if segment == cwd:
+            break
+        if not (segment.is_symlink() or segment.is_junction()):
+            continue
+        if _is_within(segment.parent.resolve(), cwd) and not _is_within(segment.resolve(), cwd):
+            return True
+    return False
+
+
+def _writable_root(root: str | Path) -> Path:
+    """额外写入授权必须明确指向已存在的绝对物理目录。"""
+    path = Path(root)
+    if not path.is_absolute() or not path.is_dir() or path.resolve() != path:
+        raise ValueError(f"额外写入目录必须是已存在的绝对物理路径: {path}")
+    return path
+
+
+def _temporary_roots() -> tuple[Path, ...]:
+    platform_temp = Path(tempfile.gettempdir()).resolve()
+    if os.name == "nt" or platform_temp == Path("/tmp"):
+        return (platform_temp,)
+    return platform_temp, Path("/tmp").resolve()
 
 
 def _canonicalize_path(path: Path) -> Path:

@@ -42,13 +42,12 @@ def run_file_tools(manager: LocalManager) -> None:
     """演示文件与代码检索内置工具（限定在当前工作目录下的独立临时子目录，不覆盖用户文件）。"""
     with tempfile.TemporaryDirectory(prefix="_vnag_file_demo_", dir=Path.cwd()) as demo_dir:
         sample_file: str = str(Path(demo_dir) / "sample.txt")
-        arguments = {"path": sample_file, "content": "Hello from local_tool!\nSecond line.\n"}
+        arguments = {"file_path": sample_file, "content": "Hello from local_tool!\nSecond line.\n"}
         print(manager.execute_tool("write", arguments))
-        snapshot = manager.execute_tool("read", {"path": sample_file})
+        snapshot = manager.execute_tool("read", {"file_path": sample_file})
         if not isinstance(snapshot, str):
             raise TypeError("预期 read 返回文本")
         print(f"read: {snapshot}")
-        version = snapshot.split("\n", 2)[1].removeprefix("version: ")
         _run_calls(
             manager,
             (
@@ -57,13 +56,12 @@ def run_file_tools(manager: LocalManager) -> None:
                 (
                     "edit",
                     {
-                        "path": sample_file,
+                        "file_path": sample_file,
                         "old_string": "local_tool",
                         "new_string": "vnag",
-                        "expected_version": version,
                     },
                 ),
-                ("read", {"path": sample_file}),
+                ("read", {"file_path": sample_file}),
             ),
         )
 

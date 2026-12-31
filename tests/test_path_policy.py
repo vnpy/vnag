@@ -475,29 +475,29 @@ def test_engine_path_policy_always_protects_engine_home_dir(
     assert (
         "1: workspace-content"
         in engine_omitted.execute_tool(
-            ToolCall(id="1", name="read", arguments={"path": "ok.txt"})
+            ToolCall(id="1", name="read", arguments={"file_path": "ok.txt"})
         ).content
     )
     assert (
         "1: outside-secret"
         in engine_omitted.execute_tool(
-            ToolCall(id="2", name="read", arguments={"path": str(outside_file)})
+            ToolCall(id="2", name="read", arguments={"file_path": str(outside_file)})
         ).content
     )
     assert (
         "1: spill-ok"
         in engine_omitted.execute_tool(
-            ToolCall(id="3", name="read", arguments={"path": str(spill_file)})
+            ToolCall(id="3", name="read", arguments={"file_path": str(spill_file)})
         ).content
     )
     res_runtime_r = engine_omitted.execute_tool(
-        ToolCall(id="4", name="read", arguments={"path": str(runtime_cfg)})
+        ToolCall(id="4", name="read", arguments={"file_path": str(runtime_cfg)})
     )
     res_runtime_w = engine_omitted.execute_tool(
         ToolCall(
             id="5",
             name="write",
-            arguments={"path": str(runtime_cfg), "content": "pwn"},
+            arguments={"file_path": str(runtime_cfg), "content": "pwn"},
         )
     )
     assert res_runtime_r.is_error is True
@@ -513,13 +513,13 @@ def test_engine_path_policy_always_protects_engine_home_dir(
     mismatched_engine.init()
     assert (
         mismatched_engine.execute_tool(
-            ToolCall(id="6", name="read", arguments={"path": str(runtime_cfg)})
+            ToolCall(id="6", name="read", arguments={"file_path": str(runtime_cfg)})
         ).is_error
         is True
     )
     assert (
         mismatched_engine.execute_tool(
-            ToolCall(id="7", name="read", arguments={"path": str(other_cfg)})
+            ToolCall(id="7", name="read", arguments={"file_path": str(other_cfg)})
         ).is_error
         is True
     )
@@ -530,10 +530,10 @@ def test_engine_path_policy_always_protects_engine_home_dir(
     ctx_engine.init()
     with use_path_policy(PathPolicy(cwd=workspace)):
         res_ctx_ok = ctx_engine.execute_tool(
-            ToolCall(id="8", name="read", arguments={"path": "ok.txt"})
+            ToolCall(id="8", name="read", arguments={"file_path": "ok.txt"})
         )
         res_ctx_deny = ctx_engine.execute_tool(
-            ToolCall(id="9", name="read", arguments={"path": str(runtime_cfg)})
+            ToolCall(id="9", name="read", arguments={"file_path": str(runtime_cfg)})
         )
     assert res_ctx_ok.is_error is False
     assert res_ctx_deny.is_error is True

@@ -53,9 +53,9 @@ _INSPECT_HINTS: Final[tuple[tuple[str, str], ...]] = (
     ("grep", "`grep`（代 `rg`）"),
 )
 _TOOL_CONTRACTS: Final[dict[str, str]] = {
-    "write": "- `write` 无版本仅新建，覆盖传 expected_version。",
-    "edit": "- `edit` 局部精确替换。",
-    "apply_patch": "- `apply_patch` 批量修改，移动或删除须附 *** Expected Version: <摘要>。",
+    "write": "- `write` 创建或完整替换文件，覆盖已有文件前先读取。",
+    "edit": "- `edit` 局部精确替换。除非刚创建或修改过文件，先读取原文。",
+    "apply_patch": "- `apply_patch` 适用于跨文件或多处修改。提供充分的上下文。预检拒绝时不写入，提交中途失败即停止，重试前重读受影响的文件。",
     "run_shell": "- 用 `run_shell` 构建和测试。核查 stderr 和外层退出码，管道可能掩盖失败。后台服务重定向 `</dev/null >/tmp/svc.log 2>&1 &`。",
     IMAGE_READ_TOOL: "- 查看本地图片用 `read_image`。",
     "write_todos": "- 复杂多阶段任务用 `write_todos` 维护进度，简单任务勿建待办。",
@@ -85,9 +85,7 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
     if inspect_parts := [desc for key, desc in _INSPECT_HINTS if key in enabled]:
         lines.append(f"- 文件读取检索用 {'、'.join(inspect_parts)}。")
 
-    if changes := [_TOOL_CONTRACTS[name] for name in ("write", "edit", "apply_patch") if name in enabled]:
-        lines.extend(changes)
-        lines.append("- 下一步可沿用完整读取或写后版本。同一步内不自动更新版本，冲突后重读重做。")
+    lines.extend(_TOOL_CONTRACTS[name] for name in ("write", "edit", "apply_patch") if name in enabled)
 
     if enabled & _FS_TOOLS:
         lines.append("- 路径被拒属安全策略，勿绕过。")

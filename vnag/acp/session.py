@@ -20,6 +20,7 @@ from typing import Any, Final, Self
 
 from ..agent import TaskAgent
 from ..host.bootstrap import is_read_only_tool_call, is_workspace_edit_tool_call
+from ..host.preview import escalation_summary, tool_failed
 from ..host.tasks import background_approval
 from ..compaction import CONTEXT_UPDATE_PREFIX, is_internal_user_message, resolve_model_info
 from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
@@ -236,6 +237,7 @@ class AcpSession:
             on_transport_error=self.cancel,
         )
         self.agent.approve = self._approve_tool
+        self.agent.approve_file_escalation = partial(self._approve_tool, escalation=True)
         self.agent.ask_handler = self._handle_ask_user
         self.agent.on_subagent_progress = self._tracer.on_subagent_progress
         self.agent.background_approval = self._background_approval
@@ -874,7 +876,7 @@ class AcpSession:
                 self._emit_update({
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": acp_id,
-                    "status": "failed" if result.is_error else "completed",
+                    "status": "failed" if tool_failed(result) else "completed",
                     "content": [
                         {
                             "type": "content",
@@ -1062,7 +1064,7 @@ class AcpSession:
         approval = background_approval(self.agent, permission_mode=mode, cwd=self.cwd, denied_tools=denied_tools)
         return lambda call: not self._closed and self._mode != "plan" and approval(call)
 
-    def _approve_tool(self, tool_call: ToolCall) -> bool:
+    def _approve_tool(self, tool_call: ToolCall, *, escalation: bool = False) -> bool:
         """桥接 `TaskAgent.approve`：执行 Plan 硬守卫、只读/工作区编辑策略或发起 `session/request_permission`。"""
         # ask_user 走独立 elicitation 表单通道，豁免工具审批防二次弹窗
         if tool_call.name == "ask_user":
@@ -1111,6 +1113,8 @@ class AcpSession:
                 if mode == "read_only":
                     raise ToolError("当前处于只读权限模式，禁止执行写文件、命令执行或外部写操作")
                 return False
+            if escalation:
+                decision = "ask"
             if decision != "allow":
                 cancel_event: threading.Event = self._turn_cancel
                 self._pending_permissions[approval_token] = cancel_event
@@ -1119,6 +1123,15 @@ class AcpSession:
             self._tracer.mark_in_progress(acp_id)
             return True
 
+        return self._request_permission(
+            tool_call, acp_id, cancel_event, approval_token, parent_aborted, escalation=escalation,
+        )
+
+    def _request_permission(
+        self, tool_call: ToolCall, acp_id: str, cancel_event: threading.Event, approval_token: object,
+        parent_aborted: Callable[[], bool] | None, *, escalation: bool,
+    ) -> bool:
+        """发送审批请求。单次扩大路径范围时，客户端不能代替用户选择永久授权。"""
         try:
             tool_payload: dict[str, Any] = {
                 "toolCallId": acp_id,
@@ -1130,12 +1143,16 @@ class AcpSession:
             if locations := extract_tool_locations(tool_call.name, tool_call.arguments, cwd=self.cwd):
                 tool_payload["locations"] = locations
 
+            options = _PERMISSION_OPTIONS
+            if escalation:
+                tool_payload["title"] = escalation_summary(tool_call, tool_payload["title"])
+                options = [option for option in options if option["kind"].endswith("_once")]
             response: Any = self._transport.send_request(
                 "session/request_permission",
                 {
                     "sessionId": self.session_id,
                     "toolCall": tool_payload,
-                    "options": _PERMISSION_OPTIONS,
+                    "options": options,
                 },
                 cancel_event=cancel_event,
             )
@@ -1148,6 +1165,8 @@ class AcpSession:
                 self._pending_permissions.pop(approval_token, None)
             raise
 
+        if escalation and extract_permission_option(response) != "allow_once":
+            response = None
         return self._commit_permission_decision(
             tool_call.name, acp_id, cancel_event, response, token=approval_token, sub_aborted=parent_aborted
         )

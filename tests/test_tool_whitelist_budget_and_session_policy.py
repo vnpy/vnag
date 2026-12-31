@@ -651,7 +651,7 @@ def test_session_path_policy_binding_property_fallback_fork_and_engine_apis(
     with pytest.raises(TypeError, match="PathPolicy"):
         TaskAgent(engine, profile, Session(id="bad", profile=profile.name, name="x"), path_policy=bad_policy)
     with pytest.raises(TypeError, match="PathPolicy"):
-        engine.execute_tool(ToolCall(id="x", name="read", arguments={"path": "who.txt"}), path_policy=bad_policy)
+        engine.execute_tool(ToolCall(id="x", name="read", arguments={"file_path": "who.txt"}), path_policy=bad_policy)
     with pytest.raises(TypeError, match="PathPolicy"):
         engine.invoke(Request(model="m", messages=[]), path_policy=bad_policy)
     with pytest.raises(TypeError, match="PathPolicy"):
@@ -677,16 +677,16 @@ def test_session_path_policy_binding_property_fallback_fork_and_engine_apis(
 
     # 3. execute_tool / invoke / stream(交错 + 非逆序关闭) 严格隔离且保护 engine_home
     res_a = engine.execute_tool(
-        ToolCall(id="r1", name="read", arguments={"path": "who.txt"}),
+        ToolCall(id="r1", name="read", arguments={"file_path": "who.txt"}),
         path_policy=policy_a,
     )
     res_b = engine.execute_tool(
-        ToolCall(id="r2", name="read", arguments={"path": "who.txt"}),
+        ToolCall(id="r2", name="read", arguments={"file_path": "who.txt"}),
         path_policy=policy_b,
     )
-    res_def = engine.execute_tool(ToolCall(id="r3", name="read", arguments={"path": "who.txt"}))
+    res_def = engine.execute_tool(ToolCall(id="r3", name="read", arguments={"file_path": "who.txt"}))
     res_home_deny = engine.execute_tool(
-        ToolCall(id="r4", name="read", arguments={"path": str(engine_home / "secret.json")}),
+        ToolCall(id="r4", name="read", arguments={"file_path": str(engine_home / "secret.json")}),
         path_policy=policy_a,
     )
     assert "from-a" in res_a.content
@@ -749,8 +749,8 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     (ws_b / "chart.png").write_bytes(img_b_bytes)
 
     policy_default = PathPolicy(cwd=ws_default, home_dir=engine_home)
-    policy_a = PathPolicy(cwd=ws_a, home_dir=engine_home)
-    policy_b = PathPolicy(cwd=ws_b, home_dir=engine_home)
+    policy_a = PathPolicy(cwd=ws_a, home_dir=engine_home).with_denied_root(ws_b).with_denied_root(ws_default)
+    policy_b = PathPolicy(cwd=ws_b, home_dir=engine_home).with_denied_root(ws_a).with_denied_root(ws_default)
 
     # 1. 同一引擎上双会话真并发：文件读写/检索/run_shell/read_image/delegate 互不越界、互不串台
     overlap_barrier = threading.Barrier(2, timeout=5.0)
@@ -771,11 +771,11 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
             yield Delta(
                 id=f"{name}-1",
                 tool_calls=[
-                    ToolCall(id=f"{name}-r-own", name="read", arguments={"path": "marker.txt"}),
-                    ToolCall(id=f"{name}-r-other", name="read", arguments={"path": str(other_ws / "marker.txt")}),
+                    ToolCall(id=f"{name}-r-own", name="read", arguments={"file_path": "marker.txt"}),
+                    ToolCall(id=f"{name}-r-other", name="read", arguments={"file_path": str(other_ws / "marker.txt")}),
                     ToolCall(id=f"{name}-grep", name="grep", arguments={"pattern": "ONLY", "path": "."}),
                     ToolCall(id=f"{name}-img", name="read_image", arguments={"path": "chart.png"}),
-                    ToolCall(id=f"{name}-write", name="write", arguments={"path": "out.txt", "content": f"written-by-{name}"}),
+                    ToolCall(id=f"{name}-write", name="write", arguments={"file_path": "out.txt", "content": f"written-by-{name}"}),
                     ToolCall(id=f"{name}-shell", name="run_shell", arguments={"command": py_pwd_cmd}),
                     ToolCall(
                         id=f"{name}-sub",
@@ -794,9 +794,9 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
             yield Delta(
                 id=f"sub-{name}-1",
                 tool_calls=[
-                    ToolCall(id=f"s-{name}-ok", name="read", arguments={"path": "marker.txt"}),
-                    ToolCall(id=f"s-{name}-deny", name="read", arguments={"path": str(other_ws / "marker.txt")}),
-                    ToolCall(id=f"s-{name}-def", name="read", arguments={"path": str(ws_default / "marker.txt")}),
+                    ToolCall(id=f"s-{name}-ok", name="read", arguments={"file_path": "marker.txt"}),
+                    ToolCall(id=f"s-{name}-deny", name="read", arguments={"file_path": str(other_ws / "marker.txt")}),
+                    ToolCall(id=f"s-{name}-def", name="read", arguments={"file_path": str(ws_default / "marker.txt")}),
                 ],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
@@ -813,7 +813,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
             [
                 Delta(
                     id="def-1",
-                    tool_calls=[ToolCall(id="d-r", name="read", arguments={"path": "marker.txt"})],
+                    tool_calls=[ToolCall(id="d-r", name="read", arguments={"file_path": "marker.txt"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -995,7 +995,7 @@ def test_agent_tool_inherits_session_path_policy(tmp_path: Path) -> None:
             [
                 Delta(
                     id="s1",
-                    tool_calls=[ToolCall(id="sub-r", name="read", arguments={"path": "note.txt"})],
+                    tool_calls=[ToolCall(id="sub-r", name="read", arguments={"file_path": "note.txt"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1069,7 +1069,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
                     id="f-1",
                     tool_calls=[
                         ToolCall(id="c-fs", name="emit_huge", arguments={}),
-                        ToolCall(id="c-fr", name="read", arguments={"path": str(parent_secret)}),
+                        ToolCall(id="c-fr", name="read", arguments={"file_path": str(parent_secret)}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1094,7 +1094,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
                     id="sub-1",
                     tool_calls=[
                         ToolCall(id="c-ss", name="emit_huge", arguments={}),
-                        ToolCall(id="c-sr", name="read", arguments={"path": str(parent_secret)}),
+                        ToolCall(id="c-sr", name="read", arguments={"file_path": str(parent_secret)}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1119,7 +1119,7 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
                     id="at-1",
                     tool_calls=[
                         ToolCall(id="c-as", name="emit_huge", arguments={}),
-                        ToolCall(id="c-ar", name="read", arguments={"path": str(parent_secret)}),
+                        ToolCall(id="c-ar", name="read", arguments={"file_path": str(parent_secret)}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -1190,8 +1190,8 @@ def test_custom_spill_dir_isolation_across_parent_fork_subagent_and_agent_tool(
     compat_parent = eng_compat.create_agent(Profile(name="兼容", prompt="系统", tools=["read"]), save=False)
     compat_fork = compat_parent.fork(save=False)
     try:
-        res_p = compat_parent._execute_tool(ToolCall(id="e1", name="read", arguments={"path": str(engine_shared)}))
-        res_f = compat_fork._execute_tool(ToolCall(id="e2", name="read", arguments={"path": str(engine_shared)}))
+        res_p = compat_parent._execute_tool(ToolCall(id="e1", name="read", arguments={"file_path": str(engine_shared)}))
+        res_f = compat_fork._execute_tool(ToolCall(id="e2", name="read", arguments={"file_path": str(engine_shared)}))
         assert res_p.is_error is False and "ENGINE_SPILL_SHARED" in res_p.content
         assert res_f.is_error is False and "ENGINE_SPILL_SHARED" in res_f.content
     finally:
@@ -1239,7 +1239,7 @@ def test_get_agent_persisted_cold_reload_path_policy_and_conflict_rejection(
         reloaded = eng2.get_agent(sid, path_policy=policy_a)
         assert reloaded is not None
         assert reloaded.path_policy is policy_a
-        read_res = reloaded._execute_tool(ToolCall(id="r1", name="read", arguments={"path": "flag.txt"}))
+        read_res = reloaded._execute_tool(ToolCall(id="r1", name="read", arguments={"file_path": "flag.txt"}))
         assert "WS_A" in read_res.content
 
         # 缓存命中：不传或传等价策略直接复用；传冲突策略显式抛 ValueError

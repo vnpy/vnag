@@ -395,7 +395,7 @@ def is_read_only_tool_call(engine: AgentEngine, tool_call: ToolCall) -> bool:
 
 
 def is_workspace_edit_tool_call(engine: AgentEngine, tool_call: ToolCall) -> bool:
-    """判断工具调用是否属于受 PathPolicy 约束在当前工作区内的本地文件编辑操作。"""
+    """判断是否为已注册的本地文件编辑工具。可写范围由会话的 PathPolicy 决定。"""
     return (
         tool_call.name in WORKSPACE_EDIT_TOOLS
         and tool_call.name in engine.get_local_schemas()

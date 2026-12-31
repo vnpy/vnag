@@ -1,5 +1,5 @@
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -58,16 +58,15 @@ def test_file_tools_exposes_only_7_core_tools() -> None:
 
 
 def test_write_creates_overwrites_utf8_and_rejects_directory(allowed_root: Path) -> None:
-    assert "成功将内容写入" in file_tools.write("nested/note.txt", "ascii-only\n")
+    assert "Created file" in file_tools.write("nested/note.txt", "ascii-only\n")
     assert "1: ascii-only" in file_tools.read("nested/note.txt")
 
     # 覆盖写入包含中文的 UTF-8 文本不因旧文件纯 ASCII 报错
-    version = sha256((allowed_root / "nested/note.txt").read_bytes()).hexdigest()
-    assert "成功将内容写入" in file_tools.write("nested/note.txt", "中文内容\n第二行\n", expected_version=version)
+    assert "Updated file" in file_tools.write("nested/note.txt", "中文内容\n第二行\n")
     assert "1: 中文内容\n2: 第二行" in file_tools.read("nested/note.txt")
 
     (allowed_root / "a_dir").mkdir()
-    with pytest.raises(ToolError, match="已存在|不是普通文件"):
+    with pytest.raises(ToolError, match="not a regular file"):
         file_tools.write("a_dir", "cannot overwrite dir")
 
 
@@ -94,7 +93,7 @@ def test_waiting_write_cancels_without_blocking_read(allowed_root: Path) -> None
             result.result(timeout=2)
 
     assert not (allowed_root / "nested").exists()
-    assert "成功" in file_tools.write("note", "next", expected_version=sha256(b"original").hexdigest())
+    assert "Updated file" in file_tools.write("note", "next")
 
 
 def test_cancelled_write_exits_before_resolving_target(allowed_root: Path) -> None:
@@ -110,10 +109,9 @@ def test_cancel_after_path_check_prevents_first_mutation(
 ) -> None:
     target = allowed_root / "note"
     target.write_bytes(b"before\n")
-    version = sha256(target.read_bytes()).hexdigest()
     policy = PathPolicy(cwd=allowed_root)
     cancelled = Event()
-    resolve = policy.resolve
+    resolve = policy.resolve_file
 
     def cancel_after_resolve(path: str | Path, mode: PathMode) -> Path:
         assert file_patch._WRITE_LOCK.locked()
@@ -121,70 +119,54 @@ def test_cancel_after_path_check_prevents_first_mutation(
         cancelled.set()
         return resolved
 
-    monkeypatch.setattr(policy, "resolve", cancel_after_resolve)
+    monkeypatch.setattr(policy, "resolve_file", cancel_after_resolve)
     context = ToolContext(Mock(spec=AgentEngine), policy, cancelled.is_set)
-    with use_tool_context(context), use_path_policy(policy), pytest.raises(ToolError, match="取消"):
-        if tool == "write":
-            file_tools.write("nested/new", "late")
-        elif tool == "edit":
-            file_tools.edit("note", "before", "after", expected_version=version)
+    with use_tool_context(context), use_path_policy(policy):
+        if tool == "apply_patch":
+            result = file_tools.apply_patch("*** Begin Patch\n*** Delete File: note\n*** End Patch")
+            assert "Patch stopped after 0 of 1 operations." in result
         else:
-            file_tools.apply_patch(
-                f"*** Begin Patch\n*** Delete File: note\n*** Expected Version: {version}\n*** End Patch"
-            )
+            with pytest.raises(ToolError, match="取消"):
+                if tool == "write":
+                    file_tools.write("nested/new", "late")
+                else:
+                    file_tools.edit("note", "before", "after")
 
     assert not (allowed_root / "nested").exists()
     assert target.read_bytes() == b"before\n"
-    assert "成功" in file_tools.edit("note", "before", "after", expected_version=version)
+    assert "updated successfully" in file_tools.edit("note", "before", "after")
 
 
-@pytest.mark.parametrize("failure", ["none", "commit", "rollback"])
-def test_patch_finishes_commit_or_rollback_after_cancellation(
-    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
-) -> None:
+def test_patch_stops_before_next_operation_on_cancellation(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     first = allowed_root / "first"
     first.write_bytes(b"before\n")
-    version = sha256(first.read_bytes()).hexdigest()
     patch = (
-        f"*** Begin Patch\n*** Update File: first\n*** Expected Version: {version}\n@@\n-before\n+after\n"
-        "*** Add File: second\n+new\n*** End Patch"
+        "*** Begin Patch\n*** Update File: first\n@@\n-before\n+after\n"
+        "*** Add File: second\n+late\n*** End Patch"
     )
     cancelled = Event()
     replace = os.replace
-    link = os.link
 
     def replace_and_cancel(source: Path, target: Path) -> None:
         assert file_patch._WRITE_LOCK.locked()
-        if cancelled.is_set() and failure == "rollback":
-            raise OSError("恢复失败")
         replace(source, target)
         cancelled.set()
-
-    def link_after_cancel(source: Path, target: Path, **kwargs: Any) -> None:
-        assert file_patch._WRITE_LOCK.locked() and cancelled.is_set()
-        if failure != "none":
-            raise OSError("写盘失败" + "." * 512)
-        link(source, target, **kwargs)
 
     context = ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)
     with monkeypatch.context() as writes, use_tool_context(context):
         writes.setattr(os, "replace", replace_and_cancel)
-        writes.setattr(os, "link", link_after_cancel)
-        if failure == "none":
-            assert "成功" in file_tools.apply_patch(patch)
-        else:
-            expected = "部分失败.*first" if failure == "rollback" else "已尽力回滚"
-            with pytest.raises(ToolError, match=expected):
-                file_tools.apply_patch_tool.execute({"patch": patch})
-
-    assert first.read_bytes() == (b"before\n" if failure == "commit" else b"after\n")
-    assert (allowed_root / "second").exists() == (failure == "none")
+        result = file_tools.apply_patch(patch)
+    assert result == (
+        f"Patch stopped after 1 of 2 operations.\nCompleted:\nM {first}\nNot executed:\n"
+        f"- operation 2 (add {allowed_root / 'second'})"
+    )
+    assert first.read_bytes() == b"after\n"
+    assert not (allowed_root / "second").exists()
     assert not list(allowed_root.glob(".*.tmp"))
     assert not file_patch._WRITE_LOCK.locked()
-    assert "成功" in file_tools.write("next", "ok")
 
 
-def test_patch_move_removes_destination_when_source_delete_fails(
+def test_patch_move_reports_retained_destination_when_delete_fails(
     allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = allowed_root / "first"
@@ -197,23 +179,17 @@ def test_patch_move_removes_destination_when_source_delete_fails(
         unlink(path, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", fail_source_delete)
-    version = sha256(source.read_bytes()).hexdigest()
     patch = (
-        f"*** Begin Patch\n*** Update File: first\n*** Expected Version: {version}\n"
+        "*** Begin Patch\n*** Update File: first\n"
         "*** Move to: second\n@@\n-before\n+after\n*** End Patch"
     )
-    with pytest.raises(ToolError, match="源文件无法删除"):
-        file_tools.apply_patch(patch)
+    result = file_tools.apply_patch(patch)
+    destination = allowed_root / "second"
+    assert "源文件无法删除" in result
+    assert f"destination {destination} was written; source {source} remains" in result
     assert source.read_bytes() == b"before\n"
-    assert not (allowed_root / "second").exists()
+    assert destination.read_bytes() == b"after\n"
     assert not file_patch._WRITE_LOCK.locked()
-
-
-def test_patch_rolls_back_on_invalid_utf8_from_python(allowed_root: Path) -> None:
-    patch = "*** Begin Patch\n*** Add File: first\n+ok\n*** Add File: second\n+\ud800\n*** End Patch"
-    with pytest.raises(ToolError, match="回滚"):
-        file_tools.apply_patch(patch)
-    assert not list(allowed_root.iterdir())
 
 
 def test_file_tools_default_anchor_ignores_legacy_filesystem_json(
@@ -226,7 +202,7 @@ def test_file_tools_default_anchor_ignores_legacy_filesystem_json(
     outside.mkdir()
     (outside / "secret.txt").write_text("outside-secret", encoding="utf-8")
 
-    # 即使工作区 .vnag 下存在旧版 tool_filesystem.json，也不得放宽越界权限
+    # 文件工具的权限由宿主控制，忽略旧版 tool_filesystem.json。
     vnag_dir: Path = workspace / ".vnag"
     vnag_dir.mkdir()
     (vnag_dir / "tool_filesystem.json").write_text(
@@ -236,45 +212,97 @@ def test_file_tools_default_anchor_ignores_legacy_filesystem_json(
 
     monkeypatch.chdir(workspace)
 
-    assert "成功将内容写入" in file_tools.write("notes/todo.txt", "hello\n")
+    assert "Created file" in file_tools.write("notes/todo.txt", "hello\n")
     assert "1: hello" in file_tools.read("notes/todo.txt")
     assert "notes/todo.txt" in file_tools.glob("**/*.txt")
     assert "Line 1: hello" in file_tools.grep("hello")
 
-    with pytest.raises(PathAccessError):
-        file_tools.read(str(outside / "secret.txt"))
-    with pytest.raises(PathAccessError):
+    assert "outside-secret" in file_tools.read(str(outside / "secret.txt"))
+    with use_path_policy(PathPolicy(cwd=workspace, sandbox_mode="read-only")), pytest.raises(PathAccessError):
         file_tools.write(str(outside / "pwn.txt"), "x")
     with pytest.raises(PathAccessError):
         file_tools.read(".vnag/tool_filesystem.json")
 
 
-def test_file_tools_blocks_credentials_git_hooks_and_invalid_raw_paths(
-    allowed_root: Path,
+def test_file_sandbox_checks_modes_and_canonical_roots(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    (allowed_root / ".git" / "hooks").mkdir(parents=True)
-    hook: Path = allowed_root / ".git" / "hooks" / "pre-commit"
-    hook.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-    cred: Path = allowed_root / "connect_openai.json"
-    cred.write_text('{"api_key": "sk-123"}', encoding="utf-8")
+    extra = allowed_root.parent / "extra"
+    extra.mkdir()
+    target = extra / "note"
+    monkeypatch.setattr("vnag.policy._temporary_roots", lambda: ())
+    with pytest.raises(PathAccessError, match="workspace-write"):
+        file_tools.write(str(target), "blocked")
+    assert not target.exists()
+    with use_path_policy(PathPolicy(allowed_root, additional_writable_roots=[extra])):
+        file_tools.write(str(target), "allowed")
+    with use_path_policy(PathPolicy(allowed_root, sandbox_mode="danger-full-access")):
+        file_tools.edit(str(target), "allowed", "updated")
+    assert target.read_bytes() == b"updated"
 
-    assert "echo ok" in file_tools.read(str(hook))
 
-    none_arg: Any = None
-    for op in (
-        lambda: file_tools.write(str(hook), "pwn"),
-        lambda: file_tools.edit(str(hook), "ok", "bad", expected_version="0" * 64),
-        lambda: file_tools.read(str(cred)),
-        lambda: file_tools.write(str(cred), "{}"),
-        lambda: file_tools.edit(str(cred), "sk-123", "x", expected_version="0" * 64),
-        lambda: file_tools.read(r"\\server\share\file.txt"),
-        lambda: file_tools.read("sample.txt:ads"),
-        lambda: file_tools.write("CON", "x"),
-        lambda: file_tools.write(none_arg, "x"),
-        lambda: file_tools.glob(none_arg),
-    ):
-        with pytest.raises(PathAccessError):
-            op()
+def test_file_sandbox_protects_credentials_in_all_modes(allowed_root: Path) -> None:
+    for mode in ("read-only", "workspace-write", "danger-full-access"):
+        with use_path_policy(PathPolicy(allowed_root, sandbox_mode=mode)):
+            for path in ("connect_openai.json", ".vnag/session"):
+                with pytest.raises(PathAccessError):
+                    file_tools.read(path)
+                with pytest.raises(PathAccessError):
+                    file_tools.write(path, "x")
+                with pytest.raises(PathAccessError):
+                    file_tools.edit(path, "x", "y")
+    assert not list(allowed_root.iterdir())
+
+
+@pytest.mark.parametrize("search", [file_tools.glob, file_tools.grep])
+@pytest.mark.parametrize("path", ["", "  "])
+def test_search_rejects_blank_path(
+    allowed_root: Path, search: Callable[[str, str], str], path: str,
+) -> None:
+    with pytest.raises(PathAccessError, match="路径不能为空"):
+        search("needle", path)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "field"),
+    [
+        ({"pattern": 1, "include": ""}, "pattern"),
+        ({"pattern": "x", "include": None}, "include"),
+        ({"pattern": "x", "include": False}, "include"),
+        ({"pattern": "x", "include": []}, "include"),
+    ],
+)
+def test_grep_rejects_non_string_arguments(
+    allowed_root: Path, arguments: dict[str, Any], field: str,
+) -> None:
+    with pytest.raises((ToolError, PathAccessError), match=field):
+        file_tools.grep(**arguments)
+
+
+def test_glob_excludes_explicit_vcs_root(allowed_root: Path) -> None:
+    (allowed_root / ".git").mkdir()
+    (allowed_root / ".git" / "config").touch()
+    assert file_tools.glob("*", path=".git") == "No files found"
+
+
+def test_search_cancelled_while_locating_rg_does_not_spawn(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancelled = Event()
+
+    def locate(program: str) -> str:
+        assert program == "rg"
+        cancelled.set()
+        return program
+
+    start = Mock(side_effect=AssertionError("已取消的检索不应启动 rg"))
+    monkeypatch.setattr(shutil, "which", locate)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)):
+        with pytest.raises(ToolError, match="取消"):
+            file_tools.glob("*")
+    assert cancelled.is_set()
+    start.assert_not_called()
 
 
 def test_glob_and_grep_filter_runtime_credentials_and_bad_patterns(
@@ -671,6 +699,36 @@ def test_rg_exit_two_retains_results_with_warning() -> None:
     assert "permission denied" in note and "results may be incomplete" in note
 
 
+def test_grep_partial_result_without_diagnostics(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (allowed_root / "note").touch()
+    record = {"type": "match", "data": {"path": {"text": "note"}, "line_number": 1, "lines": {"text": "one"}}}
+    monkeypatch.setattr(shutil, "which", lambda name: "rg")
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(2, json.dumps(record), "")))
+
+    result = file_tools.grep("one")
+    assert "note\nLine 1: one" in result
+    assert "results may be incomplete" in result
+    assert "unknown error" not in result
+
+
+def test_glob_reports_truncated_rg_diagnostics(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if shutil.which("rg") is None:
+        pytest.skip("当前环境未安装 rg")
+
+    monkeypatch.setattr(file_search, "_MAX_STDERR_BYTES", 32)
+    with pytest.raises(ToolError, match=r"error parsing glob.*\[stderr truncated\]"):
+        file_tools.glob("[")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅 POSIX 用负退出码表示信号")
+def test_grep_reports_rg_signal(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: "rg")
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(-9, "", "")))
+
+    with pytest.raises(ToolError, match=r"rg exit -9.*SIGKILL"):
+        file_tools.grep("one")
+
+
 @pytest.mark.parametrize("backend", ["rg", "python"])
 def test_grep_previews_first_match_in_long_utf8_lines(
     allowed_root: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
@@ -765,3 +823,112 @@ def test_grep_python_never_matches_a_truncated_line_as_complete(
         skipped = file_tools.grep(pattern, "note")
         assert skipped.startswith("No matches found")
         assert "results may be incomplete" in skipped
+
+
+@pytest.mark.parametrize("tool", ["write", "edit", "apply_patch", "move"])
+def test_cancel_during_staging_respects_publication_boundary(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
+) -> None:
+    source = allowed_root / "note"
+    source.write_bytes(b"old\n")
+    cancelled = Event()
+    fsync = os.fsync
+
+    def cancel_during_sync(fd: int) -> None:
+        fsync(fd)
+        if tool != "apply_patch" or (allowed_root / "first").exists():
+            cancelled.set()
+
+    monkeypatch.setattr(os, "fsync", cancel_during_sync)
+    with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)):
+        if tool == "apply_patch":
+            report = file_tools.apply_patch(
+                "*** Begin Patch\n*** Add File: first\n+ok\n*** Update File: note\n-old\n+new\n"
+                "*** Add File: last\n+skipped\n*** End Patch"
+            )
+            assert "Patch stopped after 1 of 3 operations." in report
+            assert "Outcome unknown:" in report and "write aborted" in report
+            assert "Not executed:" in report
+            assert (allowed_root / "first").read_bytes() == b"ok\n"
+            assert not (allowed_root / "last").exists()
+        elif tool == "move":
+            report = file_tools.apply_patch(
+                "*** Begin Patch\n*** Update File: note\n*** Move to: moved\n-old\n+new\n*** End Patch"
+            )
+            assert "Success." in report
+            assert not source.exists()
+            assert (allowed_root / "moved").read_bytes() == b"new\n"
+        else:
+            with pytest.raises(ToolError, match="write aborted"):
+                if tool == "write":
+                    file_tools.write("note", "new")
+                else:
+                    file_tools.edit("note", "old", "new")
+
+    assert cancelled.is_set()
+    if tool != "move":
+        assert source.read_bytes() == b"old\n"
+    assert not list(allowed_root.glob(".vnag-*.tmp"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
+def test_file_links_check_physical_escape_and_replace_dangling_leaf(allowed_root: Path) -> None:
+    outside = allowed_root.parent / "outside"
+    nested = outside / "a" / "b"
+    nested.mkdir(parents=True)
+    (outside / "note").write_text("secret", encoding="utf-8")
+    (allowed_root / "link").symlink_to(nested, target_is_directory=True)
+    assert "secret" in file_tools.read("../outside/note")
+    with pytest.raises(PathAccessError, match="越界"):
+        file_tools.read("link/../../note")
+    with pytest.raises(PathAccessError, match="越界"):
+        file_tools.write("link/../../note", "new")
+    assert (outside / "note").read_text(encoding="utf-8") == "secret"
+
+    alias = allowed_root / "alias"
+    alias.symlink_to("missing")
+    file_tools.write("alias", "created")
+    assert not alias.is_symlink() and alias.read_bytes() == b"created"
+    assert not (allowed_root / "missing").exists()
+
+
+def test_registered_file_arguments_and_errors(allowed_root: Path) -> None:
+    read = file_tools.read_tool
+    assert read.parameters["properties"]["limit"]["type"] == "number"
+    assert "additionalProperties" not in read.parameters
+    with pytest.raises(ToolError) as missing:
+        read.execute({"path": "note"})
+    assert str(missing.value) == 'Error: invalid arguments: missing required property "file_path"'
+    with pytest.raises(ToolError) as invalid:
+        read.execute({"file_path": "note", "offset": True, "limit": "2"})
+    assert str(invalid.value) == 'Error: invalid arguments: "offset" must be a number; "limit" must be a number'
+    with pytest.raises(ToolError) as fraction:
+        read.execute({"file_path": "note", "offset": 1.5})
+    assert str(fraction.value) == "Error: invalid arguments: offset must be a positive integer"
+    with pytest.raises(ToolError) as edit:
+        file_tools.edit_tool.execute({"file_path": "note", "old_string": "a", "new_string": "b"})
+    assert str(edit.value) == (
+        f'Error: cannot edit "{allowed_root / "note"}": file changed since it was read — re-read the file, then retry'
+    )
+    file_tools.write_tool.execute({"file_path": "note", "content": "hello", "extra": 1})
+    assert "1: hello" in str(read.execute({"file_path": "note", "limit": 1.0}))
+
+
+def test_file_sandbox_request_never_grants_itself_permissions(allowed_root: Path) -> None:
+    write = file_tools.write_tool
+    target = {"file_path": "note", "content": "ok"}
+    for tool in (write, file_tools.edit_tool, file_tools.apply_patch_tool):
+        assert tool.parameters["properties"]["sandbox_permissions"]["enum"] == ["workspace-write", "danger-full-access"]
+    assert "sandbox_permissions" not in file_tools.read_tool.parameters["properties"]
+    with use_path_policy(PathPolicy(allowed_root, sandbox_mode="read-only")):
+        with pytest.raises(ToolError, match=r"Error: \[sandbox: file access denied under read-only mode\]"):
+            write.execute(target)
+        with pytest.raises(ToolError, match="requires a justification"):
+            write.execute({**target, "sandbox_permissions": "workspace-write"})
+        with pytest.raises(ToolError, match="no approval service"):
+            write.execute({**target, "sandbox_permissions": "workspace-write", "justification": "create note"})
+        with pytest.raises(ToolError, match="only valid together"):
+            write.execute({**target, "justification": "create note"})
+        assert not (allowed_root / "note").exists()
+    write.execute({**target, "sandbox_permissions": "workspace-write"})
+    assert (allowed_root / "note").read_bytes() == b"ok"

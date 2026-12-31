@@ -227,6 +227,39 @@ def _resolve_shell_argv(command: str) -> list[str]:
     return [executable, "-c", command]
 
 
+def _start_shell(command: str, cwd: str) -> subprocess.Popen[bytes]:
+    """校验工作目录，启动可单独终止的进程组。"""
+    policy: PathPolicy = resolve_path_policy()
+    # 命令可能产生写副作用，工作目录按 write 边界校验
+    workdir: Path = policy.resolve(cwd or ".", "write")
+    if not workdir.exists():
+        raise ToolError(f"工作目录 '{workdir}' 不存在。")
+    if not workdir.is_dir():
+        raise ToolError(f"路径 '{workdir}' 不是一个目录。")
+
+    argv: list[str] = _resolve_shell_argv(command)
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(workdir),
+        "env": _build_shell_env(),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    cancelled = get_cancel_check()
+    if cancelled is not None and cancelled():
+        raise ToolError("命令已取消，未启动子进程。")
+
+    try:
+        return subprocess.Popen(argv, **popen_kwargs)
+    except OSError as exc:
+        raise ToolError(f"启动命令失败 ({argv[0]}): {exc}") from exc
+
+
 def _drain_pipe(pipe: IO[bytes] | None, capture: _TailPipeCapture) -> None:
     """在后台 daemon 线程持续单次非凑整读取管道直至 EOF，确保超时前输出即时入缓冲。"""
     if pipe is None:
@@ -467,7 +500,7 @@ def _join_readers_until(
     return all(not thread.is_alive() for thread in threads)
 
 
-def run_shell(  # noqa: C901
+def run_shell(
     command: str,
     cwd: str = "",
     timeout: int = 300,
@@ -481,40 +514,16 @@ def run_shell(  # noqa: C901
     超时会终止进程树并返回已捕获输出。启动常驻服务请重定向标准输入输出（如 `</dev/null >/tmp/out.log 2>&1 &`），避免服务占用管道被清理。
     文件操作请优先使用专用工具。
     """
-    # 参数校验与 PathPolicy 工作目录写入边界检查
-    if not command or not command.strip():
+    if not isinstance(command, str) or not command.strip():
         raise ToolError("command 不能为空。")
-    if isinstance(timeout, bool) or timeout <= 0:
+
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise ToolError("timeout 必须为大于 0 的整数。")
-    if isinstance(max_output, bool) or max_output <= 0:
+
+    if isinstance(max_output, bool) or not isinstance(max_output, int) or max_output <= 0:
         raise ToolError("max_output 必须为大于 0 的整数。")
 
-    policy: PathPolicy = resolve_path_policy()
-    # 命令可能产生写副作用，工作目录按 write 边界校验
-    workdir: Path = policy.resolve(cwd or ".", "write")
-    if not workdir.exists():
-        raise ToolError(f"工作目录 '{workdir}' 不存在。")
-    if not workdir.is_dir():
-        raise ToolError(f"路径 '{workdir}' 不是一个目录。")
-
-    # 启动独立进程组并拉起双后台线程并发排空 stdout/stderr 管道
-    argv: list[str] = _resolve_shell_argv(command)
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(workdir),
-        "env": _build_shell_env(),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
-    if sys.platform == "win32":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    try:
-        proc: subprocess.Popen[bytes] = subprocess.Popen(argv, **popen_kwargs)
-    except OSError as exc:
-        raise ToolError(f"启动命令失败 ({argv[0]}): {exc}") from exc
+    proc = _start_shell(command, cwd)
 
     # 在调用线程取得会话目录，两条管道各自延迟到首次溢出才创建文件。
     capture_limit: int = max(max_output, _MIN_CAPTURE_BYTES)

@@ -140,6 +140,28 @@ def test_shell_status_uses_final_marker_across_hosts(tmp_path: Path, marker: str
     assert summarize_tool_result(call.name, result) == f"[{status}]"
 
 
+def test_partial_patch_does_not_mark_all_requested_paths_complete(tmp_path: Path) -> None:
+    from vnag.acp.updates import RecoverySummary, extract_tool_locations
+    from vnag.constant import Role
+    from vnag.object import Message, ToolCall, ToolResult
+    from vnag.tui.worker import summarize_tool_call, summarize_tool_result
+
+    patch = "*** Begin Patch\n*** Add File: a\n+one\n*** Add File: b\n+two\n*** End Patch"
+    call = ToolCall(id="update", name="apply_patch", arguments={"input": patch})
+    content = "Patch stopped after 1 of 2 operations.\nCompleted:\nA a\nFailed:\n- operation 2 (add b, patch line 4): denied"
+    result = ToolResult(id=call.id, name=call.name, content=content)
+    assert extract_tool_locations(call.name, call.arguments, cwd=tmp_path) == [
+        {"path": str(tmp_path / "a")}, {"path": str(tmp_path / "b")},
+    ]
+    assert summarize_tool_call(call.name, call.arguments, cwd=tmp_path) == "a, b"
+    assert summarize_tool_result(call.name, result) == "[stopped]"
+    summary = RecoverySummary(tmp_path)
+    summary.add(Message(role=Role.ASSISTANT, tool_calls=[call]))
+    summary.add(Message(role=Role.USER, tool_results=[result]))
+    rendered = summary.render("")
+    assert "Patch stopped" in rendered and str(tmp_path / "b") not in rendered
+
+
 def test_malformed_structured_tool_args_redacted_across_hosts(tmp_path: Path) -> None:
     from vnag.acp.updates import describe_tool_call, sanitize_tool_input
     from vnag.object import ToolCall
@@ -326,3 +348,18 @@ def test_gateway_type_registration(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert gateways.get_gateway_class("unknown") is CompletionGateway
     with pytest.raises(KeyError):
         _ = gateways.GATEWAY_CLASSES["unknown"]
+
+
+def test_patch_preview_follows_parser_for_indentation_and_home(tmp_path: Path) -> None:
+    from vnag.acp.updates import extract_tool_locations
+    from vnag.tui.worker import summarize_tool_call
+
+    patch = "*** Begin Patch\n*** Add File: a\n+one\n *** Delete File: b\n*** End Patch"
+    args = {"input": patch}
+    assert summarize_tool_call("apply_patch", args, cwd=tmp_path) == "a, b"
+    assert extract_tool_locations("apply_patch", args, cwd=tmp_path) == [
+        {"path": str(tmp_path / "a")}, {"path": str(tmp_path / "b")},
+    ]
+    assert extract_tool_locations("write", {"file_path": "~/note"}, cwd=tmp_path) == [
+        {"path": str(Path.home().resolve() / "note")},
+    ]

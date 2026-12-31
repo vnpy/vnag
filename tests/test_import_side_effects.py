@@ -353,33 +353,31 @@ def test_home_dir_isolates_builtin_tools_and_mcp(tmp_path: Path) -> None:
 
     # 交替执行内置文件工具，两个引擎按各自 PathPolicy 鉴权并硬拒绝运行目录
     res_a_ok = engine_a.execute_tool(
-        ToolCall(id="1", name="read", arguments={"path": str(file_a)})
+        ToolCall(id="1", name="read", arguments={"file_path": str(file_a)})
     )
-    res_a_deny = engine_a.execute_tool(
-        ToolCall(id="2", name="read", arguments={"path": str(file_b)})
+    res_a_other = engine_a.execute_tool(
+        ToolCall(id="2", name="read", arguments={"file_path": str(file_b)})
     )
     res_b_ok = engine_b.execute_tool(
-        ToolCall(id="3", name="read", arguments={"path": str(file_b)})
+        ToolCall(id="3", name="read", arguments={"file_path": str(file_b)})
     )
-    res_b_deny = engine_b.execute_tool(
-        ToolCall(id="4", name="read", arguments={"path": str(file_a)})
+    res_b_other = engine_b.execute_tool(
+        ToolCall(id="4", name="read", arguments={"file_path": str(file_a)})
     )
     res_a_home = engine_a.execute_tool(
         ToolCall(
             id="5",
             name="read",
-            arguments={"path": str(home_a / "tool_search.json")},
+            arguments={"file_path": str(home_a / "tool_search.json")},
         )
     )
 
     assert res_a_ok.is_error is False
     assert "1: alpha-content" in res_a_ok.content
-    assert res_a_deny.is_error is True
-    assert "路径访问被拒绝" in res_a_deny.content
+    assert not res_a_other.is_error and "1: beta-content" in res_a_other.content
     assert res_b_ok.is_error is False
     assert "1: beta-content" in res_b_ok.content
-    assert res_b_deny.is_error is True
-    assert "路径访问被拒绝" in res_b_deny.content
+    assert not res_b_other.is_error and "1: alpha-content" in res_b_other.content
     assert res_a_home.is_error is True
     assert "运行目录" in res_a_home.content
 
@@ -731,25 +729,25 @@ try:
     file_tools.read("missing.txt")
     missing_reported = False
 except ToolError as exc:
-    missing_reported = "文件不存在" in str(exc)
+    missing_reported = "not found" in str(exc)
 try:
-    file_tools.read("../outside.txt")
-    outside_denied = False
+    file_tools.read(".vnag/outside.txt")
+    home_denied = False
 except PathAccessError:
-    outside_denied = True
+    home_denied = True
 search_providers = _search.get_auto_providers("")
 web_proxies = web_tools._get_requests_proxies()
 
 print(json.dumps({
     "missing_reported": missing_reported,
-    "outside_denied": outside_denied,
+    "home_denied": home_denied,
     "search_providers": search_providers,
     "web_proxies": web_proxies,
 }))
 """
     no_cfg_payload: dict[str, Any] = _run_probe(work_dir, fake_home, probe_no_cfg)
     assert no_cfg_payload["missing_reported"] is True
-    assert no_cfg_payload["outside_denied"] is True
+    assert no_cfg_payload["home_denied"] is True
     assert no_cfg_payload["search_providers"] == ["jina"]
     assert no_cfg_payload["web_proxies"] is None
     assert list(work_dir.iterdir()) == []

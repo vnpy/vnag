@@ -533,7 +533,7 @@ def test_strict_alternation_gateways_merge_adjacent_user_messages(
         Message(
             role=Role.ASSISTANT,
             content="调用工具",
-            tool_calls=[ToolCall(id="c1", name="read", arguments={"path": "a.py"})],
+            tool_calls=[ToolCall(id="c1", name="read", arguments={"file_path": "a.py"})],
         ),
         Message(
             role=Role.USER,
@@ -1064,7 +1064,7 @@ def test_cold_reload_without_path_policy_syncs_cwd_and_recovers_closed_tool_snap
             [
                 Delta(
                     id="s1",
-                    tool_calls=[ToolCall(id="tc-1", name="read", arguments={"path": "note.txt"})],
+                    tool_calls=[ToolCall(id="tc-1", name="read", arguments={"file_path": "note.txt"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],

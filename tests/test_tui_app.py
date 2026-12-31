@@ -1,7 +1,6 @@
 import asyncio
 from collections.abc import Generator
 from contextlib import closing
-from hashlib import sha256
 from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, Any
@@ -217,7 +216,7 @@ def test_tui_tracer_diff_replace_all_nested_redaction_and_unfinished_closure(tmp
     edit_call = ToolCall(
         id="e1",
         name="edit",
-        arguments={"path": "demo.py", "old_string": "a = 1\n", "new_string": "a = 2\n", "replace_all": True},
+        arguments={"file_path": "demo.py", "old_string": "a = 1\n", "new_string": "a = 2\n", "replace_all": True},
     )
     preview, is_diff = format_tool_card_input(edit_call, cwd=tmp_path)
     assert is_diff is True
@@ -256,7 +255,7 @@ def test_project_session_history_respects_archive_offset_and_pairs_tools(tmp_pat
                 thinking="先读文件",
                 content="正在查看",
                 tool_calls=[
-                    ToolCall(id="r1", name="read", arguments={"path": "foo.py"}),
+                    ToolCall(id="r1", name="read", arguments={"file_path": "foo.py"}),
                     ToolCall(id="legacy", name="list_subagent_models", arguments={"gateway": "peer"}),
                 ],
             ),
@@ -331,10 +330,9 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
                             id="e1",
                             name="edit",
                             arguments={
-                                "path": "app.py",
+                                "file_path": "app.py",
                                 "old_string": "value = 1",
                                 "new_string": "value = 2",
-                                "expected_version": sha256(target_file.read_bytes()).hexdigest(),
                             },
                         )
                     ],
@@ -911,7 +909,7 @@ def test_tui_app_approve_cancel_isolation_ask_result_and_retry_attachments(tmp_p
             [
                 Delta(
                     id="m0",
-                    tool_calls=[ToolCall(id="w0", name="write", arguments={"path": "blocked.txt", "content": "no"})],
+                    tool_calls=[ToolCall(id="w0", name="write", arguments={"file_path": "blocked.txt", "content": "no"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -921,7 +919,7 @@ def test_tui_app_approve_cancel_isolation_ask_result_and_retry_attachments(tmp_p
             [
                 Delta(
                     id="m1",
-                    tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "approved.txt", "content": "ok"})],
+                    tool_calls=[ToolCall(id="w1", name="write", arguments={"file_path": "approved.txt", "content": "ok"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1091,7 +1089,7 @@ def test_prompt_history_at_path_git_branch_and_export_markdown(tmp_path: Path) -
                     ToolCall(
                         id="c1",
                         name="edit",
-                        arguments={"path": "demo.py", "old_string": "a = 1", "new_string": "a = 2"},
+                        arguments={"file_path": "demo.py", "old_string": "a = 1", "new_string": "a = 2"},
                     )
                 ],
             ),
@@ -1461,16 +1459,15 @@ def test_tui_p33_banner_status_todo_activity_shortcuts_args_and_image_attachment
                             id="ed1",
                             name="edit",
                             arguments={
-                                "path": "demo.py",
+                                "file_path": "demo.py",
                                 "old_string": "x = 1",
                                 "new_string": "x = 2",
-                                "expected_version": sha256((ws / "demo.py").read_bytes()).hexdigest(),
                             },
                         ),
                         ToolCall(
                             id="rd1",
                             name="read",
-                            arguments={"path": "missing_file.py"},
+                            arguments={"file_path": "missing_file.py"},
                         ),
                     ],
                     usage=Usage(input_tokens=80_000, output_tokens=200),
@@ -1796,7 +1793,7 @@ def test_tui_polish_review_regressions(tmp_path: Path) -> None:
         ToolCall(
             id="big1",
             name="edit",
-            arguments={"path": "big.txt", "old_string": big_old, "new_string": big_new},
+            arguments={"file_path": "big.txt", "old_string": big_old, "new_string": big_new},
         )
     )
     started = [e for e in events if isinstance(e, ToolCardStarted)]
@@ -1905,9 +1902,9 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         approve = gate.create_approve_callback(agent)
 
         # auto_edits 自动放行本地工作区编辑、get_skill 与咨询。
-        assert approve(ToolCall(id="w1", name="write", arguments={"path": "a.txt", "content": "x"})) is True
-        assert approve(ToolCall(id="e1", name="edit", arguments={"path": "a.txt", "old_string": "x", "new_string": "y"})) is True
-        assert approve(ToolCall(id="p1", name="apply_patch", arguments={"patch": ""})) is True
+        assert approve(ToolCall(id="w1", name="write", arguments={"file_path": "a.txt", "content": "x"})) is True
+        assert approve(ToolCall(id="e1", name="edit", arguments={"file_path": "a.txt", "old_string": "x", "new_string": "y"})) is True
+        assert approve(ToolCall(id="p1", name="apply_patch", arguments={"input": ""})) is True
         assert approve(ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "demo"})) is True
         assert approve(ToolCall(id="delegate", name="delegate", arguments={"task": "inspect"})) is True
         assert events == []
@@ -1921,13 +1918,13 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
 
         # 切到 ask 对 write 选 deny_always 后，再切回 auto_edits 或 full_auto 仍须尊重显式永久拒绝
         gate.permission_mode = "ask"
-        assert approve(ToolCall(id="w2", name="write", arguments={"path": "b.txt", "content": "x"})) is False
+        assert approve(ToolCall(id="w2", name="write", arguments={"file_path": "b.txt", "content": "x"})) is False
         assert len(events) == 3
         gate.permission_mode = "auto_edits"
-        assert approve(ToolCall(id="w3", name="write", arguments={"path": "c.txt", "content": "x"})) is False
+        assert approve(ToolCall(id="w3", name="write", arguments={"file_path": "c.txt", "content": "x"})) is False
         assert len(events) == 3
         gate.permission_mode = "full_auto"
-        assert approve(ToolCall(id="w4", name="write", arguments={"path": "d.txt", "content": "x"})) is False
+        assert approve(ToolCall(id="w4", name="write", arguments={"file_path": "d.txt", "content": "x"})) is False
         assert approve(ToolCall(id="sh2", name="run_shell", arguments={"command": "echo ok"})) is True
         assert len(events) == 3
 
@@ -1936,7 +1933,7 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
         gate.permission_mode = "auto_edits"
         agent_no_policy = engine_no_policy.create_agent(profile, save=False)
         approve_no_policy = gate.create_approve_callback(agent_no_policy)
-        assert approve_no_policy(ToolCall(id="np1", name="write", arguments={"path": "x.txt", "content": "x"})) is False
+        assert approve_no_policy(ToolCall(id="np1", name="write", arguments={"file_path": "x.txt", "content": "x"})) is False
         assert len(events) == 4
 
         agent_other_ws = engine.create_agent(
@@ -1945,14 +1942,14 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
             path_policy=PathPolicy(cwd=other_ws, home_dir=home_dir),
         )
         approve_other_ws = gate.create_approve_callback(agent_other_ws)
-        assert approve_other_ws(ToolCall(id="ow1", name="write", arguments={"path": "y.txt", "content": "y"})) is False
+        assert approve_other_ws(ToolCall(id="ow1", name="write", arguments={"file_path": "y.txt", "content": "y"})) is False
         assert len(events) == 5
 
         # read_only 放行 get_skill，但对 write 抛出 ToolError
         gate.permission_mode = "read_only"
         assert approve(ToolCall(id="sk2", name="get_skill", arguments={"skill_name": "demo"})) is True
         with pytest.raises(ToolError, match="只读权限模式"):
-            approve(ToolCall(id="w5", name="write", arguments={"path": "e.txt", "content": "x"}))
+            approve(ToolCall(id="w5", name="write", arguments={"file_path": "e.txt", "content": "x"}))
     finally:
         engine_no_policy.close()
         engine.close()
@@ -2926,12 +2923,12 @@ def test_tui_history_replay_restores_diff_stats_and_expands_failed_tool_card(tmp
         ToolCall(
             id="edit-1",
             name="edit",
-            arguments={"path": "demo.txt", "old_string": "old_line", "new_string": "new_line"},
+            arguments={"file_path": "demo.txt", "old_string": "old_line", "new_string": "new_line"},
         ),
         ToolCall(
             id="write-fail",
             name="write",
-            arguments={"path": "blocked.txt", "content": "nope"},
+            arguments={"file_path": "blocked.txt", "content": "nope"},
         ),
     ]
     results = [

@@ -1,12 +1,14 @@
 """跨宿主共享的工具参数脱敏、预览正则与子任务状态标签。"""
 
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 import json
 import re
 from typing import Any, Final
 
 from ..gateway import redact_diagnostic_text
+from ..object import ToolCall, ToolError, ToolResult
+from ..patch import parse_patch
 
 # 递归脱敏默认上限
 DEFAULT_SANITIZE_MAX_DEPTH: Final[int] = 6   # 嵌套字典或列表的最大递归深度，超限时折叠为 "..."
@@ -35,6 +37,38 @@ SUBAGENT_PROGRESS_LABELS: Final[dict[str, str]] = {
 def is_sensitive_key(key: str) -> bool:
     """判断参数键名是否命中敏感凭据字段规则。"""
     return bool(SENSITIVE_KEY_PATTERN.search(key))
+
+
+def escalation_summary(call: ToolCall, title: str) -> str:
+    """在单次文件授权标题中明示放宽范围和理由。"""
+    mode = call.arguments["sandbox_permissions"]
+    reason = " ".join(str(call.arguments["justification"]).split())
+    return f"仅本次扩大文件权限到 {mode} · {title} · {redact_diagnostic_text(reason)}"
+
+
+def patch_paths(text: str) -> Iterator[str]:
+    """按补丁语法列出所有源和目标，旧格式与不完整输入退回文件头预览。"""
+    try:
+        operations = parse_patch(text)
+    except ToolError:
+        for match in PATCH_PATH_PATTERN.finditer(text):
+            yield match.group(1)
+        return
+
+    for operation in operations:
+        yield operation.path
+        if operation.move_to:
+            yield operation.move_to
+
+
+def patch_stopped(name: str, content: str) -> bool:
+    """部分提交带有已完成清单，宿主不能把整批操作标为成功。"""
+    return name == "apply_patch" and content.startswith("Patch stopped after ")
+
+
+def tool_failed(result: ToolResult) -> bool:
+    """宿主用相同的终态展示实时结果和会话回放。"""
+    return result.is_error or patch_stopped(result.name, result.content)
 
 
 def shell_status(content: str) -> str:

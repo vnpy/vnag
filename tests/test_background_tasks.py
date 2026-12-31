@@ -170,7 +170,7 @@ def test_cancel_during_cleanup_discards_late_success(
     assert (tmp_path / "settings.ini").read_bytes() == b"limit=10\n"
 
 
-def test_external_change_invalidates_worker_version(
+def test_edit_preserves_unrelated_external_change(
     host: TaskHost, gateway: _RecordingGateway, tmp_path: Path,
 ) -> None:
     task_id = _receipt(host.ask("A", writable=True))
@@ -180,13 +180,9 @@ def test_external_change_invalidates_worker_version(
     gateway.allow_edit.set()
 
     report, reply = host.report_next()
-    assert report.task_id == task_id and reply.content.startswith("失败")
-    assert target.read_bytes() == b"limit=5\nother=1\n"
+    assert report.task_id == task_id and reply.content.startswith("已完成")
     edits = [r for req in gateway.requests for r in req.messages[-1].tool_results if r.name == "edit"]
-    assert len(edits) == 1 and edits[0].is_error and "版本" in edits[0].content
-    retry_id = _receipt(host.ask("重新读取", writable=True))
-    report, reply = host.report_next()
-    assert report.task_id == retry_id and reply.content.startswith("已完成")
+    assert len(edits) == 1 and not edits[0].is_error
     assert target.read_bytes() == b"limit=10\nother=1\n"
 
 

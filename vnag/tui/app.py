@@ -683,6 +683,7 @@ class VnagApp(App[None]):
             summary=event.summary,
             input_preview=event.input_preview,
             is_diff=event.is_diff,
+            single_use=event.single_use,
         )
 
         def _on_dismiss(decision: ApproveDecision | None) -> None:

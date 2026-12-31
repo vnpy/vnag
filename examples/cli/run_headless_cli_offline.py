@@ -41,7 +41,7 @@ class WriteGateway(BaseGateway):
             yield Delta(id="reply", content=answer, finish_reason=FinishReason.STOP)
             return
 
-        call = ToolCall(id="1", name="write", arguments={"path": "note.txt", "content": "离线笔记"})
+        call = ToolCall(id="1", name="write", arguments={"file_path": "note.txt", "content": "离线笔记"})
         yield Delta(id="tool", tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS)
 
 

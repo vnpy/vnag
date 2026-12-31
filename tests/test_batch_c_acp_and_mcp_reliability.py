@@ -218,14 +218,14 @@ def test_acp_cancel_before_commit_blocks_permission_memory_mutation(
         [
             Delta(
                 id="t1",
-                tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "first.txt", "content": "v1"})],
+                tool_calls=[ToolCall(id="w1", name="write", arguments={"file_path": "first.txt", "content": "v1"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
         [
             Delta(
                 id="t2",
-                tool_calls=[ToolCall(id="w2", name="write", arguments={"path": "second.txt", "content": "v2"})],
+                tool_calls=[ToolCall(id="w2", name="write", arguments={"file_path": "second.txt", "content": "v2"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
@@ -315,14 +315,14 @@ def test_acp_approve_first_preserves_committed_session_memory_when_cancelled_aft
         [
             Delta(
                 id="t1",
-                tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "first.txt", "content": "v1"})],
+                tool_calls=[ToolCall(id="w1", name="write", arguments={"file_path": "first.txt", "content": "v1"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],
         [
             Delta(
                 id="t2",
-                tool_calls=[ToolCall(id="w2", name="write", arguments={"path": "second.txt", "content": "v2"})],
+                tool_calls=[ToolCall(id="w2", name="write", arguments={"file_path": "second.txt", "content": "v2"})],
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         ],

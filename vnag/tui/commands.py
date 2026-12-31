@@ -31,7 +31,7 @@ LIVE_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({
 
 # 会话权限模式及中文说明（供二级补全与 `/permission` 选择器共享）
 PERMISSION_MODE_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
-    ("auto_edits", "工作区内文件编辑自动放行，Shell/MCP 弹窗审批"),
+    ("auto_edits", "文件编辑自动放行（默认含系统临时目录），Shell/MCP 弹窗审批"),
     ("ask", "写文件/Shell/MCP 操作前弹窗审批"),
     ("read_only", "仅放行本地只读、技能与待办工具，拒绝副作用"),
     ("full_auto", "自动放行当前 Profile 允许的全部工具"),

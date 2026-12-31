@@ -7,12 +7,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import threading
 import time
 from typing import IO, Final
 
+from ...interaction import get_cancel_check
 from ...object import ToolError
 from ...policy import PathAccessError, PathPolicy
 from ...spill import READ_MAX_LINE_CHARS, get_active_spill_dir, save_spill_text
@@ -369,6 +371,8 @@ def _read_pipe_capped(
                 remain: int = max_bytes - len(buf)
                 if remain > 0:
                     buf.extend(chunk[:remain])
+                buf.extend(b" [stderr truncated]")
+
                 # 排空超出 stderr 上限的剩余字节，防止子进程写管道阻塞
                 while read_once(65_536):
                     pass
@@ -388,6 +392,13 @@ def _kill_and_reap(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5)
 
 
+def _check_search_cancelled() -> None:
+    """已取消的调用不再启动 rg 或进入目录遍历。"""
+    cancelled = get_cancel_check()
+    if cancelled is not None and cancelled():
+        raise ToolError("检索已取消。")
+
+
 def _run_rg_process(
     rg_bin: str,
     argv: list[str],
@@ -397,7 +408,8 @@ def _run_rg_process(
     max_stdout_bytes: int = _MAX_STDOUT_BYTES,
 ) -> tuple[int, str, str]:
     """同步执行 ripgrep，流式限制 stdout/stderr 字节上限并在超时或超限时强杀回收。"""
-    # 直接以显式 argv 启动 ripgrep，避免经由 Shell 解析
+    # 查找可执行文件和准备参数期间也可能收到取消。
+    _check_search_cancelled()
     try:
         proc: subprocess.Popen[bytes] = subprocess.Popen(
             [rg_bin, *argv],
@@ -769,13 +781,17 @@ def _check_rg_status(
     if exit_code in (0, 1):
         return ""
 
-    detail: str = stderr.strip() or "unknown error"
+    detail: str = stderr.strip()
     if re.search(r"regex parse error|error parsing glob", detail, re.IGNORECASE):
         raise ToolError(f"{tool_label} 模式无效 (rg exit {exit_code}): {detail}")
-    if exit_code != 2 or not has_results:
-        raise ToolError(f"{tool_label} 执行失败 (rg exit {exit_code}): {detail}")
 
-    return f"Warning: rg exited with code {exit_code} ({detail}); results may be incomplete."
+    if exit_code != 2 or not has_results:
+        if not detail and exit_code < 0 and -exit_code in signal.Signals:
+            detail = signal.Signals(-exit_code).name
+        raise ToolError(f"{tool_label} 执行失败 (rg exit {exit_code}): {detail or 'unknown error'}")
+
+    diagnostic = f" ({detail})" if detail else ""
+    return f"Warning: rg exited with code {exit_code}{diagnostic}; results may be incomplete."
 
 
 def run_glob(
@@ -787,11 +803,16 @@ def run_glob(
 ) -> str:
     """执行 rg 优先、缺失降级 Python 的 glob 文件检索并受 PathPolicy 过滤。"""
     normalized_pattern: str = validate_relative_glob(pattern, "pattern")
-    search_root: Path = policy.resolve(path or ".", "read")
+    search_root: Path = policy.resolve(path, "read")
     if not search_root.exists():
         raise ToolError(f'搜索目录不存在: "{search_root}"')
     if not search_root.is_dir():
         raise ToolError(f'搜索路径不是目录: "{search_root}"')
+
+    _check_search_cancelled()
+    # 两种后端都从搜索根内部开始遍历，子目录排除规则看不到根目录名。
+    if search_root.name in _VCS_EXCLUDE_SET:
+        return "No files found"
 
     rg_bin: str | None = shutil.which("rg")
     found_paths: list[Path] = []
@@ -868,16 +889,17 @@ def run_grep(
     max_matches: int = GREP_MAX_MATCHES,
 ) -> str:
     """执行 rg 优先、缺失降级 Python 的正则内容检索并受 PathPolicy 过滤。"""
-    if not pattern:
-        raise ToolError("pattern 不能为空。")
+    if not isinstance(pattern, str) or not pattern:
+        raise ToolError("pattern 必须为非空字符串。")
 
     normalized_include: str | None = (
-        _validate_include_glob(include) if include else None
+        _validate_include_glob(include) if include != "" else None
     )
-    target: Path = policy.resolve(path or ".", "read")
+    target: Path = policy.resolve(path, "read")
     if not target.exists():
         raise ToolError(f'搜索目标不存在: "{target}"')
 
+    _check_search_cancelled()
     # 单文件目标提前校验 include，避免 rg 对显式文件参数跳过 --glob 过滤
     if (
         target.is_file()

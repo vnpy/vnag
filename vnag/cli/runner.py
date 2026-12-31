@@ -97,7 +97,7 @@ def create_headless_approve(
     stderr: TextIO,
     cwd: Path | None = None,
 ) -> Callable[[ToolCall], bool]:
-    """构造无头模式的同步工具审批回调：full_auto 全放行，auto_edits 放行工作区编辑，read_only 仅只读。"""
+    """构造无头模式的同步工具审批回调：full_auto 全放行，auto_edits 放行路径策略允许的文件编辑，read_only 仅只读。"""
     def _approve(tool_call: ToolCall) -> bool:
         is_edit: bool = is_workspace_edit_tool_call(engine, tool_call)
         # CLI 总会传入解析后的工作目录。直接调用时省略 cwd，沿用引擎的路径策略，跳过目录一致性检查。
@@ -116,7 +116,7 @@ def create_headless_approve(
 
         mode_label: str = "无头工作区编辑模式" if permission_mode == "auto_edits" else "无头只读模式"
         if permission_mode == "read_only" and is_edit:
-            suggestion: str = "--permission-mode auto_edits（工作区编辑）或 --permission-mode full_auto（或 -y）"
+            suggestion: str = "--permission-mode auto_edits（文件编辑，默认含系统临时目录）或 --permission-mode full_auto（或 -y）"
         else:
             suggestion = "--permission-mode full_auto（或 -y）"
 

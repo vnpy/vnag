@@ -43,7 +43,7 @@ class TaskHost:
         self.engine: AgentEngine = engine
         self._completed: SimpleQueue[TaskReport] = completed
         self._writable: bool = False
-        editor_profile = Profile(name="editor", prompt="先读后改，沿用读取时的版本。", tools=["read", "edit"])
+        editor_profile = Profile(name="editor", prompt="先读取配置，再按原文编辑。", tools=["read", "edit"])
         editor = AgentTool(engine, editor_profile, model="editor", name="editor")
         engine.register_tool(editor)
         profile = Profile(
@@ -104,7 +104,7 @@ class DemoGateway(BaseGateway):
             if result.is_error and request.model != "router":
                 yield Delta(id="failed", content=result.content, finish_reason=FinishReason.ERROR)
             elif result.name == "read":
-                yield self._edit(result.content)
+                yield self._edit()
             else:
                 text = "已更新配置" if result.name == "edit" else result.content
                 yield Delta(id="reply", content=text, finish_reason=FinishReason.STOP)
@@ -124,21 +124,20 @@ class DemoGateway(BaseGateway):
                     text = f"{status} {message['output']}".rstrip()
                     yield Delta(id="report", content=text, finish_reason=FinishReason.STOP)
             case "editor":
-                yield _call("read", "snapshot", path="settings.ini")
+                yield _call("read", "snapshot", file_path="settings.ini")
             case "expert":
                 yield Delta(id="advice", content="建议保留旧配置", finish_reason=FinishReason.STOP)
             case _:
                 raise ValueError(f"未知模型 {request.model}")
 
-    def _edit(self, snapshot: str) -> Delta:
-        """保留 A 读取时的版本，等到 B 已汇报再发出编辑调用。"""
-        version = snapshot.split("\n", 2)[1].removeprefix("version: ")
+    def _edit(self) -> Delta:
+        """等到 B 已汇报再发出编辑调用。"""
         self.edit_started.set()
         if not self.allow_edit.wait(TIMEOUT_SECONDS):
             raise TimeoutError("等待编辑放行超时")
 
         return _call(
-            "edit", "change", path="settings.ini", expected_version=version,
+            "edit", "change", file_path="settings.ini",
             old_string="limit=5", new_string="limit=10",
         )
 

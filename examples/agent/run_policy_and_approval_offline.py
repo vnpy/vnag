@@ -55,7 +55,7 @@ class NoteGateway(BaseGateway):
             return
 
         calls = [
-            ToolCall(id="1", name="write", arguments={"path": last.content, "content": "离线笔记"}),
+            ToolCall(id="1", name="write", arguments={"file_path": last.content, "content": "离线笔记"}),
             ToolCall(id="2", name="ask_user", arguments={"question": "用什么语言回复？"}),
         ]
         yield Delta(id="tools", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)

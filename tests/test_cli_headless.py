@@ -1,6 +1,5 @@
 from collections.abc import Generator
 from contextlib import closing
-from hashlib import sha256
 import io
 import json
 import os
@@ -117,7 +116,7 @@ def test_task_agent_compact_manual_success_reset_abort_real_busy_and_failure(tmp
             [
                 Delta(
                     id="r2",
-                    tool_calls=[ToolCall(id="c1", name="read", arguments={"path": "a.txt"})],
+                    tool_calls=[ToolCall(id="c1", name="read", arguments={"file_path": "a.txt"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -342,8 +341,8 @@ def test_headless_runner_default_read_only_blocks_write_and_allows_read(
                 Delta(
                     id="s1",
                     tool_calls=[
-                        ToolCall(id="c1", name="read", arguments={"path": "hello.txt"}),
-                        ToolCall(id="c2", name="write", arguments={"path": "out.txt", "content": "x"}),
+                        ToolCall(id="c1", name="read", arguments={"file_path": "hello.txt"}),
+                        ToolCall(id="c2", name="write", arguments={"file_path": "out.txt", "content": "x"}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -516,7 +515,7 @@ def test_headless_runner_full_auto_allows_write_and_ask_mode_rejected(
                 Delta(
                     id="a1",
                     tool_calls=[
-                        ToolCall(id="w1", name="write", arguments={"path": "created.txt", "content": "done"})
+                        ToolCall(id="w1", name="write", arguments={"file_path": "created.txt", "content": "done"})
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -856,7 +855,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
                     id="ro1",
                     tool_calls=[
                         ToolCall(id="sk1", name="get_skill", arguments={"skill_name": "cli-demo-skill"}),
-                        ToolCall(id="wr1", name="write", arguments={"path": "blocked.txt", "content": "no"}),
+                        ToolCall(id="wr1", name="write", arguments={"file_path": "blocked.txt", "content": "no"}),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -896,7 +895,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     assert "--permission-mode auto_edits" in err_ro.getvalue()
     assert not (ws / "blocked.txt").exists()
 
-    # 3. 无头 auto_edits 放行工作区 write/edit/apply_patch，拦截越界补丁、run_shell 与真实挂载的 MCP 工具
+    # 3. 无头 auto_edits 放行工作区 write/edit/apply_patch，拦截运行目录补丁、run_shell 与真实挂载的 MCP 工具
     from vnag.mcp import McpManager
     from vnag.object import ToolSchema
 
@@ -915,12 +914,9 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
         def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> str:
             return "MCP_EXECUTED"
 
-    original = (ws / "note.txt").read_bytes()
-    edited_version = sha256(original.replace(b"old", b"new", 1)).hexdigest()
     valid_patch: str = (
         "*** Begin Patch\n"
         "*** Update File: note.txt\n"
-        f"*** Expected Version: {edited_version}\n"
         "@@\n"
         "-new\n"
         "+patched\n"
@@ -928,7 +924,7 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     )
     escape_patch: str = (
         "*** Begin Patch\n"
-        "*** Add File: ../outside_patch.txt\n"
+        "*** Add File: .vnag/outside_patch.txt\n"
         "+escape\n"
         "*** End Patch"
     )
@@ -938,20 +934,19 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
                 Delta(
                     id="ae1",
                     tool_calls=[
-                        ToolCall(id="w1", name="write", arguments={"path": "ok.txt", "content": "done"}),
+                        ToolCall(id="w1", name="write", arguments={"file_path": "ok.txt", "content": "done"}),
                         ToolCall(
                             id="e1",
                             name="edit",
                             arguments={
-                                "path": "note.txt",
+                                "file_path": "note.txt",
                                 "old_string": "old",
                                 "new_string": "new",
-                                "expected_version": sha256(original).hexdigest(),
                             },
                         ),
-                        ToolCall(id="p_ok", name="apply_patch", arguments={"patch": valid_patch}),
-                        ToolCall(id="p_esc", name="apply_patch", arguments={"patch": escape_patch}),
-                        ToolCall(id="esc", name="write", arguments={"path": "../outside.txt", "content": "bad"}),
+                        ToolCall(id="p_ok", name="apply_patch", arguments={"input": valid_patch}),
+                        ToolCall(id="p_esc", name="apply_patch", arguments={"input": escape_patch}),
+                        ToolCall(id="esc", name="write", arguments={"file_path": ".vnag/outside.txt", "content": "bad"}),
                         ToolCall(id="sh1", name="run_shell", arguments={"command": "echo nope"}),
                         ToolCall(id="mcp1", name="demo_mcp_action", arguments={}),
                     ],
@@ -995,8 +990,8 @@ def test_headless_runner_auto_edits_and_get_skill_permission_boundaries(
     )
     assert (ws / "ok.txt").read_text(encoding="utf-8") == "done"
     assert (ws / "note.txt").read_text(encoding="utf-8") == "patched\n"
-    assert not (tmp_path / "outside.txt").exists()
-    assert not (tmp_path / "outside_patch.txt").exists()
+    assert not (ws / ".vnag/outside.txt").exists()
+    assert not (ws / ".vnag/outside_patch.txt").exists()
     ae_results = {r.id: r for r in gw_ae.requests[1].messages[-1].tool_results}
     assert ae_results["w1"].is_error is False
     assert ae_results["e1"].is_error is False
@@ -1104,7 +1099,7 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
                 if not any(m.role == Role.ASSISTANT for m in request.messages):
                     yield Delta(
                         id="step-1",
-                        tool_calls=[ToolCall(id="r1", name="read", arguments={"path": "seed.txt"})],
+                        tool_calls=[ToolCall(id="r1", name="read", arguments={"file_path": "seed.txt"})],
                         finish_reason=FinishReason.TOOL_CALLS,
                     )
                     return
@@ -1361,7 +1356,7 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
                 if not any(m.tool_calls for m in request.messages):
                     yield Delta(
                         id="r-tool",
-                        tool_calls=[ToolCall(id="r1", name="read", arguments={"path": "seed.txt"})],
+                        tool_calls=[ToolCall(id="r1", name="read", arguments={"file_path": "seed.txt"})],
                         finish_reason=FinishReason.TOOL_CALLS,
                     )
                     return

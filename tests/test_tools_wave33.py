@@ -1,5 +1,4 @@
 from contextlib import suppress
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -108,7 +107,38 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None:
+def test_file_tools_reject_blank_paths(workspace: Path) -> None:
+    with pytest.raises(ToolError, match="file_path must be a non-empty string"):
+        file_tools.read_tool.execute({"file_path": "   "})
+    with pytest.raises(ToolError, match="file_path must be a non-empty string"):
+        file_tools.write_tool.execute({"file_path": "   ", "content": "a"})
+    with pytest.raises(ToolError, match="file_path must be a non-empty string"):
+        file_tools.edit_tool.execute({
+            "file_path": "   ", "old_string": "a", "new_string": "b",
+        })
+
+    assert not list(workspace.iterdir())
+
+
+@pytest.mark.parametrize("field", ["offset", "limit"])
+@pytest.mark.parametrize("value", [1.5, float("nan")])
+def test_read_rejects_non_integer_paging(workspace: Path, field: str, value: float) -> None:
+    target = workspace / "lines.txt"
+    target.write_bytes(b"one\ntwo\n")
+    arguments: dict[str, Any] = {field: value}
+    with pytest.raises(ToolError, match=field):
+        file_tools.read(target.name, **arguments)
+
+
+@pytest.mark.parametrize("limit", [2001, 99999])
+def test_read_rejects_limit_above_cap(workspace: Path, limit: int) -> None:
+    target = workspace / "short.txt"
+    target.write_bytes(b"one")
+    with pytest.raises(ToolError, match="limit.*2000"):
+        file_tools.read_tool.execute({"file_path": target.name, "limit": limit})
+
+
+def test_read_windowed_paging_and_errors(workspace: Path) -> None:
     sample: Path = workspace / "sample.txt"
     sample.write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
 
@@ -123,10 +153,12 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
     # 空文件在 offset=1 时允许返回 EOF 页脚；越界或非法参数抛出 ToolError
     empty: Path = workspace / "empty.txt"
     empty.write_text("", encoding="utf-8")
-    assert file_tools.read(empty.name) == f"{empty}\nversion: {sha256(b'').hexdigest()}\n(End of file - total 0 lines)"
-    with pytest.raises(ToolError, match="超出"):
+    assert file_tools.read(empty.name) == (
+        f"<path>{empty}</path>\n<type>file</type>\n<content>\n(End of file - total 0 lines)\n</content>"
+    )
+    with pytest.raises(ToolError, match="offset 5 is out of range"):
         file_tools.read("sample.txt", offset=5)
-    for invalid in (0, True):
+    for invalid in (-3, 0, True):
         with pytest.raises(ToolError, match="offset"):
             file_tools.read("sample.txt", offset=invalid)
         with pytest.raises(ToolError, match="limit"):
@@ -138,24 +170,18 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
     assert "line truncated to 2000 chars" in long_out
     assert "2: second" in long_out
 
-    # 2000 行 x 24 字节文件：含路径、行号与页脚在内的最终输出严格 <= 50 KiB，且续读无缝衔接
-    dense: Path = workspace / "dense.txt"
-    dense.write_text(
-        "\n".join(f"row-{i:04d}-0123456789abcd" for i in range(1, 2001)) + "\n",
-        encoding="utf-8",
+    # 每行 31 个字节，含行间换行的 1600 行正文占 51199 字节，行号和外层标记不计入预算。
+    dense = workspace / "dense.txt"
+    dense.write_bytes("".join(f"row-{i:04d}-{'x' * 22}\n" for i in range(1, 2001)).encode())
+    chunk1 = file_tools.read("dense.txt")
+    assert len(chunk1.encode()) > file_tools.READ_MAX_BYTES
+    assert chunk1.endswith(
+        f"1600: row-1600-{'x' * 22}\n\n(Output capped. Showing lines 1-1600. Use offset=1601 to continue.)\n</content>"
     )
-    chunk1: str = file_tools.read("dense.txt", offset=1, limit=2000)
-    assert len(chunk1.encode("utf-8")) <= file_tools.READ_MAX_BYTES
-    assert "Output capped." in chunk1
-    next_marker: str = chunk1.split("Use offset=")[1].split(" to continue.")[0]
-    next_offset: int = int(next_marker)
-    assert 1 < next_offset < 2000
 
-    chunk2: str = file_tools.read("dense.txt", offset=next_offset, limit=2000)
-    assert len(chunk2.encode("utf-8")) <= file_tools.READ_MAX_BYTES
-    assert f"{next_offset}: row-{next_offset:04d}-" in chunk2
-    assert "2000: row-2000-" in chunk2
-    assert "End of file - total 2000 lines" in chunk2
+    chunk2 = file_tools.read("dense.txt", offset=1601)
+    assert f"<content>\n1601: row-1601-{'x' * 22}\n" in chunk2
+    assert chunk2.endswith(f"2000: row-2000-{'x' * 22}\n\n(End of file - total 2000 lines)\n</content>")
 
     # 拒绝目录、缺失文件、二进制与非法 UTF-8
     (workspace / "sub").mkdir()
@@ -171,26 +197,54 @@ def test_read_counts_complete_lines_across_chunks(workspace: Path) -> None:
     target.write_bytes(("汉" * 131_072 + "\n甲\r\n\r\n末行").encode())
 
     excerpt: str = "汉" * 2000
-    version = sha256(target.read_bytes()).hexdigest()
     assert file_tools.read(target.name, limit=1) == (
-        f"{target}\nversion: {version}\n1: {excerpt}... (line truncated to 2000 chars)\n\n"
-        "(Showing lines 1-1 of 4. Use offset=2 to continue.)"
+        f"<path>{target}</path>\n<type>file</type>\n<content>\n1: {excerpt}... (line truncated to 2000 chars)\n\n"
+        "(Showing lines 1-1 of 4. Use offset=2 to continue.)\n</content>"
     )
     assert file_tools.read(target.name, offset=2, limit=3) == (
-        f"{target}\nversion: {version}\n2: 甲\n3: \n4: 末行\n\n(End of file - total 4 lines)"
+        f"<path>{target}</path>\n<type>file</type>\n<content>\n2: 甲\n3: \n4: 末行\n\n"
+        "(End of file - total 4 lines)\n</content>"
     )
 
 
-def test_read_preserves_bom_and_split_utf8_and_crlf(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 首块以表情的第一个字节结束，第二块以 CR 结束。
-    monkeypatch.setattr(file_tools, "_READ_CHUNK_BYTES", 4)
+@pytest.mark.parametrize("chunk_bytes", [1, 4])
+def test_read_strips_only_initial_bom_across_chunks(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, chunk_bytes: int,
+) -> None:
+    monkeypatch.setattr(file_tools, "_READ_CHUNK_BYTES", chunk_bytes)
     target = workspace / "split.txt"
-    data = "\ufeff🙂\r\n末".encode()
-    target.write_bytes(data)
-
+    target.write_bytes("\ufeff🙂\r\n\ufeff末".encode())
     assert file_tools.read(target.name) == (
-        f"{target}\nversion: {sha256(data).hexdigest()}\n1: \ufeff🙂\n2: 末\n\n(End of file - total 2 lines)"
+        f"<path>{target}</path>\n<type>file</type>\n<content>\n1: 🙂\n2: \ufeff末\n\n"
+        "(End of file - total 2 lines)\n</content>"
     )
+
+    target.write_bytes(b"\xef\xbb\xbf")
+    assert "<content>\n(End of file - total 0 lines)\n</content>" in file_tools.read(target.name)
+
+
+def test_read_truncates_by_utf16_units_and_returns_utf8_text(workspace: Path) -> None:
+    target = workspace / "emoji.txt"
+    target.write_bytes(("🙂" * 1000 + "\n" + "x" * 1999 + "🙂z").encode())
+    output = file_tools.read(target.name)
+    assert output.split("\n")[3:5] == [
+        f"1: {'🙂' * 1000}",
+        f"2: {'x' * 1999}�... (line truncated to 2000 chars)",
+    ]
+
+
+def test_read_distinguishes_crlf_from_lone_cr_at_line_limit(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 首块恰好在 CR 处结束，下一块的首字符决定该行是否超长。
+    monkeypatch.setattr(file_tools, "_READ_CHUNK_BYTES", 2001)
+    target = workspace / "boundary.txt"
+    prefix = "x" * 2000
+    target.write_bytes(f"{prefix}\r\n{prefix}\rXYZ\nnext".encode())
+
+    assert file_tools.read(target.name).split("\n")[3:6] == [
+        f"1: {prefix}",
+        f"2: {prefix}... (line truncated to 2000 chars)",
+        "3: next",
+    ]
 
 
 def test_read_skips_dense_chunks_on_both_sides_of_page(workspace: Path) -> None:
@@ -199,8 +253,8 @@ def test_read_skips_dense_chunks_on_both_sides_of_page(workspace: Path) -> None:
     target.write_bytes(data)
 
     assert file_tools.read(target.name, offset=65_537, limit=2) == (
-        f"{target}\nversion: {sha256(data).hexdigest()}\n65537: 甲\n65538: 乙\n\n"
-        "(Showing lines 65537-65538 of 131075. Use offset=65539 to continue.)"
+        f"<path>{target}</path>\n<type>file</type>\n<content>\n65537: 甲\n65538: 乙\n\n"
+        "(Showing lines 65537-65538 of 131075. Use offset=65539 to continue.)\n</content>"
     )
 
 
@@ -209,7 +263,7 @@ def test_read_rejects_invalid_utf8_in_later_chunk_after_page_is_full(workspace: 
     target: Path = workspace / "late_invalid.txt"
     target.write_bytes(b"first\n" + b"x" * 70_000 + suffix)
 
-    with pytest.raises(ToolError, match="不是有效的 UTF-8 文本"):
+    with pytest.raises(ToolError, match="invalid UTF-8 text"):
         file_tools.read(target.name, limit=1)
 
 
@@ -217,21 +271,84 @@ def test_read_byte_budget_at_three_digit_line_number(workspace: Path) -> None:
     target: Path = workspace / "numbered.txt"
     target.write_bytes(b"a\n" * 98 + "甲\n🙂\n末".encode())
 
-    # 固定显示路径并预留版本行，第 100 行连同行号和分隔符恰好耗尽剩余预算。
-    expected_version = sha256(target.read_bytes()).hexdigest()
-    full = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=182)
+    # 两行 UTF-8 正文加行间换行刚好 8 字节。
+    full = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=8)
     assert full.lines == [(99, "甲"), (100, "🙂")]
-    assert full.total_lines == 101 and full.version == expected_version
+    assert full.total_lines == 101
     assert not full.truncated_by_bytes
 
-    page = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=181)
+    page = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=7)
     assert page.lines == [(99, "甲")]
-    assert page.total_lines == 101 and page.version == expected_version
+    assert page.total_lines == 101
     assert page.truncated_by_bytes
     assert file_tools._format_read("sample", page, offset=99) == (
-        f"sample\nversion: {expected_version}\n99: 甲\n\n"
-        "(Output capped. Showing lines 99-99. Use offset=100 to continue.)"
+        "<path>sample</path>\n<type>file</type>\n<content>\n99: 甲\n\n"
+        "(Output capped. Showing lines 99-99. Use offset=100 to continue.)\n</content>"
     )
+
+    short = file_tools._read_lines(target, "sample", offset=99, limit=2, max_bytes=2)
+    assert short.lines == [] and short.truncated_by_bytes
+
+
+def test_write_reports_operation_and_preserves_supplied_bytes(workspace: Path) -> None:
+    target = workspace / "nested" / "note.txt"
+    content = "\ufeffA\r\nB\nC"
+    assert file_tools.write_tool.execute({"file_path": "nested/note.txt", "content": content}) == (
+        f"<path>{target}</path>\n<type>file</type>\n<content>\nCreated file\n</content>"
+    )
+    assert target.read_bytes() == content.encode()
+
+    target.write_bytes(b"\xff\x00")
+    assert file_tools.write(file_path=str(target), content="") == (
+        f"<path>{target}</path>\n<type>file</type>\n<content>\nUpdated file\n</content>"
+    )
+    assert target.read_bytes() == b""
+
+
+@pytest.mark.parametrize(("data", "message"), [(b"a\x00b", "binary file"), (b"a\xffb", "UTF-8")])
+def test_edit_rejects_non_text_without_changing_bytes(workspace: Path, data: bytes, message: str) -> None:
+    target = workspace / "nontext"
+    target.write_bytes(data)
+    with pytest.raises(ToolError, match=message):
+        file_tools.edit(target.name, "a", "b")
+    assert target.read_bytes() == data
+
+
+def test_edit_rejects_late_nul_beyond_read_sample(workspace: Path) -> None:
+    target = workspace / "late-nul.txt"
+    data = b"a" * 8192 + b"\x00b"
+    target.write_bytes(data)
+    assert "1: aaa" in file_tools.read(target.name)
+    with pytest.raises(ToolError, match="binary file"):
+        file_tools.edit(target.name, "b", "c")
+    assert target.read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    ("original", "old", "new", "expected"),
+    [
+        ("\ufeffa\r\nb\nc\r\n", "a\nb", "x\r\ny", "x\r\ny\r\nc\r\n"),
+        ("a\nb\r\nc", "a\r\nb", "x\r\ny", "x\ny\nc"),
+        ("a\r\nb", "a\n", "a\r\n", "a\r\nb"),
+        ("aaa", "aa", "", "a"),
+    ],
+)
+def test_edit_literal_replacement_and_line_endings(
+    workspace: Path, original: str, old: str, new: str, expected: str,
+) -> None:
+    target = workspace / "before"
+    target.write_bytes(original.encode())
+    result = file_tools.edit_tool.execute({"file_path": target.name, "old_string": old, "new_string": new})
+    assert result == f"The file {target} has been updated successfully."
+    assert target.read_bytes() == expected.encode()
+
+
+def test_edit_uses_first_4096_utf16_units_to_choose_line_endings(workspace: Path) -> None:
+    target = workspace / "sample"
+    prefix = "🙂" * 2047
+    target.write_bytes(f"{prefix}\r\nb\nc\n".encode())
+    file_tools.edit(target.name, "c", "d")
+    assert target.read_bytes() == f"{prefix}\r\nb\r\nd\r\n".encode()
 
 
 def test_edit_strict_matching_crlf_preservation_and_write_errors(
@@ -241,47 +358,37 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     target: Path = workspace / "code.py"
     target.write_bytes(b"alpha = 1\r\nbeta = 2\r\nalpha = 1\r\n")
 
-    version = sha256(target.read_bytes()).hexdigest()
-
-    # edit 的 replace_all 必须为 keyword-only 参数
+    # 故意将仅限关键字的 replace_all 作为位置参数传入。
     with pytest.raises(TypeError, match="positional"):
-        file_tools.edit(  # type: ignore[misc]  # 故意以位置参数传入 replace_all
-            "code.py", "alpha = 1", "alpha = 9", True,  # type: ignore[arg-type]
-            expected_version=version,
-        )
+        file_tools.edit("code.py", "alpha = 1", "alpha = 9", True)  # type: ignore[call-arg]
 
-    # 0 命中与未设 replace_all 的多命中一律抛 ToolError 且不修改文件
-    with pytest.raises(ToolError, match="未在文件"):
-        file_tools.edit("code.py", "missing", "x", expected_version=version)
-    with pytest.raises(ToolError, match="匹配了 2 处"):
-        file_tools.edit("code.py", "alpha = 1", "alpha = 9", expected_version=version)
-    with pytest.raises(ToolError, match="不能为空"):
-        file_tools.edit("code.py", "", "x", expected_version=version)
-    with pytest.raises(ToolError, match="不能相同"):
-        file_tools.edit("code.py", "beta = 2", "beta = 2", expected_version=version)
+    with pytest.raises(ToolError, match="old_string was not found"):
+        file_tools.edit("code.py", "missing", "x")
+    with pytest.raises(ToolError, match="old_string matched 2 times.*replace_all"):
+        file_tools.edit("code.py", "alpha = 1", "alpha = 9")
+    with pytest.raises(ToolError, match="old_string must be a non-empty string"):
+        file_tools.edit("code.py", "", "x")
+    with pytest.raises(ToolError, match="old_string and new_string must differ"):
+        file_tools.edit("code.py", "beta = 2", "beta = 2")
     assert target.read_bytes() == b"alpha = 1\r\nbeta = 2\r\nalpha = 1\r\n"
 
-    # 唯一替换成功并保留 CRLF
-    ok_single: str = file_tools.edit("code.py", "beta = 2", "beta = 20", expected_version=version)
-    assert "唯一替换 1 处" in ok_single
+    ok_single = file_tools.edit("code.py", "beta = 2", "beta = 20")
+    assert ok_single == f"The file {target} has been updated successfully."
     assert target.read_bytes() == b"alpha = 1\r\nbeta = 20\r\nalpha = 1\r\n"
 
-    # replace_all=True 替换全部
-    version = sha256(target.read_bytes()).hexdigest()
-    ok_all: str = file_tools.edit("code.py", "alpha = 1", "alpha = 9", expected_version=version, replace_all=True)
-    assert "全部 2 处" in ok_all
+    ok_all = file_tools.edit("code.py", "alpha = 1", "alpha = 9", replace_all=True)
+    assert ok_all == f"The file {target} has been updated. All occurrences were successfully replaced."
     assert target.read_bytes() == b"alpha = 9\r\nbeta = 20\r\nalpha = 9\r\n"
 
-    # 写盘 OSError 经 ToolError 显式失败，不被吞成普通文本
     def _boom_write(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
-    version = sha256(target.read_bytes()).hexdigest()
     monkeypatch.setattr(file_tools.file_patch, "atomic_write_text", _boom_write)
     with pytest.raises(ToolError, match="disk full"):
-        file_tools.write("code.py", "x", expected_version=version)
+        file_tools.write("code.py", "x")
     with pytest.raises(ToolError, match="disk full"):
-        file_tools.edit("code.py", "beta = 20", "beta = 30", expected_version=version)
+        file_tools.edit("code.py", "beta = 20", "beta = 30")
+    assert target.read_bytes() == b"alpha = 9\r\nbeta = 20\r\nalpha = 9\r\n"
 
 
 def test_patch_additions_keep_file_boundaries_and_original_line_numbers() -> None:
@@ -294,177 +401,145 @@ def test_patch_additions_keep_file_boundaries_and_original_line_numbers() -> Non
         ("a", 4, "one\n\n"), ("empty", 7, ""), ("b", 8, "two\n"),
     ]
 
-    with pytest.raises(ToolError, match="第 11 行.*多余内容"):
+    with pytest.raises(ToolError, match="line 11:.*after"):
         _patch.parse_patch(patch.replace("+two", "+two\n*** End Patch\n+extra"))
 
 
-def test_apply_patch_edge_cases_preflight_and_rollback(
-    workspace: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def expected_version_line(path: str) -> str:
-        return f"*** Expected Version: {sha256((workspace / path).read_bytes()).hexdigest()}"
-
-    # 1. 验证 apply_hunks 全部 5 处边界（原始字节断言）
-    # (a) @@ one 后纯新增 +between 精准插在锚点后而非文件尾
-    (workspace / "anchor.txt").write_bytes(b"one\ntwo\n")
-    file_tools.apply_patch(
-        f"*** Begin Patch\n*** Update File: anchor.txt\n{expected_version_line('anchor.txt')}\n"
-        "@@ one\n+between\n*** End Patch"
+def test_patch_distinguishes_indented_context_from_headers() -> None:
+    patch = (
+        "*** Begin Patch\n*** Update File: note\n*** End of File\n"
+        " *** Add File: other\n *** End Patch\n@@ anchor\n-old\n+new\n*** End Patch"
     )
-    assert (workspace / "anchor.txt").read_bytes() == b"one\nbetween\ntwo\n"
+    [operation] = _patch.parse_patch(patch)
+    first, second = operation.hunks
+    assert first.old_lines == first.new_lines == ["*** Add File: other", "*** End Patch"]
+    assert not first.is_end_of_file
+    assert second.context == "anchor"
+    assert second.old_lines == ["old"]
+    assert second.new_lines == ["new"]
 
-    # (b) 删除不存在的空行必须失败，绝不静默插入文件开头
-    (workspace / "no_blank.txt").write_bytes(b"one\ntwo\n")
-    with pytest.raises(ToolError, match="预检失败"):
-        file_tools.apply_patch(
-            f"*** Begin Patch\n*** Update File: no_blank.txt\n{expected_version_line('no_blank.txt')}\n"
-            "@@\n-\n+changed\n*** End Patch"
-        )
-    assert (workspace / "no_blank.txt").read_bytes() == b"one\ntwo\n"
 
-    # (c) 容错匹配上下文时保留源文件原有缩进
-    (workspace / "indent.py").write_bytes(b"def f():\n    if x:\n        return 1\n")
-    file_tools.apply_patch(
-        f"*** Begin Patch\n*** Update File: indent.py\n{expected_version_line('indent.py')}\n"
-        "@@\n if x:\n-        return 1\n+        return 2\n*** End Patch"
-    )
-    assert (workspace / "indent.py").read_bytes() == b"def f():\n    if x:\n        return 2\n"
+def test_apply_patch_empty_batch(workspace: Path) -> None:
+    assert file_tools.apply_patch("*** Begin Patch\n*** End Patch") == "Success. No operations in patch."
+    assert not list(workspace.iterdir())
 
-    # (d) 保留末尾空行 & (e) 不给无尾换行文件擅自补换行
-    (workspace / "trail_blank.txt").write_bytes(b"one\ntwo\n\n")
-    (workspace / "no_eof_nl.txt").write_bytes(b"one\ntwo")
-    file_tools.apply_patch(
-        "\n".join(
-            [
-                "*** Begin Patch",
-                "*** Update File: trail_blank.txt",
-                expected_version_line("trail_blank.txt"),
-                "@@",
-                "-one",
-                "+ONE",
-                "*** Update File: no_eof_nl.txt",
-                expected_version_line("no_eof_nl.txt"),
-                "@@",
-                "-one",
-                "+ONE",
-                "*** End Patch",
-            ]
-        )
-    )
-    assert (workspace / "trail_blank.txt").read_bytes() == b"ONE\ntwo\n\n"
-    assert (workspace / "no_eof_nl.txt").read_bytes() == b"ONE\ntwo"
 
-    # 2. 多文件 Add / Update(CRLF) / Move / Delete
+def test_apply_patch_groups_completed_paths_and_reports_move_destination(workspace: Path) -> None:
     (workspace / "keep.txt").write_bytes(b"line1\r\nline2\r\nline3\r\n")
     (workspace / "old.txt").write_bytes(b"before\nend\n")
     (workspace / "drop.txt").write_bytes(b"bye\n")
-
-    summary: str = file_tools.apply_patch(
-        "\n".join(
-            [
-                "*** Begin Patch",
-                "*** Add File: created/new.txt",
-                "+hello",
-                "+world",
-                "*** Update File: keep.txt",
-                expected_version_line("keep.txt"),
-                "@@ line1",
-                "-line2",
-                "+line2-updated",
-                "*** Update File: old.txt",
-                expected_version_line("old.txt"),
-                "*** Move to: moved/renamed.txt",
-                "@@",
-                "-before",
-                "+after",
-                " end",
-                "*** End of File",
-                "*** Delete File: drop.txt",
-                expected_version_line("drop.txt"),
-                "*** End Patch",
-            ]
-        )
+    patch = (
+        "*** Begin Patch\n"
+        "*** Delete File: drop.txt\n"
+        "*** Update File: keep.txt\n@@ line1\n-line2\n+line2-updated\n"
+        "*** Add File: created/new.txt\n+hello\n+world\n"
+        "*** Update File: old.txt\n*** Move to: moved/renamed.txt\n"
+        "@@\n-before\n+after\n end\n*** End of File\n*** End Patch"
     )
-    assert "A created/new.txt" in summary
-    assert "M keep.txt" in summary
-    assert "M moved/renamed.txt" in summary
-    assert "D drop.txt" in summary
-    created_version = sha256(b"hello\nworld\n").hexdigest()
-    assert f"version: {created_version}  created/new.txt" in summary.split("\n")
-    assert (workspace / "created" / "new.txt").read_bytes() == b"hello\nworld\n"
+    result = file_tools.apply_patch_tool.execute({"input": patch})
+    assert isinstance(result, str)
+    assert result.splitlines() == [
+        "Success. Updated the following files:",
+        f"A {workspace / 'created/new.txt'}",
+        f"M {workspace / 'keep.txt'}",
+        f"M {workspace / 'moved/renamed.txt'}",
+        f"D {workspace / 'drop.txt'}",
+    ]
+    assert (workspace / "created/new.txt").read_bytes() == b"hello\nworld\n"
     assert (workspace / "keep.txt").read_bytes() == b"line1\r\nline2-updated\r\nline3\r\n"
     assert not (workspace / "old.txt").exists()
-    assert (workspace / "moved" / "renamed.txt").read_bytes() == b"after\nend\n"
+    assert (workspace / "moved/renamed.txt").read_bytes() == b"after\nend\n"
     assert not (workspace / "drop.txt").exists()
 
-    # 3. 预检拒绝越界写入、.git/hooks 与文件/父目录角色冲突（零落盘）
-    (workspace / ".git" / "hooks").mkdir(parents=True)
-    (workspace / "role_node").write_bytes(b"file-content\n")
-    for rejected_patch in (
-        "*** Begin Patch\n*** Add File: no_write.txt\n+x\n*** Add File: ../escape.txt\n+bad\n*** End Patch",
-        "*** Begin Patch\n*** Add File: .git/hooks/post-checkout\n+#!/bin/sh\n*** End Patch",
-        f"*** Begin Patch\n*** Delete File: role_node\n{expected_version_line('role_node')}\n"
-        "*** Add File: role_node/child.txt\n+x\n*** End Patch",
-    ):
-        with pytest.raises(ToolError, match="预检失败"):
-            file_tools.apply_patch(rejected_patch)
+
+@pytest.mark.parametrize("path", ["../restricted/escape.txt", ".vnag/blocked.txt", "file/child.txt"])
+def test_apply_patch_rejects_invalid_paths_before_writing(workspace: Path, path: str) -> None:
+    policy = PathPolicy(cwd=workspace).with_denied_root(workspace.parent / "restricted")
+    (workspace / "file").write_bytes(b"original\n")
+    patch = (
+        "*** Begin Patch\n*** Add File: no_write.txt\n+x\n"
+        f"*** Delete File: file\n*** Add File: {path}\n+bad\n*** End Patch"
+    )
+    with use_path_policy(policy), pytest.raises(ToolError, match="Patch rejected before any change"):
+        file_tools.apply_patch(patch)
+    assert (workspace / "file").read_bytes() == b"original\n"
     assert not (workspace / "no_write.txt").exists()
-    assert (workspace / "role_node").is_file()
+    assert not (workspace / path).exists()
 
-    # 4. 写盘中途失败时尽力逆序回滚，且绝不对未成功写入的失败目标再次覆写
-    first_file: Path = workspace / "first.txt"
-    second_file: Path = workspace / "second.txt"
-    first_file.write_bytes(b"orig-first\n")
-    second_file.write_bytes(b"orig-second\n")
 
-    real_atomic_write_text = _patch.atomic_write_text
-    real_atomic_write_bytes = _patch.atomic_write_bytes
-    restored_targets: list[str] = []
-    in_rollback: bool = False
+def test_apply_patch_rejects_first_write_in_read_only_mode(workspace: Path) -> None:
+    policy = PathPolicy(cwd=workspace, sandbox_mode="read-only")
+    patch = "*** Begin Patch\n*** Add File: .git/hooks/post-checkout\n+blocked\n*** Add File: last\n+late\n*** End Patch"
+    with use_path_policy(policy), pytest.raises(ToolError, match="(?s)Patch rejected before any change.*read-only"):
+        file_tools.apply_patch(patch)
+    assert not list(workspace.iterdir())
 
-    def _flaky_write(target: Path, content: str, **kwargs: Any) -> bytes:
-        nonlocal in_rollback
-        if target.name == "second.txt":
-            in_rollback = True
-            raise OSError("simulated disk full")
 
-        return real_atomic_write_text(target, content, **kwargs)
+def test_apply_patch_stops_at_failed_write_without_rollback(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = workspace / "first"
+    second = workspace / "second"
+    last = workspace / "last"
+    first.write_bytes(b"one\n")
+    second.write_bytes(b"two\n")
+    write = _patch.atomic_write_text
+    attempts: list[Path] = []
 
-    def _spy_restore(target: Path, data: bytes, **kwargs: Any) -> None:
-        if in_rollback:
-            restored_targets.append(target.name)
-        real_atomic_write_bytes(target, data, **kwargs)
+    def fail_second_write(target: Path, content: str) -> None:
+        attempts.append(target)
+        if target == second:
+            raise OSError("disk full")
+        write(target, content)
 
-    monkeypatch.setattr(_patch, "atomic_write_text", _flaky_write)
-    monkeypatch.setattr(_patch, "atomic_write_bytes", _spy_restore)
-    with pytest.raises(ToolError, match="已尽力回滚恢复原文件内容"):
-        file_tools.apply_patch(
-            "\n".join(
-                [
-                    "*** Begin Patch",
-                    "*** Add File: temp_added.txt",
-                    "+transient",
-                    "*** Update File: first.txt",
-                    expected_version_line("first.txt"),
-                    "@@",
-                    "-orig-first",
-                    "+mutated-first",
-                    "*** Update File: second.txt",
-                    expected_version_line("second.txt"),
-                    "@@",
-                    "-orig-second",
-                    "+mutated-second",
-                    "*** End Patch",
-                ]
-            )
-        )
+    monkeypatch.setattr(_patch, "atomic_write_text", fail_second_write)
+    patch = (
+        "*** Begin Patch\n*** Update File: first\n-one\n+ONE\n"
+        "*** Update File: second\n-two\n+TWO\n*** Add File: last\n+late\n*** End Patch"
+    )
+    lines = file_tools.apply_patch(patch).splitlines()
+    assert lines[:4] == ["Patch stopped after 1 of 3 operations.", "Completed:", f"M {first}", "Failed:"]
+    assert f"operation 2 (update {second}, patch line 5)" in lines[4] and "disk full" in lines[4]
+    assert lines[5:] == ["Not executed:", f"- operation 3 (add {last})"]
+    assert attempts == [first, second]
+    assert first.read_bytes() == b"ONE\n"
+    assert second.read_bytes() == b"two\n"
+    assert not last.exists()
 
-    assert not (workspace / "temp_added.txt").exists()
-    assert first_file.read_bytes() == b"orig-first\n"
-    assert second_file.read_bytes() == b"orig-second\n"
-    # 仅回滚实际修改过的 first.txt，绝不二次触碰写盘失败的 second.txt
-    assert restored_targets == ["first.txt"]
+
+@pytest.mark.parametrize("published", [False, True])
+def test_apply_patch_distinguishes_first_failure_from_unknown_outcome(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    target = workspace / "note"
+    target.write_bytes(b"old\n")
+    replace = os.replace
+
+    def fail_replace(temporary: str | Path, destination: Path) -> None:
+        assert destination == target
+        assert Path(temporary).read_bytes() == b"new\n"
+        if published:
+            replace(temporary, destination)
+        raise OSError("I/O failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    patch = "*** Begin Patch\n*** Update File: note\n-old\n+new\n*** Add File: last\n+late\n*** End Patch"
+    if published:
+        message = file_tools.apply_patch(patch)
+        assert message.startswith("Patch stopped after 0 of 2 operations.\nOutcome unknown:")
+        assert "re-read the affected files before retrying" in message
+        assert message.endswith(f"Not executed:\n- operation 2 (add {workspace / 'last'})")
+        assert target.read_bytes() == b"new\n"
+    else:
+        with pytest.raises(ToolError) as error:
+            file_tools.apply_patch(patch)
+        message = str(error.value)
+        assert message.startswith("Patch rejected before any change (1 problems):")
+        assert target.read_bytes() == b"old\n"
+
+    assert f"operation 1 (update {target}, patch line 2)" in message
+    assert "I/O failure" in message
+    assert list(workspace.iterdir()) == [target]
 
 
 def test_glob_and_grep_python_fallback_security_limits_and_overflow(
@@ -883,6 +958,19 @@ def test_run_shell_reports_pipeline_status(workspace: Path) -> None:
     assert output == "error\n[exit code: 0]"
 
 
+@pytest.mark.parametrize("field", ["timeout", "max_output"])
+def test_run_shell_rejects_non_integer_limits_before_spawn(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, field: str,
+) -> None:
+    def unexpected_spawn(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("参数无效时不应启动命令")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected_spawn)
+    arguments: dict[str, Any] = {field: float("nan")}
+    with pytest.raises(ToolError, match=field):
+        terminal_tools.run_shell("echo started", **arguments)
+
+
 def test_run_shell_explicit_argv_policy_single_spill_and_exit_code(
     tmp_path: Path,
 ) -> None:
@@ -1153,19 +1241,19 @@ def test_spill_helpers_session_redirection_guard_and_path_policy(
     saved_file.write_text("from-spill-a\n", encoding="utf-8")
 
     ok_read = engine.execute_tool(
-        ToolCall(id="1", name="read", arguments={"path": str(saved_file)}),
+        ToolCall(id="1", name="read", arguments={"file_path": str(saved_file)}),
         spill_dir=spill_a,
     )
     deny_write = engine.execute_tool(
         ToolCall(
             id="2",
             name="write",
-            arguments={"path": str(saved_file), "content": "mut"},
+            arguments={"file_path": str(saved_file), "content": "mut"},
         ),
         spill_dir=spill_a,
     )
     deny_cross = engine.execute_tool(
-        ToolCall(id="3", name="read", arguments={"path": str(saved_file)}),
+        ToolCall(id="3", name="read", arguments={"file_path": str(saved_file)}),
         spill_dir=spill_b,
     )
     assert ok_read.is_error is False and "from-spill-a" in ok_read.content

@@ -41,6 +41,7 @@ class SessionHooks:
         # 切换会话和分叉时都要恢复外部宿主的回调，不能留下旧界面的交互闸门。
         self._tracer: LogTracer = agent.tracer
         self._approve: ToolApproveCallback | None = agent.approve
+        self._approve_file_escalation = agent.approve_file_escalation
         self._ask_handler: AskHandler | None = agent.ask_handler
         self._progress: SubagentProgressCallback | None = agent.on_subagent_progress
         self._background_approval: Callable[[], ToolApproveCallback] | None = agent.background_approval
@@ -51,6 +52,7 @@ class SessionHooks:
         )
         agent.tracer = self.tracer
         agent.approve = gate.create_approve_callback(agent)
+        agent.approve_file_escalation = gate.create_approve_callback(agent, escalation=True)
         agent.ask_handler = gate.ask_user
         agent.on_subagent_progress = self.tracer.on_subagent_progress
         agent.background_approval = partial(gate.snapshot_background_approval, agent)
@@ -96,6 +98,7 @@ class SessionHooks:
     def _restore_callbacks(self, agent: TaskAgent) -> None:
         """仅恢复可继承的回调，分支保留自己的追踪器。"""
         agent.approve = self._approve
+        agent.approve_file_escalation = self._approve_file_escalation
         agent.ask_handler = self._ask_handler
         agent.on_subagent_progress = self._progress
         agent.background_approval = self._background_approval

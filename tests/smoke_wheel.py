@@ -51,7 +51,7 @@ def check_installed_skills(home: Path) -> None:
     # 逐份检查正文片段，避免目录可见、实际缺少随包文件时误判通过。
     guides = {
         "ask-all": "只读圆桌",
-        "dev-flow": "expected_version",
+        "dev-flow": "apply_patch",
         "vnag-doc": "--home-dir",
         "office": "openpyxl",
     }

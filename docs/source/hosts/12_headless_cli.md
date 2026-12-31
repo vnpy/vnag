@@ -18,7 +18,7 @@ stderr 与 stdout 交错的实际输出：
 
 ```text
 [vnag] ⟡ 执行工具: write
-[vnag] 无头模式已拒绝工具 [write]：确认副作用后请追加 --permission-mode auto_edits（工作区编辑）或 --permission-mode full_auto（或 -y）
+[vnag] 无头模式已拒绝工具 [write]：确认副作用后请追加 --permission-mode auto_edits（文件编辑，默认含系统临时目录）或 --permission-mode full_auto（或 -y）
 [vnag] ✗ write
 未能写入笔记。
 read_only 文件存在=False status=completed exit_code=0
@@ -93,7 +93,7 @@ vnag cli --task "..." --output json          # 输出一行 JSON
 
 ### 权限
 
-无头进程没有人可以确认，因此默认 `read_only`：只读工具放行，其余一律拒绝，拒绝信息里会提示该追加哪个参数。`auto_edits` 额外放行工作区内的 `write`、`edit`、`apply_patch`；`full_auto` 放行全部。`ask` 档在无头模式下没有意义，传入时以退出码 2 拒绝启动。`ask_user` 工具在无头模式下以错误结果返回，不会阻塞等待输入。完整矩阵见第 8 章。
+无头进程没有人可以确认，因此默认 `read_only`：只读工具放行，其余一律拒绝，拒绝信息里会提示该追加哪个参数。`auto_edits` 额外放行路径策略允许的 `write`、`edit`、`apply_patch`。默认允许写入工作区和系统临时目录，宿主还可以授权额外目录。`full_auto` 放行全部。`ask` 档在无头模式下没有意义，传入时以退出码 2 拒绝启动。`ask_user` 工具在无头模式下以错误结果返回，不会阻塞等待输入。完整矩阵见第 8 章。
 
 ## 在可信工作区使用项目指令
 
