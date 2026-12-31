@@ -4,6 +4,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import re
@@ -76,6 +77,10 @@ class _PublicationCancelledError(ToolError):
     """已开始执行当前操作，取消后调用方需核对目标文件。"""
 
 
+class _PublicationDeniedError(ToolError):
+    """发布的系统权限错误只回显目标路径，并保留结果复核。"""
+
+
 def _check_publication(operation: str) -> None:
     cancelled = get_cancel_check()
     if cancelled and cancelled():
@@ -85,14 +90,16 @@ def _check_publication(operation: str) -> None:
 def atomic_write_text(target: Path, content: str, *, mode: int | None = None, cancellable: bool = True) -> None:
     """在同目录写临时文件后原子替换，保留已有普通文件的权限位。"""
     data = content.encode("utf-8")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        existing = ensure_regular_file(target, str(target), operation="write")
-        if mode is None:
-            mode = existing.st_mode
+    name: str | None = None
 
-    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".vnag-", suffix=".tmp")
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            existing = ensure_regular_file(target, str(target), operation="write")
+            if mode is None:
+                mode = existing.st_mode
+
+        fd, name = tempfile.mkstemp(dir=target.parent, prefix=".vnag-", suffix=".tmp")
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
@@ -102,9 +109,22 @@ def atomic_write_text(target: Path, content: str, *, mode: int | None = None, ca
         if cancellable:
             _check_publication("write")
         os.replace(name, target)
-    except BaseException:
-        Path(name).unlink(missing_ok=True)
+    except BaseException as exc:
+        denied = isinstance(exc, PermissionError) and exc.errno in (errno.EACCES, errno.EPERM)
+        reason = f'cannot write "{target}": permission denied' if denied else str(exc)
+        if name is not None:
+            _discard_staged_file(name, reason)
+        if denied:
+            raise _PublicationDeniedError(reason) from exc
         raise
+
+
+def _discard_staged_file(name: str, reason: str) -> None:
+    """目录权限中途被收回时，同时报告写入和清理失败。"""
+    try:
+        Path(name).unlink(missing_ok=True)
+    except PermissionError as exc:
+        raise _PublicationDeniedError(f"write failed ({reason}) and temp cleanup failed (permission denied)") from exc
 
 
 def check_text_sample(data: bytes, display_path: str) -> None:
@@ -353,7 +373,7 @@ def _outcome_unknown(error: Exception, before: dict[Path, tuple[int, ...] | None
     """暂存期间取消时结果未知，其他 I/O 错误检查操作是否已落盘。"""
     if isinstance(error, _PublicationCancelledError):
         return True
-    if not isinstance(error, OSError):
+    if not isinstance(error, (OSError, _PublicationDeniedError)):
         return False
     try:
         return any(_identity(path) != state for path, state in before.items())

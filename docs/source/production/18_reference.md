@@ -67,7 +67,7 @@
 
 ### Shell 输出与后台作业
 
-每次调用都启动新进程。模型按顺序提供 `description` 和 `command`，执行接口也接受仅含 `command` 的调用。`workdir` 默认使用会话工作目录，相对路径按该目录解释。受限模式要求平台沙箱可用，无法隔离时明确拒绝。可以通过 `sandbox_permissions` 和 `justification` 申请单次扩大权限，宿主须单独批准。Windows 受限执行依赖预装的 ACL 启动器，部署条件见[路径和权限](../extend/08_policy.md)。
+每次调用都启动新进程。模型按顺序提供 `description` 和 `command`，执行接口也接受仅含 `command` 的调用。`workdir` 默认使用会话工作目录，相对路径按该目录解释。在 Linux 和 macOS 上，`workdir` 中的每级目录都必须能进入。例如，`missing` 不存在时，使用 `missing/..` 会报告启动失败。受限模式要求平台沙箱可用，无法隔离时明确拒绝。可以通过 `sandbox_permissions` 和 `justification` 申请单次扩大权限，宿主须单独批准。Windows 受限执行依赖预装的 ACL 启动器，部署条件见[路径和权限](../extend/08_policy.md)。
 
 `timeoutMs` 为正数，单位毫秒，`bash` 默认 60,000，`pwsh` 默认 120,000，最多 600,000。到期后，仍在运行的命令会返回已有输出和作业编号。传入 `run_in_background=true` 可立即获得编号，不设执行时限。同一会话最多同时登记 10 个活动作业。达到上限时，显式后台请求会失败，新的前台命令到期后会终止。脱离引擎直接执行本地工具时也没有可移交的作业表。
 
@@ -100,6 +100,8 @@
 ### 修改已有文件
 
 `write(file_path, content)` 自动创建父目录，已有文件会被整篇替换。覆盖之前请先读取并检查当前内容。局部替换用 `edit(file_path, old_string, new_string, *, replace_all=False)`。默认要求原文只出现一次，重复出现时可增加上下文或指定 `replace_all=True`。新字符串为空时删除命中的文字。
+
+写入、编辑或应用补丁时，若系统拒绝创建临时文件或替换原文件，错误提示会给出目标路径和 `permission denied`。请检查目标所在目录的写入权限。若提示 `temp cleanup failed`，该目录还可能留有临时文件。
 
 `edit` 在执行时匹配当前文件。之前读取之后发生的其他修改不会自动阻止写入。它和补丁更新都会拒绝非法 UTF-8 以及文件内任意位置的 NUL。读取只在前 8 KiB 检查 NUL。编辑和补丁更新会移除开头的 BOM，按 LF 匹配原文。若原文前 4096 个 UTF-16 码元内 CRLF 比单独的 LF 多，则按 CRLF 写回。
 

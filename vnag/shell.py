@@ -337,9 +337,12 @@ def _start_shell(
         argv = [shell_program(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", preamble + command]
 
     argv = wrap_command(argv, policy)
-    if stop.is_set():
-        raise ToolError("tool call aborted")
     try:
+        # 非严格解析可能折叠链接目标中的 missing/..，须确认原始路径可遍历。
+        if workdir and os.name == "posix":
+            (policy.cwd / workdir).stat()
+        if stop.is_set():
+            raise ToolError("tool call aborted")
         return subprocess.Popen(
             argv, cwd=cwd, env=_shell_env(policy, owner), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=sys.platform != "win32",

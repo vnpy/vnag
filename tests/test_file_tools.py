@@ -1,5 +1,7 @@
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,13 +14,20 @@ from unittest.mock import Mock
 import pytest
 
 from vnag.engine import AgentEngine
+from vnag.gateway import BaseGateway
 from vnag.interaction import ToolContext, use_tool_context
 from vnag.local import LocalTool
-from vnag.object import ToolError
+from vnag.object import ToolCall, ToolError
 from vnag.policy import PathAccessError, PathMode, PathPolicy, use_path_policy
 from vnag.spill import use_spill_dir
 from vnag.tools import file_tools
 from vnag.tools.helpers import file_patch, file_search
+
+
+requires_directory_permissions = pytest.mark.skipif(
+    os.name == "nt" or getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="需要 POSIX 目录权限拒绝",
+)
 
 
 @pytest.fixture
@@ -69,6 +78,116 @@ def test_write_creates_overwrites_utf8_and_rejects_directory(allowed_root: Path)
     (allowed_root / "a_dir").mkdir()
     with pytest.raises(ToolError, match="not a regular file"):
         file_tools.write("a_dir", "cannot overwrite dir")
+
+
+@requires_directory_permissions
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "overwrite"])
+def test_write_reports_target_when_staging_is_denied(allowed_root: Path, *, existing: bool) -> None:
+    locked = allowed_root / "locked"
+    locked.mkdir()
+    target = locked / "note"
+    if existing:
+        target.write_bytes(b"old\n")
+    locked.chmod(0o555)
+    try:
+        with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline")) as engine:
+            engine.register_tool(file_tools.write_tool)
+            result = engine.execute_tool(
+                ToolCall(id="write", name="write", arguments={"file_path": "locked/note", "content": "new\n"})
+            )
+        assert result.is_error
+        assert result.content == f'Error: cannot write "{target}": permission denied'
+        if existing:
+            assert target.read_bytes() == b"old\n"
+        else:
+            assert not target.exists()
+        assert not list(locked.glob(".vnag-*.tmp"))
+    finally:
+        locked.chmod(0o755)
+
+
+@requires_directory_permissions
+def test_write_reports_both_failures_when_directory_permission_is_revoked(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = allowed_root / "note"
+    target.write_bytes(b"old\n")
+    replace = os.replace
+
+    def revoke_permission(source: str, destination: Path) -> None:
+        allowed_root.chmod(0o555)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", revoke_permission)
+    try:
+        with pytest.raises(ToolError) as error:
+            file_tools.write("note", "new\n")
+        assert str(error.value) == (
+            f'write failed (cannot write "{target}": permission denied) and temp cleanup failed (permission denied)'
+        )
+        assert target.read_bytes() == b"old\n"
+        assert len(list(allowed_root.glob(".vnag-*.tmp"))) == 1
+    finally:
+        allowed_root.chmod(0o755)
+
+
+@pytest.mark.parametrize("stage", ["first", "partial", "changed"])
+def test_patch_reports_target_when_publication_is_denied(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    target = allowed_root / "note"
+    target.write_bytes(b"old\n")
+    first = allowed_root / "first"
+    last = allowed_root / "last"
+    replace = os.replace
+    staged: list[Path] = []
+
+    def deny_publication(source: str | Path, destination: str | Path) -> None:
+        if destination == target:
+            temporary = Path(source)
+            assert temporary.read_bytes() == b"new\n"
+            staged.append(temporary)
+            if stage == "changed":
+                # 写入被拒的同时，另一个进程也可能已经更新目标。
+                target.write_bytes(b"other writer\n")
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(temporary))
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", deny_publication)
+    body = "*** Add File: first\n+ok\n" if stage == "partial" else ""
+    patch = (
+        f"*** Begin Patch\n{body}*** Update File: note\n-old\n+new\n"
+        "*** Add File: last\n+skipped\n*** End Patch"
+    )
+    with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline")) as engine:
+        engine.register_tool(file_tools.apply_patch_tool)
+        result = engine.execute_tool(ToolCall(id="patch", name="apply_patch", arguments={"input": patch}))
+
+    diagnostic = f'cannot write "{target}": permission denied'
+    if stage == "partial":
+        assert not result.is_error
+        assert result.content == (
+            f"Patch stopped after 1 of 3 operations.\nCompleted:\nA {first}\nFailed:\n"
+            f"- operation 2 (update {target}, patch line 4): {diagnostic}\n"
+            f"Not executed:\n- operation 3 (add {last})"
+        )
+        assert first.read_bytes() == b"ok\n"
+    elif stage == "changed":
+        assert not result.is_error
+        assert result.content == (
+            f"Patch stopped after 0 of 2 operations.\nOutcome unknown:\n"
+            f"- operation 1 (update {target}, patch line 2): {diagnostic} — re-read the affected files before retrying\n"
+            f"Not executed:\n- operation 2 (add {last})"
+        )
+    else:
+        assert result.is_error
+        assert result.content == (
+            "Error: Patch rejected before any change (1 problems):\n"
+            f"- operation 1 (update {target}, patch line 2): {diagnostic}"
+        )
+    assert len(staged) == 1 and not staged[0].exists()
+    assert target.read_bytes() == (b"other writer\n" if stage == "changed" else b"old\n")
+    assert not last.exists()
 
 
 def test_waiting_write_cancels_without_blocking_read(allowed_root: Path) -> None:

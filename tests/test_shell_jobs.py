@@ -175,6 +175,37 @@ def test_background_spawn_failure_is_consumed_once(jobs: ShellJobs, policy: Path
         jobs.run("true", "missing", 500, policy, owner, background=False)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 工作目录与系统错误")
+@pytest.mark.parametrize(("workdir", "error"), [
+    ("missing/..", "the program or the working directory does not exist (spawn bash ENOENT)"),
+    ("plain/..", "spawn ENOTDIR"),
+])
+@pytest.mark.parametrize("via_link", [False, True], ids=["direct", "symlink"])
+def test_shell_workdir_checks_intermediate_directories(
+    policy: PathPolicy, workdir: str, error: str, *, via_link: bool,
+) -> None:
+    (policy.cwd / "plain").touch()
+    if via_link:
+        (policy.cwd / "link").symlink_to(workdir, target_is_directory=True)
+        workdir = "link"
+    with use_path_policy(policy), pytest.raises(ToolError) as caught:
+        shell_tool.execute({"command": "printf reached > sentinel", "workdir": workdir})
+
+    assert str(caught.value) == f'Error: cannot start "bash": {error}'
+    assert not (policy.cwd / "sentinel").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 符号链接")
+def test_shell_workdir_uses_physical_link_parent(policy: PathPolicy) -> None:
+    parent = policy.cwd / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    (policy.cwd / "link").symlink_to(child, target_is_directory=True)
+
+    with use_path_policy(policy):
+        assert shell_tool.execute({"command": "pwd -P", "workdir": "link/.."}) == f"{parent}\n"
+
+
 def test_cancel_during_prepare_never_starts_a_command(
     jobs: ShellJobs, policy: PathPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
