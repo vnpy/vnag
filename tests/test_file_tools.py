@@ -481,16 +481,32 @@ def test_glob_rg_pruning_preserves_results(tmp_path: Path, monkeypatch: pytest.M
     assert results == [file_search.run_glob(pattern, "workspace", policy) for pattern in patterns]
 
 
-def test_grep_rg_keeps_ignored_parent_excluded(tmp_path: Path) -> None:
-    if shutil.which("rg") is None:
+@pytest.mark.parametrize("backend", ["rg", "python"])
+def test_search_preserves_unicode_paths_and_ignore_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    if backend == "python":
+        monkeypatch.setenv("PATH", str(tmp_path))
+    elif shutil.which("rg") is None:
         pytest.skip("当前环境未安装 rg")
 
+    name = " 甲\u0085乙\u2028丙\u2029丁.py\u3000"
+    (tmp_path / name).write_text("needle", encoding="utf-8")
+    policy = PathPolicy(cwd=tmp_path)
+    assert file_search.run_glob("*", ".", policy) == name
+    assert file_search.run_grep("needle", ".", "", policy) == f"Found 1 match\n\n{name}\nLine 1: needle"
+    assert file_search.run_grep("absent", ".", "", policy) == "No matches found"
+
+    # glob 列出被忽略的文件，只有 rg 的内容搜索遵守 .ignore。
     (tmp_path / ".ignore").write_text("src/\n", encoding="utf-8")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "note.py").write_text("needle", encoding="utf-8")
-    policy = PathPolicy(cwd=tmp_path)
-    assert file_search.run_grep("needle", ".", "src/*.py", policy) == "No matches found"
     assert file_search.run_glob("src/*.py", ".", policy) == "src/note.py"
+    result = file_search.run_grep("needle", ".", "src/*.py", policy)
+    if backend == "rg":
+        assert result == "No matches found"
+    else:
+        assert result == "Found 1 match\n\nsrc/note.py\nLine 1: needle"
 
 
 def test_python_search_prunes_only_literal_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -605,6 +621,54 @@ def test_grep_rg_keeps_unicode_separators_inside_json(allowed_root: Path) -> Non
 
     with pytest.raises(ToolError, match="解析 ripgrep"):
         file_search._parse_rg_matches(output + "{", policy, base_dir=allowed_root)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None, [], "match", {"type": "match"},
+        {"type": "match", "data": {"path": {"bytes": "YQ=="}, "line_number": 1, "lines": {"text": "x"}}},
+        {"type": "match", "data": {"path": {"text": "a"}, "lines": {"text": "x"}}},
+        {"type": "match", "data": {"path": {"text": "a"}, "line_number": True, "lines": {"text": "x"}}},
+        {"type": "match", "data": {"path": {"text": "a"}, "line_number": 1}},
+        {"type": "match", "data": {"path": {"text": "a"}, "line_number": 1, "lines": {"bytes": 42}}},
+    ],
+)
+def test_grep_rg_rejects_malformed_records_after_match(tmp_path: Path, record: object) -> None:
+    valid = {"type": "match", "data": {"path": {"text": "a"}, "line_number": 1, "lines": {"text": "x"}}}
+    output = json.dumps(valid) + "\n" + json.dumps(record)
+    with pytest.raises(ToolError, match="解析 ripgrep"):
+        file_search._parse_rg_matches(output, PathPolicy(cwd=tmp_path), base_dir=tmp_path)
+
+
+def test_grep_rg_accepts_bytes_and_skips_non_match_records(tmp_path: Path) -> None:
+    records = [
+        {"type": "begin"},
+        {"type": "match", "data": {"path": {"text": "a"}, "line_number": 4, "lines": {"bytes": "/w=="}}},
+        {"type": "context"}, {"type": "end"}, {"type": "summary"}, {"type": "future"},
+    ]
+    output = "\r\n".join(map(json.dumps, records))
+    matches = file_search._parse_rg_matches(output, PathPolicy(cwd=tmp_path), base_dir=tmp_path)
+    assert file_search._format_grep_grouped(matches) == "a\nLine 4: (line is not valid UTF-8)"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "stderr", "reason"),
+    [
+        (2, "Regex parse error", "模式无效"),
+        (2, "ERROR parsing glob '*.['", "模式无效"),
+        (3, "failed", "执行失败"),
+        (-9, "", "执行失败"),
+    ],
+)
+def test_rg_fatal_exit_rejects_partial_results(exit_code: int, stderr: str, reason: str) -> None:
+    with pytest.raises(ToolError, match=rf"{reason} \(rg exit {exit_code}\)"):
+        file_search._check_rg_status("grep", exit_code, stderr, has_results=True)
+
+
+def test_rg_exit_two_retains_results_with_warning() -> None:
+    note = file_search._check_rg_status("glob", 2, "permission denied", has_results=True)
+    assert "permission denied" in note and "results may be incomplete" in note
 
 
 @pytest.mark.parametrize("backend", ["rg", "python"])

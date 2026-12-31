@@ -11,7 +11,7 @@ import stat
 import subprocess
 import threading
 import time
-from typing import IO, Any, Final
+from typing import IO, Final
 
 from ...object import ToolError
 from ...policy import PathAccessError, PathPolicy
@@ -231,11 +231,8 @@ def _preview_window(raw: bytes, start: int, end: int, budget: int) -> str:
     return f"{prefix}{body}{suffix}"
 
 
-def _preview_line(text: object, line_number: int, match: object) -> str:
+def _preview_line(text: str, line_number: int, match: object) -> str:
     """统一 Python 正则和 rg 的命中位置，兼顾正文的字节预算与回读时的字符上限。"""
-    if not isinstance(text, str):
-        return "(line is not valid UTF-8)"
-
     # UTF-8 每个字符至多四字节，短行无需编码或解析命中位置。
     line = text.rstrip("\r\n")
     if len(line) <= GREP_MAX_LINE_BYTES // 4:
@@ -665,6 +662,50 @@ def _grep_python_fallback(  # noqa: C901
     return matches, capped or skipped_oversized
 
 
+def _parse_rg_record(raw_line: str, policy: PathPolicy, base_dir: Path) -> _GrepMatch | None:
+    """校验单条 rg 记录，仅跳过非匹配事件和无权读取的路径。"""
+    error = "解析 ripgrep --json 输出失败"
+    try:
+        record: object = json.loads(raw_line)
+    except json.JSONDecodeError as exc:
+        raise ToolError(f"{error}: {exc}") from exc
+
+    if not isinstance(record, dict):
+        raise ToolError(f"{error}: 记录不是对象。")
+    if record.get("type") != "match":
+        return None
+
+    data = record.get("data")
+    if not isinstance(data, dict):
+        raise ToolError(f"{error}: match 缺少有效的 data。")
+
+    path = data.get("path")
+    line_number = data.get("line_number")
+    lines = data.get("lines")
+    if not isinstance(path, dict) or not isinstance(path.get("text"), str):
+        raise ToolError(f"{error}: match 缺少有效的 path.text。")
+    if type(line_number) is not int:
+        raise ToolError(f"{error}: match 缺少有效的 line_number。")
+
+    # 非 UTF-8 行由 rg 以 bytes 传输，仍保留匹配位置。
+    match lines:
+        case {"text": str(content)}:
+            text = content
+        case {"bytes": str()}:
+            text = "(line is not valid UTF-8)"
+        case _:
+            raise ToolError(f"{error}: match 缺少有效的 lines.text 或 lines.bytes。")
+
+    # 按实际搜索根还原相对路径，复核权限后再生成预览。
+    try:
+        resolved = policy.resolve(base_dir / path["text"], "read")
+    except PathAccessError:
+        return None
+
+    preview = _preview_line(text, line_number, data.get("submatches"))
+    return _GrepMatch(_to_display_path(resolved, policy.cwd), line_number, preview)
+
+
 def _parse_rg_matches(
     stdout: str,
     policy: PathPolicy,
@@ -677,40 +718,11 @@ def _parse_rg_matches(
     for raw_line in stdout.split("\n"):
         if not raw_line:
             continue
-        try:
-            record: Any = json.loads(raw_line)
-        except json.JSONDecodeError as exc:
-            raise ToolError(f"解析 ripgrep --json 输出失败: {exc}") from exc
 
-        if not isinstance(record, dict) or record.get("type") != "match":
-            continue
+        match = _parse_rg_record(raw_line, policy, base_dir)
+        if match is not None:
+            matches.append(match)
 
-        data: Any = record.get("data")
-        if not isinstance(data, dict):
-            continue
-        path_obj: Any = data.get("path")
-        line_num: Any = data.get("line_number")
-        lines_obj: Any = data.get("lines")
-        if (
-            not isinstance(path_obj, dict)
-            or not isinstance(path_obj.get("text"), str)
-            or not isinstance(line_num, int)
-            or not isinstance(lines_obj, dict)
-        ):
-            continue
-
-        # 按实际搜索根还原路径并经 PathPolicy 二次校验，防止符号链接越界泄露
-        raw_match: Path = Path(path_obj["text"])
-        candidate: Path = (
-            raw_match if raw_match.is_absolute() else (base_dir / raw_match)
-        )
-        try:
-            resolved: Path = policy.resolve(candidate, "read")
-        except PathAccessError:
-            continue
-
-        preview = _preview_line(lines_obj.get("text"), line_num, data.get("submatches"))
-        matches.append(_GrepMatch(_to_display_path(resolved, policy.cwd), line_num, preview))
     return matches
 
 
@@ -753,12 +765,16 @@ def _check_rg_status(
     *,
     has_results: bool,
 ) -> str:
-    """处理 ripgrep 非 0/1 退出码：无命中时显式报错，有部分命中时返回不完整告警。"""
+    """仅在 rg 退出码为 2、模式有效且有命中时保留部分结果。"""
     if exit_code in (0, 1):
         return ""
+
     detail: str = stderr.strip() or "unknown error"
-    if not has_results:
+    if re.search(r"regex parse error|error parsing glob", detail, re.IGNORECASE):
+        raise ToolError(f"{tool_label} 模式无效 (rg exit {exit_code}): {detail}")
+    if exit_code != 2 or not has_results:
         raise ToolError(f"{tool_label} 执行失败 (rg exit {exit_code}): {detail}")
+
     return f"Warning: rg exited with code {exit_code} ({detail}); results may be incomplete."
 
 
@@ -794,10 +810,11 @@ def run_glob(
         ]
         exit_code, stdout, stderr = _run_rg_process(rg_bin, argv, cwd=search_root)
 
-        # 对 rg 返回路径逐条经 PathPolicy 二次校验，拦截越界或失效符号链接
-        for line in stdout.splitlines():
+        # 管道解码时已将 CRLF 转为 LF。其他 Unicode 分隔符和空白可能属于文件名。
+        for line in stdout.split("\n"):
             if not line:
                 continue
+
             try:
                 resolved: Path = policy.resolve(search_root / line, "read")
             except PathAccessError:

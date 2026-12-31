@@ -89,12 +89,59 @@ def test_successful_write_and_edit_return_versions_for_follow_up(
     assert recorded == [{target: version}, {target: next_version}, {target: sha256(b"").hexdigest()}]
 
 
-def test_edit_reports_crlf_without_converting_input(workspace: Path) -> None:
+@pytest.mark.parametrize(
+    ("data", "old_string", "new_string", "expected"),
+    [
+        (b"one\r\ntwo\r\nthree\r\n", "one\ntwo", "uno\ndos", b"uno\r\ndos\r\nthree\r\n"),
+        (b"one\r\ntwo", "two", "2\n3", b"one\r\n2\r\n3"),
+        (b"one\r\ntwo", "one\r\ntwo", "1\r\n2\n", b"1\r\n2\r\n"),
+        (b"one\r\ntwo", "one", "1\r", b"1\r\ntwo"),
+        (b"one\r\ntwo\r\n", "two\n", "2", b"one\r\n2"),
+        (b"one\ntwo", "one\ntwo", "1\r\n2", b"1\r\n2"),
+        (b"one\r\ntwo\nthree", "two\nthree", "2\n3", b"one\r\n2\n3"),
+    ],
+)
+def test_edit_preserves_line_endings(
+    workspace: Path, data: bytes, old_string: str, new_string: str, expected: bytes,
+) -> None:
     target = workspace / "note"
-    data = b"one\r\ntwo\r\n"
     target.write_bytes(data)
-    with pytest.raises(ToolError, match=r"重新读取.*CRLF.*\\r\\n"):
-        file_tools.edit("note", "one\ntwo", "other", expected_version=sha256(data).hexdigest())
+    file_tools.edit("note", old_string, new_string, expected_version=sha256(data).hexdigest())
+    assert target.read_bytes() == expected
+
+
+def test_edit_crlf_counts_multiline_matches(workspace: Path) -> None:
+    target = workspace / "note"
+    data = b"one\r\ntwo\r\n" * 2
+    target.write_bytes(data)
+    version = sha256(data).hexdigest()
+    with pytest.raises(ToolError, match="匹配了 2 处"):
+        file_tools.edit("note", "one\ntwo", "1\n2", expected_version=version)
+    assert target.read_bytes() == data
+
+    result = file_tools.edit("note", "one\ntwo", "1\n2", expected_version=version, replace_all=True)
+    assert "全部 2 处" in result
+    assert target.read_bytes() == b"1\r\n2\r\n" * 2
+
+
+@pytest.mark.parametrize(
+    ("data", "old_string", "new_string", "message"),
+    [
+        (b"one\r\ntwo", "one\nmissing", "other", "未在文件"),
+        (b"one\r\ntwo", "one\r\ntwo", "one\ntwo", "不能相同"),
+        (b"one\r\ntwo", "one\ntwo", "one\r\ntwo", "不能相同"),
+        (b"one\ntwo", "one\r\ntwo", "other", "未在文件"),
+        (b"one\r\ntwo\nthree", "one\ntwo", "other", r"重新读取.*CRLF.*\\r\\n"),
+        (b"one\r\ntwo\rthree", "one\ntwo", "other", "未在文件"),
+    ],
+)
+def test_edit_rejects_missing_or_unchanged_text(
+    workspace: Path, data: bytes, old_string: str, new_string: str, message: str,
+) -> None:
+    target = workspace / "note"
+    target.write_bytes(data)
+    with pytest.raises(ToolError, match=message):
+        file_tools.edit("note", old_string, new_string, expected_version=sha256(data).hexdigest())
     assert target.read_bytes() == data
 
 
@@ -133,7 +180,7 @@ def test_stale_content_precedes_replace_all_and_matching(workspace: Path, versio
     target.write_bytes(b"before\r\n")
     with pytest.raises(ToolError, match="版本.*重新读取"):
         file_tools.write("note", "late", expected_version=version)
-    for old in ("before", "missing"):
+    for old in ("before", "before\n", "missing"):
         with pytest.raises(ToolError, match="版本.*重新读取"):
             file_tools.edit("note", old, "late", expected_version=version, replace_all=True)
     assert target.read_bytes() == b"before\r\n"

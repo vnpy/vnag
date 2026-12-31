@@ -121,18 +121,7 @@ def _edit(
                 raise ToolError("缺少 expected_version，请重新读取完整文件，或显式传入所依据的版本。")
         _, before = file_patch.read_for_update(target, expected_version)
 
-        count = before.count(old_string)
-        if count == 0:
-            hint = r"原文含 CRLF 换行，跨行匹配请核对 \r\n。" if "\r\n" in before else ""
-            raise ToolError(f'未在文件 "{target}" 中找到 old_string，请重新读取并核对内容、缩进与换行。{hint}')
-
-        if count > 1 and not replace_all:
-            raise ToolError(
-                f'old_string 在文件 "{target}" 中匹配了 {count} 处；'
-                "请补充更多上下文以唯一匹配，或设置 replace_all=True 全部替换。"
-            )
-
-        after = before.replace(old_string, new_string)
+        after, count = _replace_text(target, before, old_string, new_string, replace_all=replace_all)
 
         check_cancelled()
         try:
@@ -143,6 +132,38 @@ def _edit(
 
     summary = f"已替换全部 {count} 处匹配" if replace_all else "已唯一替换 1 处匹配"
     return _write_result(target, f"成功更新文件 '{target}'（{summary}）。", data)
+
+
+def _replace_text(target: Path, before: str, old_string: str, new_string: str, *, replace_all: bool) -> tuple[str, int]:
+    """按字面量替换并返回待写入的文本和匹配次数。"""
+    # 纯 CRLF 文件按 read 显示的 LF 匹配，混合换行仍须逐字一致。
+    crlf_count = before.count("\r\n")
+    pure_crlf = crlf_count > 0 and before.count("\r") == before.count("\n") == crlf_count
+    if pure_crlf:
+        before = before.replace("\r\n", "\n")
+        old_string = old_string.replace("\r\n", "\n")
+
+    count = before.count(old_string)
+    if count == 0:
+        hint = r"原文含 CRLF 换行，跨行匹配请核对 \r\n。" if "\r\n" in before else ""
+        raise ToolError(f'未在文件 "{target}" 中找到 old_string，请重新读取并核对内容、缩进与换行。{hint}')
+
+    if count > 1 and not replace_all:
+        raise ToolError(
+            f'old_string 在文件 "{target}" 中匹配了 {count} 处；'
+            "请补充更多上下文以唯一匹配，或设置 replace_all=True 全部替换。"
+        )
+
+    after = before.replace(old_string, new_string)
+    if pure_crlf:
+        # 替换文本可能自带 CRLF，也可能在拼接处形成 CRLF。
+        after = after.replace("\r\n", "\n")
+        if after == before:
+            raise ToolError("old_string 与 new_string 不能相同。")
+
+        after = after.replace("\n", "\r\n")
+
+    return after, count
 
 
 def _write_result(target: Path, message: str, data: bytes) -> str:
