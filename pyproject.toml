@@ -25,6 +25,7 @@ dependencies = [
     "httpx",
     # 内置工具
     "requests",
+    "ripgrep-bin==15.1.0",
 ]
 requires-python = ">=3.13"
 keywords = ["ai", "agent"]

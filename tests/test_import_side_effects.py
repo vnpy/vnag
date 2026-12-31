@@ -839,6 +839,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "openai",
         "httpx",
         "requests",
+        "ripgrep-bin==15.1.0",
     }
     assert set(project["dependencies"]) == expected_core
 

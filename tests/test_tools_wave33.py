@@ -1,8 +1,6 @@
 from contextlib import suppress
-import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
@@ -78,25 +76,6 @@ def _force_kill_pid(pid: int) -> None:
     else:
         with suppress(OSError):
             os.kill(pid, 9)
-
-
-def _make_fake_rg(tmp_path: Path, name: str, script_body: str) -> str:
-    py_script: Path = tmp_path / f"{name}.py"
-    py_script.write_text(script_body, encoding="utf-8")
-    if sys.platform == "win32":
-        wrapper: Path = tmp_path / f"{name}.cmd"
-        wrapper.write_text(
-            f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n',
-            encoding="utf-8",
-        )
-        return str(wrapper)
-    wrapper = tmp_path / f"{name}.sh"
-    wrapper.write_text(
-        f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n',
-        encoding="utf-8",
-    )
-    os.chmod(wrapper, 0o755)
-    return str(wrapper)
 
 
 @pytest.fixture
@@ -542,229 +521,80 @@ def test_apply_patch_distinguishes_first_failure_from_unknown_outcome(
     assert list(workspace.iterdir()) == [target]
 
 
-def test_glob_and_grep_python_fallback_security_limits_and_overflow(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("relative", [True, False])
+def test_search_excludes_only_the_protected_tree(tmp_path: Path, relative: bool) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    root = workspace if relative else tmp_path / "outside"
+    home = root / "runtime[1]"
+    public = root / "sub" / home.name / "note"
+    home.mkdir(parents=True)
+    public.parent.mkdir(parents=True)
+    public.write_bytes(b"needle")
+    (home / "private").write_bytes(b"needle")
+
+    path = None if relative else str(root)
+    shown = str(public.relative_to(workspace) if relative else public)
+    with use_path_policy(PathPolicy(cwd=workspace, home_dir=home)):
+        assert file_tools.glob("*", path) == shown
+        assert file_tools.grep("needle", path) == f"Found 1 match\n\n{shown}\nLine 1: needle"
+
+
+@pytest.mark.parametrize("path", ["parent", "absolute-dot", "absolute-slashes", "././.", ".//"])
+def test_search_skips_protected_contents_before_collecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
 ) -> None:
-    workspace: Path = (tmp_path / "ws").resolve()
-    outside: Path = (tmp_path / "outside").resolve()
-    home_dir: Path = (tmp_path / "home").resolve()
-    spill_dir: Path = home_dir / "spill" / "sess-1"
-    for folder in (workspace / "src", workspace / ".git", workspace / ".vnag", outside):
-        folder.mkdir(parents=True)
+    workspace = tmp_path / "ws"
+    home = workspace / "engine"
+    home.mkdir(parents=True)
+    (home / "private").write_bytes(b"needle" * 4096)
+    (workspace / "public").write_bytes(b"needle")
+    # 仅事后过滤路径时，受保护文件的匹配正文仍会耗尽标准输出预算。
+    monkeypatch.setattr(_local_search, "_MAX_STDOUT_BYTES", 4096)
+    with use_path_policy(PathPolicy(cwd=workspace, home_dir=home)):
+        target = {
+            "parent": str(tmp_path),
+            "absolute-dot": str(workspace) + os.sep + ".",
+            "absolute-slashes": str(workspace) + os.sep * 2,
+        }.get(path, path)
+        result = file_tools.grep("needle", target)
+        assert result.startswith("Found 1 match\n\n") and result.endswith("public\nLine 1: needle")
 
-    # 刻意在 .git/.vnag/outside 下放同样匹配 *.py 的危险样本，确保过滤真实生效
-    (workspace / "src" / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
-    (workspace / "src" / "b.md").write_text("alpha doc\n", encoding="utf-8")
-    (workspace / ".git" / "hidden.py").write_text("alpha git\n", encoding="utf-8")
-    (workspace / ".vnag" / "secret.py").write_text("alpha vnag\n", encoding="utf-8")
-    (workspace / "connect_openai.json").write_text('{"k": "alpha"}\n', encoding="utf-8")
-    (outside / "leak.py").write_text("alpha outside\n", encoding="utf-8")
 
-    created_escape: bool = False
-    try:
-        os.symlink(outside / "leak.py", workspace / "link_leak.py")
-        created_escape = True
-    except OSError:
-        pass
-    if sys.platform == "win32":
-        proc = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(workspace / "junc_out"), str(outside)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            created_escape = True
-
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
-    policy: PathPolicy = PathPolicy(cwd=workspace, home_dir=home_dir, spill_dir=spill_dir)
-
+def test_search_can_read_and_search_the_session_spill(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    spill_dir = home / "spill" / "session"
+    policy = PathPolicy(cwd=workspace, home_dir=home, spill_dir=spill_dir)
+    target = workspace / "events.txt"
+    target.write_bytes(b"alpha\n" * 250 + b"alpha last\n")
     with use_path_policy(policy), spill.use_spill_dir(spill_dir):
-        # 不限后缀检索全部文件与内容，确认凭据、.git、.vnag 与越界链接均被拦截
-        glob_all: str = file_tools.glob("*")
-        assert "src/a.py" in glob_all
-        assert "src/b.md" in glob_all
-        assert "connect_openai.json" not in glob_all
-        assert "hidden.py" not in glob_all
-        assert "secret.py" not in glob_all
-        if created_escape:
-            assert "leak.py" not in glob_all
-
-        grep_all: str = file_tools.grep("alpha")
-        assert "src/a.py" in grep_all
-        assert "src/b.md" in grep_all
-        assert "connect_openai.json" not in grep_all
-        assert "hidden.py" not in grep_all
-        assert "secret.py" not in grep_all
-        if created_escape:
-            assert "leak.py" not in grep_all
-
-        grep_py: str = file_tools.grep("alpha", include="*.py")
-        assert "src/a.py" in grep_py
-        assert "src/b.md" not in grep_py
-        assert "hidden.py" not in grep_py
-        assert "secret.py" not in grep_py
-
-        # 非法 include / 正则 / 越界 glob 均明确失败
-        with pytest.raises(ToolError, match="正向"):
-            file_tools.grep("alpha", include="!*.py")
-        with pytest.raises(ToolError, match="逗号"):
-            file_tools.grep("alpha", include="*.py,*.md")
-        with pytest.raises(ToolError, match="无效正则表达式"):
-            file_tools.grep("[unclosed")
-        with pytest.raises(PathAccessError):
-            file_tools.glob("../outside/*.py")
-
-        # 触发扫描上限时明确提示不完整，禁止宣称 Full
-        for idx in range(5):
-            (workspace / "src" / f"extra_{idx}.py").write_text(
-                f"alpha item {idx}\n", encoding="utf-8"
-            )
-        monkeypatch.setattr(_local_search, "_MAX_SCAN_FILES", 2)
-        capped_scan_glob: str = file_tools.glob("*.py")
-        assert "Scan limit reached" in capped_scan_glob
-        assert "Full sorted result" not in capped_scan_glob
-        capped_scan_grep: str = file_tools.grep("alpha", include="*.py")
-        assert "Scan limit reached" in capped_scan_grep
-        assert "Full grep result" not in capped_scan_grep
-        monkeypatch.setattr(_local_search, "_MAX_SCAN_FILES", 50_000)
-
-        # 未触达扫描上限但超过展示条数时落盘到 spill_dir 并支持只读回看
-        capped_glob: str = _local_search.run_glob(
-            "*.py", ".", policy, max_results=2
-        )
-        assert "Showing 2 of" in capped_glob
-        assert "Full sorted result stored at:" in capped_glob
-
-        capped_grep: str = _local_search.run_grep(
-            "alpha", ".", "*.py", policy, max_matches=2
-        )
-        assert "Found 2 of" in capped_grep
-        assert "Full grep result stored at:" in capped_grep
-        spill_file: Path = next(spill_dir.glob("*grep-results.txt"))
-        assert "alpha item 4" in file_tools.read(str(spill_file))
-        assert "alpha item 4" in file_tools.grep("alpha item 4", path=str(spill_file))
+        file_tools.grep("alpha", path=str(target))
+        (saved,) = spill_dir.glob("*grep-results.txt")
+        assert "alpha last" in file_tools.read(str(saved))
+        assert "Line 254: Line 251: alpha last" in file_tools.grep("alpha last", path=str(saved))
 
 
-def test_glob_and_grep_rg_priority_root_alignment_and_error_handling(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workspace: Path = (tmp_path / "ws").resolve()
-    outside: Path = (tmp_path / "outside").resolve()
-    (workspace / "sub" / "inner").mkdir(parents=True)
-    outside.mkdir()
-    inner_py: Path = workspace / "sub" / "inner" / "ok.py"
-    inner_py.write_text("needle = 42\n", encoding="utf-8")
-    outside_py: Path = outside / "escape.py"
-    outside_py.write_text("needle = 99\n", encoding="utf-8")
-    cred_file: Path = workspace / "sub" / "connect_openai.json"
-    cred_file.write_text('{"needle": "secret"}\n', encoding="utf-8")
-
-    meta_log: Path = tmp_path / "rg_meta.json"
-    fake_rg: str = _make_fake_rg(
-        tmp_path,
-        "fake_rg",
-        f"""
-import json, os, pathlib, sys
-argv = sys.argv[1:]
-pathlib.Path({str(meta_log)!r}).write_text(
-    json.dumps({{"cwd": os.getcwd(), "argv": argv}}),
-    encoding="utf-8",
-)
-if "--files" in argv:
-    print("inner/ok.py")
-    print("connect_openai.json")
-    print({str(outside_py)!r})
-    sys.exit(0)
-if "--json" in argv:
-    for p, line in [
-        ("inner/ok.py", "needle = 42\\n"),
-        ("connect_openai.json", '{{"needle": "secret"}}\\n'),
-        ({str(outside_py)!r}, "needle = 99\\n"),
-    ]:
-        print(json.dumps({{
-            "type": "match",
-            "data": {{
-                "path": {{"text": p}},
-                "line_number": 1,
-                "lines": {{"text": line}},
-            }},
-        }}))
-    sys.exit(0)
-""",
-    )
-    monkeypatch.setattr(shutil, "which", lambda name: fake_rg if name == "rg" else None)
-
-    policy: PathPolicy = PathPolicy(cwd=workspace)
-    with use_path_policy(policy):
-        # 目录搜索使用 cwd=search_root，相对路径还原回 workspace 显示并二次过滤
-        glob_out: str = file_tools.glob("*.py", path="sub")
-        assert glob_out == "sub/inner/ok.py"
-        glob_meta: dict[str, Any] = json.loads(meta_log.read_text(encoding="utf-8"))
-        assert Path(glob_meta["cwd"]).resolve() == (workspace / "sub").resolve()
-        assert "--no-config" in glob_meta["argv"]
-
-        grep_out: str = file_tools.grep("needle", path="sub", include="inner/*.py")
-        assert "sub/inner/ok.py" in grep_out
-        assert "Line 1: needle = 42" in grep_out
-        assert "connect_openai.json" not in grep_out
-        assert "escape.py" not in grep_out
-        grep_meta: dict[str, Any] = json.loads(meta_log.read_text(encoding="utf-8"))
-        assert Path(grep_meta["cwd"]).resolve() == (workspace / "sub").resolve()
-        assert grep_meta["argv"][-2:] == ["--", "."]
-        assert "--glob=inner/*.py" in grep_meta["argv"]
-
-        # 单文件搜索提前校验 include：不匹配直接返回 No matches found
-        assert file_tools.grep("needle", path="sub/inner/ok.py", include="*.md") == "No matches found"
-
-    # rg 返回 exit 2 且仅输出 JSON summary（stdout 非空但无匹配）时必须报错，绝不返回 No matches found
-    err_rg: str = _make_fake_rg(
-        tmp_path,
-        "err_rg",
-        """
-import json, sys
-print(json.dumps({"type": "summary", "data": {}}))
-sys.stderr.write("permission denied\\n")
-sys.exit(2)
-""",
-    )
-    monkeypatch.setattr(shutil, "which", lambda name: err_rg if name == "rg" else None)
-    with use_path_policy(policy):
-        with pytest.raises(ToolError, match="rg exit 2"):
-            file_tools.grep("needle", path="sub")
-
-    # rg 超 stdout 字节上限时强杀并抛 ToolError
-    flood_rg: str = _make_fake_rg(
-        tmp_path,
-        "flood_rg",
-        "import sys\nsys.stdout.write('x' * 4096)\nsys.stdout.flush()\n",
-    )
-    with pytest.raises(ToolError, match="超过上限"):
-        _local_search._run_rg_process(
-            flood_rg,
-            [],
-            cwd=workspace,
-            max_stdout_bytes=512,
-        )
+def test_search_uses_packaged_binary_without_path(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (workspace / "visible").write_bytes(b"needle")
+    monkeypatch.setenv("PATH", "")
+    config = workspace.parent / "rg.conf"
+    config.write_text("--glob=!visible\n", encoding="utf-8")
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(config))
+    assert file_tools.glob("*") == "visible"
+    assert file_tools.grep("needle") == "Found 1 match\n\nvisible\nLine 1: needle"
 
 
-def test_real_rg_subdirectory_and_single_file_include(workspace: Path) -> None:
-    if shutil.which("rg") is None:
-        pytest.skip("当前环境未安装 ripgrep (rg)")
+def test_search_process_limits(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (workspace / "big").write_bytes(b"x" * 4096)
+    monkeypatch.setattr(_local_search, "_MAX_STDOUT_BYTES", 512)
+    with pytest.raises(ToolError, match="within the 512-byte cap; narrow pattern"):
+        file_tools.grep("x+", "big")
 
-    (workspace / "pkg" / "tools").mkdir(parents=True)
-    target: Path = workspace / "pkg" / "tools" / "demo.py"
-    target.write_text("REAL_RG_MARKER = 1\n", encoding="utf-8")
-
-    with use_path_policy(PathPolicy(cwd=workspace)):
-        hit: str = file_tools.grep("REAL_RG_MARKER", path="pkg", include="tools/*.py")
-        assert "pkg/tools/demo.py" in hit
-        assert (
-            file_tools.grep("REAL_RG_MARKER", path=str(target), include="*.md")
-            == "No matches found"
-        )
+    monkeypatch.setattr(_local_search, "_SEARCH_TIMEOUT_SECONDS", 0)
+    with pytest.raises(ToolError, match="^Error: tool call timed out after 0ms$"):
+        file_tools.grep_tool.execute({"pattern": "x+", "path": "big"})
 
 
 @pytest.mark.parametrize(

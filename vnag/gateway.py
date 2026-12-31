@@ -12,7 +12,6 @@ from typing import Any, Final, Never
 
 from .object import Attachment, Delta, ModelInfo, Request, Response, ToolCall, ToolError
 
-_MAX_DIAGNOSTIC_CHARS: Final[int] = 512  # 错误诊断脱敏后的最大字符数
 _MAX_ARGUMENT_DEPTH: Final[int] = 128  # 工具参数嵌套深度上限（显式限制，不依赖解释器递归栈）
 
 # 诊断文本脱敏与高置信公开凭据识别正则：覆盖认证头、常见凭据键值对、前缀令牌、JWT、私钥块、URL 口令与控制字符
@@ -157,7 +156,7 @@ def redact_diagnostic_text(text: str) -> str:
     )
 
 
-def sanitize_diagnostic(text: str, *, max_len: int = _MAX_DIAGNOSTIC_CHARS) -> str:
+def sanitize_diagnostic(text: str, *, max_len: int = ToolError.max_diagnostic_chars) -> str:
     """脱敏并截断错误诊断文本，确保合法 UTF-8 且避免凭据泄露或日志膨胀。"""
     cleaned: str = redact_diagnostic_text(text)
 

@@ -1,4 +1,4 @@
-"""工作区文件与检索工具。读写均经 PathPolicy 校验，修改操作共用进程内写锁。"""
+"""文件与检索工具。读写均经 PathPolicy 校验，修改操作共用进程内写锁。"""
 
 
 import codecs
@@ -8,9 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Final
 
+from pydantic.json_schema import SkipJsonSchema
+
 from .. import image
 from ..gateway import sanitize_diagnostic
-from ..interaction import active_dispatching_call
+from ..interaction import active_dispatching_call, get_cancel_check
 from ..local import LocalTool
 from ..object import ToolError, ToolOutput
 from ..policy import PathAccessError, PathPolicy, ensure_regular_file, resolve_path_policy, use_path_policy
@@ -137,22 +139,30 @@ def apply_patch(
     return file_patch.apply_patch(input, resolve_path_policy())
 
 
-def glob(pattern: str, path: str = ".") -> str:
-    """
-    按 glob 模式查找文件。已知目录时用 src/*.py 限定范围，递归查找用 src/**/*.py。
-
-    仅返回普通文件路径，按修改时间排序，默认最多展示 100 条。搜索内容用 grep，查看原文用 read。
-    """
+def glob(
+    pattern: Annotated[
+        str, 'Glob pattern to match file paths against (e.g. "**/*.ts", "src/**/*.test.js"). '
+        'A pattern with no "/" matches the basename at any depth, so "*" and "*.ts" both search the whole tree; '
+        'include a separator to anchor the depth.',
+    ],
+    path: Annotated[
+        str | SkipJsonSchema[None], "Directory to search in. Defaults to the session workspace; a relative path resolves against it.",
+    ] = None,
+) -> str:
+    """按修改时间列出匹配的文件。省略路径时在会话工作目录检索。"""
     return file_search.run_glob(pattern, path, resolve_path_policy())
 
 
-def grep(pattern: str, path: str = ".", include: str = "") -> str:
-    """
-    用正则表达式搜索工作区文本，定位定义、调用点或报错信息。可用 include 指定相对 glob，如 *.py。
-
-    按文件分组显示行号，默认最多展示 250 条。长行优先显示首个匹配附近的正文，截断标记不属于原文。
-    修改前用 read 核对原文。
-    """
+def grep(
+    pattern: Annotated[str, "Regular expression to search for (ripgrep syntax)."],
+    path: Annotated[
+        str | SkipJsonSchema[None], "File or directory to search. Defaults to the session workspace; a relative path resolves against it.",
+    ] = None,
+    include: Annotated[
+        str, 'One glob filter for which files to search (e.g. "*.ts", "*.{js,jsx}"). Not a list; negation is not supported.',
+    ] = "",
+) -> str:
+    """用 ripgrep 搜索文本，按文件分组列出行号和行首预览。"""
     return file_search.run_grep(pattern, path, include, resolve_path_policy())
 
 
@@ -329,8 +339,8 @@ def _file_policy(arguments: dict[str, Any], values: dict[str, Any]) -> PathPolic
     return policy.with_file_access(mode)
 
 
-class _TextFileTool(LocalTool):
-    """文本文件工具仅传递声明的参数，并按 JSON 类型向模型报告输入错误。"""
+class _FileTool(LocalTool):
+    """文件和检索工具仅传递声明的参数，并按 JSON 类型向模型报告输入错误。"""
 
     def __init__(self, function: Callable[..., str], *, description: str, read_only: bool = False) -> None:
         """分页参数在协议中为数字，文件修改工具额外声明单次权限请求。"""
@@ -398,9 +408,13 @@ class _TextFileTool(LocalTool):
     def execute(self, arguments: dict[str, Any]) -> str:
         """本次审批只作用于已经校验过的参数，返回后恢复原策略。"""
         try:
+            if self.name in ("glob", "grep") and (cancelled := get_cancel_check()) is not None and cancelled():
+                raise ToolError("tool call aborted before dispatch")
             values = self.validate_arguments(arguments)
             with use_path_policy(_file_policy(arguments, values)):
                 return str(self.function(**values))
+        except file_search.SearchCommandError as exc:
+            raise file_search.SearchCommandError(f"Error: {exc}") from exc
         except (ToolError, OSError, UnicodeError) as exc:
             message = str(exc)
             if isinstance(exc, PathAccessError) and exc.reason.startswith(("[sandbox:", "cannot resolve")):
@@ -408,12 +422,12 @@ class _TextFileTool(LocalTool):
             raise ToolError(f"Error: {sanitize_diagnostic(message)}") from exc
 
 
-read_tool: LocalTool = _TextFileTool(
+read_tool: LocalTool = _FileTool(
     read, description="Read a UTF-8 text file and return line-numbered content.", read_only=True,
 )
-write_tool: LocalTool = _TextFileTool(write, description="Create or fully replace a UTF-8 text file.")
-edit_tool: LocalTool = _TextFileTool(edit, description="Edit an existing UTF-8 text file by replacing literal text.")
-apply_patch_tool: LocalTool = _TextFileTool(
+write_tool: LocalTool = _FileTool(write, description="Create or fully replace a UTF-8 text file.")
+edit_tool: LocalTool = _FileTool(edit, description="Edit an existing UTF-8 text file by replacing literal text.")
+apply_patch_tool: LocalTool = _FileTool(
     apply_patch,
     description=(
         "Create, update, delete, or move UTF-8 text files with one patch; "
@@ -421,8 +435,22 @@ apply_patch_tool: LocalTool = _TextFileTool(
     ),
 )
 
-glob_tool: LocalTool = LocalTool(glob, concurrency_safe=True, read_only=True)
-
-grep_tool: LocalTool = LocalTool(grep, concurrency_safe=True, read_only=True)
+glob_tool: LocalTool = _FileTool(
+    glob,
+    description=(
+        "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. "
+        f"Returns up to {file_search.GLOB_MAX_RESULTS} paths in modification-time order; a larger result keeps the first paths "
+        "and reports where the complete list was saved."
+    ),
+    read_only=True,
+)
+grep_tool: LocalTool = _FileTool(
+    grep,
+    description=(
+        "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. "
+        f"Returns up to {file_search.GREP_MAX_MATCHES} matches; a larger result reports where the complete match list was saved."
+    ),
+    read_only=True,
+)
 
 read_image_tool: LocalTool = LocalTool(read_image, concurrency_safe=True, read_only=True)

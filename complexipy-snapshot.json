@@ -556,36 +556,6 @@
     ]
   },
   {
-    "path": "vnag/tools/helpers/file_search.py",
-    "file_name": "file_search.py",
-    "functions": [
-      {
-        "name": "_expand_braces",
-        "complexity": 19
-      },
-      {
-        "name": "_glob_python_fallback",
-        "complexity": 23
-      },
-      {
-        "name": "run_glob",
-        "complexity": 26
-      },
-      {
-        "name": "run_grep",
-        "complexity": 26
-      },
-      {
-        "name": "_glob_to_regex",
-        "complexity": 31
-      },
-      {
-        "name": "_grep_python_fallback",
-        "complexity": 44
-      }
-    ]
-  },
-  {
     "path": "vnag/tools/helpers/web_search.py",
     "file_name": "web_search.py",
     "functions": [

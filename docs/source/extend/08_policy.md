@@ -80,7 +80,9 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 
 ### 其他路径检查
 
-`glob`、`grep`、`read_image` 与命令工作目录使用 `PathPolicy.resolve()`，其读取范围限于工作区、`read_allowlist` 和本会话溢写目录。这个接口仍禁止写入 `.git/hooks`。它与文本工具的 `resolve_file()` 有不同的授权范围。自定义审批回调需按工具选择对应接口。`run_shell` 的子进程自身访问什么文件不受这两种路径检查限制。
+`glob`、`grep` 用 `PathPolicy.resolve_search()` 检查路径，读取权限和 `read` 相同。指定工作区外的普通路径也能搜索。搜索路径相对于会话工作目录，开头的 `~` 按字面解释。
+
+`read_image` 与命令工作目录使用 `PathPolicy.resolve()`，其读取范围限于工作区、`read_allowlist` 和本会话溢写目录。这个接口仍禁止写入 `.git/hooks`。它与文本工具的 `resolve_file()` 有不同的授权范围。自定义审批回调需按工具选择对应接口。`run_shell` 的子进程自身访问什么文件不受这两种路径检查限制。
 
 引擎级策略在 `AgentEngine(..., path_policy=...)` 传入，会话级策略在 `create_agent(..., path_policy=...)` 传入。都没传时，`resolve_path_policy()` 用当前进程目录构造一个默认策略。
 

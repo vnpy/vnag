@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from threading import Event
@@ -14,8 +13,10 @@ import pytest
 
 from vnag.engine import AgentEngine
 from vnag.interaction import ToolContext, use_tool_context
+from vnag.local import LocalTool
 from vnag.object import ToolError
 from vnag.policy import PathAccessError, PathMode, PathPolicy, use_path_policy
+from vnag.spill import use_spill_dir
 from vnag.tools import file_tools
 from vnag.tools.helpers import file_patch, file_search
 
@@ -254,35 +255,92 @@ def test_file_sandbox_protects_credentials_in_all_modes(allowed_root: Path) -> N
     assert not list(allowed_root.iterdir())
 
 
-@pytest.mark.parametrize("search", [file_tools.glob, file_tools.grep])
-@pytest.mark.parametrize("path", ["", "  "])
-def test_search_rejects_blank_path(
-    allowed_root: Path, search: Callable[[str, str], str], path: str,
-) -> None:
-    with pytest.raises(PathAccessError, match="路径不能为空"):
-        search("needle", path)
+@pytest.mark.parametrize("search", [file_tools.glob_tool, file_tools.grep_tool])
+@pytest.mark.parametrize("path", ["", "  ", "\ufeff"])
+def test_search_rejects_blank_path(allowed_root: Path, search: LocalTool, path: str) -> None:
+    with pytest.raises(ToolError, match="path must be a non-empty string"):
+        search.execute({"pattern": "needle", "path": path})
 
 
 @pytest.mark.parametrize(
-    ("arguments", "field"),
+    ("search", "arguments", "field"),
     [
-        ({"pattern": 1, "include": ""}, "pattern"),
-        ({"pattern": "x", "include": None}, "include"),
-        ({"pattern": "x", "include": False}, "include"),
-        ({"pattern": "x", "include": []}, "include"),
+        (file_tools.glob_tool, {}, "pattern"),
+        (file_tools.glob_tool, {"pattern": False}, "pattern"),
+        (file_tools.glob_tool, {"pattern": "x", "path": None}, "path"),
+        (file_tools.grep_tool, {}, "pattern"),
+        (file_tools.grep_tool, {"pattern": 1}, "pattern"),
+        (file_tools.grep_tool, {"pattern": "x", "path": 1}, "path"),
+        (file_tools.grep_tool, {"pattern": "x", "include": None}, "include"),
+        (file_tools.grep_tool, {"pattern": "x", "include": False}, "include"),
+        (file_tools.grep_tool, {"pattern": "x", "include": []}, "include"),
     ],
 )
-def test_grep_rejects_non_string_arguments(
-    allowed_root: Path, arguments: dict[str, Any], field: str,
+def test_search_rejects_invalid_argument_types(
+    search: LocalTool, arguments: dict[str, Any], field: str,
 ) -> None:
-    with pytest.raises((ToolError, PathAccessError), match=field):
-        file_tools.grep(**arguments)
+    with pytest.raises(ToolError, match=field):
+        search.execute(arguments)
 
 
-def test_glob_excludes_explicit_vcs_root(allowed_root: Path) -> None:
-    (allowed_root / ".git").mkdir()
+@pytest.mark.parametrize(
+    ("search", "fields"),
+    [(file_tools.glob_tool, ["pattern", "path"]), (file_tools.grep_tool, ["pattern", "path", "include"])],
+)
+def test_search_tools_register_read_only_string_parameters(search: LocalTool, fields: list[str]) -> None:
+    schema = search.get_schema().parameters
+    assert search.read_only and search.concurrency_safe
+    assert schema["required"] == ["pattern"]
+    assert list(schema["properties"]) == fields
+    for spec in schema["properties"].values():
+        assert spec["type"] == "string" and "description" in spec
+        assert "default" not in spec and "anyOf" not in spec
+
+
+@pytest.mark.parametrize(
+    ("search", "arguments", "message"),
+    [
+        (file_tools.glob_tool, {"pattern": ""}, "pattern must be a non-empty string"),
+        (file_tools.glob_tool, {"pattern": " \t"}, "pattern must be a non-empty string"),
+        (file_tools.glob_tool, {"pattern": "\ufeff"}, "pattern must be a non-empty string"),
+        (file_tools.grep_tool, {"pattern": ""}, "pattern must be a non-empty string"),
+        (file_tools.grep_tool, {"pattern": "x", "include": "  "}, "include must be a non-empty glob"),
+        (file_tools.grep_tool, {"pattern": "x", "include": "!*.ts"}, "negated patterns"),
+        (file_tools.grep_tool, {"pattern": "x", "include": "*.ts,*.js"}, "comma-separated list"),
+    ],
+)
+def test_search_validates_argument_values_before_spawning(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+    search: LocalTool, arguments: dict[str, str], message: str,
+) -> None:
+    start = Mock()
+    monkeypatch.setattr(subprocess, "Popen", start)
+    with pytest.raises(ToolError, match=message):
+        search.execute(arguments)
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("path", [".git", ".git/hooks"])
+def test_glob_excludes_explicit_vcs_root(allowed_root: Path, path: str) -> None:
+    (allowed_root / ".git" / "hooks").mkdir(parents=True)
     (allowed_root / ".git" / "config").touch()
-    assert file_tools.glob("*", path=".git") == "No files found"
+    (allowed_root / ".git" / "hooks" / "sample").touch()
+    assert file_tools.glob("*", path=path) == "No files found"
+
+
+@pytest.mark.parametrize("search", [file_tools.glob, file_tools.grep])
+def test_search_precancelled_does_not_resolve_rg(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, search: Callable[[str], str],
+) -> None:
+    locate = Mock()
+    start = Mock()
+    monkeypatch.setattr(file_search, "_rg_path", locate)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, lambda: True)):
+        with pytest.raises(ToolError, match="was aborted before completion"):
+            search("*")
+    locate.assert_not_called()
+    start.assert_not_called()
 
 
 def test_search_cancelled_while_locating_rg_does_not_spawn(
@@ -290,51 +348,110 @@ def test_search_cancelled_while_locating_rg_does_not_spawn(
 ) -> None:
     cancelled = Event()
 
-    def locate(program: str) -> str:
-        assert program == "rg"
+    def locate() -> str:
         cancelled.set()
-        return program
+        return "rg"
 
-    start = Mock(side_effect=AssertionError("已取消的检索不应启动 rg"))
-    monkeypatch.setattr(shutil, "which", locate)
+    start = Mock()
+    monkeypatch.setattr(file_search, "_rg_path", locate)
     monkeypatch.setattr(subprocess, "Popen", start)
     with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)):
-        with pytest.raises(ToolError, match="取消"):
+        with pytest.raises(ToolError, match="glob was aborted before completion"):
             file_tools.glob("*")
     assert cancelled.is_set()
     start.assert_not_called()
 
 
-def test_glob_and_grep_filter_runtime_credentials_and_bad_patterns(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_grep_cancellation_reaps_the_started_process(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processes: list[subprocess.Popen[bytes]] = []
+    start = subprocess.Popen
+
+    def start_and_cancel(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process = start(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    (allowed_root / "note").write_bytes(b"needle\n" * 20_000)
+    monkeypatch.setattr(subprocess, "Popen", start_and_cancel)
+    with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, lambda: bool(processes))):
+        with pytest.raises(ToolError, match="grep was aborted before completion"):
+            file_tools.grep_tool.execute({"pattern": "needle"})
+
+    process, = processes
+    assert process.returncode is not None
+    assert process.stdout is not None and process.stdout.closed
+    assert process.stderr is not None and process.stderr.closed
+
+
+@pytest.mark.parametrize("search", [file_tools.glob, file_tools.grep])
+def test_cancelled_search_stops_before_spilling_results(
+    allowed_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search: Callable[[str], str],
 ) -> None:
-    workspace: Path = (tmp_path / "workspace").resolve()
-    workspace.mkdir()
-    (workspace / ".vnag").mkdir()
-    (workspace / "sub").mkdir()
+    cancelled = Event()
+    policy = PathPolicy(allowed_root)
+    original = policy.resolve_search
+    spill_dir = tmp_path / "spill"
 
-    safe_file: Path = workspace / "sub" / "ok.txt"
-    safe_file.write_text("shared-needle\n", encoding="utf-8")
-    (workspace / "connect_openai.json").write_text("shared-needle\n", encoding="utf-8")
-    (workspace / ".vnag" / "mcp_config.json").write_text("shared-needle\n", encoding="utf-8")
+    def cancel_on_result(path: str | Path) -> Path:
+        if Path(path) == Path("first"):
+            cancelled.set()
+        return original(path)
 
-    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(policy, "resolve_search", cancel_on_result)
+    if search is file_tools.glob:
+        output = "first\n" + "item\n" * 100
+    else:
+        output = "\n".join(_rg_match("first", number, "needle") for number in range(1, 252))
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(0, output, "")))
 
-    globbed: str = file_tools.glob("**/*")
-    assert "sub/ok.txt" in globbed
-    assert "connect_openai.json" not in globbed
-    assert "mcp_config.json" not in globbed
+    with (
+        use_path_policy(policy), use_spill_dir(spill_dir),
+        use_tool_context(ToolContext(Mock(spec=AgentEngine), policy, cancelled.is_set)),
+        pytest.raises(ToolError, match="was aborted before completion"),
+    ):
+        search("needle")
+    assert cancelled.is_set() and not spill_dir.exists()
 
-    searched: str = file_tools.grep("shared-needle")
-    assert "sub/ok.txt" in searched
-    assert "connect_openai.json" not in searched
-    assert "mcp_config.json" not in searched
 
-    # 拒绝包含越界/非法语法的 glob pattern
-    for bad_pattern in ("../outside/*.txt", "/etc/*", r"\\server\share\*", "C:*.txt", "a\x00b"):
+def test_search_reports_missing_executable(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (allowed_root / "visible.txt").write_text("needle\n", encoding="utf-8")
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=FileNotFoundError("ripgrep")))
+    with pytest.raises(ToolError, match="grep could not start its search command"):
+        file_tools.grep("needle")
+    with pytest.raises(ToolError, match="glob could not start its search command"):
+        file_tools.glob("*.txt")
+
+
+def test_search_reports_cancellation_when_rg_launch_fails(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancelled = Event()
+
+    def fail_to_launch(*_args: object, **_kwargs: object) -> None:
+        cancelled.set()
+        raise OSError("ripgrep failed to start")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_to_launch)
+    with use_tool_context(ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)):
+        with pytest.raises(ToolError, match="grep was aborted before completion"):
+            file_tools.grep("needle")
+
+
+def test_glob_and_grep_filter_runtime_credentials(allowed_root: Path) -> None:
+    (allowed_root / ".vnag").mkdir()
+    (allowed_root / "sub").mkdir()
+    for path in ("sub/ok.txt", "connect_openai.json", ".vnag/mcp_config.json"):
+        (allowed_root / path).write_text("shared-needle\n", encoding="utf-8")
+
+    safe_path = str(Path("sub") / "ok.txt")
+    assert file_tools.glob("**/*") == safe_path
+    assert file_tools.grep("shared-needle") == f"Found 1 match\n\n{safe_path}\nLine 1: shared-needle"
+
+    for path in ("connect_openai.json", ".vnag/mcp_config.json"):
         with pytest.raises(PathAccessError):
-            file_tools.glob(bad_pattern)
+            file_tools.glob("*", path)
+        with pytest.raises(PathAccessError):
+            file_tools.grep("shared-needle", path)
 
 
 def test_glob_and_grep_filter_escaping_symlinks(
@@ -422,407 +539,348 @@ def test_file_tools_respects_active_use_path_policy(tmp_path: Path) -> None:
             file_tools.write(str(spill_file), "mutate")
 
 
-@pytest.mark.parametrize("backend", ["rg", "python"])
 @pytest.mark.parametrize(
     ("pattern", "expected"),
     [
         ("{alpha,beta}.txt", {"alpha.txt", "beta.txt", "sub/alpha.txt"}),
         ("**/a?pha.t[xy]t", {"alpha.txt", "sub/alpha.txt"}),
+        ("{alpha,{beta,gamma}}.txt", {"alpha.txt", "beta.txt", "gamma.txt", "sub/alpha.txt"}),
         ("missing*.txt", set()),
     ],
 )
-def test_glob_common_grammar_matches_with_and_without_rg(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    pattern: str,
-    expected: set[str],
-) -> None:
-    if backend == "python":
-        monkeypatch.setenv("PATH", str(tmp_path))
-        assert shutil.which("rg") is None
-    elif shutil.which("rg") is None:
-        pytest.skip("当前环境未安装 rg")
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "sub").mkdir()
+def test_glob_patterns(allowed_root: Path, pattern: str, expected: set[str]) -> None:
+    (allowed_root / "sub").mkdir()
     for name in ("alpha.txt", "beta.txt", "gamma.txt", "alpha.csv", "sub/alpha.txt"):
-        (workspace / name).write_text("验收\n", encoding="utf-8")
-    policy = PathPolicy(cwd=workspace)
+        (allowed_root / name).touch()
 
-    output = file_search.run_glob(pattern, ".", policy)
+    output = file_tools.glob(pattern)
     matched = set() if output == "No files found" else {Path(line).as_posix() for line in output.splitlines()}
     assert matched == expected
+
+
+def test_search_patterns_are_relative_to_the_session_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = tmp_path / "session"
+    process_cwd = tmp_path / "process"
+    process_cwd.mkdir()
+    monkeypatch.chdir(process_cwd)
+
+    for root, name in (
+        (session, "src/note.ts"), (session, "src/deeper/decoy.ts"),
+        (session, "elsewhere/src/decoy.ts"), (process_cwd, "src/not-in-session.ts"),
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("needle\n", encoding="utf-8")
+
+    note = str(Path("src") / "note.ts")
+    match = f"{note}\nLine 1: needle"
+    with use_path_policy(PathPolicy(cwd=session)):
+        assert file_tools.glob("src/*.ts") == note
+        assert file_tools.glob("src/*.ts", path="src") == note
+        assert file_tools.glob("src/*.ts", path=".") == f".{os.sep}{note}"
+        assert file_tools.glob("src/*.ts", path=str(session)) == note
+        assert file_tools.grep("needle", include="src/*.ts") == f"Found 1 match\n\n{match}"
+        assert file_tools.grep("needle", path="src", include="src/*.ts") == f"Found 1 match\n\n{match}"
+        assert file_tools.grep("needle", path=".", include="src/*.ts") == (
+            f"Found 1 match\n\n.{os.sep}{match}"
+        )
+
+
+def test_search_respects_ripgrep_explicit_file_semantics(allowed_root: Path) -> None:
+    name = "- spaced.txt"
+    (allowed_root / name).write_text("-needle\n", encoding="utf-8")
+    assert file_tools.glob("*.ts", path=name) == name
+    assert file_tools.grep("-needle", path=name, include="*.ts") == f"Found 1 match\n\n{name}\nLine 1: -needle"
+
+
+def test_glob_prunes_literal_directory_prefix_only_when_path_is_omitted(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pattern = "src/lib/*.py"
+    expected: list[str] = []
+    files = ("src/lib/b.py", "src/lib/.a.py", "src/lib/nested/c.py", "other/src/lib/d.py")
+    for index, name in enumerate(files):
+        path = allowed_root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        os.utime(path, (1_600_000_000 + index, 1_600_000_000 + index))
+        if index < 2:
+            expected.append(str(Path(name)))
+    (allowed_root / ".ignore").write_text("src/\n", encoding="utf-8")
+
+    run_process = Mock(wraps=file_search._run_rg_process)
+    monkeypatch.setattr(file_search, "_run_rg_process", run_process)
+    assert file_tools.glob(pattern) == "\n".join(expected)
+    assert file_tools.glob(pattern, path=".") == "\n".join(f".{os.sep}{path}" for path in expected)
+
+    omitted, explicit = run_process.call_args_list
+    assert omitted.kwargs["cwd"] == explicit.kwargs["cwd"] == allowed_root
+    assert omitted.args[1][:4] == ["--files", "--glob=!**", "--glob={src,lib}/", f"--glob={pattern}"]
+    assert "--" not in omitted.args[1]
+    assert "--glob=!**" not in explicit.args[1]
+    assert explicit.args[1][-2:] == ["--", "."]
 
 
 @pytest.mark.parametrize(
     "pattern",
     [
-        "*.py", "!src/*.py", "src/**/*.py", "src/**.py", "*/lib/*.py", "{src,lib}/*",
-        "src/[ab].py", "./src/*", "src//*.py", "src/.git/*", "src/",
+        "*.py", "!src/*.py", "src/**/*.py", "*/lib/*.py", "{src,lib}/*",
+        "./src/*", "src//*.py", "src/.git/*", "子目录/*.py",
     ],
 )
-def test_glob_pruning_skips_ambiguous_patterns(pattern: str) -> None:
-    assert file_search._literal_glob_directories(pattern) == []
+def test_glob_skips_pruning_for_nonliteral_directory_prefixes(pattern: str) -> None:
     assert file_search._build_rg_pruning(pattern) == []
 
 
 def test_glob_rg_pruning_argument_budget() -> None:
     available = 8 * 1024 - len(b"--glob=!**\0--glob={}/\0")
-    directory = "甲" * (available // 3) + "a" * (available % 3)
+    directory = "a" * available
     args = file_search._build_rg_pruning(f"{directory}/*.py")
     assert sum(len(arg.encode()) + 1 for arg in args) == 8 * 1024
     assert file_search._build_rg_pruning(f"{directory}a/*.py") == []
 
 
-def test_glob_rg_pruning_preserves_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if shutil.which("rg") is None:
-        pytest.skip("当前环境未安装 rg")
+@pytest.mark.parametrize("directory", ["src", "-"])
+def test_glob_lists_hidden_and_ignored_but_grep_obeys_ignore(allowed_root: Path, directory: str) -> None:
+    (allowed_root / directory).mkdir()
+    visible = Path(directory) / "note.ts"
+    hidden = Path(directory) / ".hidden.ts"
+    (allowed_root / visible).write_text("needle\n", encoding="utf-8")
+    (allowed_root / hidden).write_text("needle\n", encoding="utf-8")
+    (allowed_root / ".ignore").write_text(f"{directory}/\n", encoding="utf-8")
 
-    root = tmp_path / "workspace"
-    files = [
-        "src/lib/b.py", "src/lib/.a.py", "src/lib/other.txt", "src/lib/connect_test.json",
-        "src/lib/src/a.py", "src/lib/.git/hidden.py", "src/.hidden.py", "other/src/lib/a.py",
-        "子 目录/note.py", "other/src/lib/lib", "lib",
-    ]
-    for index, name in enumerate(files, start=1):
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-        os.utime(path, (index * 10, index * 10))
-    (root / ".ignore").write_text("src/\n", encoding="utf-8")
-
-    policy = PathPolicy(cwd=tmp_path)
-    patterns = ["src/lib/*.py", "src/lib/*", "src/lib/src/?.py", "src/.*", "子 目录/*.py", "missing/*"]
-    run_process = Mock(wraps=file_search._run_rg_process)
-    monkeypatch.setattr(file_search, "_run_rg_process", run_process)
-    results = [file_search.run_glob(pattern, "workspace", policy) for pattern in patterns]
-    assert results[0].splitlines() == ["workspace/src/lib/b.py", "workspace/src/lib/.a.py"]
-    assert "connect_test.json" not in results[1]
-    assert run_process.call_args_list[2].args[1][3] == "--glob={src,lib}/"
-    for pattern, call in zip(patterns, run_process.call_args_list, strict=True):
-        assert call.kwargs["cwd"] == root.resolve()
-        assert call.args[1][2] == "--glob=!**"
-        assert call.args[1][4] == f"--glob={pattern}"
-
-    monkeypatch.setattr(file_search, "_build_rg_pruning", lambda pattern: [])
-    assert results == [file_search.run_glob(pattern, "workspace", policy) for pattern in patterns]
+    assert set(file_tools.glob(f"{directory}/*.ts").splitlines()) == {str(visible), str(hidden)}
+    include = f"{directory}/*.ts"
+    assert file_tools.grep("needle", path=".", include=include) == "No matches found"
+    with pytest.raises(ToolError, match=r"grep search failed \(exit 2\): rg: No files were searched"):
+        file_tools.grep("needle", include=include)
 
 
-@pytest.mark.parametrize("backend", ["rg", "python"])
-def test_search_preserves_unicode_paths_and_ignore_rules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
-) -> None:
-    if backend == "python":
-        monkeypatch.setenv("PATH", str(tmp_path))
-    elif shutil.which("rg") is None:
-        pytest.skip("当前环境未安装 rg")
-
+def test_search_preserves_unicode_path_and_line_separators(allowed_root: Path) -> None:
     name = " 甲\u0085乙\u2028丙\u2029丁.py\u3000"
-    (tmp_path / name).write_text("needle", encoding="utf-8")
-    policy = PathPolicy(cwd=tmp_path)
-    assert file_search.run_glob("*", ".", policy) == name
-    assert file_search.run_grep("needle", ".", "", policy) == f"Found 1 match\n\n{name}\nLine 1: needle"
-    assert file_search.run_grep("absent", ".", "", policy) == "No matches found"
-
-    # glob 列出被忽略的文件，只有 rg 的内容搜索遵守 .ignore。
-    (tmp_path / ".ignore").write_text("src/\n", encoding="utf-8")
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "note.py").write_text("needle", encoding="utf-8")
-    assert file_search.run_glob("src/*.py", ".", policy) == "src/note.py"
-    result = file_search.run_grep("needle", ".", "src/*.py", policy)
-    if backend == "rg":
-        assert result == "No matches found"
-    else:
-        assert result == "Found 1 match\n\nsrc/note.py\nLine 1: needle"
+    line = "needle\u0085before\u2028middle\u2029after"
+    (allowed_root / name).write_bytes(f"{line}\r\n".encode())
+    assert file_tools.glob("*") == name
+    assert file_tools.grep("needle") == f"Found 1 match\n\n{name}\nLine 1: {line}"
+    assert file_tools.grep("absent") == "No matches found"
 
 
-def test_python_search_prunes_only_literal_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(file_search, "_MAX_SCAN_FILES", 1)
-    for name in ("root.txt", "other/a.py", "src/skip.txt", "src/extra/b.py", "src/lib/c.py", "src/lib/inner/d.py"):
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("needle", encoding="utf-8")
-
-    policy = PathPolicy(cwd=tmp_path)
-    assert file_search.run_glob("src/lib/*.py", ".", policy) == "src/lib/c.py"
-    assert file_search.run_grep("needle", ".", "src/lib/*.py", policy) == "Found 1 match\n\nsrc/lib/c.py\nLine 1: needle"
-    assert "Scan limit reached" in file_search.run_glob("src/**/*.py", ".", policy)
-
-    # 降级匹配器的 ** 即使不单独成段也能跨过目录分隔符。
-    monkeypatch.setattr(file_search, "_MAX_SCAN_FILES", 6)
-    assert set(file_search.run_glob("src/**.py", ".", policy).splitlines()) == {
-        "src/extra/b.py", "src/lib/c.py", "src/lib/inner/d.py",
-    }
+def test_grep_accepts_empty_include_and_space_regex(allowed_root: Path) -> None:
+    (allowed_root / "note.ts").write_text("a  b\n", encoding="utf-8")
+    expected = "Found 1 match\n\nnote.ts\nLine 1: a  b"
+    assert file_tools.grep("  ") == expected
+    assert file_tools.grep("  ", include="") == expected
+    assert file_tools.grep("  ", include="*.{ts,tsx}") == expected
 
 
-def test_python_search_keeps_leaf_links_without_following_directories(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    (tmp_path / "src").mkdir()
-    target = tmp_path / "other" / "note.txt"
-    target.parent.mkdir()
-    target.write_text("needle", encoding="utf-8")
-    try:
-        (tmp_path / "src" / "alias.py").symlink_to(target)
-        (tmp_path / "linked").symlink_to(target.parent, target_is_directory=True)
-    except OSError:
-        pytest.skip("当前环境无法创建符号链接")
-
-    policy = PathPolicy(cwd=tmp_path)
-    assert file_search.run_glob("src/*.py", ".", policy) == "other/note.txt"
-    assert file_search.run_grep("needle", ".", "src/*.py", policy) == "Found 1 match\n\nother/note.txt\nLine 1: needle"
-    assert file_search.run_glob("linked/*.txt", ".", policy) == "No files found"
-    assert file_search.run_grep("needle", ".", "linked/*.txt", policy) == "No matches found"
+@pytest.mark.parametrize("search", [file_tools.glob, file_tools.grep])
+@pytest.mark.parametrize("target", ["missing", "file/sub", "missing/../file"])
+def test_search_reports_invalid_target(allowed_root: Path, search: Callable[[str, str], str], target: str) -> None:
+    (allowed_root / "file").touch()
+    with pytest.raises(ToolError, match=r"search failed \(exit 2\)"):
+        search("needle", target)
 
 
-def test_glob_python_nested_braces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    for name in ("alpha.txt", "beta.txt", "gamma.txt", "delta.txt"):
-        (tmp_path / name).touch()
-    output = file_search.run_glob("{alpha,{beta,gamma}}.txt", ".", PathPolicy(cwd=tmp_path))
-    assert set(output.splitlines()) == {"alpha.txt", "beta.txt", "gamma.txt"}
+@pytest.mark.parametrize("search", [file_tools.glob, file_tools.grep])
+def test_search_reports_invalid_pattern(allowed_root: Path, search: Callable[[str], str]) -> None:
+    (allowed_root / "note").touch()
+    with pytest.raises(ToolError, match="pattern rejected by ripgrep"):
+        search("[")
 
 
-def test_glob_python_brace_limit_and_unclosed_literal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    policy = PathPolicy(cwd=tmp_path)
-    for name in ("first.txt", "last.txt", "literal{unclosed.txt"):
-        (tmp_path / name).touch()
-    alternatives = ["first", *(f"missing{i}" for i in range(62)), "last"]
-    at_limit = "{" + ",".join(alternatives) + "}.txt"
-    assert set(file_search.run_glob(at_limit, ".", policy).splitlines()) == {"first.txt", "last.txt"}
-    over_limit = "{" + ",".join([*alternatives, "extra"]) + "}.txt"
-    with pytest.raises(ToolError, match="超过上限 64"):
-        file_search.run_glob(over_limit, ".", policy)
-    assert file_search.run_glob("literal{unclosed.txt", ".", policy) == "literal{unclosed.txt"
-
-
-def test_glob_python_filters_external_link_and_reports_scan_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    for name in ("one.txt", "two.txt", "three.txt"):
-        (workspace / name).touch()
-    outside = tmp_path / "outside.txt"
-    outside.touch()
-    try:
-        (workspace / "external.txt").symlink_to(outside)
-    except OSError:
-        pytest.skip("当前环境无法创建符号链接")
-    policy = PathPolicy(cwd=workspace)
-    assert set(file_search.run_glob("*.txt", ".", policy).splitlines()) == {
-        "one.txt", "two.txt", "three.txt",
-    }
-    monkeypatch.setattr(file_search, "_MAX_SCAN_FILES", 1)
-    assert "Scan limit reached; results may be incomplete." in file_search.run_glob("*.txt", ".", policy)
-
-
-def test_glob_python_output_count_and_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    for counter, name in enumerate(("first.txt", "second.txt", "third.txt"), start=1):
-        path = tmp_path / name
-        path.touch()
-        os.utime(path, (counter, counter))
-    output = file_search.run_glob("*.txt", ".", PathPolicy(cwd=tmp_path), max_results=2)
-    assert output.splitlines()[:2] == ["first.txt", "second.txt"]
-    assert "(Showing 2 of 3 paths." in output
-    assert "third.txt" not in output
-
-
-def test_grep_rg_keeps_unicode_separators_inside_json(allowed_root: Path) -> None:
-    path = allowed_root / "note"
-    text = "needle\u0085before\u2028middle\u2029after"
-    path.write_text(text, encoding="utf-8")
-    record = {
-        "type": "match",
-        "data": {"path": {"text": "note"}, "line_number": 1, "lines": {"text": text + "\n"}},
-    }
-    output = json.dumps(record, ensure_ascii=False) + '\n{"type":"summary"}\n'
-    policy = PathPolicy(cwd=allowed_root)
-    matches = file_search._parse_rg_matches(output, policy, base_dir=allowed_root)
-    assert [(item.path, item.line_number, item.line) for item in matches] == [("note", 1, text)]
-
-    with pytest.raises(ToolError, match="解析 ripgrep"):
-        file_search._parse_rg_matches(output + "{", policy, base_dir=allowed_root)
+def _rg_match(path: str, line_number: int, line: str) -> str:
+    return json.dumps(
+        {"type": "match", "data": {"path": {"text": path}, "line_number": line_number, "lines": {"text": line}}},
+        ensure_ascii=False,
+    )
 
 
 @pytest.mark.parametrize(
     "record",
     [
-        None, [], "match", {"type": "match"},
-        {"type": "match", "data": {"path": {"bytes": "YQ=="}, "line_number": 1, "lines": {"text": "x"}}},
-        {"type": "match", "data": {"path": {"text": "a"}, "lines": {"text": "x"}}},
-        {"type": "match", "data": {"path": {"text": "a"}, "line_number": True, "lines": {"text": "x"}}},
-        {"type": "match", "data": {"path": {"text": "a"}, "line_number": 1}},
-        {"type": "match", "data": {"path": {"text": "a"}, "line_number": 1, "lines": {"bytes": 42}}},
+        "{", "null", "42", '"match"', '{"type":"match"}',
+        '{"type":"match","data":{"path":{"bytes":"YQ=="},"line_number":1,"lines":{"text":"x"}}}',
+        '{"type":"match","data":{"path":{"text":"a"},"lines":{"text":"x"}}}',
+        '{"type":"match","data":{"path":{"text":"a"},"line_number":true,"lines":{"text":"x"}}}',
+        '{"type":"match","data":{"path":{"text":"a"},"line_number":1}}',
+        '{"type":"match","data":{"path":{"text":"a"},"line_number":1,"lines":{"bytes":42}}}',
     ],
 )
-def test_grep_rg_rejects_malformed_records_after_match(tmp_path: Path, record: object) -> None:
-    valid = {"type": "match", "data": {"path": {"text": "a"}, "line_number": 1, "lines": {"text": "x"}}}
-    output = json.dumps(valid) + "\n" + json.dumps(record)
-    with pytest.raises(ToolError, match="解析 ripgrep"):
-        file_search._parse_rg_matches(output, PathPolicy(cwd=tmp_path), base_dir=tmp_path)
+def test_grep_rejects_malformed_rg_records_after_match(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, record: str,
+) -> None:
+    (allowed_root / "a").touch()
+    output = _rg_match("a", 1, "x") + "\n" + record
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(0, output, "")))
+    with pytest.raises(ToolError, match="grep received malformed ripgrep --json output"):
+        file_tools.grep("x")
 
 
-def test_grep_rg_accepts_bytes_and_skips_non_match_records(tmp_path: Path) -> None:
+def test_grep_groups_matches_by_first_path_and_skips_nonmatch_records(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("a", "b"):
+        (allowed_root / name).touch()
     records = [
-        {"type": "begin"},
-        {"type": "match", "data": {"path": {"text": "a"}, "line_number": 4, "lines": {"bytes": "/w=="}}},
-        {"type": "context"}, {"type": "end"}, {"type": "summary"}, {"type": "future"},
+        '{"type":"begin"}', '[]', _rg_match("b", 2, "x\n"), _rg_match("a", 1, "y\r\n"),
+        _rg_match("b", 5, "z\r"), '{"type":"end"}', '{"type":"summary"}',
     ]
-    output = "\r\n".join(map(json.dumps, records))
-    matches = file_search._parse_rg_matches(output, PathPolicy(cwd=tmp_path), base_dir=tmp_path)
-    assert file_search._format_grep_grouped(matches) == "a\nLine 4: (line is not valid UTF-8)"
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(0, "\n".join(records), "")))
+    assert file_tools.grep(".") == "Found 3 matches\n\nb\nLine 2: x\nLine 5: z\r\n\na\nLine 1: y"
+
+
+def test_grep_uses_placeholder_for_non_utf8_match(allowed_root: Path) -> None:
+    (allowed_root / "bin.dat").write_bytes(b"needle\xff\n")
+    assert file_tools.grep("needle", path="bin.dat") == "Found 1 match\n\nbin.dat\nLine 1: (line is not valid UTF-8)"
+
+
+def test_grep_redacts_rejected_pattern_in_direct_call(allowed_root: Path) -> None:
+    with pytest.raises(ToolError, match="pattern rejected by ripgrep") as error:
+        file_tools.grep("( token=example-secret")
+    assert "token=***" in str(error.value) and "example-secret" not in str(error.value)
+
+
+def test_grep_redacts_diagnostics_without_changing_matches(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record = _rg_match("note", 1, "api_key=example-content")
+    failure = "rg: token=example-secret\x1b denied"
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(2, record, failure)))
+    result = file_tools.grep("api_key")
+    assert "api_key=example-content" in result
+    assert "token=***" in result and "example-secret" not in result and "\x1b" not in result
+    assert "Incomplete result" in result
+
+
+@pytest.mark.parametrize("diagnostic", ["", "rg: locked: permission denied"])
+@pytest.mark.parametrize("name", ["glob", "grep"])
+def test_search_preserves_partial_results_with_diagnostics(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, diagnostic: str, name: str,
+) -> None:
+    (allowed_root / "note").touch()
+    if name == "glob":
+        search, pattern, stdout, body = file_tools.glob, "*", "note\n", "note"
+    else:
+        search, pattern, stdout, body = file_tools.grep, "needle", _rg_match("note", 1, "needle"), (
+            "Found 1 match\n\nnote\nLine 1: needle"
+        )
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(2, stdout, diagnostic)))
+    details = f"\n\n{diagnostic}" if diagnostic else ""
+    assert search(pattern) == (
+        body + details + "\n\n(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)"
+    )
 
 
 @pytest.mark.parametrize(
-    ("exit_code", "stderr", "reason"),
+    ("exit_code", "stderr", "has_matches", "reason"),
     [
-        (2, "Regex parse error", "模式无效"),
-        (2, "ERROR parsing glob '*.['", "模式无效"),
-        (3, "failed", "执行失败"),
-        (-9, "", "执行失败"),
+        (2, "", False, r"grep search failed \(exit 2\)$"),
+        (2, "Regex parse error", True, "grep pattern rejected by ripgrep"),
+        (3, "failed", True, r"grep search failed \(exit 3\): failed"),
+        pytest.param(
+            -9, "ignored", True, "grep search command was killed by signal SIGKILL",
+            marks=pytest.mark.skipif(os.name != "posix", reason="SIGKILL 只在 POSIX 平台上可用"),
+        ),
     ],
 )
-def test_rg_fatal_exit_rejects_partial_results(exit_code: int, stderr: str, reason: str) -> None:
-    with pytest.raises(ToolError, match=rf"{reason} \(rg exit {exit_code}\)"):
-        file_search._check_rg_status("grep", exit_code, stderr, has_results=True)
-
-
-def test_rg_exit_two_retains_results_with_warning() -> None:
-    note = file_search._check_rg_status("glob", 2, "permission denied", has_results=True)
-    assert "permission denied" in note and "results may be incomplete" in note
-
-
-def test_grep_partial_result_without_diagnostics(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_grep_fatal_exit_rejects_any_results(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int,
+    stderr: str, has_matches: bool, reason: str,
+) -> None:
     (allowed_root / "note").touch()
-    record = {"type": "match", "data": {"path": {"text": "note"}, "line_number": 1, "lines": {"text": "one"}}}
-    monkeypatch.setattr(shutil, "which", lambda name: "rg")
-    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(2, json.dumps(record), "")))
+    stdout = _rg_match("note", 1, "needle") if has_matches else ""
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(exit_code, stdout, stderr)))
+    with pytest.raises(ToolError, match=reason):
+        file_tools.grep("needle")
 
-    result = file_tools.grep("one")
-    assert "note\nLine 1: one" in result
-    assert "results may be incomplete" in result
-    assert "unknown error" not in result
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL 只在 POSIX 平台上可用")
+def test_grep_reports_signal_even_if_stdout_ends_in_incomplete_json(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(-9, "{", "")))
+    with pytest.raises(ToolError, match="grep search command was killed by signal SIGKILL"):
+        file_tools.grep("needle")
 
 
 def test_glob_reports_truncated_rg_diagnostics(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if shutil.which("rg") is None:
-        pytest.skip("当前环境未安装 rg")
-
     monkeypatch.setattr(file_search, "_MAX_STDERR_BYTES", 32)
-    with pytest.raises(ToolError, match=r"error parsing glob.*\[stderr truncated\]"):
+    with pytest.raises(ToolError, match=r"glob search failed \(exit 2\): .*missing '\]'.*\[stderr truncated\]"):
         file_tools.glob("[")
 
 
-@pytest.mark.skipif(os.name != "posix", reason="仅 POSIX 用负退出码表示信号")
-def test_grep_reports_rg_signal(allowed_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(shutil, "which", lambda name: "rg")
-    monkeypatch.setattr(file_search, "_run_rg_process", Mock(return_value=(-9, "", "")))
-
-    with pytest.raises(ToolError, match=r"rg exit -9.*SIGKILL"):
-        file_tools.grep("one")
-
-
-@pytest.mark.parametrize("backend", ["rg", "python"])
-def test_grep_previews_first_match_in_long_utf8_lines(
-    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
-) -> None:
-    if backend == "python":
-        monkeypatch.setenv("PATH", str(allowed_root))
-    elif shutil.which("rg") is None:
-        pytest.skip("当前环境未安装 rg")
-
-    lines = [
-        "short needle",
-        "needle" + "x" * 2500,
-        "甲" * 1200 + "needle" + "乙" * 300,
-        "甲" * 1200 + "needle" + "乙" * 1000 + "needle",
-        "x" * 1950 + "始" + "甲" * 500 + "尾",
-        "甲" * 1200 + "始" + "甲" * 800 + "尾",
-        "甲" * 1200 + "ending",
-        "x" * 3600 + "needle",
-        "x" * 1994 + "needle",
-        "x" * 1991 + "needle" + "x" * 3000,
-    ]
-    (allowed_root / "note").write_bytes(("\r\n".join(lines) + "\r\n").encode())
-    result = file_tools.grep("needle|始甲+尾|ending.*", "note")
-    header, _, path, *rows = result.splitlines()
-    assert (header, path) == ("Found 10 matches", "note")
-    assert rows[0] == "Line 1: short needle"
-    assert rows[1].startswith("Line 2: needlex") and rows[1].endswith("x... (truncated)")
-    assert rows[2].startswith("Line 3: (truncated) ...甲")
-    assert rows[2].endswith("needle" + "乙" * 300)
-    assert "甲needle乙" in rows[3] and rows[3].endswith("乙... (truncated)")
-    assert rows[4].endswith("始" + "甲" * 500 + "尾")
-    assert rows[5].startswith("Line 6: (truncated) ...始甲") and rows[5].endswith("甲... (truncated)")
-    assert rows[6].endswith("甲ending")
-    assert rows[7].endswith("xneedle") and rows[8].endswith("xneedle")
-    assert "xneedlex" in rows[9] and rows[9].endswith("x... (truncated)")
-    for row in rows:
-        assert len(row) <= file_tools.READ_MAX_LINE_CHARS
-        body = row.split(": ", 1)[1].removeprefix("(truncated) ...").removesuffix("... (truncated)")
-        assert len(body.encode()) <= 2000
-        assert "�" not in body
-
-
 @pytest.mark.parametrize(
-    "submatches",
+    ("prefix", "retained"),
     [
-        None, [], [{}], [{"start": "2400", "end": 2403}], [{"start": True, "end": 2403}],
-        [{"start": -1, "end": 2403}], [{"start": 2403, "end": 2400}], [{"start": 2400, "end": 3001}],
-        [{"start": 2401, "end": 2403}], [{"start": 2400, "end": 2401}],
+        ("x" * 2000, "x" * 2000),
+        ("甲" * 667, "甲" * 666),
     ],
 )
-def test_grep_rg_invalid_offsets_keep_head_preview(allowed_root: Path, submatches: object) -> None:
-    (allowed_root / "note").touch()
-    data: dict[str, object] = {"path": {"text": "note"}, "line_number": 1, "lines": {"text": "甲" * 1000}}
-    if submatches is not None:
-        data["submatches"] = submatches
-    output = json.dumps({"type": "match", "data": data})
-    matches = file_search._parse_rg_matches(output, PathPolicy(cwd=allowed_root), base_dir=allowed_root)
-    assert file_search._format_grep_grouped(matches) == f"note\nLine 1: {'甲' * 666}... (truncated)"
+def test_grep_previews_long_lines_from_the_start(allowed_root: Path, prefix: str, retained: str) -> None:
+    (allowed_root / "note").write_bytes(f"{prefix}needle\r\nshort needle\r\n".encode())
+    assert file_tools.grep("needle", "note") == (
+        f"Found 2 matches\n\nnote\nLine 1: {retained} (line truncated)\nLine 2: short needle"
+    )
 
 
-def test_grep_python_reports_skipped_files_and_keeps_scanning(
-    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+def test_grep_does_not_truncate_a_line_that_fits_exactly(allowed_root: Path) -> None:
+    line = "needle" + "x" * 1994
+    (allowed_root / "note").write_bytes(f"{line}\r\n".encode())
+    assert file_tools.grep("needle", "note") == f"Found 1 match\n\nnote\nLine 1: {line}"
+
+
+@pytest.mark.parametrize("spill", [False, True])
+def test_glob_overflow_keeps_modification_time_order(
+    allowed_root: Path, tmp_path: Path, spill: bool,
 ) -> None:
-    monkeypatch.setenv("PATH", str(allowed_root))
-    monkeypatch.setattr(file_search, "_MAX_FILE_BYTES", 6)
-    (allowed_root / "a.txt").write_bytes(b"needle\n")
-    (allowed_root / "b.txt").write_bytes(b"needle")
+    for directory in ("first", "last"):
+        (allowed_root / directory).mkdir()
+    paths = [Path("first") / f"{index}.ts" for index in range(100)] + [Path("last") / "extra.ts"]
+    for index, relative in enumerate(paths):
+        path = allowed_root / relative
+        path.touch()
+        os.utime(path, (1_600_000_000 + index, 1_600_000_000 + index))
 
-    skipped = file_tools.grep("needle", "a.txt")
-    assert "results may be incomplete" in skipped
-    assert "Line 1:" not in skipped
-    found = file_tools.grep("needle")
-    assert "results may be incomplete" in found
-    assert "b.txt\nLine 1: needle" in found
-    assert "a.txt" not in found
-    assert file_tools.grep("absent", include="b.txt") == "No matches found"
+    spill_dir = tmp_path / "spill"
+    with use_spill_dir(spill_dir if spill else None):
+        output = file_tools.glob("*.ts")
+
+    head, footer = output.split("\n\n")
+    assert head.splitlines() == list(map(str, paths[:100]))
+    if spill:
+        saved, = spill_dir.iterdir()
+        assert saved.read_text(encoding="utf-8") == "\n".join(map(str, paths))
+        assert footer == (
+            f"(Showing 100 of 101 paths. Full sorted result stored at: {saved}. "
+            "Use read with offset/limit, or grep this path to search within it.)"
+        )
+    else:
+        assert footer == "(Showing 100 of 101 paths. The complete result could not be saved; narrow pattern or path to see more.)"
 
 
-def test_grep_python_never_matches_a_truncated_line_as_complete(
-    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("spill", [False, True])
+def test_grep_overflow_spills_all_line_previews(
+    allowed_root: Path, tmp_path: Path, spill: bool,
 ) -> None:
-    monkeypatch.setenv("PATH", str(allowed_root))
-    monkeypatch.setattr(file_search, "_MAX_LINE_CHARS", 3)
-    (allowed_root / "note").write_bytes("开头Aextra\r\n中文A\r\n".encode())
+    (allowed_root / "note").write_text("needle\n" * 250 + "甲" * 667 + "needle\n", encoding="utf-8")
+    spill_dir = tmp_path / "spill"
+    with use_spill_dir(spill_dir if spill else None):
+        output = file_tools.grep("needle")
 
-    found = file_tools.grep("A$", "note")
-    assert "Line 1:" not in found
-    assert "Line 2: 中文A" in found
-    assert "results may be incomplete" in found
-
-    for pattern in ("^开头", "extra"):
-        skipped = file_tools.grep(pattern, "note")
-        assert skipped.startswith("No matches found")
-        assert "results may be incomplete" in skipped
+    head, body, footer = output.split("\n\n")
+    assert head == "Found 250 of 251 matches"
+    assert body == "note\n" + "\n".join(f"Line {number}: needle" for number in range(1, 251))
+    if spill:
+        saved, = spill_dir.iterdir()
+        assert saved.read_text(encoding="utf-8") == (
+            f"Found 251 matches\n\n{body}\nLine 251: {'甲' * 666} (line truncated)"
+        )
+        assert footer == (
+            f"(Full grep result stored at: {saved}. "
+            "Use read with offset/limit, or grep this path to search within it.)"
+        )
+    else:
+        assert footer == "(The complete result could not be saved; narrow pattern, path, or include to see more.)"
 
 
 @pytest.mark.parametrize("tool", ["write", "edit", "apply_patch", "move"])

@@ -1,7 +1,7 @@
 """
 文件系统路径安全边界校验、工作区归属判定与四档工具权限纯决策策略。
 
-文本文件由 resolve_file 执行读写策略，附件、检索和命令目录使用 resolve。
+文本文件与检索共用读取权限，附件和命令目录使用 resolve。
 """
 
 from collections.abc import Collection, Iterator, Sequence
@@ -50,8 +50,8 @@ class PathPolicy:
     """
     文件系统与本地搜索工具的路径访问边界控制器。
 
-    文本文件默认允许读取工作区外文件，写入限于工作区和系统临时目录。
-    附件、检索与命令目录沿用工作区和显式读取白名单。凭据、运行目录与越界链接始终受保护。
+    文本读取和检索默认允许工作区外的普通路径，写入限于工作区和系统临时目录。
+    附件与命令目录沿用工作区和显式读取白名单。凭据、运行目录与越界链接始终受保护。
     """
 
     def __init__(
@@ -199,15 +199,26 @@ class PathPolicy:
             candidate = candidate.expanduser()
         return self.cwd / candidate
 
+    def _check_file_target(self, path: str | Path, candidate: Path, resolved: Path, mode: PathMode) -> None:
+        """文本与检索都可显式访问外部路径，但不能借工作区内的链接越界。"""
+        self._check_protected(candidate, resolved, mode)
+        if _escapes_workspace(candidate, resolved, self.cwd):
+            raise PathAccessError(str(path), "禁止通过越界符号链接或 junction 访问工作区外文件")
+
+    def resolve_search(self, path: str | Path) -> Path:
+        """只校验检索权限，保留字面量 ~，让检索进程报告不存在或不可遍历的路径。"""
+        candidate = self.file_path(self.cwd / path)
+        resolved = _canonicalize_path(candidate)
+        self._check_file_target(path, candidate, resolved, "read")
+        return resolved
+
     def resolve_file(self, path: str | Path, mode: PathMode) -> Path:
         """解析文本文件的实际路径。写入时按本次沙箱模式检查物理目录。"""
         if mode not in ("read", "write"):
             raise ValueError(f"不支持的路径访问模式: {mode!r}")
         candidate = self.file_path(path)
         resolved = _resolve_file_target(candidate)
-        self._check_protected(candidate, resolved, mode)
-        if _escapes_workspace(candidate, resolved, self.cwd):
-            raise PathAccessError(str(path), "禁止通过越界符号链接或 junction 访问工作区外文件")
+        self._check_file_target(path, candidate, resolved, mode)
         if mode == "read" or self.sandbox_mode == "danger-full-access":
             return resolved
         if self.sandbox_mode == "workspace-write":

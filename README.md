@@ -240,7 +240,7 @@ vnag/
 
 ### 内置工具
 
-vnag 内置了 14 个简洁扁平核心本地工具，覆盖文件与代码检索（`read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`）、终端执行（`run_shell`）、联网检索与抓取（`web_search`/`web_fetch`）、待办与交互（`write_todos`/`ask_user`）以及子代理委派与模型发现（`delegate`/`list_models`），开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与 `rg` 优先搜索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。工具定义与使用示例见 `vnag/tools/` 与 `examples/tool/run_local_tool.py`。
+vnag 内置了 14 个简洁扁平核心本地工具，覆盖文件与代码检索（`read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`）、终端执行（`run_shell`）、联网检索与抓取（`web_search`/`web_fetch`）、待办与交互（`write_todos`/`ask_user`）以及子代理委派与模型发现（`delegate`/`list_models`），开箱即用。文件系统与本地搜索工具受 `PathPolicy` 保护（默认锚定当前工作目录，硬拒绝 `~/.vnag`、工作区 `.vnag`、引擎运行目录、`connect_*.json` 凭据路径与越界符号链接；终端工具同时通过 `PathPolicy` 校验命令执行工作目录 `cwd`，但命令进程自身访问不处于文件系统沙箱内），支持窗口化读取、严格唯一编辑、`apply_patch` 与随包安装的 ripgrep 检索；交互工具支持模型在 GUI 或 CLI 中主动向用户提问并等待回答。工具定义与使用示例见 `vnag/tools/` 与 `examples/tool/run_local_tool.py`。
 
 `vnag tui` 和 `vnag acp` 默认启用进程内后台任务。可以告诉全能助手“在后台审查配置，先返回任务编号”，然后继续当前对话。用 `/tasks` 查看任务列表，`/tasks <ID>` 查看结果，`/cancel <ID>` 请求取消。完成提示只显示状态，不会自动调用模型。
 

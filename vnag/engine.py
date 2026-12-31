@@ -602,7 +602,7 @@ class AgentEngine:
             else:
                 raise ToolError(f"工具 [{tool_call.name}] 未找到")
         except ToolError as exc:
-            content = sanitize_diagnostic(str(exc))
+            content = sanitize_diagnostic(str(exc), max_len=exc.max_diagnostic_chars)
         except Exception as exc:
             content = sanitize_diagnostic(f"工具 [{tool_call.name}] 执行失败: {type(exc).__name__}: {exc}")
         else:

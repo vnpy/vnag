@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
@@ -139,6 +139,8 @@ class ToolSchema(BaseModel):
 
 class ToolError(RuntimeError):
     """工具业务或参数错误，统一由引擎转换为 is_error=True 的 ToolResult。"""
+
+    max_diagnostic_chars: ClassVar[int] = 512  # 有独立输出预算的工具可在错误子类中指定上限
 
 
 class ToolCall(BaseModel):
