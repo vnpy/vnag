@@ -1,6 +1,7 @@
 """工作区文件与检索工具。读写均经 PathPolicy 校验，修改操作共用进程内写锁。"""
 
 
+import codecs
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
@@ -11,15 +12,14 @@ from ..local import LocalTool
 from ..object import ToolError, ToolOutput
 from ..observation import EditTool, FileTool, observed_version, record_file_versions
 from ..policy import ensure_regular_file, resolve_path_policy
-from ..spill import slice_utf8_head
+from ..spill import READ_MAX_LINE_CHARS, slice_utf8_head
 from .helpers import file_patch, file_search
 
 # 文本分页读取默认窗口与输出预算
 READ_DEFAULT_OFFSET: Final[int] = 1  # 单位：1-based 行号
 READ_DEFAULT_LIMIT: Final[int] = 2000  # 单位：行
-READ_MAX_LINE_CHARS: Final[int] = 2000  # 单位：字符
 READ_MAX_BYTES: Final[int] = 50 * 1024  # 含路径、版本、行号和页脚的整页字节数
-_READ_CHUNK_CHARS: Final[int] = 65_536  # 单次解码的字符数上限
+_READ_CHUNK_BYTES: Final[int] = 16 * 1024  # 限制定位页首时需逐行跳过的块内文本量
 
 
 def read(
@@ -168,7 +168,7 @@ def apply_patch(patch: str) -> str:
 
 def glob(pattern: str, path: str = ".") -> str:
     """
-    按文件名或目录结构查找工作区文件，pattern 用 glob 模式，如 **/*.py 或 src/*.json。
+    按 glob 模式查找文件。已知目录时用 src/*.py 限定范围，递归查找用 src/**/*.py。
 
     仅返回普通文件路径，按修改时间排序，默认最多展示 100 条。搜索内容用 grep，查看原文用 read。
     """
@@ -179,7 +179,8 @@ def grep(pattern: str, path: str = ".", include: str = "") -> str:
     """
     用正则表达式搜索工作区文本，定位定义、调用点或报错信息。可用 include 指定相对 glob，如 *.py。
 
-    按文件分组返回行号与命中预览，默认最多展示 250 条。修改前用 read 核对原文和版本。
+    按文件分组显示行号，默认最多展示 250 条。长行优先显示首个匹配附近的正文，截断标记不属于原文。
+    修改前用 read 核对原文和版本。
     """
     return file_search.run_grep(pattern, path, include, resolve_path_policy())
 
@@ -295,18 +296,22 @@ def _read_lines(
     overhead = len(f"{header}\n\n\n{footer}".encode()) + 16
     page = _ReadPage(max(0, max_bytes - overhead), max_line_length)
 
-    # 严格 UTF-8 解码且不转换换行，重新编码可原样保留 BOM、CR 和 LF。
-    # 页外按块计数，页满后仍需校验到文件尾并计算整文件版本。
+    # 版本按原始字节计算。UTF-8 多字节字符中不会出现 LF，可直接按字节统计行数。
+    decoder = codecs.getincrementaldecoder("utf-8")()
     has_unfinished_line = False
     try:
-        with target.open("r", encoding="utf-8", newline="\n") as stream:
-            while chunk := stream.read(_READ_CHUNK_CHARS):
-                digest.update(chunk.encode("utf-8"))
-                has_unfinished_line = not chunk.endswith("\n")
+        with target.open("rb") as stream:
+            while data := stream.read(_READ_CHUNK_BYTES):
+                chunk: str = decoder.decode(data)
+                digest.update(data)
+                has_unfinished_line = not data.endswith(b"\n")
                 first_line = page.total_lines + 1
-                page.total_lines += chunk.count("\n")
+                page.total_lines += data.count(b"\n")
                 if page.total_lines + 1 >= offset:
                     page.collect(chunk, first_line, offset=offset, limit=limit)
+
+            # 即使已收满一页，也要拒绝文件末尾残缺的 UTF-8 字符。
+            decoder.decode(b"", final=True)
     except UnicodeDecodeError as exc:
         raise ToolError(f'无法读取 "{display_path}": 文件不是有效的 UTF-8 文本。') from exc
     except OSError as exc:

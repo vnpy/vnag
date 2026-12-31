@@ -576,11 +576,11 @@
     "file_name": "file_search.py",
     "functions": [
       {
-        "name": "_expand_braces",
-        "complexity": 19
+        "name": "_parse_rg_matches",
+        "complexity": 17
       },
       {
-        "name": "_parse_rg_matches",
+        "name": "_expand_braces",
         "complexity": 19
       },
       {

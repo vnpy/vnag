@@ -15,12 +15,14 @@ from typing import IO, Any, Final
 
 from ...object import ToolError
 from ...policy import PathAccessError, PathPolicy
-from ...spill import get_active_spill_dir, save_spill_text, slice_utf8_head
+from ...spill import READ_MAX_LINE_CHARS, get_active_spill_dir, save_spill_text
 
 # 返回结果展示与单行预览上限
 GLOB_MAX_RESULTS: Final[int] = 100  # 单位：文件路径条数
 GREP_MAX_MATCHES: Final[int] = 250  # 单位：命中行条数
 GREP_MAX_LINE_BYTES: Final[int] = 2000  # 单位：字节
+_LEFT_MARKER: Final[str] = "(truncated) ..."
+_RIGHT_MARKER: Final[str] = "... (truncated)"
 
 # 默认排除的 VCS 目录与凭据文件 glob 规则
 _VCS_EXCLUDES: Final[tuple[str, ...]] = (".git", ".svn", ".hg", ".bzr", ".jj", ".sl")
@@ -41,12 +43,13 @@ _MAX_BRACE_VARIANTS: Final[int] = 64  # 单位：展开分支数
 _SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0  # 单位：秒
 _MAX_STDOUT_BYTES: Final[int] = 16 * 1024 * 1024  # 单位：字节（16 MiB）
 _MAX_STDERR_BYTES: Final[int] = 64 * 1024  # 单位：字节（64 KiB）
+_MAX_PRUNING_BYTES: Final[int] = 8 * 1024  # 仅限制额外的目录剪枝参数，含各参数的终止符
 _GLOB_META_PATTERN: Final[re.Pattern[str]] = re.compile(r"([*?\[\]{}!])")
 
 
 @dataclass(frozen=True)
 class _GrepMatch:
-    """单条内容检索命中记录。"""
+    """收集时生成预览，内联和溢写共用，不保留整条长行。"""
 
     path: str
     line_number: int
@@ -200,12 +203,66 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("|".join(f"(?:{item})" for item in regex_parts))
 
 
-def _preview_line(line: str, max_bytes: int = GREP_MAX_LINE_BYTES) -> str:
-    """按 UTF-8 字节上限截断单条命中行预览。"""
-    clipped: str = slice_utf8_head(line, max_bytes)
-    if len(clipped) == len(line):
+def _rg_byte_span(submatches: object, raw: bytes) -> tuple[int, int]:
+    """校验 rg 的首个命中区间。缺失或未对齐 UTF-8 字符边界时退回行首。"""
+    if not isinstance(submatches, list) or not submatches or not isinstance(submatches[0], dict):
+        return 0, 0
+
+    start = submatches[0].get("start")
+    end = submatches[0].get("end")
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(raw):
+        return 0, 0
+    if any(pos < len(raw) and raw[pos] & 0xC0 == 0x80 for pos in (start, end)):
+        return 0, 0
+    return start, end
+
+
+def _preview_window(raw: bytes, start: int, end: int, budget: int) -> str:
+    """行首放不下首次命中时移动窗口，命中本身过长则保留其开头。"""
+    left = 0
+    if end > budget:
+        context = max(0, budget - (end - start))
+        left = min(start - context // 2, len(raw) - budget)
+
+    right = left + budget
+    body = raw[left:right].decode("utf-8", errors="ignore")
+    prefix = _LEFT_MARKER if left else ""
+    suffix = _RIGHT_MARKER if right < len(raw) else ""
+    return f"{prefix}{body}{suffix}"
+
+
+def _preview_line(text: object, line_number: int, match: object) -> str:
+    """统一 Python 正则和 rg 的命中位置，兼顾正文的字节预算与回读时的字符上限。"""
+    if not isinstance(text, str):
+        return "(line is not valid UTF-8)"
+
+    # UTF-8 每个字符至多四字节，短行无需编码或解析命中位置。
+    line = text.rstrip("\r\n")
+    if len(line) <= GREP_MAX_LINE_BYTES // 4:
         return line
-    return f"{clipped}... (truncated)"
+
+    room = READ_MAX_LINE_CHARS - len(f"Line {line_number}: ")
+    raw = text.encode("utf-8")
+    if len(raw) <= GREP_MAX_LINE_BYTES and len(line) <= room:
+        return line
+
+    if isinstance(match, re.Match):
+        start, end = match.span()
+        if not line.isascii():
+            start = len(line[:start].encode("utf-8"))
+            end = start + len(match[0].encode("utf-8"))
+    else:
+        start, end = _rg_byte_span(match, raw)
+        # rg 的 .* 可以匹配 CRLF 中的 CR，预览只保留可见正文。
+        raw = raw.rstrip(b"\r\n")
+        start, end = min(start, len(raw)), min(end, len(raw))
+
+    preview = _preview_window(raw, start, end, GREP_MAX_LINE_BYTES)
+    if len(preview) <= room:
+        return preview
+
+    # ASCII 为主的行加上行号与标记后可能被 read 再次截断，缩小窗口仍须围绕命中定位。
+    return _preview_window(raw, start, end, room - len(_LEFT_MARKER) - len(_RIGHT_MARKER))
 
 
 def _to_display_path(target: Path, cwd: Path) -> str:
@@ -219,6 +276,37 @@ def _to_display_path(target: Path, cwd: Path) -> str:
 def _escape_rg_glob(path_rel: str) -> str:
     """转义动态路径中的 ripgrep glob 元字符，防止受保护目录排除规则失效。"""
     return _GLOB_META_PATTERN.sub(r"[\1]", path_rel)
+
+
+def _literal_glob_directories(pattern: str | None) -> list[str]:
+    """仅识别目录全为字面量且末段不能跨目录的简单正向模式。"""
+    if not pattern or "/" not in pattern or "**" in pattern:
+        return []
+
+    *directories, filename = pattern.split("/")
+    if not re.fullmatch(r"[\w .?*-]+", filename):
+        return []
+
+    for name in directories:
+        if name in (".", "..") or name in _VCS_EXCLUDE_SET or not re.fullmatch(r"[\w .-]+", name):
+            return []
+
+    return directories
+
+
+def _build_rg_pruning(pattern: str) -> list[str]:
+    """先排除全部路径，再仅放行可能经过的目录，文件仍由原始 glob 选取。"""
+    directories = _literal_glob_directories(pattern)
+    if not directories:
+        return []
+
+    # 末尾的 / 限定为目录，避免额外命中同名文件。
+    names = ",".join(dict.fromkeys(directories))
+    args = ["--glob=!**", f"--glob={{{names}}}/"]
+    if sum(len(arg.encode("utf-8")) + 1 for arg in args) > _MAX_PRUNING_BYTES:
+        return []
+
+    return args
 
 
 def _build_rg_excludes(
@@ -381,14 +469,25 @@ def _run_rg_process(
     return proc.returncode or 0, stdout_text, stderr_text
 
 
-def _prune_allowed_dirs(
+def _prune_walk(
     current_dir: Path,
     dirnames: list[str],
+    filenames: list[str],
     policy: PathPolicy,
     *,
+    root: Path,
+    directories: list[str],
     sort_names: bool = False,
-) -> list[str]:
-    """过滤 VCS 目录、Windows junction 以及越界或受保护子目录。"""
+) -> tuple[list[str], list[str]]:
+    """只进入允许的候选目录，跳过尚未到达指定目录时遇到的文件。"""
+    if directories:
+        depth = len(current_dir.parts) - len(root.parts)
+        if depth == len(directories):
+            return [], filenames
+
+        dirnames = [name for name in dirnames if name == directories[depth]]
+        filenames = []
+
     candidates: list[str] = sorted(dirnames) if sort_names else dirnames
     allowed: list[str] = []
     for name in candidates:
@@ -398,7 +497,7 @@ def _prune_allowed_dirs(
         if os.path.isjunction(sub) or not policy.is_allowed(sub, "read"):
             continue
         allowed.append(name)
-    return allowed
+    return allowed, filenames
 
 
 def _glob_python_fallback(
@@ -410,6 +509,7 @@ def _glob_python_fallback(
 ) -> tuple[list[Path], bool]:
     """无 ripgrep 时的有界 Python 遍历降级，返回 `(匹配文件列表, 是否触发扫描上限)`。"""
     matcher: re.Pattern[str] = _glob_to_regex(pattern)
+    directories = _literal_glob_directories(pattern)
     matched: list[tuple[int, Path]] = []
     scanned: int = 0
     capped: bool = False
@@ -421,7 +521,9 @@ def _glob_python_fallback(
             break
 
         current_dir: Path = Path(dirpath)
-        dirnames[:] = _prune_allowed_dirs(current_dir, dirnames, policy)
+        dirnames[:], filenames = _prune_walk(
+            current_dir, dirnames, filenames, policy, root=search_root, directories=directories
+        )
 
         for filename in filenames:
             scanned += 1
@@ -525,10 +627,12 @@ def _grep_python_fallback(  # noqa: C901
                         skipped_oversized = True
                         continue
 
-                    if not regex.search(line_text):
+                    match = regex.search(line_text)
+                    if match is None:
                         continue
 
-                    matches.append(_GrepMatch(path=display, line_number=line_no, line=line_text))
+                    preview = _preview_line(line_text, line_no, match)
+                    matches.append(_GrepMatch(display, line_no, preview))
                     if len(matches) >= _MAX_FALLBACK_MATCHES:
                         capped = True
                         return
@@ -540,14 +644,15 @@ def _grep_python_fallback(  # noqa: C901
         _scan_file(target, target.parent)
         return matches, capped or skipped_oversized
 
+    directories = _literal_glob_directories(include)
     scanned: int = 0
     for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
         if time.monotonic() >= deadline:
             capped = True
             break
         current_dir: Path = Path(dirpath)
-        dirnames[:] = _prune_allowed_dirs(
-            current_dir, dirnames, policy, sort_names=True
+        dirnames[:], filenames = _prune_walk(
+            current_dir, dirnames, filenames, policy, root=target, directories=directories, sort_names=True
         )
 
         for filename in sorted(filenames):
@@ -604,18 +709,8 @@ def _parse_rg_matches(
         except PathAccessError:
             continue
 
-        line_text: str = (
-            lines_obj["text"].rstrip("\r\n")
-            if isinstance(lines_obj.get("text"), str)
-            else "(line is not valid UTF-8)"
-        )
-        matches.append(
-            _GrepMatch(
-                path=_to_display_path(resolved, policy.cwd),
-                line_number=line_num,
-                line=line_text,
-            )
-        )
+        preview = _preview_line(lines_obj.get("text"), line_num, data.get("submatches"))
+        matches.append(_GrepMatch(_to_display_path(resolved, policy.cwd), line_num, preview))
     return matches
 
 
@@ -627,9 +722,7 @@ def _format_grep_grouped(matches: list[_GrepMatch]) -> str:
 
     sections: list[str] = []
     for path_key, group in grouped.items():
-        rows: str = "\n".join(
-            f"Line {m.line_number}: {_preview_line(m.line)}" for m in group
-        )
+        rows = "\n".join(f"Line {m.line_number}: {m.line}" for m in group)
         sections.append(f"{path_key}\n{rows}")
     return "\n\n".join(sections)
 
@@ -692,6 +785,7 @@ def run_glob(
         argv: list[str] = [
             "--no-config",
             "--files",
+            *_build_rg_pruning(normalized_pattern),
             f"--glob={normalized_pattern}",
             "--sort=modified",
             "--no-ignore",
@@ -775,7 +869,7 @@ def run_grep(
     ):
         return "No matches found"
 
-    # 阶段 1：优先使用 ripgrep 执行检索，缺失时降级为有界纯 Python 扫描
+    # 优先使用 ripgrep，缺失时降级为有界纯 Python 扫描。
     rg_bin: str | None = shutil.which("rg")
     partial_note: str = ""
     if rg_bin is not None:
@@ -783,7 +877,7 @@ def run_grep(
         search_root: Path = target.parent if is_file_target else target
         target_arg: str = target.name if is_file_target else "."
 
-        # 禁用外部配置并用显式 "--" 分隔目标路径，防止以 "-" 开头的路径被误解析为选项
+        # 保留 rg 的忽略规则。像 glob 那样显式放行父目录会重新搜到被忽略的文件。
         argv: list[str] = ["--no-config", "--json", f"--regexp={pattern}"]
         if normalized_include is not None and not is_file_target:
             argv.append(f"--glob={normalized_include}")
@@ -810,7 +904,7 @@ def run_grep(
         if incomplete:
             partial_note = "Scan limit reached; results may be incomplete."
 
-    # 阶段 2：按文件分组渲染命中预览，超限时落盘完整结果并返回恢复指引
+    # 按文件分组，超限时保存收集到的全部预览并返回读取指引。
     if not matches:
         return (
             f"No matches found\n\n({partial_note})"

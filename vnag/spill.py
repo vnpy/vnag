@@ -13,7 +13,8 @@ from typing import Final
 
 from .constant import WINDOWS_RESERVED_NAMES
 
-# 溢写触发阈值与豁免工具
+# 回读单行上限、溢写触发阈值与豁免工具
+READ_MAX_LINE_CHARS: Final[int] = 2000  # 生成可回读的检索预览时也要计入行号和截断标记
 DEFAULT_MAX_INLINE_TOKENS: Final[int] = 12_500  # 超过此估算 token 数触发落盘溢写
 DEFAULT_SPILL_SKIP_TOOLS: Final[frozenset[str]] = frozenset({"read", "run_shell"})  # read 须直读溢写文件、run_shell 自带截断，故跳过
 

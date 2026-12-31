@@ -166,10 +166,9 @@ def test_read_windowed_paging_strict_50k_cap_and_errors(workspace: Path) -> None
             file_tools.read(target)
 
 
-def test_read_counts_complete_lines_across_character_chunks(workspace: Path) -> None:
+def test_read_counts_complete_lines_across_chunks(workspace: Path) -> None:
     target: Path = workspace / "wrapped.txt"
-    # 长行跨过第一个块边界，第二个块在 CR 与 LF 之间结束。
-    target.write_bytes(("汉" * (2 * 65_536 - 3) + "\n甲\r\n\r\n末行").encode())
+    target.write_bytes(("汉" * 131_072 + "\n甲\r\n\r\n末行").encode())
 
     excerpt: str = "汉" * 2000
     version = sha256(target.read_bytes()).hexdigest()
@@ -179,6 +178,18 @@ def test_read_counts_complete_lines_across_character_chunks(workspace: Path) -> 
     )
     assert file_tools.read(target.name, offset=2, limit=3) == (
         f"{target}\nversion: {version}\n2: 甲\n3: \n4: 末行\n\n(End of file - total 4 lines)"
+    )
+
+
+def test_read_preserves_bom_and_split_utf8_and_crlf(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 首块以表情的第一个字节结束，第二块以 CR 结束。
+    monkeypatch.setattr(file_tools, "_READ_CHUNK_BYTES", 4)
+    target = workspace / "split.txt"
+    data = "\ufeff🙂\r\n末".encode()
+    target.write_bytes(data)
+
+    assert file_tools.read(target.name) == (
+        f"{target}\nversion: {sha256(data).hexdigest()}\n1: \ufeff🙂\n2: 末\n\n(End of file - total 2 lines)"
     )
 
 
@@ -193,9 +204,10 @@ def test_read_skips_dense_chunks_on_both_sides_of_page(workspace: Path) -> None:
     )
 
 
-def test_read_rejects_invalid_utf8_in_later_chunk_after_page_is_full(workspace: Path) -> None:
+@pytest.mark.parametrize("suffix", [b"\xff\n", b"\xe6\xb1"])
+def test_read_rejects_invalid_utf8_in_later_chunk_after_page_is_full(workspace: Path, suffix: bytes) -> None:
     target: Path = workspace / "late_invalid.txt"
-    target.write_bytes(b"first\n" + b"x" * 70_000 + b"\xff\n")
+    target.write_bytes(b"first\n" + b"x" * 70_000 + suffix)
 
     with pytest.raises(ToolError, match="不是有效的 UTF-8 文本"):
         file_tools.read(target.name, limit=1)

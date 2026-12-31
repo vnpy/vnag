@@ -427,6 +427,113 @@ def test_glob_common_grammar_matches_with_and_without_rg(
     assert matched == expected
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*.py", "!src/*.py", "src/**/*.py", "src/**.py", "*/lib/*.py", "{src,lib}/*",
+        "src/[ab].py", "./src/*", "src//*.py", "src/.git/*", "src/",
+    ],
+)
+def test_glob_pruning_skips_ambiguous_patterns(pattern: str) -> None:
+    assert file_search._literal_glob_directories(pattern) == []
+    assert file_search._build_rg_pruning(pattern) == []
+
+
+def test_glob_rg_pruning_argument_budget() -> None:
+    available = 8 * 1024 - len(b"--glob=!**\0--glob={}/\0")
+    directory = "甲" * (available // 3) + "a" * (available % 3)
+    args = file_search._build_rg_pruning(f"{directory}/*.py")
+    assert sum(len(arg.encode()) + 1 for arg in args) == 8 * 1024
+    assert file_search._build_rg_pruning(f"{directory}a/*.py") == []
+
+
+def test_glob_rg_pruning_preserves_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if shutil.which("rg") is None:
+        pytest.skip("当前环境未安装 rg")
+
+    root = tmp_path / "workspace"
+    files = [
+        "src/lib/b.py", "src/lib/.a.py", "src/lib/other.txt", "src/lib/connect_test.json",
+        "src/lib/src/a.py", "src/lib/.git/hidden.py", "src/.hidden.py", "other/src/lib/a.py",
+        "子 目录/note.py", "other/src/lib/lib", "lib",
+    ]
+    for index, name in enumerate(files, start=1):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        os.utime(path, (index * 10, index * 10))
+    (root / ".ignore").write_text("src/\n", encoding="utf-8")
+
+    policy = PathPolicy(cwd=tmp_path)
+    patterns = ["src/lib/*.py", "src/lib/*", "src/lib/src/?.py", "src/.*", "子 目录/*.py", "missing/*"]
+    run_process = Mock(wraps=file_search._run_rg_process)
+    monkeypatch.setattr(file_search, "_run_rg_process", run_process)
+    results = [file_search.run_glob(pattern, "workspace", policy) for pattern in patterns]
+    assert results[0].splitlines() == ["workspace/src/lib/b.py", "workspace/src/lib/.a.py"]
+    assert "connect_test.json" not in results[1]
+    assert run_process.call_args_list[2].args[1][3] == "--glob={src,lib}/"
+    for pattern, call in zip(patterns, run_process.call_args_list, strict=True):
+        assert call.kwargs["cwd"] == root.resolve()
+        assert call.args[1][2] == "--glob=!**"
+        assert call.args[1][4] == f"--glob={pattern}"
+
+    monkeypatch.setattr(file_search, "_build_rg_pruning", lambda pattern: [])
+    assert results == [file_search.run_glob(pattern, "workspace", policy) for pattern in patterns]
+
+
+def test_grep_rg_keeps_ignored_parent_excluded(tmp_path: Path) -> None:
+    if shutil.which("rg") is None:
+        pytest.skip("当前环境未安装 rg")
+
+    (tmp_path / ".ignore").write_text("src/\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "note.py").write_text("needle", encoding="utf-8")
+    policy = PathPolicy(cwd=tmp_path)
+    assert file_search.run_grep("needle", ".", "src/*.py", policy) == "No matches found"
+    assert file_search.run_glob("src/*.py", ".", policy) == "src/note.py"
+
+
+def test_python_search_prunes_only_literal_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(file_search, "_MAX_SCAN_FILES", 1)
+    for name in ("root.txt", "other/a.py", "src/skip.txt", "src/extra/b.py", "src/lib/c.py", "src/lib/inner/d.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("needle", encoding="utf-8")
+
+    policy = PathPolicy(cwd=tmp_path)
+    assert file_search.run_glob("src/lib/*.py", ".", policy) == "src/lib/c.py"
+    assert file_search.run_grep("needle", ".", "src/lib/*.py", policy) == "Found 1 match\n\nsrc/lib/c.py\nLine 1: needle"
+    assert "Scan limit reached" in file_search.run_glob("src/**/*.py", ".", policy)
+
+    # 降级匹配器的 ** 即使不单独成段也能跨过目录分隔符。
+    monkeypatch.setattr(file_search, "_MAX_SCAN_FILES", 6)
+    assert set(file_search.run_glob("src/**.py", ".", policy).splitlines()) == {
+        "src/extra/b.py", "src/lib/c.py", "src/lib/inner/d.py",
+    }
+
+
+def test_python_search_keeps_leaf_links_without_following_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    (tmp_path / "src").mkdir()
+    target = tmp_path / "other" / "note.txt"
+    target.parent.mkdir()
+    target.write_text("needle", encoding="utf-8")
+    try:
+        (tmp_path / "src" / "alias.py").symlink_to(target)
+        (tmp_path / "linked").symlink_to(target.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("当前环境无法创建符号链接")
+
+    policy = PathPolicy(cwd=tmp_path)
+    assert file_search.run_glob("src/*.py", ".", policy) == "other/note.txt"
+    assert file_search.run_grep("needle", ".", "src/*.py", policy) == "Found 1 match\n\nother/note.txt\nLine 1: needle"
+    assert file_search.run_glob("linked/*.txt", ".", policy) == "No files found"
+    assert file_search.run_grep("needle", ".", "linked/*.txt", policy) == "No matches found"
+
+
 def test_glob_python_nested_braces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
     for name in ("alpha.txt", "beta.txt", "gamma.txt", "delta.txt"):
@@ -498,6 +605,66 @@ def test_grep_rg_keeps_unicode_separators_inside_json(allowed_root: Path) -> Non
 
     with pytest.raises(ToolError, match="解析 ripgrep"):
         file_search._parse_rg_matches(output + "{", policy, base_dir=allowed_root)
+
+
+@pytest.mark.parametrize("backend", ["rg", "python"])
+def test_grep_previews_first_match_in_long_utf8_lines(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    if backend == "python":
+        monkeypatch.setenv("PATH", str(allowed_root))
+    elif shutil.which("rg") is None:
+        pytest.skip("当前环境未安装 rg")
+
+    lines = [
+        "short needle",
+        "needle" + "x" * 2500,
+        "甲" * 1200 + "needle" + "乙" * 300,
+        "甲" * 1200 + "needle" + "乙" * 1000 + "needle",
+        "x" * 1950 + "始" + "甲" * 500 + "尾",
+        "甲" * 1200 + "始" + "甲" * 800 + "尾",
+        "甲" * 1200 + "ending",
+        "x" * 3600 + "needle",
+        "x" * 1994 + "needle",
+        "x" * 1991 + "needle" + "x" * 3000,
+    ]
+    (allowed_root / "note").write_bytes(("\r\n".join(lines) + "\r\n").encode())
+    result = file_tools.grep("needle|始甲+尾|ending.*", "note")
+    header, _, path, *rows = result.splitlines()
+    assert (header, path) == ("Found 10 matches", "note")
+    assert rows[0] == "Line 1: short needle"
+    assert rows[1].startswith("Line 2: needlex") and rows[1].endswith("x... (truncated)")
+    assert rows[2].startswith("Line 3: (truncated) ...甲")
+    assert rows[2].endswith("needle" + "乙" * 300)
+    assert "甲needle乙" in rows[3] and rows[3].endswith("乙... (truncated)")
+    assert rows[4].endswith("始" + "甲" * 500 + "尾")
+    assert rows[5].startswith("Line 6: (truncated) ...始甲") and rows[5].endswith("甲... (truncated)")
+    assert rows[6].endswith("甲ending")
+    assert rows[7].endswith("xneedle") and rows[8].endswith("xneedle")
+    assert "xneedlex" in rows[9] and rows[9].endswith("x... (truncated)")
+    for row in rows:
+        assert len(row) <= file_tools.READ_MAX_LINE_CHARS
+        body = row.split(": ", 1)[1].removeprefix("(truncated) ...").removesuffix("... (truncated)")
+        assert len(body.encode()) <= 2000
+        assert "�" not in body
+
+
+@pytest.mark.parametrize(
+    "submatches",
+    [
+        None, [], [{}], [{"start": "2400", "end": 2403}], [{"start": True, "end": 2403}],
+        [{"start": -1, "end": 2403}], [{"start": 2403, "end": 2400}], [{"start": 2400, "end": 3001}],
+        [{"start": 2401, "end": 2403}], [{"start": 2400, "end": 2401}],
+    ],
+)
+def test_grep_rg_invalid_offsets_keep_head_preview(allowed_root: Path, submatches: object) -> None:
+    (allowed_root / "note").touch()
+    data: dict[str, object] = {"path": {"text": "note"}, "line_number": 1, "lines": {"text": "甲" * 1000}}
+    if submatches is not None:
+        data["submatches"] = submatches
+    output = json.dumps({"type": "match", "data": data})
+    matches = file_search._parse_rg_matches(output, PathPolicy(cwd=allowed_root), base_dir=allowed_root)
+    assert file_search._format_grep_grouped(matches) == f"note\nLine 1: {'甲' * 666}... (truncated)"
 
 
 def test_grep_python_reports_skipped_files_and_keeps_scanning(
