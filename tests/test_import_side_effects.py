@@ -161,6 +161,7 @@ import vnag.tools.todo_tools
 after_path = list(sys.path)
 
 heavy_modules = [
+    "PIL",
     "PySide6",
     "qdarkstyle",
     "fastmcp",
@@ -839,6 +840,7 @@ def test_pyproject_declares_python_313_and_optional_extras() -> None:
         "openai",
         "httpx",
         "requests",
+        "Pillow",
         "ripgrep-bin==15.1.0",
     }
     assert set(project["dependencies"]) == expected_core

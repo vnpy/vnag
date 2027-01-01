@@ -2,6 +2,7 @@
 校验本地图片，为工具读取与网关回放提供同一份字节快照。
 
 从 read_image 和 resolve_tool_image_bytes 看初读与回放。ACP 直接用 inspect_image_bytes 校验传入的字节。
+工具初读时完整解码首帧，历史回放保留原有的文件头与摘要检查。
 """
 
 
@@ -9,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
+from io import BytesIO
 import os
 from pathlib import Path
 import stat
@@ -21,11 +23,17 @@ from .constant import ECMASCRIPT_WHITESPACE, AttachmentKind
 from .object import Attachment, ToolError, ToolOutput
 from .policy import PathAccessError, PathPolicy, ensure_regular_file, resolve_path_policy
 
-# 单图上限、进程内 LRU 缓存容量与失效占位标记
-IMAGE_MAX_BYTES: Final[int] = 5 * 1024 * 1024         # 单张图片最多 5 MiB
+# 工具初读时的单图上限，等于上限可以通过
+IMAGE_MAX_BYTES: Final[int] = 5 * 1024 * 1024  # 单张图片最多 5 MiB
+IMAGE_MAX_PIXELS: Final[int] = 64_000_000      # 解码总像素上限
+IMAGE_MAX_DIMENSION: Final[int] = 65_535       # 单边像素上限
+
+# 进程内 LRU 缓存容量与失效占位标记
 IMAGE_CACHE_MAX_ITEMS: Final[int] = 32                # 最多保留 32 张快照
 IMAGE_CACHE_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 快照的图片数据合计最多 64 MiB
 UNAVAILABLE_IMAGE_MARKER: Final[str] = "[historical image attachment unavailable:"
+
+# 扩展名声明的 MIME 类型
 _IMAGE_TYPES: Final[dict[str, str]] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -33,6 +41,9 @@ _IMAGE_TYPES: Final[dict[str, str]] = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
+_INVALID_IMAGE: Final[str] = (
+    "the bytes do not decode as a supported PNG/JPEG/WebP/GIF image; the file may be truncated or corrupt"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +68,7 @@ def read_image(
     max_bytes: int = IMAGE_MAX_BYTES,
 ) -> ToolOutput:
     """
-    经 PathPolicy 读取并校验本地图片文件，写入不可变快照缓存并返回带路径与摘要的 ToolOutput。
+    经 PathPolicy 读取本地图片，首帧解码成功后缓存原始字节，返回带路径与摘要的附件。
 
     图片字节只缓存在当前进程。会话保存路径、摘要和附件元数据，不写入图片的 base64。
     """
@@ -80,7 +91,7 @@ def read_image(
         if declared is None and isinstance(exc, _UnknownImageFormatError):
             reason = "the file content is not a supported image format; read_image accepts PNG/JPEG/WebP/GIF"
         else:
-            reason = "the bytes do not decode as a supported PNG/JPEG/WebP/GIF image; the file may be truncated or corrupt"
+            reason = _INVALID_IMAGE
         raise ToolError(f'cannot read "{abs_path}": {reason}') from exc
 
     if declared is not None and declared != mime:
@@ -90,7 +101,10 @@ def read_image(
             "if it is PNG/JPEG/WebP/GIF, or convert it to one of those formats"
         )
 
+    decoded_width, decoded_height = _decode_image(raw, mime, width, height, abs_path)
     digest: str = hashlib.sha256(raw).hexdigest()
+
+    # 快照沿用文件头尺寸，确保缓存命中和重新读盘时的网关限制一致。
     _TOOL_IMAGE_CACHE.put(
         abs_path,
         ToolImageSnapshot(
@@ -106,7 +120,7 @@ def read_image(
     return ToolOutput(
         content=(
             f"<path>{display_path}</path>\n<type>image</type>\n<content>\n"
-            f"{mime} image, {width}x{height} px, {len(raw)} bytes\n</content>"
+            f"{mime} image, {decoded_width}x{decoded_height} px, {len(raw)} bytes\n</content>"
         ),
         attachments=[
             Attachment(
@@ -309,6 +323,64 @@ def inspect_image_bytes(data: bytes) -> tuple[str, int, int]:
     raise _UnknownImageFormatError(
         "不支持或无法识别的图片格式（仅支持有效的 PNG、JPEG、GIF、WebP 文件）。"
     )
+
+
+def _decode_image(data: bytes, mime: str, width: int, height: int, path: Path) -> tuple[int, int]:
+    """从同一份读取结果解码首帧，返回实际画布大小。"""
+    _check_image_dimensions(path, width, height)
+
+    if mime == "image/png" and not _valid_png_pixel_checksums(data):
+        raise ToolError(f'cannot read "{path}": {_INVALID_IMAGE}')
+
+    from PIL import Image
+
+    image_format: str = mime.removeprefix("image/").upper()
+    try:
+        with Image.open(BytesIO(data), formats=(image_format,)) as image:
+            # GIF 首帧可能扩大文件头声明的画布，分配像素前需按实际尺寸复查。
+            if image.size != (width, height):
+                _check_image_dimensions(path, *image.size)
+
+            image.load()
+            return image.size
+    except (OSError, ValueError, SyntaxError, EOFError, struct.error, Image.DecompressionBombError) as exc:
+        raise ToolError(f'cannot read "{path}": {_INVALID_IMAGE}') from exc
+
+
+def _check_image_dimensions(path: Path, width: int, height: int) -> None:
+    """限制单边长度与解码后的总像素数。"""
+    if width * height > IMAGE_MAX_PIXELS:
+        reason = f"the image exceeds the {IMAGE_MAX_PIXELS}-pixel decoded-size limit"
+    elif max(width, height) > IMAGE_MAX_DIMENSION:
+        reason = f"at least one image side exceeds the {IMAGE_MAX_DIMENSION}px limit"
+    else:
+        return
+
+    raise ToolError(f'cannot read "{path}": {reason}; downscale the image and read the smaller copy')
+
+
+def _valid_png_pixel_checksums(data: bytes) -> bool:
+    """Pillow 可解码 CRC 错误的 IDAT，单独校验像素数据块，不要求像素之后的 IEND 完整。"""
+    view: memoryview = memoryview(data)
+    offset: int = 33  # 文件签名和 IHDR 已由 _parse_png 校验
+    while offset + 8 <= len(data):
+        kind: bytes = data[offset + 4 : offset + 8]
+        if kind == b"IEND":
+            break
+
+        size: int = struct.unpack_from(">I", data, offset)[0]
+        crc_offset: int = offset + 8 + size
+        if crc_offset + 4 > len(data):
+            return False
+
+        if kind == b"IDAT":
+            expected_crc: int = struct.unpack_from(">I", data, crc_offset)[0]
+            if zlib.crc32(view[offset + 4 : crc_offset]) != expected_crc:
+                return False
+
+        offset = crc_offset + 4
+
+    return True
 
 
 def _validate_image_limits(

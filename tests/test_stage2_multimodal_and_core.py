@@ -2,6 +2,7 @@ import base64
 from collections.abc import Generator
 from contextlib import closing
 import hashlib
+from io import BytesIO
 import json
 import mimetypes
 import os
@@ -13,6 +14,7 @@ from typing import Any
 from unittest.mock import Mock
 import zlib
 
+from PIL import GifImagePlugin, Image
 import pytest
 
 from vnag import image as _image
@@ -88,16 +90,16 @@ def _make_png(width: int = 16, height: int = 12) -> bytes:
     )
 
 
-def _make_jpeg(width: int = 32, height: int = 24, *, sof_marker: int = 0xC0) -> bytes:
+def _make_jpeg(width: int = 32, height: int = 24) -> bytes:
     app0_body: bytes = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
     app0: bytes = b"\xff\xe0" + struct.pack(">H", len(app0_body) + 2) + app0_body
     sof_body: bytes = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
-    sof: bytes = bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_body) + 2) + sof_body
+    sof: bytes = b"\xff\xc0" + struct.pack(">H", len(sof_body) + 2) + sof_body
     return b"\xff\xd8" + app0 + b"\xff\xff" + sof + b"\xff\xda\x00\x02\xff\xd9"
 
 
-def _make_gif(width: int = 10, height: int = 20, *, version: bytes = b"GIF89a") -> bytes:
-    return version + struct.pack("<HHBBB", width, height, 0, 0, 0) + b"\x3b"
+def _make_gif(width: int = 10, height: int = 20) -> bytes:
+    return b"GIF89a" + struct.pack("<HHBBB", width, height, 0, 0, 0) + b"\x3b"
 
 
 def _make_webp_vp8(width: int = 40, height: int = 30) -> bytes:
@@ -113,14 +115,29 @@ def _make_webp_vp8l(width: int = 64, height: int = 48) -> bytes:
     return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
-def _make_webp_vp8x(width: int = 120, height: int = 90) -> bytes:
-    payload: bytes = (
-        b"\x00\x00\x00\x00"
-        + (width - 1).to_bytes(3, "little")
-        + (height - 1).to_bytes(3, "little")
-    )
-    chunk: bytes = b"VP8X" + struct.pack("<I", len(payload)) + payload
-    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
+def _encode_raster(
+    image_format: str,
+    width: int,
+    height: int,
+    *,
+    color: tuple[int, ...] = (16, 32, 48),
+    **save_options: Any,
+) -> bytes:
+    buffer: BytesIO = BytesIO()
+    mode: str = "RGBA" if len(color) == 4 else "RGB"
+    Image.new(mode, (width, height), color).save(buffer, format=image_format, **save_options)
+    return buffer.getvalue()
+
+
+def _png_with_ihdr(width: int, height: int) -> bytes:
+    ihdr: bytes = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IEND", b"")
+
+
+def _assert_image_not_cached(path: Path, raw: bytes) -> None:
+    digest: str = hashlib.sha256(raw).hexdigest()
+    assert _image._TOOL_IMAGE_CACHE.get(path.resolve(), digest) is None
+    assert path.read_bytes() == raw
 
 
 class _ScriptedGateway(BaseGateway):
@@ -434,6 +451,129 @@ def test_read_image_explains_unrecognized_and_broken_images(tmp_path: Path) -> N
                 file_tools.read_image_tool.execute({"file_path": "foo."})
 
 
+def test_read_image_rejects_complete_headers_with_damaged_payloads(tmp_path: Path) -> None:
+    png = _make_png(3, 2)
+    bad_crc = bytearray(png)
+    bad_crc[-16] ^= 0xFF
+    cases = {
+        "truncated.png": png[:50],
+        "broken": png[:50],
+        "missing_data_crc.png": png[:-13],
+        "bad_crc.png": bytes(bad_crc),
+        # CRC 正确但像素无法解码，仅验证容器完整性会放过此文件。
+        "invalid_pixels.png": png[:33] + _png_chunk(b"IDAT", b"damage") + _png_chunk(b"IEND", b""),
+        "truncated.jpg": _encode_raster("JPEG", 8, 6)[:-6],
+        "truncated.gif": _encode_raster("GIF", 6, 4)[:-6],
+        "header.webp": _make_webp_vp8(7, 5),
+        "header.gif": _make_gif(6, 4),
+        "header.jpg": _make_jpeg(8, 6),
+    }
+    policy = PathPolicy(cwd=tmp_path)
+    for name, payload in cases.items():
+        path = tmp_path / name
+        path.write_bytes(payload)
+        # 这些文件都能读取尺寸，历史附件仍按原规则检查文件头。
+        assert _image.load_tool_image_bytes(name, policy=policy)[1] == payload
+        with pytest.raises(ToolError) as failure:
+            _image.read_image(name, policy)
+        assert str(failure.value) == (
+            f'cannot read "{path}": the bytes do not decode as a supported PNG/JPEG/WebP/GIF image; '
+            "the file may be truncated or corrupt"
+        )
+        _assert_image_not_cached(path, payload)
+
+
+def test_read_image_accepts_complete_pixels_without_png_end_marker(tmp_path: Path) -> None:
+    # 最后的 IEND 不承载像素，完整的 IDAT 数据仍可解码。
+    png = _make_png(3, 2)
+    for suffix_size in (1, 12):
+        payload = png[:-suffix_size]
+        path = tmp_path / f"pixels-{suffix_size}.png"
+        path.write_bytes(payload)
+        output = _image.read_image(path.name, PathPolicy(tmp_path))
+        assert "3x2 px" in output.content
+        assert output.attachments[0].sha256 == hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.parametrize(("size", "diagnostic"), [
+    ((65_536, 1), "65535px limit"),
+    ((1, 65_536), "65535px limit"),
+    ((8_000, 8_001), "64000000-pixel"),
+    ((65_536, 1_000), "64000000-pixel"),
+])
+def test_read_image_enforces_pixel_limits_before_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: tuple[int, int], diagnostic: str,
+) -> None:
+    path = tmp_path / "over.png"
+    payload = _png_with_ihdr(*size)
+    path.write_bytes(payload)
+    decoder = Mock(side_effect=AssertionError("超限文件不应打开解码器"))
+    monkeypatch.setattr(Image, "open", decoder)
+    with pytest.raises(ToolError, match=diagnostic) as failure:
+        _image.read_image(path.name, PathPolicy(tmp_path))
+    assert "downscale the image and read the smaller copy" in str(failure.value)
+    decoder.assert_not_called()
+    _assert_image_not_cached(path, payload)
+
+
+def test_read_image_accepts_exact_dimensions_and_pixel_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = PathPolicy(tmp_path)
+    (tmp_path / "wide.png").write_bytes(_make_png(65_535, 1))
+    assert "65535x1 px" in _image.read_image("wide.png", policy).content
+
+    # 用小图验证像素数恰好达标，避免在单测中分配六千四百万像素。
+    (tmp_path / "tiny.png").write_bytes(_make_png(3, 2))
+    monkeypatch.setattr(_image, "IMAGE_MAX_PIXELS", 6)
+    assert "3x2 px" in _image.read_image("tiny.png", policy).content
+    monkeypatch.setattr(_image, "IMAGE_MAX_PIXELS", 5)
+    with pytest.raises(ToolError, match="5-pixel"):
+        _image.read_image("tiny.png", policy)
+
+
+def test_read_image_checks_expanded_gif_canvas_before_loading_pixels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # GIF 首帧可使解码器扩大逻辑画布，文件头声明的 1×1 无法代表实际开销。
+    gif = _encode_raster("GIF", 3, 2)
+    data = gif[:6] + struct.pack("<HH", 1, 1) + gif[10:]
+    path = tmp_path / "canvas.gif"
+    path.write_bytes(data)
+    policy = PathPolicy(tmp_path)
+    assert _image.inspect_image_bytes(data) == ("image/gif", 1, 1)
+    with monkeypatch.context() as guard:
+        guard.setattr(_image, "IMAGE_MAX_PIXELS", 5)
+        load = Mock(side_effect=AssertionError("实际画布超限时不应加载像素"))
+        guard.setattr(GifImagePlugin.GifImageFile, "load", load)
+        with pytest.raises(ToolError, match="5-pixel"):
+            _image.read_image(path.name, policy)
+        load.assert_not_called()
+        _assert_image_not_cached(path, data)
+
+    assert "3x2 px" in _image.read_image(path.name, policy).content
+
+
+def test_read_image_replays_gif_header_dimensions_with_and_without_cache(tmp_path: Path) -> None:
+    policy = PathPolicy(tmp_path)
+    gif = _encode_raster("GIF", 8001, 1)
+    data = gif[:6] + struct.pack("<HH", 1, 1) + gif[10:]
+    path = tmp_path / "wide.gif"
+    path.write_bytes(data)
+    result = _image.read_image(path.name, policy)
+    assert "8001x1 px" in result.content
+    [attachment] = result.attachments
+
+    # 回放沿用文件头尺寸，网关的单边限制不应受快照是否还在缓存影响。
+    path.unlink()
+    cached = _image.resolve_tool_image_bytes(attachment, policy=policy, max_dimension=8000)
+    assert cached is not None and (cached.width, cached.height) == (1, 1)
+
+    path.write_bytes(data)
+    _image._TOOL_IMAGE_CACHE.clear()
+    assert _image.resolve_tool_image_bytes(attachment, policy=policy, max_dimension=8000) == cached
+
+
 def test_extensionless_image_size_limit_precedes_format_detection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -608,14 +748,18 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
         "upper.PNG": (_make_png(5, 7), "image/png", "5x7"),
         "no_extension": (_make_png(5, 7), "image/png", "5x7"),
         ".hidden": (_make_png(5, 7), "image/png", "5x7"),
-        "b.jpg": (_make_jpeg(32, 24, sof_marker=0xC0), "image/jpeg", "32x24"),
-        "b_prog.jpeg": (_make_jpeg(48, 36, sof_marker=0xC2), "image/jpeg", "48x36"),
-        "c87.gif": (_make_gif(10, 20, version=b"GIF87a"), "image/gif", "10x20"),
-        "c89.gif": (_make_gif(14, 18, version=b"GIF89a"), "image/gif", "14x18"),
-        "d_vp8.webp": (_make_webp_vp8(40, 30), "image/webp", "40x30"),
-        "d_vp8l.webp": (_make_webp_vp8l(64, 48), "image/webp", "64x48"),
-        "d_vp8x.webp": (_make_webp_vp8x(120, 90), "image/webp", "120x90"),
+        "b.jpg": (_encode_raster("JPEG", 32, 24), "image/jpeg", "32x24"),
+        "b_prog.jpeg": (_encode_raster("JPEG", 48, 36, progressive=True), "image/jpeg", "48x36"),
+        "c87.gif": (_encode_raster("GIF", 10, 20), "image/gif", "10x20"),
+        "c89.gif": (_encode_raster("GIF", 14, 18, transparency=0), "image/gif", "14x18"),
+        "d_vp8.webp": (_encode_raster("WEBP", 40, 30), "image/webp", "40x30"),
+        "d_vp8l.webp": (_encode_raster("WEBP", 64, 48, lossless=True), "image/webp", "64x48"),
+        "d_vp8x.webp": (_encode_raster("WEBP", 120, 90, color=(16, 32, 48, 128)), "image/webp", "120x90"),
     }
+    assert samples["c87.gif"][0].startswith(b"GIF87a") and samples["c89.gif"][0].startswith(b"GIF89a")
+    assert [samples[name][0][12:16] for name in ("d_vp8.webp", "d_vp8l.webp", "d_vp8x.webp")] == [
+        b"VP8 ", b"VP8L", b"VP8X",
+    ]
     for fname, (payload, _, _) in samples.items():
         (ws / fname).write_bytes(payload)
 
@@ -668,11 +812,10 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
 
     policy: PathPolicy = PathPolicy(cwd=ws)
     with use_path_policy(policy):
-        for fname, (_, expected_mime, expected_dim) in samples.items():
+        for fname, (payload, expected_mime, expected_dim) in samples.items():
             out = file_tools.read_image_tool.execute({"file_path": fname})
             assert isinstance(out, ToolOutput)
-            assert expected_mime in out.content
-            assert expected_dim in out.content
+            assert f"{expected_mime} image, {expected_dim} px, {len(payload)} bytes" in out.content
             assert str(ws / fname) in out.content
             assert len(out.attachments) == 1
             att: Attachment = out.attachments[0]
@@ -681,7 +824,10 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
             assert att.mime == expected_mime
             assert att.path == str(ws / fname)
             assert att.url == ""
-            assert att.sha256 == hashlib.sha256(samples[fname][0]).hexdigest()
+            assert att.sha256 == hashlib.sha256(payload).hexdigest()
+            assert (ws / fname).read_bytes() == payload
+            cached = _image._TOOL_IMAGE_CACHE.get(ws / fname, att.sha256)
+            assert cached is not None and cached.data == payload
 
         exact_ok: ToolOutput = file_tools.read_image("exact_limit.png")
         assert exact_ok.attachments[0].mime == "image/png"
@@ -758,9 +904,9 @@ def test_read_image_concurrent_batch_overlaps_and_preserves_request_order(
     ws.mkdir()
     names: list[str] = ["img_0.png", "img_1.jpg", "img_2.gif", "img_3.webp"]
     (ws / names[0]).write_bytes(_make_png(11, 12))
-    (ws / names[1]).write_bytes(_make_jpeg(21, 22))
-    (ws / names[2]).write_bytes(_make_gif(31, 32))
-    (ws / names[3]).write_bytes(_make_webp_vp8l(41, 42))
+    (ws / names[1]).write_bytes(_encode_raster("JPEG", 21, 22))
+    (ws / names[2]).write_bytes(_encode_raster("GIF", 31, 32))
+    (ws / names[3]).write_bytes(_encode_raster("WEBP", 41, 42, lossless=True))
 
     # 使用有界 Barrier 证明 img_0 与 img_1 真实并发重叠，而非退化为串行执行
     barrier: threading.Barrier = threading.Barrier(2, timeout=2.0)
@@ -1679,7 +1825,7 @@ def test_bedrock_gateway_tool_result_image_projection(tmp_path: Path) -> None:
     img_path: Path = tmp_path / "b.png"
     img_path.write_bytes(png_bytes)
 
-    jpg_bytes: bytes = _make_jpeg(8, 8)
+    jpg_bytes: bytes = _encode_raster("JPEG", 8, 8)
     jpg_path: Path = tmp_path / "c.jpg"
     jpg_path.write_bytes(jpg_bytes)
 
@@ -1741,8 +1887,7 @@ def test_bedrock_gateway_tool_result_image_projection(tmp_path: Path) -> None:
     over_bedrock_size: Path = tmp_path / "over_bedrock.png"
     over_bedrock_size.write_bytes(png_bytes + (b"\x00" * 3_932_160))
     wide_png: Path = tmp_path / "wide.png"
-    wide_ihdr: bytes = struct.pack(">IIBBBBB", 8001, 10, 8, 2, 0, 0, 0)
-    wide_png.write_bytes(b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", wide_ihdr) + _png_chunk(b"IEND", b""))
+    wide_png.write_bytes(_make_png(8001, 10))
     with use_path_policy(policy):
         with pytest.raises(ToolError, match="图片文件过大"):
             gw._convert_messages([
