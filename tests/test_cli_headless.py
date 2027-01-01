@@ -415,7 +415,7 @@ def test_headless_runner_gateway_runtime_error_returns_exit_1_not_130(
         prompt="触发普通网关异常",
         home_dir=str(tmp_path / "home"),
         cwd=str(tmp_path),
-        profile="聊天助手",
+        profile="开发助手",
         model="script-model",
         output_format="json",
         save=False,
@@ -470,7 +470,7 @@ code = runner.run_headless_cli(
     prompt="hi",
     home_dir={str(home_dir)!r},
     cwd={str(ws_dir)!r},
-    profile="聊天助手",
+    profile="开发助手",
     model="m1",
     output_format="json",
     save=False,
@@ -658,7 +658,7 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
         prompt="记住暗号ALPHA",
         home_dir=str(home_dir),
         cwd=str(ws_a),
-        profile="聊天助手",
+        profile="开发助手",
         model="script-model",
         output_format="json",
         save=True,
@@ -691,7 +691,7 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
         prompt="工作区B任务",
         home_dir=str(home_dir),
         cwd=str(ws_b),
-        profile="聊天助手",
+        profile="开发助手",
         model="script-model",
         output_format="json",
         save=True,
@@ -747,7 +747,7 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
         prompt="新会话但不更新",
         home_dir=str(home_dir),
         cwd=str(ws_a),
-        profile="聊天助手",
+        profile="开发助手",
         model="script-model",
         output_format="json",
         save=True,
@@ -785,7 +785,7 @@ def test_headless_cli_resume_session_id_continue_and_arg_conflicts(
         for session_id, abandoned_cwd in (("legacy", ""), ("missing", str(tmp_path / "removed"))):
             source = tmp_path / f"{session_id}.json"
             session = Session(
-                id=session_id, profile="聊天助手", name=session_id, cwd=abandoned_cwd,
+                id=session_id, profile="开发助手", name=session_id, cwd=abandoned_cwd,
                 messages=[Message(role=Role.SYSTEM, content="原始提示")],
             )
             source.write_text(session.model_dump_json(), encoding="utf-8")
@@ -1120,7 +1120,7 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
         prompt="记住暗号BETA",
         home_dir=str(home_dir),
         cwd=str(ws),
-        profile="聊天助手",
+        profile="开发助手",
         model="valid-model",
         output_format="json",
         save=True,
@@ -1139,7 +1139,7 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
             prompt="错模型提问",
             home_dir=str(home_dir),
             cwd=str(ws),
-            profile="聊天助手",
+            profile="开发助手",
             model="nonexistent-model",
             output_format="json",
             save=True,
@@ -1197,7 +1197,7 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
         prompt="先读再报错",
         home_dir=str(home_dir),
         cwd=str(ws),
-        profile="聊天助手",
+        profile="开发助手",
         model="valid-model",
         output_format="json",
         save=True,
@@ -1225,7 +1225,7 @@ def test_headless_cli_discards_unanswered_failed_new_session_and_preserves_conti
             prompt="删除失败测试",
             home_dir=str(home_dir),
             cwd=str(ws),
-            profile="聊天助手",
+            profile="开发助手",
             model="bad-model",
             output_format="json",
             save=True,
@@ -1267,7 +1267,7 @@ def test_headless_cli_keeps_partial_output_after_empty_tool_calls(
         prompt="保留模型已产生的信息",
         home_dir=str(home_dir),
         cwd=str(tmp_path),
-        profile="聊天助手",
+        profile="开发助手",
         model="script-model",
         output_format="json",
         save=True,
@@ -1375,7 +1375,7 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
         prompt="会话A首轮",
         home_dir=str(home_dir),
         cwd=str(ws),
-        profile="聊天助手",
+        profile="开发助手",
         model="valid-model",
         output_format="json",
         save=True,
@@ -1389,7 +1389,7 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
         prompt="会话B首轮",
         home_dir=str(home_dir),
         cwd=str(ws),
-        profile="聊天助手",
+        profile="开发助手",
         model="valid-model",
         output_format="json",
         save=True,
@@ -1684,3 +1684,46 @@ def test_headless_cli_rolls_back_unanswered_failed_resume_route_user_and_order(
     with closing(AgentEngine(_ScriptGateway(steps=[]), home_dir=home_dir, mcp_configs={})) as check_engine:
         check_engine.init()
         assert check_engine.session_store.entries(sid_a)[0][1] == pre_pipe_ns
+
+
+def test_run_headless_agent_suppresses_bound_ask_handler(tmp_path: Path) -> None:
+    from vnag.interaction import AskPayload
+    from vnag.policy import PathPolicy
+    from vnag.profile import coding_profile
+
+    called: list[str] = []
+
+    def _bound_handler(payload: AskPayload) -> str:
+        called.append(payload.question)
+        return "不应执行"
+
+    gw = _ScriptGateway(
+        steps=[
+            [
+                Delta(
+                    id="ask-1",
+                    tool_calls=[ToolCall(id="call-ask", name="ask_user", arguments={"question": "继续吗？"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="ask-2", content="已忽略提问并完成", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    ws: Path = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    with closing(AgentEngine(gw, home_dir=tmp_path / "home", path_policy=PathPolicy(cwd=ws), mcp_configs={})) as engine:
+        engine.init()
+        agent = engine.create_agent(coding_profile, save=False, ask_handler=_bound_handler)
+        agent.set_model("mock-model")
+        res = cli_runner.run_headless_agent(
+            agent,
+            "直接完成",
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+            install_signal_handlers=False,
+        )
+        assert res.ok is True and res.content == "已忽略提问并完成"
+        assert called == []
+        assert agent.ask_handler is _bound_handler
+        assert "ask_user" not in {s.name for s in gw.requests[0].tool_schemas}
+        assert gw.requests[1].messages[-1].tool_results[0].is_error is True

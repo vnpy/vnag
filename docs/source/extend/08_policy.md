@@ -137,7 +137,7 @@ full_auto write.is_error=False 回答=中文 文件存在=True
 | `approve` | `(ToolCall) -> bool` | `create_agent(..., approve=...)`，`fork()` 自动继承 | 收到深拷贝；返回非 `bool` 或抛异常都按拒绝处理；抛 `ToolError` 时其消息作为拒绝原因交给模型 |
 | `ask_handler` | `(AskPayload) -> str` | `create_agent(..., ask_handler=...)` 或 `agent.ask_handler = ...` | `ask_user` 工具执行时在工具线程里同步调用，返回用户的回答文本 |
 
-`AskPayload` 有 `question`、`choices`、`allow_other` 三个字段。`TaskAgent._execute_tool()` 通过 `use_ask_handler()` 把会话的处理器绑定到工具线程上下文，多个会话同时运行时互不串扰。没有任何处理器时，`ask_user` 返回一段“当前环境不可用”的说明文本；无头 CLI 则显式安装了一个拒绝回调，让这次调用以 `is_error=True` 结束。
+`AskPayload` 有 `question`、`choices`、`allow_other` 三个字段。`TaskAgent._execute_tool()` 通过 `use_ask_handler()` 把会话的处理器绑定到工具线程上下文，多个会话同时运行时互不串扰。未绑定交互处理器（例如无头 CLI、子代理或普通脚本）时，`TaskAgent` 会自动从工具目录隐藏 `ask_user` 并拒绝幻觉调用（`is_error=True`）；直接调用 `ask_user()` 函数则返回一段“当前环境不可用”的说明文本。
 
 ## 关键帧：同一批调用在四档下的结局
 

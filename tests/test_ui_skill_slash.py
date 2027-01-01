@@ -8,7 +8,7 @@ import pytest
 from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
-from vnag.object import Delta, ModelInfo, ProjectSource, Request, Response, Usage
+from vnag.object import Delta, ModelInfo, Profile, ProjectSource, Request, Response, Usage
 from vnag.utility import use_home_dir
 
 pytest.importorskip("PySide6.QtWebEngineWidgets")
@@ -64,12 +64,15 @@ def home(tmp_path: Path) -> Iterator[Path]:
 
 @contextmanager
 def _open_widget(
-    home: Path, qtbot: QtBot, *, profile_name: str = "全能助手",
+    home: Path, qtbot: QtBot, *, profile_name: str = "开发助手",
 ) -> Iterator[tuple[AgentWidget, _FakeGateway]]:
     gateway = _FakeGateway()
     with closing(AgentEngine(gateway, gateway_name=_GATEWAY_NAME, home_dir=home)) as engine:
         engine.init()
         profile = engine.get_profile(profile_name)
+        if profile is None and profile_name == "纯对话":
+            profile = Profile(name="纯对话", prompt="自定义纯对话", tools=[], use_skills=False)
+            engine.add_profile(profile)
         assert profile is not None
         agent = engine.create_agent(profile, save=True)
         agent.set_model(_MODEL_ID)
@@ -182,7 +185,7 @@ def test_direct_skill_invocation_respects_profile_case_and_host_commands(
         assert "同名技能正文不应被宿主命令路径加载" not in joined
         assert "/compact 继续聊" in joined
 
-    with _open_widget(home, qtbot, profile_name="聊天助手") as (closed_widget, closed_gateway):
+    with _open_widget(home, qtbot, profile_name="纯对话") as (closed_widget, closed_gateway):
         assert closed_widget.agent.get_user_skills() == {}
         closed_widget.input_widget.setPlainText("/ask-all 比较两个方案")
         closed_widget.send_message()

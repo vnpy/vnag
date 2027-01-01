@@ -303,8 +303,8 @@ def test_sidebar_collapse_debounce_project_filter_mouse_click_and_hidden_delete_
             metas: list[SessionMeta] = [
                 SessionMeta(id="s-work", profile="开发助手", name="重构路由", model="m1", cwd=str(proj_a)),
                 SessionMeta(id="s-ask", profile="开发助手", name="待确认需求", model="m1", cwd=str(proj_a)),
-                SessionMeta(id="s-done", profile="聊天助手", name="接口文档", model="m2", cwd=str(proj_b)),
-                SessionMeta(id="s-settled", profile="全能助手", name="已完结任务", model="m2", cwd=str(proj_b)),
+                SessionMeta(id="s-done", profile="开发助手", name="接口文档", model="m2", cwd=str(proj_b)),
+                SessionMeta(id="s-settled", profile="开发助手", name="已完结任务", model="m2", cwd=str(proj_b)),
             ]
             sidebar.refresh_sessions(
                 metas,
@@ -692,6 +692,8 @@ def test_three_state_real_stream_races_composer_and_history_page(
 
             w1 = window.agent_widgets[sid1]
             w2 = window.agent_widgets[sid2]
+            assert "`ask_user`" in w2.agent.messages[0].content
+            assert "ask_user" in {s.name for s in w2.agent._get_tool_schemas()}
 
             # 1. 真实 StreamWorker 在后台会话 sid1 完成 -> 自动标记 unread
             release_bg = threading.Event()
@@ -898,7 +900,7 @@ def test_compact_worker_mutex_divider_dom_and_abort_cleanup(
             home_dir=home_dir,
         )
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=False)
         agent.set_model("p4-model")
@@ -980,7 +982,7 @@ def test_compact_worker_mutex_divider_dom_and_abort_cleanup(
 
         engine2 = AgentEngine(_FakePhase4Gateway(), gateway_name="FakeP4", home_dir=tmp_path / "c2")
         engine2.init()
-        p2 = engine2.get_profile("聊天助手")
+        p2 = engine2.get_profile("开发助手")
         assert p2 is not None
         ag2 = engine2.create_agent(p2, save=False)
         monkeypatch.setattr(ag2, "compact", lambda **_kw: (compact_calls.append(1), (True, None))[1])
@@ -1317,14 +1319,14 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             rect1 = pp.profile_list.visualItemRect(item1)
             assert rect1.x() > rect0.x() and rect1.y() == rect0.y()
 
-            # 选中内置全能助手并点击进入全宽编辑，验证只读状态与复制行为
+            # 选中内置开发助手并点击进入全宽编辑，验证只读状态与复制行为
             builtin_row: int = -1
             target_row: int = -1
             for i in range(pp.profile_list.count()):
                 it = pp.profile_list.item(i)
                 if it is None:
                     continue
-                if it.text() == "全能助手":
+                if it.text() == "开发助手":
                     builtin_row = i
                 elif it.text() == "含离线工具助手":
                     target_row = i
@@ -1343,10 +1345,10 @@ def test_settings_dialog_validation_resilience_compat_shells_and_no_tray_close(
             assert pp.save_button.isEnabled() is True
             assert pp.name_line.isReadOnly() is False
             copy_name: str = pp.name_line.text()
-            assert "全能助手" in copy_name
+            assert "开发助手" in copy_name
             assert pp.save_profile() is True
             copied_prof = engine.get_profile(copy_name)
-            builtin_profile = engine.get_profile("全能助手")
+            builtin_profile = engine.get_profile("开发助手")
             assert copied_prof is not None and builtin_profile is not None
             assert copied_prof.compaction_ratio == builtin_profile.compaction_ratio
             pp.show_overview()

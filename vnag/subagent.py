@@ -586,7 +586,10 @@ def _child_context(ctx: SubagentContext, role: "AgentTool | None") -> SubagentCo
 def _child_profile(ctx: SubagentContext, base: Profile) -> Profile:
     """按同一组有效权限生成 Profile、技能入口与动态提示词。"""
     available = {schema.name for schema in ctx.engine.get_tool_schemas(base.tools)}
-    tools = [name for name in base.tools if name in available and ctx.permits(name)]
+    tools = [
+        name for name in base.tools
+        if name in available and ctx.permits(name) and not ctx.engine.tool_requires_ask_handler(name)
+    ]
     use_skills = (
         base.use_skills and ctx.permits(SkillManager.TOOL_NAME) and ctx.engine.has_tool(SkillManager.TOOL_NAME)
     )

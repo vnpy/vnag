@@ -17,6 +17,7 @@ from ..host.bootstrap import (
 from ..host.tasks import handle_task_command
 from ..compaction import resolve_model_info
 from ..gateway import sanitize_diagnostic
+from ..interaction import use_ask_handler
 from ..object import ModelInfo, Profile, SessionMeta
 from ..policy import PathPolicy
 from ..utility import write_text_atomic
@@ -201,12 +202,14 @@ def _create_session_agent(app: "VnagApp", profile: Profile) -> TaskAgent:
     current_model: str = app.agent.model
     current_effort: str | None = app.agent.session.reasoning_effort
 
-    next_agent: TaskAgent = app.engine.create_agent(
-        profile,
-        save=True,
-        gateway_name=gateway_name,
-        path_policy=_build_path_policy(app),
-    )
+    # 创建期临时声明交互能力生成首条提示词，但不写入 agent.ask_handler，避免 SessionHooks 恢复或分叉时残留界面闸门。
+    with use_ask_handler(app._gate.ask_user):
+        next_agent: TaskAgent = app.engine.create_agent(
+            profile,
+            save=True,
+            gateway_name=gateway_name,
+            path_policy=_build_path_policy(app),
+        )
     next_agent.session.cwd = str(app.cwd)
     if current_model:
         next_agent.set_model(current_model)

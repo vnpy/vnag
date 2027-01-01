@@ -21,7 +21,7 @@ description: 查阅本版 VNAG 离线手册，解答安装、宿主使用、网�
 
 ## 技能、工具与审批
 
-- 「全能助手」默认开启技能。以 `/office 检查报表公式` 这样的完整名称开头，名称与任务之间留空格。office 和 vnag-doc 也可经 get_skill 按需读取；ask-all 与 dev-flow 只接受用户点名。关闭 Profile.use_skills 会关闭两种入口。旧会话第一条系统消息保留，当前可用项以刷新后的目录和权限为准。
+- 「开发助手」默认开启技能。以 `/office 检查报表公式` 这样的完整名称开头，名称与任务之间留空格。office 和 vnag-doc 也可经 get_skill 按需读取；ask-all 与 dev-flow 只接受用户点名。关闭 Profile.use_skills 会关闭两种入口。旧会话第一条系统消息保留，当前可用项以刷新后的目录和权限为准。
 - 添加技能时在运行库 skills/ 下建子目录，SKILL.md 的 YAML 头写 name 和 description。用户同名正文优先，不能放宽随包限制。TUI 用 `/reload`，GUI 用工具页「刷新技能」。旧提示引用 search-then-read 等通用技能时，从源码 examples/skills/ 按需部署或更新提示。
 - 工具缺失先核对 Profile.tools、可选依赖和 MCP 服务状态。MCP 配置文件为运行库下的 mcp_config.json，TUI 用 `/reload mcp 服务名` 重连单个服务。加载技能不能开通工具。read_only、ask、auto_edits、full_auto 是不同审批模式，切换前核对具体副作用。文件工具受 PathPolicy 限制，终端工作目录检查无法隔离整个进程。
 - 文本文件的 read、edit 和 write 接收 file_path，apply_patch 接收 input。覆盖前先读取，编辑失败后核对最新原文。旧版自由咨询工具 subagent、consult 改用 delegate，模型发现改用 list_models，检查自定义 Profile 和旧技能副本。

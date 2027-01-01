@@ -115,7 +115,7 @@ def _make_engine(home: Path, gateway: _FakeGateway) -> AgentEngine:
 
 
 def _make_agent(engine: AgentEngine, *, rename: str | None = "工作会话") -> TaskAgent:
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent = engine.create_agent(profile, save=True)
     agent.set_model(_MODEL_ID)

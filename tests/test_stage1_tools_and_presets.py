@@ -12,19 +12,19 @@ from typing import Any
 import pytest
 
 from vnag import profile as profile_mod, spill
-from vnag.agent import default_profile as agent_default_profile
-from vnag.engine import default_profile as engine_default_profile
 from vnag.local import LocalManager
 from vnag.policy import PathPolicy, use_path_policy
 from vnag.profile import (
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,
+    CODING_TOOLS,
     IMAGE_READ_TOOL,
     SHELL_TOOL,
+    WEB_TOOLS,
     build_coding_profile,
     build_coding_prompt,
     build_runtime_context,
-    default_profile,
+    coding_profile,
 )
 from vnag.tools import terminal_tools
 
@@ -199,15 +199,35 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
 ) -> None:
     # 独立硬编码期望名单，防止常量漂移导致自指假通过
     expected_core_tools = (
-        SHELL_TOOL, "read", "write", "edit", "apply_patch", "glob", "grep", "job_list", "job_output", "job_kill", IMAGE_READ_TOOL,
+        SHELL_TOOL,
+        "read",
+        "write",
+        "edit",
+        "apply_patch",
+        "glob",
+        "grep",
+        "job_list",
+        "job_output",
+        "job_kill",
+        IMAGE_READ_TOOL,
+    )
+    expected_coding_tools = (
+        *expected_core_tools,
+        *WEB_TOOLS,
+        "write_todos",
+        "ask_user",
+        "delegate",
+        "list_models",
     )
 
     assert CODING_CORE_TOOLS == expected_core_tools
+    assert CODING_TOOLS == expected_coding_tools
     assert IMAGE_READ_TOOL == "read_image"
     assert CODING_SYSTEM_PROMPT.strip() != ""
     assert not hasattr(profile_mod, "CODING_EXEC_TOOLS")
-    assert default_profile is engine_default_profile
-    assert default_profile is agent_default_profile
+    assert not hasattr(profile_mod, "default_profile")
+    assert not hasattr(profile_mod, "agentic_profile")
+    assert not hasattr(profile_mod, "LEGACY_PROFILES")
 
     assert spill.DEFAULT_SPILL_SKIP_TOOLS == frozenset({"read"})
 
@@ -272,23 +292,26 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
     assert full_prompt.startswith(CODING_SYSTEM_PROMPT)
     assert ctx1 in full_prompt
 
-    # build_coding_profile 构造正确且不改变 default_profile
-    orig_default_dump: dict[str, Any] = default_profile.model_dump()
+    # build_coding_profile 构造正确且不改变 coding_profile
+    orig_coding_dump: dict[str, Any] = coding_profile.model_dump()
 
-    core_profile = build_coding_profile(ws)
-    assert core_profile.name == "coding"
-    assert core_profile.tools == list(expected_core_tools)
-    assert core_profile.max_iterations == 200
-    assert core_profile.compaction_ratio == 0.8
-    assert core_profile.temperature is None
-    assert core_profile.max_tokens is None
-    assert core_profile.reasoning_effort is None
-    assert str(ws) in core_profile.prompt
+    full_profile = build_coding_profile(ws)
+    assert full_profile.name == "coding"
+    assert full_profile.tools == list(expected_coding_tools)
+    assert full_profile.use_skills is True
+    assert full_profile.max_iterations == 200
+    assert full_profile.compaction_ratio == 0.8
+    assert full_profile.temperature is None
+    assert full_profile.max_tokens is None
+    assert full_profile.reasoning_effort is None
+    assert str(ws) in full_profile.prompt
 
     custom_profile = build_coding_profile(
         ws,
         name="coding-no-vision",
         include_image_read=False,
+        allow_web=False,
+        use_skills=False,
         max_iterations=80,
         temperature=0.2,
         max_tokens=8192,
@@ -296,8 +319,11 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
         reasoning_effort="high",
     )
     assert custom_profile.name == "coding-no-vision"
-    assert custom_profile.tools == [name for name in expected_core_tools if name != IMAGE_READ_TOOL]
-    assert build_coding_profile(ws, include_image_read=True).tools == list(expected_core_tools)
+    assert custom_profile.tools == [
+        name for name in expected_coding_tools if name not in {IMAGE_READ_TOOL, *WEB_TOOLS}
+    ]
+    assert custom_profile.use_skills is False
+    assert build_coding_profile(ws, include_image_read=True).tools == list(expected_coding_tools)
     assert custom_profile.max_iterations == 80
     assert custom_profile.compaction_ratio is None
     assert custom_profile.temperature == 0.2
@@ -312,5 +338,5 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
         with pytest.raises(ValueError, match="max_iterations"):
             build_coding_profile(ws, max_iterations=bad_iters)
 
-    # default_profile 完全不受影响
-    assert default_profile.model_dump() == orig_default_dump
+    # coding_profile 完全不受影响
+    assert coding_profile.model_dump() == orig_coding_dump

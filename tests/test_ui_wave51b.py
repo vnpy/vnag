@@ -314,7 +314,7 @@ def test_live_and_reloaded_history_match(qtbot: Any, tmp_path: Path, scenario: s
         engine = AgentEngine(_FakeUiGateway(), home_dir=tmp_path)
         engine.init()
         try:
-            profile = engine.get_profile("聊天助手")
+            profile = engine.get_profile("开发助手")
             assert profile is not None
             agent = engine.create_agent(profile)
             agent.messages.extend([Message(role=Role.SYSTEM), Message(role=Role.USER, content="查询")])
@@ -363,7 +363,7 @@ def test_delegation_history_keeps_arguments_for_each_occurrence(
 ) -> None:
     engine = AgentEngine(_FakeUiGateway(), home_dir=tmp_path)
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent = engine.create_agent(profile)
     arguments = [{"task": "分析"}, {"task": "修订", "agent": "agent_editor"}]
@@ -414,7 +414,7 @@ def test_stream_worker_title_order_error_isolation_and_queued_cancellation(
 
     engine = AgentEngine(_FakeUiGateway(handler=_ok_then_title), home_dir=tmp_path / "w1")
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent: TaskAgent = engine.create_agent(profile, save=False)
     agent.set_model("model-a")
@@ -593,7 +593,7 @@ def test_main_window_lazy_v1_controls_prefix_fork_guards_and_cleanup(
         # 预置 3 个持久化历史会话（每个包含 2 轮共 5 条消息，便于测真前缀分叉）
         seed_engine = AgentEngine(gw_primary, gateway_name="Primary", home_dir=home_dir)
         seed_engine.init()
-        profile = seed_engine.get_profile("聊天助手")
+        profile = seed_engine.get_profile("开发助手")
         assert profile is not None
         ids: list[str] = []
         for idx in range(3):
@@ -744,7 +744,7 @@ def test_gui_bootstrap_uses_one_user_database_for_two_projects(
         with closing(WindowEngine(_FakeUiGateway(), home_dir=get_active_home_dir(), mcp_configs={})) as engine:
             engine.init()
             assert [meta.id for meta in engine.list_session_metas()] == ids
-            profile = engine.get_profile("聊天助手")
+            profile = engine.get_profile("开发助手")
             assert profile
             from vnag.policy import PathPolicy
 

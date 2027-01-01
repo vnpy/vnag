@@ -409,8 +409,16 @@ def test_initialize_v2_negotiation_and_probe_zero_pollution(tmp_path: Path) -> N
             "read_only",
             "full_auto",
         ]
-        assert opts["profile"]["currentValue"] == "全能助手"
-        assert [item["value"] for item in opts["profile"]["options"]] == ["全能助手"]
+        assert opts["profile"]["currentValue"] == "开发助手"
+        assert [item["value"] for item in opts["profile"]["options"]] == ["开发助手"]
+
+        # 显式指定已移除的旧预设名必须报错，绝不静默升级为开发助手
+        from vnag.acp.config import resolve_profile
+        from vnag.acp.protocol import INVALID_PARAMS, AcpRpcError
+
+        with pytest.raises(AcpRpcError) as missing_exc:
+            resolve_profile(engine, "聊天助手")
+        assert missing_exc.value.code == INVALID_PARAMS and "聊天助手" in missing_exc.value.message
 
         # 切换到含冒号的 Ollama/qwen3:32b 模型，并再切到无推理档位的 plain-chat
         set_ollama = harness.request(
@@ -884,7 +892,7 @@ def test_prompt_streaming_permissions_plan_and_empty_tool_id(tmp_path: Path) -> 
         ],
     ]
     engine, _, _ = _build_engine(tmp_path, scripts_a=scripts)
-    harness = _AcpTestHarness(engine, default_profile="全能助手")
+    harness = _AcpTestHarness(engine, default_profile="开发助手")
     harness.on_permission = lambda _p: {"outcome": {"outcome": "selected", "optionId": "allow_always"}}
     try:
         harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
@@ -1119,13 +1127,15 @@ def test_ask_user_elicitation_form_and_capability_gating(tmp_path: Path) -> None
         [Delta(id="a2", content="已按自定义方案继续", finish_reason=FinishReason.STOP)],
     ]
     engine1, gw1, _ = _build_engine(tmp_path / "e1", scripts_a=scripts_form)
-    h1 = _AcpTestHarness(engine1, default_profile="全能助手")
+    h1 = _AcpTestHarness(engine1, default_profile="开发助手")
     h1.on_elicitation = lambda _p: {"action": "accept", "content": {"answer_other": "方案C"}}
     try:
         h1.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
         sid = h1.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
         res = h1.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "开始"}]})
         assert res["stopReason"] == "end_turn"
+        assert "ask_user" in {s.name for s in gw1.requests[0].tool_schemas}
+        assert "`ask_user`" in gw1.requests[0].messages[0].content
         assert h1.permission_requests == []
         assert len(h1.elicitation_requests) == 1
         assert h1.elicitation_requests[0]["mode"] == "form"
@@ -1141,7 +1151,7 @@ def test_ask_user_elicitation_form_and_capability_gating(tmp_path: Path) -> None
 
     # 2. 不支持 elicitation.form（如 T3 探针仅声明 url 或布尔值假对象）-> 剔除 ask_user
     engine2, gw2, _ = _build_engine(tmp_path / "e2")
-    h2 = _AcpTestHarness(engine2, default_profile="全能助手")
+    h2 = _AcpTestHarness(engine2, default_profile="开发助手")
     try:
         h2.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"url": {}}}})
         sid2 = h2.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
@@ -1189,7 +1199,7 @@ def test_ask_user_elicitation_form_and_capability_gating(tmp_path: Path) -> None
         {"action": "accept", "content": {"answer": "越界答案"}},
     ]
     engine3, gw3, _ = _build_engine(tmp_path / "e3", scripts_a=scripts_neg)
-    h3 = _AcpTestHarness(engine3, default_profile="全能助手")
+    h3 = _AcpTestHarness(engine3, default_profile="开发助手")
     h3.on_elicitation = lambda _p: replies.pop(0)
     try:
         h3.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
@@ -1235,7 +1245,7 @@ def test_plan_mode_enforces_readonly_execution_and_prompt_sync(tmp_path: Path) -
         [Delta(id="t3", content="回到默认模式", finish_reason=FinishReason.STOP)],
     ]
     engine, gw, _ = _build_engine(tmp_path, scripts_a=scripts)
-    harness = _AcpTestHarness(engine, default_profile="全能助手")
+    harness = _AcpTestHarness(engine, default_profile="开发助手")
     try:
         harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
@@ -1800,7 +1810,7 @@ def test_nested_consult_tool_call_id_and_secret_redaction(tmp_path: Path) -> Non
     updates: list[dict[str, Any]] = []
     tracer = AcpTurnTracer(
         session_id="s-sub",
-        profile_name="全能助手",
+        profile_name="开发助手",
         cwd=tmp_path,
         log_dir=tmp_path / "logs",
         emit_update=updates.append,
@@ -1861,7 +1871,7 @@ def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachment
     workspace = tmp_path / "ws"
     workspace.mkdir()
     engine, gw, _ = _build_engine(tmp_path)
-    harness = _AcpTestHarness(engine, default_profile="全能助手", enable_image=True)
+    harness = _AcpTestHarness(engine, default_profile="开发助手", enable_image=True)
     try:
         harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
         sid = harness.request("session/new", {"cwd": str(workspace), "mcpServers": []})["sessionId"]
@@ -1924,7 +1934,7 @@ def test_session_load_replay_empty_tool_ids_internal_notice_and_image_attachment
         harness.close()
 
     # 换用不支持 elicitation.form 的新连接恢复会话
-    harness2 = _AcpTestHarness(engine, default_profile="全能助手", enable_image=True)
+    harness2 = _AcpTestHarness(engine, default_profile="开发助手", enable_image=True)
     try:
         harness2.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         requests_before_load = len(gw.requests)
@@ -2598,7 +2608,7 @@ def test_acp_default_auto_edits_permission_config_and_get_skill(
     ]
     engine, gw, _ = _build_engine(tmp_path, scripts_a=scripts)
     # 传入 permission_mode=None 以真实测试 AcpServer 默认权限模式（auto_edits）
-    harness = _AcpTestHarness(engine, default_profile="全能助手", permission_mode=None)
+    harness = _AcpTestHarness(engine, default_profile="开发助手", permission_mode=None)
     perm_replies: list[dict[str, Any]] = [
         {"outcome": {"outcome": "selected", "optionId": "reject_once"}},  # r1 Shell
         {"outcome": {"outcome": "selected", "optionId": "reject_always"}},  # r2 write
@@ -2985,7 +2995,7 @@ def test_acp_free_text_elicitation_preserves_answer_or_error(
     engine, gateway, _ = _build_engine(tmp_path, scripts_a=[[
         Delta(id="ask", tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS),
     ]])
-    with closing(engine), closing(_AcpTestHarness(engine, default_profile="全能助手")) as harness:
+    with closing(engine), closing(_AcpTestHarness(engine, default_profile="开发助手")) as harness:
         harness.on_elicitation = lambda _params: response
         harness.request("initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}})
         sid = harness.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]

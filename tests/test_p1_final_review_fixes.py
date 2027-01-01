@@ -1168,7 +1168,7 @@ def test_cli_non_interactive_task_cancel_sanitization_and_profile_route_preserva
         prompt="自动任务",
         home_dir=str(tmp_path / "cli_task_home"),
         cwd=str(tmp_path),
-        profile="全能助手",
+        profile="开发助手",
         model="mock-model",
         save=False,
         stdout=out_buf,
@@ -1177,9 +1177,10 @@ def test_cli_non_interactive_task_cancel_sanitization_and_profile_route_preserva
     assert exit_code == 0
     assert closed_flags == [True]
     assert len(gw_task.requests) == 2
+    assert "ask_user" not in {s.name for s in gw_task.requests[0].tool_schemas}
     ask_result: ToolResult = gw_task.requests[1].messages[-1].tool_results[0]
     assert ask_result.is_error is True
-    assert "非交互" in ask_result.content
+    assert "未被当前会话授权" in ask_result.content
     assert out_buf.getvalue().strip() == "已处理非交互提问"
 
     # 2. TUI TurnRunner 中止挂起提问不死锁 + 异常脱敏

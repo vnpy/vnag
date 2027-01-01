@@ -118,7 +118,7 @@ vnag gui
 
 ### 自定义您的 Agent
 
-VNAG 自带一个 Profile「全能助手」，作为图形界面、命令行、终端界面和 ACP 的默认配置，提供 17 个核心工具和技能系统。您可以创建自定义 Profile 来调整系统提示词、可用工具和模型参数。
+VNAG 自带一个 Profile「开发助手」，作为图形界面、命令行、终端界面和 ACP 的默认配置，提供 17 个核心工具和技能系统。您可以创建自定义 Profile 来调整系统提示词、可用工具和模型参数。
 
 **核心概念:**
 
@@ -246,7 +246,7 @@ VNAG 的 17 个内置工具覆盖文件与检索（`read`、`write`、`edit`、`
 
 前台命令超过等待时间后可以转为后台作业。用 `job_output` 继续读取新输出，用 `job_kill` 停止作业。每条输出流在前台回执中保留自己的尾部，超过内联上限时尝试保存到会话溢写目录。详见[工具参考](docs/source/production/18_reference.md)和示例 `examples/tool/run_local_tool.py`。
 
-`vnag tui` 和 `vnag acp` 还支持后台子代理任务。可以告诉全能助手“在后台审查配置，先返回任务编号”，然后继续当前对话。用 `/tasks` 查看任务列表，`/tasks <ID>` 查看结果，`/cancel <ID>` 请求取消。完成提示只显示状态，不会自动调用模型。
+`vnag tui` 和 `vnag acp` 还支持后台子代理任务。可以告诉开发助手“在后台审查配置，先返回任务编号”，然后继续当前对话。用 `/tasks` 查看任务列表，`/tasks <ID>` 查看结果，`/cancel <ID>` 请求取消。完成提示只显示状态，不会自动调用模型。
 
 Python 宿主可在构造 `AgentEngine` 时传入 `task_manager=TaskManager()`。后台派发仍使用 `delegate`，默认等待结果，指定 `background=true` 时立即返回任务编号。自定义 Profile 需要分别授权管理工具。详见[多 Agent 协作](docs/source/extend/10_multi_agent.md#跨轮后台委派)。
 

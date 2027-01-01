@@ -117,7 +117,7 @@ def test_cancel_pending_interactions_and_ignore_late_approval(tmp_path: Path) ->
 
     with closing(AgentEngine(gateway, gateway_name="Offline", home_dir=home, mcp_configs={})) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, path_policy=policy)
         approve = gate.create_approve_callback(agent)
@@ -181,7 +181,7 @@ def test_undeliverable_worker_events_release_both_waiters(tmp_path: Path, monkey
     gateway = Mock(spec=BaseGateway)
     with closing(AgentEngine(gateway, gateway_name="Offline", home_dir=home, mcp_configs={})) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, path_policy=PathPolicy(cwd=tmp_path, home_dir=home))
         app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=tmp_path, permission_mode="ask")
@@ -328,7 +328,7 @@ def test_tui_file_escalation_requires_explicit_one_time_confirmation(tmp_path: P
     decisions: Queue[bool] = Queue()
     with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline", home_dir=tmp_path / "home")) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, path_policy=PathPolicy(cwd=tmp_path))
         approve = gate.create_approve_callback(agent, escalation=True)

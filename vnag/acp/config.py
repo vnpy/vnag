@@ -21,8 +21,8 @@ from ..policy import (
     PermissionMode as PermissionMode,
 )
 from ..profile import (
-    agentic_profile,
     build_system_prompt,
+    coding_profile,
     is_dynamic_prompt_profile,
     mark_dynamic_profile,
     resolve_session_prompt,
@@ -39,7 +39,7 @@ PROFILE_CONFIG_ID: Final[str] = "profile"
 PROJECT_INSTRUCTIONS_CONFIG_ID: Final[str] = "project_instructions"
 
 DEFAULT_REASONING_VALUE: Final[str] = "default"  # 未指定推理强度档位时的哨兵值
-DEFAULT_PROFILE_NAME: Final[str] = agentic_profile.name
+DEFAULT_PROFILE_NAME: Final[str] = coding_profile.name
 
 # T3 Code ACP 探测与 UI 兼容上限
 MAX_CATALOG_MODELS: Final[int] = 256  # 单次返回的模型选项最大数量
@@ -121,7 +121,7 @@ def derive_session_profile(
     if not allow_ask_user:
         effective_tools = [name for name in effective_tools if name != "ask_user"]
 
-    # 仅对原本启用工具的 Profile 挂载会话 MCP，保持 `聊天助手(tools=[])` 零工具安全边界
+    # 仅对原本启用工具的 Profile 挂载会话 MCP，保持空工具自定义配置的零工具安全边界
     if base_profile.tools and mcp_tool_names:
         for tool_name in mcp_tool_names:
             if tool_name not in effective_tools:
@@ -253,15 +253,17 @@ def apply_project_instructions_option(agent: TaskAgent, value: str) -> None:
 
 
 def resolve_profile(engine: AgentEngine, preferred_name: str = "") -> Profile:
-    """优先使用显式指定的 Profile，其次选择全能助手，最后回退到首个可用 Profile。"""
-    if preferred_name:
-        found: Profile | None = engine.get_profile(preferred_name)
+    """解析 ACP 默认 Profile：显式指定名称不存在时报错，未指定时使用默认开发助手。"""
+    if name := preferred_name.strip():
+        found: Profile | None = engine.get_profile(name)
         if found is not None:
             return found
+        available: str = ", ".join(p.name for p in engine.get_all_profiles())
+        raise AcpRpcError(INVALID_PARAMS, f"未找到 Profile [{name}]（可用: {available}）")
 
-    default_agentic: Profile | None = engine.get_profile(DEFAULT_PROFILE_NAME)
-    if default_agentic is not None:
-        return default_agentic
+    default_profile: Profile | None = engine.get_profile(DEFAULT_PROFILE_NAME)
+    if default_profile is not None:
+        return default_profile
 
     profiles: list[Profile] = engine.get_all_profiles()
     if not profiles:

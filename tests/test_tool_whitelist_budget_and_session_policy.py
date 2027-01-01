@@ -28,7 +28,7 @@ from vnag.compaction import (
     resolve_summary_budget,
 )
 from vnag.constant import FinishReason, Role
-from vnag.engine import AgentEngine, default_profile
+from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway, build_tool_call
 from vnag.catalog import get_model_info
 from vnag.gateways.openai_gateway import OpenaiGateway
@@ -166,7 +166,8 @@ def test_profile_tool_whitelist_enforced_in_stream_and_direct_execute(
         encoding="utf-8",
     )
 
-    # 1. default_profile (tools=[], use_skills=False) 严拒一切工具调用，绝不进审批或执行
+    # 1. 空工具 Profile (tools=[], use_skills=False) 严拒一切工具调用，绝不进审批或执行
+    empty_profile = Profile(name="纯对话", prompt="仅纯文本回答。", tools=[])
     gw_default = _ScriptedGateway(
         streams=[
             [
@@ -188,7 +189,7 @@ def test_profile_tool_whitelist_enforced_in_stream_and_direct_execute(
     for t in (allowed_a, allowed_b, blocked_secret):
         engine_default.register_tool(t)
 
-    agent_default = engine_default.create_agent(default_profile, save=False, approve=_approve)
+    agent_default = engine_default.create_agent(empty_profile, save=False, approve=_approve)
     agent_default.set_model("mock")
     try:
         assert agent_default.invoke("尝试调用工具").content == "纯文本完成"
@@ -352,10 +353,10 @@ def test_anthropic_gateway_missing_or_nonpositive_max_tokens_fails_loudly(
             gw._build_create_params(bad_req, stream=True)
     assert sdk_calls == []
 
-    # TaskAgent 使用 default_profile(max_tokens=None) 通过统一预算解析自动向 AnthropicGateway 传合法 max_tokens
+    # TaskAgent 使用无 max_tokens 覆盖的 Profile 通过统一预算解析自动向 AnthropicGateway 传合法 max_tokens
     engine = AgentEngine(gw, home_dir=tmp_path / "home")
     engine.init()
-    agent = engine.create_agent(default_profile, save=False)
+    agent = engine.create_agent(Profile(name="纯对话", prompt="纯对话", tools=[]), save=False)
     try:
         agent.set_model("claude-sonnet-4-6")
         assert agent.invoke("你好").content == "默认预算成功"
@@ -1441,7 +1442,7 @@ def test_complementary_model_info_merge_anthropic_max_tokens_and_zero_network_no
     )
     eng_net = AgentEngine(gw_net, home_dir=tmp_path / "net_home")
     eng_net.init()
-    agent_net = eng_net.create_agent(default_profile, save=False)
+    agent_net = eng_net.create_agent(Profile(name="纯对话", prompt="纯对话", tools=[]), save=False)
     agent_net.set_model("unlisted-m")
     try:
         assert agent_net.invoke("普通提问").content == "普通回复"

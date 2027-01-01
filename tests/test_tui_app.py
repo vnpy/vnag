@@ -486,9 +486,11 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
             assert app.agent.parent_id == orig_id
 
             # 设置无效档位后切 Profile，验证保留网关与模型但丢弃无效档位
+            custom_chat = Profile(name="纯对话", prompt="自定义纯对话", tools=[])
+            engine.add_profile(custom_chat)
             app.agent.set_reasoning_effort("ultra")
-            await app._dispatch_user_input("/profile 聊天助手")
-            assert app.agent.profile.name == "聊天助手"
+            await app._dispatch_user_input("/profile 纯对话")
+            assert app.agent.profile.name == "纯对话"
             assert app.agent.gateway_name == "AltGW"
             assert app.agent.model == "alt-pro"
             assert app.agent.session.reasoning_effort is None
@@ -500,7 +502,19 @@ def test_tui_app_streaming_cards_toggles_composer_and_slash_commands(
             assert len(app.query(ToolCard)) == 0
 
             await app._dispatch_user_input("/new")
-            assert app.agent.id != orig_id
+            new_agent = app.agent
+            assert new_agent.id != orig_id
+            assert "`ask_user`" in new_agent.messages[0].content
+            assert "ask_user" in {s.name for s in new_agent._get_tool_schemas()}
+            await app._dispatch_user_input("/fork 新建分叉")
+            forked_new = app.agent
+            assert forked_new.parent_id == new_agent.id
+            assert new_agent.ask_handler is None
+            await app._dispatch_user_input(f"/sessions {orig_id}")
+            assert forked_new.ask_handler is None
+
+        assert new_agent.ask_handler is None
+        assert forked_new.ask_handler is None
 
     try:
         asyncio.run(_scenario())
@@ -765,7 +779,7 @@ def test_tui_window_restores_todos_counts_full_export_and_fork(tmp_path: Path) -
         arguments={"todos": [{"content": "恢复旧待办", "status": "in_progress"}]},
     )
     session = Session(
-        id="stored", profile="聊天助手", name="已压缩历史", cwd=str(workspace),
+        id="stored", profile="开发助手", name="已压缩历史", cwd=str(workspace),
         summary="历史摘要", offset=5,
         messages=[
             Message(role=Role.SYSTEM, content="原始提示"),
@@ -861,6 +875,10 @@ def test_tui_background_teardown_respects_engine_ownership(
         return idle
 
     def run_app(app: tui_app.VnagApp) -> None:
+        if owns_engine:
+            assert "`ask_user`" in app.agent.messages[0].content
+            assert "ask_user" in {s.name for s in app.agent._get_tool_schemas()}
+
         async def scenario() -> None:
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
@@ -954,7 +972,7 @@ def test_tui_app_approve_cancel_isolation_ask_result_and_retry_attachments(tmp_p
     engine.init()
 
     async def _scenario() -> None:
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True, path_policy=policy)
         agent.set_model("fake-model-a")
@@ -1502,7 +1520,7 @@ def test_tui_p33_banner_status_todo_activity_shortcuts_args_and_image_attachment
     engine.init()
 
     async def _scenario() -> None:
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True, gateway_name="P33GW", path_policy=policy)
         agent.set_model("fake-model-a")
@@ -1894,7 +1912,7 @@ def test_tui_permission_auto_edits_get_skill_and_deny_always_gate(tmp_path: Path
     engine_no_policy = AgentEngine(_TuiFakeGateway(), home_dir=tmp_path / "home_no_policy")
     engine_no_policy.init()
     try:
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         worker = AgentTool(engine, profile, "mock-model", name="worker")
         engine.register_tool(worker)
@@ -2173,7 +2191,7 @@ def test_tui_busy_command_preserves_draft_and_quit_waits_for_stream(
     gateway = _BlockingGateway()
 
     async def scenario(engine: AgentEngine) -> None:
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True, path_policy=policy)
         agent.set_model("fake-model-a")
@@ -2252,7 +2270,7 @@ def test_tui_history_search_deduplicates_but_restores_multiline_text(tmp_path: P
     previous = "首行 " + "长文本" * 80 + "\n唯一检索标记"
 
     async def scenario(engine: AgentEngine) -> None:
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, path_policy=policy)
         history = PromptHistory(home)
@@ -2311,7 +2329,7 @@ def test_tui_gateway_and_model_changes_recheck_persisted_reasoning(tmp_path: Pat
     )
 
     async def scenario(engine: AgentEngine) -> None:
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True, path_policy=policy)
         agent.set_model("shared")
@@ -2360,7 +2378,7 @@ def test_tui_gateway_and_model_changes_recheck_persisted_reasoning(tmp_path: Pat
 def _pilot_agent(
     engine: AgentEngine, policy: PathPolicy, name: str, profile: Profile | None = None,
 ) -> TaskAgent:
-    profile = profile or engine.get_profile("聊天助手")
+    profile = profile or engine.get_profile("开发助手")
     assert profile is not None
     agent = engine.create_agent(profile, save=True, path_policy=policy)
     agent.session.cwd = str(policy.cwd)
@@ -2853,7 +2871,7 @@ def test_pending_project_preserves_draft_until_explicit_resend(tmp_path: Path, d
     gateway = _TuiFakeGateway()
     with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile
         agent = engine.create_agent(profile, save=True)
         agent.set_model("fake-model-a")
@@ -2949,7 +2967,7 @@ def test_tui_history_replay_restores_diff_stats_and_expands_failed_tool_card(tmp
     ]
     session = Session(
         id="replay-tool-cards",
-        profile="聊天助手",
+        profile="开发助手",
         name="历史工具卡测试",
         cwd=str(workspace),
         messages=[
@@ -3027,7 +3045,7 @@ def test_tui_reload_updates_welcome_skills(tmp_path: Path) -> None:
     engine.init()
 
     async def scenario() -> None:
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, path_policy=policy)
         app = VnagApp(engine=engine, agent=agent, home_dir=home, cwd=workspace)
@@ -3082,7 +3100,7 @@ def test_tui_user_skill_candidates_typed_selected_conflict_and_closed(tmp_path: 
     engine.init()
 
     async def scenario() -> None:
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None and profile.use_skills
         agent = engine.create_agent(profile, save=True, gateway_name="SkillGW", path_policy=policy)
         agent.set_model("fake-model-a")
@@ -3154,8 +3172,9 @@ def test_tui_user_skill_candidates_typed_selected_conflict_and_closed(tmp_path: 
             assert list(app._prompt_history.entries) == history
             assert "HELP_SKILL_BODY" not in _widget_texts(app)
 
-        closed_profile = engine.get_profile("聊天助手")
-        assert closed_profile is not None and not closed_profile.use_skills
+        closed_profile = Profile(name="纯对话", prompt="自定义纯对话", tools=[], use_skills=False)
+        engine.add_profile(closed_profile)
+        assert not closed_profile.use_skills
         closed_agent = engine.create_agent(closed_profile, save=True, gateway_name="SkillGW", path_policy=policy)
         closed_agent.set_model("fake-model-a")
         closed_app = VnagApp(engine=engine, agent=closed_agent, home_dir=home, cwd=workspace)
@@ -3201,7 +3220,7 @@ def test_tui_user_skill_busy_keeps_draft(tmp_path: Path) -> None:
     engine.init()
 
     async def busy_scenario() -> None:
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True, gateway_name="BusyGW", path_policy=policy)
         agent.set_model("fake-model-a")
@@ -3258,7 +3277,7 @@ def test_tui_user_skill_pending_project_keeps_draft(tmp_path: Path) -> None:
     policy = PathPolicy(cwd=tmp_path, home_dir=home)
     with closing(WindowEngine(gateway, home_dir=home, path_policy=policy, mcp_configs={})) as engine:
         engine.init()
-        profile = engine.get_profile("全能助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True)
         agent.set_model("fake-model-a")

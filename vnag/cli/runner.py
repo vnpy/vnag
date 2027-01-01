@@ -15,7 +15,7 @@ from ..agent import TaskAgent
 from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
-from ..interaction import AskPayload
+from ..interaction import use_ask_handler
 from ..object import Message, Profile, ProjectSource, ToolCall, ToolError, Usage
 from ..policy import (
     PathPolicy,
@@ -83,11 +83,6 @@ class HeadlessResult:
             "warnings": self.warnings,
             "error": self.error,
         }
-
-
-def _reject_headless_ask(_payload: AskPayload) -> str:
-    """无头模式下拒绝 ask_user 交互提问，避免阻塞等待用户输入。"""
-    raise ToolError("ask_user 在无头/非交互模式下不可用，无法等待用户输入")
 
 
 def create_headless_approve(
@@ -232,7 +227,8 @@ def run_headless_agent(  # noqa: C901
     def _worker() -> None:
         nonlocal error_message, has_streamed_text
         try:
-            with redirect_stdout(err_stream):
+            # 工作线程不继承调用线程的 ContextVar，单独屏蔽进程级与会话级交互处理器。
+            with redirect_stdout(err_stream), use_ask_handler(None):
                 for delta in agent.stream(prompt, user_input=True):
                     if delta.thinking:
                         thinking_parts.append(delta.thinking)
@@ -385,7 +381,7 @@ def run_headless_cli(
 
     policy = PathPolicy(cwd=resolved_cwd, home_dir=resolved_home)
     engine: AgentEngine | None = None
-    with _isolated_stdout_channel(stdout, err_stream) as pure_stdout:
+    with _isolated_stdout_channel(stdout, err_stream) as pure_stdout, use_ask_handler(None):
         try:
             engine, primary_gateway = bootstrap_engine(
                 home_dir=resolved_home,
@@ -414,7 +410,7 @@ def run_headless_cli(
                 # 恢复的会话默认启用保存。先应用 --no-save，再处理可能写入历史的覆盖项。
                 agent.save = save
                 agent.approve = approve_fn
-                agent.ask_handler = _reject_headless_ask
+                agent.ask_handler = None
                 _check_project_resume(agent, project_instructions)
                 selected_model = model
             else:
@@ -422,6 +418,7 @@ def run_headless_cli(
                     engine,
                     home_dir=resolved_home,
                     explicit_profile=profile,
+                    on_warning=lambda msg: _write_stderr(err_stream, msg),
                 )
                 selected_model = resolve_initial_model(
                     engine,
@@ -436,7 +433,7 @@ def run_headless_cli(
                     save=False,
                     gateway_name=primary_gateway,
                     approve=approve_fn,
-                    ask_handler=_reject_headless_ask,
+                    ask_handler=None,
                     path_policy=policy,
                 )
                 agent.session.cwd = str(resolved_cwd)

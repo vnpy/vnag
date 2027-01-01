@@ -198,7 +198,7 @@ def test_session_json_import_and_export_require_explicit_actions(tmp_path: Path)
     source = legacy_dir / "old.json"
     original = Session(
         id="old",
-        profile="聊天助手",
+        profile="开发助手",
         name="旧会话",
         messages=[
             Message(role=Role.SYSTEM, content="原始提示"),
@@ -249,7 +249,7 @@ def test_session_json_import_and_export_require_explicit_actions(tmp_path: Path)
 
 
 def test_session_import_checks_parents_boundaries_and_tool_pairs_before_writing(tmp_path: Path) -> None:
-    parent = Session(id="parent", profile="聊天助手", name="原件", messages=[Message(role=Role.SYSTEM)])
+    parent = Session(id="parent", profile="开发助手", name="原件", messages=[Message(role=Role.SYSTEM)])
     child = parent.model_copy(update={"id": "child", "parent_id": parent.id})
     source = tmp_path / "session.json"
     call = Message(role=Role.ASSISTANT, tool_calls=[ToolCall(id="pending", name="read", arguments={})])
@@ -300,7 +300,7 @@ def test_session_schema_does_not_upgrade_a_reader_or_overwrite_a_newer_database(
 def test_session_pages_use_exclusive_cursor_and_never_recycle_removed_tail(tmp_path: Path) -> None:
     with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True)
         for text in ("首次", "撤回"):
@@ -326,7 +326,7 @@ def test_session_pages_use_exclusive_cursor_and_never_recycle_removed_tail(tmp_p
 def test_session_save_only_changes_edited_rows_and_new_tail(tmp_path: Path) -> None:
     with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True)
         agent.invoke("以前的输入")
@@ -346,7 +346,7 @@ def test_session_save_only_changes_edited_rows_and_new_tail(tmp_path: Path) -> N
 def test_deleted_session_reimport_rejects_old_writer(tmp_path: Path) -> None:
     with closing(AgentEngine(_ScriptGateway(), home_dir=tmp_path)) as engine:
         engine.init()
-        profile = engine.get_profile("聊天助手")
+        profile = engine.get_profile("开发助手")
         assert profile is not None
         agent = engine.create_agent(profile, save=True)
         snapshot = tmp_path / "copy.json"
@@ -363,7 +363,7 @@ def test_delete_last_session_removes_metadata_and_messages(tmp_path: Path) -> No
     home_dir = tmp_path / "vnag_home"
     engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     try:
         agent = engine.create_agent(profile, save=True)
@@ -392,7 +392,7 @@ def test_generate_title_strips_ascii_and_chinese_quotes(tmp_path: Path) -> None:
 
     engine = AgentEngine(_ScriptGateway(_handler), home_dir=tmp_path / "home")
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent: TaskAgent = engine.create_agent(profile, save=False)
     try:
@@ -588,7 +588,7 @@ def test_session_save_and_delete_failures_keep_committed_state(tmp_path: Path) -
     database = home_dir / "sessions.db"
     engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
 
     try:
@@ -648,7 +648,7 @@ def test_save_and_delete_race_cannot_resurrect_a_session(tmp_path: Path, monkeyp
     home_dir = tmp_path / "delete_race_home"
     engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent = engine.create_agent(profile, save=True)
 
@@ -710,7 +710,7 @@ def test_stale_sessions_cannot_overwrite_or_resurrect_other_writers(tmp_path: Pa
     home_dir = tmp_path / "revision_home"
     engine1 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine1.init()
-    profile = engine1.get_profile("聊天助手")
+    profile = engine1.get_profile("开发助手")
     assert profile is not None
     agent = engine1.create_agent(profile, save=True)
     engine2 = AgentEngine(_ScriptGateway(), home_dir=home_dir)
@@ -792,7 +792,7 @@ def test_register_false_with_save_true_does_not_leak_second_instance(
     home_dir: Path = tmp_path / "ephemeral_save_home"
     engine = AgentEngine(_ScriptGateway(), home_dir=home_dir)
     engine.init()
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
 
     def _ask(payload: AskPayload) -> str:

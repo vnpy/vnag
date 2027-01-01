@@ -1,6 +1,6 @@
 # 第 18 章：参考手册、0.9 → 1.0 迁移指南与 FAQ
 
-本章是查阅用的参考资料。下面 5 张表（网关、内置工具、事件、告警码，以及第 8 章的权限矩阵）由 Harness 仓库的文档一致性测试逐行与源码核对：网关表对照 `vnag.gateways.get_gateway_names()`，工具表对照 `vnag.profile.AGENTIC_TOOLS` 与各工具的并发标记，事件表与告警码表对照 `vnag/constant.py`，源码一改、表格没跟上，测试就会失败。
+本章是查阅用的参考资料。下面 5 张表（网关、内置工具、事件、告警码，以及第 8 章的权限矩阵）由 Harness 仓库的文档一致性测试逐行与源码核对：网关表对照 `vnag.gateways.get_gateway_names()`，工具表对照 `vnag.profile.CODING_TOOLS` 与各工具的并发标记，事件表与告警码表对照 `vnag/constant.py`，源码一改、表格没跟上，测试就会失败。
 
 ```{toctree}
 :maxdepth: 1
@@ -33,7 +33,7 @@
 
 ## 内置工具
 
-`AGENTIC_TOOLS` 是内置 Profile“全能助手”的工具白名单。`vnag/tools/` 中的 17 个内置工具里，15 个显式构造 `LocalTool` 或其子类，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。模型收到工具名、说明和参数表。Linux 与 macOS 注册 `bash`，Windows 注册 `pwsh`，两者只启用其一。
+`CODING_TOOLS` 是唯一内置 Profile“开发助手”的工具白名单。`vnag/tools/` 中的 17 个内置工具里，15 个显式构造 `LocalTool` 或其子类，子代理入口 `delegate` 和模型发现工具 `list_models` 使用 `@tool` 装饰器。模型收到工具名、说明和参数表。Linux 与 macOS 注册 `bash`，Windows 注册 `pwsh`，两者只启用其一。
 
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -51,13 +51,13 @@
 | `web_search` | `vnag/tools/web_tools.py` | 是 | 无 | 联网搜索，提供方在 `tool_search.json` 配置 |
 | `web_fetch` | `vnag/tools/web_tools.py` | 是 | 无 | 经 Jina Reader 抓取网页并转为 Markdown |
 | `write_todos` | `vnag/tools/todo_tools.py` | 否 | 无 | 提交完整清单，去除首尾空白后内容不能重复，即使状态不同也会拒绝。传 `[]` 清空 |
-| `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问。未配置处理器、问题为空或选项不合法时，工具返回 `is_error=True` |
+| `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问。仅在绑定 `ask_handler` 时暴露给模型；无处理器时的幻觉调用、空问题或非法选项均返回 `is_error=True` |
 | `delegate` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 是 | 继承父会话 | 自由咨询可并发，固定角色按实际目标串行执行 |
 | `list_models` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
 
 表中的并发标记描述前台执行。`delegate` 选中固定角色时沿用角色的串行声明。配置 `TaskManager` 后，顶层会话可以传 `background=true` 提交独立任务，同一工作区的后台写任务互斥。
 
-后台委派的 `task_*` 管理工具仅在启用 `TaskManager` 的引擎中注册。TUI 和 ACP 默认启用，内置全能助手自动获得这三项工具。自定义 Profile 仍按名称分别授权，子代理不能使用。三者仅接受本会话的任务编号，返回 JSON 状态和可用的结果。详见[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。
+后台委派的 `task_*` 管理工具仅在启用 `TaskManager` 的引擎中注册。TUI 和 ACP 默认启用，内置开发助手自动获得这三项工具。自定义 Profile 仍按名称分别授权，子代理不能使用。三者仅接受本会话的任务编号，返回 JSON 状态和可用的结果。详见[跨轮后台委派](../extend/10_multi_agent.md#跨轮后台委派)。
 
 - `task_status(task_id)` 立即查询任务状态。
 - `task_wait(task_id, timeout=30)` 等待最多 60 秒，超时后任务继续运行。

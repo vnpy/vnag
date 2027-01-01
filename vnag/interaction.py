@@ -100,3 +100,18 @@ def get_ask_handler() -> AskHandler | None:
     if active is not _UNSET:
         return active  # type: ignore[return-value]  # _UNSET 哨兵已排除，其余仅为 AskHandler | None
     return _ask_handler
+
+
+def is_ask_handler_disabled() -> bool:
+    """判断当前调用上下文是否通过 use_ask_handler(None) 显式禁用了交互提问。"""
+    return _active_ask_handler.get() is None
+
+
+@contextmanager
+def declare_ask_handler() -> Iterator[None]:
+    """声明新建会话将在随后绑定交互处理器（仅用于首条系统提示词生成，退出即恢复）。"""
+    def _unready(_payload: AskPayload) -> str:
+        raise RuntimeError("交互处理器尚未完成绑定")
+
+    with use_ask_handler(_unready):
+        yield

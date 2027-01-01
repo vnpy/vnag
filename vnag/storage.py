@@ -19,7 +19,6 @@ from .compaction import validate_fork_prefix
 from .constant import WINDOWS_RESERVED_NAMES
 from .gateway import sanitize_diagnostic
 from .object import Message, Profile, Session, SessionMeta
-from .profile import LEGACY_PROFILES
 
 _ILLEGAL_NAME_CHARS: Final[frozenset[str]] = frozenset('<>:"/\\|?*')  # 跨平台禁用的文件名非法字符集
 
@@ -144,7 +143,7 @@ class SessionStore:
         except ValueError as exc:
             self._report(key, revision, exc)
             return None
-        return meta if meta.profile in self.profiles or meta.profile in LEGACY_PROFILES else None
+        return meta if meta.profile in self.profiles else None
 
     def entries(self, key: str | None = None) -> list[tuple[SessionMeta, int]]:
         """按最近更新时间列出可恢复的会话，列表不查询消息表。"""
@@ -294,7 +293,7 @@ class SessionStore:
             raise ValueError(f"会话格式无效: {format_load_error(exc)}") from None
 
         validate_profile_name(session.id)
-        if session.profile not in self.profiles and session.profile not in LEGACY_PROFILES:
+        if session.profile not in self.profiles:
             raise ValueError(f"缺少会话配置 [{session.profile}]")
         if session.parent_id and (session.parent_id == session.id or not self.version(session.parent_id)):
             raise ValueError("请先导入有效的父会话")

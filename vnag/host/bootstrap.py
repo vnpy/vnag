@@ -21,7 +21,7 @@ from ..policy import (
     PermissionMode as PermissionMode,
     is_same_directory,
 )
-from ..profile import agentic_profile
+from ..profile import coding_profile
 from ..skill import SkillManager
 from ..utility import get_default_home_dir, load_json, save_json
 from ..window import WindowEngine
@@ -30,7 +30,7 @@ from .proxy import ProxyError, prepare_gateway_proxy
 EXIT_USAGE: Final[int] = 2
 
 CLI_SETTING_FILENAME: Final[str] = "cli_setting.json"
-DEFAULT_CLI_PROFILE_NAME: Final[str] = agentic_profile.name
+DEFAULT_CLI_PROFILE_NAME: Final[str] = coding_profile.name
 
 
 def resolve_home_dir_arg(raw_home_dir: str = "") -> Path:
@@ -179,26 +179,27 @@ def resolve_initial_profile(
     home_dir: Path,
     explicit_profile: str = "",
     default_name: str = DEFAULT_CLI_PROFILE_NAME,
+    on_warning: Callable[[str], None] | None = None,
 ) -> Profile:
     """按 显式参数 > cli_setting > 默认预设 > 首个可用 Profile 解析初始配置。"""
-    candidates: list[str] = []
-    if explicit_profile.strip():
-        candidates.append(explicit_profile.strip())
-    else:
-        saved_profile: str = get_cli_value("profile_name", home_dir=home_dir).strip()
-        if saved_profile:
-            candidates.append(saved_profile)
-        candidates.append(default_name)
-
-    for name in candidates:
-        profile: Profile | None = engine.get_profile(name)
-        if profile is not None:
-            return profile
-
-    if explicit_profile.strip():
+    if explicit_name := explicit_profile.strip():
+        if (found := engine.get_profile(explicit_name)) is not None:
+            return found
         available: str = ", ".join(p.name for p in engine.get_all_profiles())
-        raise ValueError(f"未找到 Profile [{explicit_profile.strip()}]（可用: {available}）")
+        raise ValueError(f"未找到 Profile [{explicit_name}]（可用: {available}）")
 
+    saved_profile: str = get_cli_value("profile_name", home_dir=home_dir).strip()
+    if saved_profile:
+        if (found := engine.get_profile(saved_profile)) is not None:
+            return found
+        if on_warning is not None:
+            on_warning(
+                f"已保存的默认 Profile [{saved_profile}] 不存在，已回退到 [{default_name}]；"
+                "如需保留原权限，请创建同名自定义 Profile。"
+            )
+
+    if (default_profile := engine.get_profile(default_name)) is not None:
+        return default_profile
     return engine.get_all_profiles()[0]
 
 

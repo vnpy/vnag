@@ -8,8 +8,7 @@ from ...object import ToolSchema
 from ...profile import (
     BUILTIN_PROFILE_NAMES,
     BUILTIN_PROFILES,
-    LEGACY_PROFILES,
-    agentic_profile,
+    coding_profile,
     is_builtin_profile,
 )
 from ..qt import QtCore, QtGui, QtWidgets
@@ -32,7 +31,7 @@ from .tree import group_mcp_tool_schemas, sort_local_tool_schemas
 
 # 内置智能体预设卡片简介（不改动核心 Profile 模型字段）
 _BUILTIN_PROFILE_DESCRIPTIONS: Final[dict[str, str]] = {
-    "全能助手": "可读写工作区文件、执行本地命令、联网检索、使用技能和调用子代理。",
+    "开发助手": "可读写工作区文件、执行本地命令、查看图片、联网检索、使用技能和调用子代理。",
 }
 
 
@@ -439,7 +438,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
         )
         default_profile_name: str = load_selected_profile()
         if default_profile_name not in self.profiles:
-            default_profile_name = agentic_profile.name
+            default_profile_name = coding_profile.name
         card_size: QtCore.QSize = self.profile_list.card_size()
 
         for profile in ordered_profiles:
@@ -747,7 +746,7 @@ class ProfileSettingsPage(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "错误", "内置智能体配置不能删除！")
             return
 
-        if profile_name not in BUILTIN_PROFILE_NAMES and profile_name not in LEGACY_PROFILES:
+        if profile_name not in BUILTIN_PROFILE_NAMES:
             dependent_agents: list[str] = [
                 meta.name for meta in self.engine.list_session_metas() if meta.profile == profile_name
             ]

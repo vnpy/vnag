@@ -23,8 +23,8 @@ from .object import (
 )
 from .policy import PathPolicy, get_active_path_policy, use_path_policy, validate_path_policy
 from .profile import (
-    BUILTIN_PROFILES, LEGACY_DELEGATION_TOOLS, LEGACY_PROFILES,
-    agentic_profile, background_profile, default_profile as default_profile, is_builtin_profile,
+    BUILTIN_PROFILES, LEGACY_DELEGATION_TOOLS,
+    background_profile, coding_profile, is_builtin_profile,
 )
 from .shell import ShellJobs
 from .skill import SkillManager
@@ -94,7 +94,7 @@ class AgentEngine:
 
         self._builtin_profiles: dict[str, Profile] = {profile.name: profile for profile in BUILTIN_PROFILES}
         if task_manager is not None:
-            self._builtin_profiles[agentic_profile.name] = background_profile
+            self._builtin_profiles[coding_profile.name] = background_profile
         self._profiles: dict[str, Profile] = {}
         self._agents: dict[str, TaskAgent] = {}
         self._models_by_gateway: dict[str, list[ModelInfo]] = {}
@@ -315,6 +315,11 @@ class AgentEngine:
         local = self.get_local_tool(name)
         return local is not None and local.requires_history
 
+    def tool_requires_ask_handler(self, name: str) -> bool:
+        """检查本地工具是否依赖交互提问处理器。"""
+        local = self.get_local_tool(name)
+        return local is not None and local.requires_ask_handler
+
     def is_tool_concurrency_safe(self, tool_name: str) -> bool:
         """判断本地工具是否允许并发执行，固定角色始终独占一个执行组。"""
         local = self.get_local_tool(tool_name)
@@ -361,8 +366,8 @@ class AgentEngine:
         return True
 
     def get_profile(self, name: str) -> Profile | None:
-        """按名称获取智能体配置，未被用户覆盖的旧名称仍按原权限解析。"""
-        return self._profiles.get(name) or LEGACY_PROFILES.get(name)
+        """按名称获取智能体配置。"""
+        return self._profiles.get(name)
 
     def get_all_profiles(self) -> list[Profile]:
         """获取全部已加载智能体配置列表。"""

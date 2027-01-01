@@ -51,7 +51,7 @@ class _OfflineGateway(BaseGateway):
 
 
 def _create_session(engine: WindowEngine, project: Path, name: str) -> TaskAgent:
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent = engine.create_agent(profile, save=True, path_policy=PathPolicy(project, home_dir=engine.home_dir))
     agent.session.cwd = str(project)
@@ -156,11 +156,11 @@ def test_unavailable_workspace_shows_read_only_history_and_guards_pages(
             assert "归档回复 [54]" in text.toPlainText()
 
             # 已打开的归档页不能混用后续修订的分页正文。
-            with closing(WindowEngine(_OfflineGateway(), home_dir=home, mcp_configs={})) as external:
-                external.init()
-                updated = external.get_agent(missing_id)
-                assert updated is not None
-                updated.rename("外部更新归档")
+            loaded = engine.session_store.load(missing_id)
+            assert loaded is not None
+            revised, revision = loaded
+            revised.name = "外部更新归档"
+            engine.session_store.save(revised, revision=revision)
 
             older.click()
             assert "请重新加载" in text.toPlainText()

@@ -50,7 +50,7 @@
 
 ### `ask_user` 没有弹出提问？
 
-`ask_user` 需要宿主提供 `ask_handler`。TUI、GUI 与支持表单的 ACP 客户端都已接好；无头 CLI 没有人可以回答，会以错误结果返回；自己写宿主时请在 `create_agent(..., ask_handler=...)` 传入回调（第 8 章）。
+`ask_user` 需要宿主提供 `ask_handler`。TUI、GUI 与支持表单的 ACP 客户端都已接好；无头 CLI 与未绑定处理器的会话会自动隐藏 `ask_user`（若模型仍强行调用则以授权错误返回）；自己写宿主时请在 `create_agent(..., ask_handler=...)` 传入回调（第 8 章）。
 
 ### 可以让 GUI 和 CLI 同时打开同一个会话吗？
 

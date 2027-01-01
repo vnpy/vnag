@@ -11,6 +11,7 @@ from .. import __version__
 from ..agent import Profile, TaskAgent
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
+from ..interaction import declare_ask_handler
 from ..object import SessionMeta
 from ..policy import PathPolicy
 from ..profile import BUILTIN_PROFILES
@@ -610,7 +611,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         policy: PathPolicy = PathPolicy(project_dir, home_dir=self.engine.home_dir)
-        agent: TaskAgent = self.engine.create_agent(profile, save=True, path_policy=policy)
+        with declare_ask_handler():
+            agent: TaskAgent = self.engine.create_agent(profile, save=True, path_policy=policy)
         if not agent.session.cwd:
             agent.session.cwd = str(project_dir)
             agent.save_session()

@@ -51,7 +51,7 @@ vnag acp --permission-mode auto_edits     # 或 vnag-acp
 | :--- | :--- | :--- |
 | `--home-dir` | `~/.vnag` | 运行目录，不受工作区 `.vnag/` 影响 |
 | `--gateway`、`--model` | 按 `cli_setting.json` 与已配置网关解析 | 默认网关与模型 |
-| `--profile` | 全能助手 | 默认 Profile |
+| `--profile` | 开发助手 | 默认 Profile |
 | `--permission-mode` | `auto_edits` | 四档权限之一，客户端可在会话中切换 |
 | `--enable-image` | 关闭 | 允许客户端在提示中内联图片（需模型支持多模态） |
 

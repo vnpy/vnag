@@ -268,7 +268,7 @@ def test_engine_stream_routing_and_legacy_session_json_compat(tmp_path: Path) ->
     # 模拟不含 gateway_name 字段的旧版 session JSON
     legacy_payload: dict[str, Any] = {
         "id": "legacy_20250101_000000",
-        "profile": "聊天助手",
+        "profile": "开发助手",
         "name": "旧会话",
         "model": "claude-sonnet-4-6",
         "messages": [

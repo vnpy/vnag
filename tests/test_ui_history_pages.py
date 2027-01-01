@@ -43,7 +43,7 @@ def _add_round(agent: TaskAgent, number: int) -> None:
 
 
 def _seed(engine: WindowEngine) -> WindowAgent:
-    profile = engine.get_profile("聊天助手")
+    profile = engine.get_profile("开发助手")
     assert profile is not None
     agent = engine.create_agent(profile, save=True)
     agent.set_model("fixture-model")

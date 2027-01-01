@@ -32,6 +32,7 @@ from ..host.bootstrap import (
 )
 from ..compaction import resolve_model_info
 from ..engine import AgentEngine
+from ..interaction import declare_ask_handler
 from ..object import Attachment, ModelInfo, Profile
 from ..policy import PathPolicy
 from ..host.proxy import ProxyError
@@ -1465,6 +1466,7 @@ def run_tui(
                     engine,
                     home_dir=resolved_home,
                     explicit_profile=profile,
+                    on_warning=startup_warnings.append,
                 )
                 model = resolve_initial_model(
                     engine,
@@ -1474,12 +1476,13 @@ def run_tui(
                     primary_gateway=primary_gateway,
                 )
                 # 覆盖参数校验通过前不落盘，避免非法档位留下空会话并抢占后续续接。
-                agent = engine.create_agent(
-                    selected_profile,
-                    save=False,
-                    gateway_name=primary_gateway,
-                    path_policy=policy,
-                )
+                with declare_ask_handler():
+                    agent = engine.create_agent(
+                        selected_profile,
+                        save=False,
+                        gateway_name=primary_gateway,
+                        path_policy=policy,
+                    )
 
             configure_project_instructions(agent, project_instructions)
             apply_agent_overrides(

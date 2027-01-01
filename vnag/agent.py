@@ -35,7 +35,8 @@ from .constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason, Role, Warni
 from .gateway import sanitize_diagnostic
 from .instructions import ProjectInstructions
 from .interaction import (
-    AskHandler, active_dispatching_call, active_tool_context, get_cancel_check, use_ask_handler,
+    AskHandler, ToolContext, active_dispatching_call, active_tool_context, get_ask_handler,
+    get_cancel_check, is_ask_handler_disabled, use_ask_handler,
 )
 from .local import LocalTool, is_async_callable
 from .object import (
@@ -45,7 +46,6 @@ from .object import (
 from .policy import PathPolicy, get_active_path_policy, validate_path_policy
 from .profile import (
     build_runtime_context,
-    default_profile as default_profile,
     extract_runtime_cwd,
     is_dynamic_prompt_profile, resolve_session_prompt, sync_runtime_context,
 )
@@ -1259,6 +1259,7 @@ class TaskAgent:
         system_content: str = resolve_session_prompt(
             self.profile,
             session_cwd,
+            tools=self._effective_profile_tools(),
             sandbox_mode=sandbox_mode,
             additional_writable_roots=writable_roots,
         )
@@ -1873,16 +1874,8 @@ class TaskAgent:
             else tuple(dict.fromkeys(schema.name for schema in self._get_tool_schemas()))
         )
         context = active_tool_context.get()
-
-        def permitted(name: str) -> bool:
-            # 本轮目录只限制上限，宿主仍可在审批期间撤销授权。
-            if context and context.permits and not context.permits(name):
-                return False
-
-            return self.profile.use_skills if name == SkillManager.TOOL_NAME else name in self.profile.tools
-
         name = tool_call.name
-        protocol_error = name not in allowed or not permitted(name)
+        protocol_error = name not in allowed or not self._is_tool_permitted(name, context)
         if not protocol_error and self.engine.has_tool(name):
             return None, False
 
@@ -1890,11 +1883,20 @@ class TaskAgent:
         reason = f"工具 [{sanitize_diagnostic(name, max_len=MAX_TOOL_NAME_HINT_CHARS)}] {detail}"
         live = tuple(dict.fromkeys(
             DELEGATE_TOOL_NAME if isinstance(self.engine.get_local_tool(item), AgentTool) else item
-            for item in allowed if permitted(item) and self.engine.has_tool(item)
+            for item in allowed if self._is_tool_permitted(item, context) and self.engine.has_tool(item)
         ))
         return ToolResult(
             id=tool_call.id, name=name, content=_format_tool_denied_message(reason, live), is_error=True,
         ), protocol_error
+
+    def _is_tool_permitted(self, name: str, context: ToolContext | None) -> bool:
+        """检查单个工具在当前轮次授权边界与宿主能力下是否允许执行。"""
+        # 本轮目录只限制上限，宿主仍可在审批期间撤销授权。
+        if context and context.permits and not context.permits(name):
+            return False
+        if name == SkillManager.TOOL_NAME:
+            return self.profile.use_skills
+        return name in self.profile.tools and self._is_tool_enabled(name)
 
     def _execute_tool(
         self, tool_call: ToolCall, *, allowed_tools: tuple[str, ...] | None = None,
@@ -1911,10 +1913,12 @@ class TaskAgent:
             scope = nullcontext if context else tool_scope(
                 self, self._path_policy, cancel_event or self._cancel_event, allowed_tools,
             )
-            with (
-                scope(), use_spill_dir(self.get_spill_dir()),
-                use_ask_handler(self.ask_handler) if self.ask_handler is not None else nullcontext(),
-            ):
+            ask_scope = (
+                use_ask_handler(self.ask_handler)
+                if self.ask_handler is not None and not is_ask_handler_disabled()
+                else nullcontext()
+            )
+            with scope(), use_spill_dir(self.get_spill_dir()), ask_scope:
                 # 旧工作线程只能检查捕获的信号，不能调用 abort_stream() 中止新轮次。
                 if (cancelled := get_cancel_check()) is not None and cancelled():
                     return ToolResult(
@@ -1931,13 +1935,27 @@ class TaskAgent:
         finally:
             active_dispatching_call.reset(token)
 
+    def _has_ask_handler(self) -> bool:
+        """判断当前会话或调用上下文是否可用交互提问处理器。"""
+        if is_ask_handler_disabled():
+            return False
+        return self.ask_handler is not None or get_ask_handler() is not None
+
+    def _is_tool_enabled(self, name: str) -> bool:
+        """过滤当前会话缺少前置能力的内置工具（如无保存历史回查、无交互处理器提问）。"""
+        if not self.save and self.engine.tool_requires_history(name):
+            return False
+        return self._has_ask_handler() or not self.engine.tool_requires_ask_handler(name)
+
+    def _effective_profile_tools(self) -> list[str]:
+        """返回经当前会话前置能力过滤后的授权工具列表。"""
+        return [name for name in self.profile.tools if self._is_tool_enabled(name)]
+
     def _get_tool_schemas(self) -> list[ToolSchema]:
-        """查询当前 profile 声明的工具 Schema 列表（启用技能时追加去重后的 get_skill）。"""
+        """查询当前会话可用的工具 Schema 列表（过滤缺少前置能力的工具，启用技能时追加去重后的 get_skill）。"""
         if is_task_notice(self.id):
             return []
-        schemas: list[ToolSchema] = self.engine.get_tool_schemas(self.profile.tools)
-        if not self.save:
-            schemas = [item for item in schemas if not self.engine.tool_requires_history(item.name)]
+        schemas: list[ToolSchema] = self.engine.get_tool_schemas(self._effective_profile_tools())
 
         if self.profile.use_skills:
             known: dict[str, str] = (

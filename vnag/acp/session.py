@@ -8,7 +8,7 @@
 
 import base64
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from functools import partial
 import hashlib
 import ntpath
@@ -26,7 +26,7 @@ from ..compaction import CONTEXT_UPDATE_PREFIX, is_context_update_message, is_in
 from ..constant import FATAL_WARNING_CODES, AttachmentKind, DeltaEvent, FinishReason, Role, WarningCode
 from ..engine import AgentEngine
 from ..gateway import sanitize_diagnostic
-from ..interaction import AskPayload, get_cancel_check
+from ..interaction import AskPayload, declare_ask_handler, get_cancel_check
 from ..mcp import McpManager
 from ..object import Attachment, Message, ModelInfo, Profile, ToolCall, ToolError, Usage
 from ..policy import (
@@ -287,13 +287,15 @@ class AcpSession:
                 plan_mode=False,
             )
             # 首次实际对话前不创建会话数据库。
-            agent: TaskAgent = session_engine.create_agent(
-                effective_profile,
-                save=False,
-                gateway_name=gateway_name,
-                path_policy=policy,
-                register=True,
-            )
+            ask_scope = declare_ask_handler() if supports_elicitation_form else nullcontext()
+            with ask_scope:
+                agent: TaskAgent = session_engine.create_agent(
+                    effective_profile,
+                    save=False,
+                    gateway_name=gateway_name,
+                    path_policy=policy,
+                    register=True,
+                )
             agent.session.cwd = str(cwd)
             if model_name:
                 agent.set_model(model_name)

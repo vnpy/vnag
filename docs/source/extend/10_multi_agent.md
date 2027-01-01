@@ -147,7 +147,7 @@ python examples/agent/run_multi_model_subagent.py --offline --show-progress
 
 ### 在 TUI 和 ACP 中使用
 
-`vnag tui`、交互式 `vnag cli` 和 `vnag acp` 默认开启后台任务。对全能助手说“请在后台检查配置，先告诉我任务编号”。模型仍通过 `delegate` 发起委派，只有传入 `background=true` 才会立即取得编号。之后可以继续与主会话对话。
+`vnag tui`、交互式 `vnag cli` 和 `vnag acp` 默认开启后台任务。对开发助手说“请在后台检查配置，先告诉我任务编号”。模型仍通过 `delegate` 发起委派，只有传入 `background=true` 才会立即取得编号。之后可以继续与主会话对话。
 
 | 本地命令 | 作用 |
 |---|---|
@@ -163,7 +163,7 @@ python examples/agent/run_multi_model_subagent.py --offline --show-progress
 
 在 Python 宿主中从 `vnag.engine` 导入 `TaskManager`，通过 `AgentEngine(..., task_manager=manager)` 启用后台委派。任务状态保存在本进程中。每个调度器可配置 1 到 8 个工作线程，按发起会话隔离状态与结果。启用后，根会话可以用 `delegate(task="审查配置", background=True)` 发起自由咨询，或用 `delegate(task="更新配置", agent="agent_editor", background=True)` 调用已授权的固定角色。工具立即返回含 `task_id` 和 `status` 的 JSON，当前工具调用按原 ID 闭合。主会话可以继续受理新输入。
 
-宿主可用 `manager.list_tasks(session_id)` 获取当前快照，按会话 ID 和任务编号调用 `manager.status()`、`manager.cancel()` 和 `manager.wait()`。启用调度器后，`engine.get_profile("全能助手")` 返回的内置预设包含 `task_status`、`task_cancel` 和 `task_wait`。自定义 Profile（包括同名磁盘配置）仍需逐项授权。任务状态包括 `running`、`cancelling`、`completed`、`failed` 和 `cancelled`。等候超时时返回当时的任务状态，任务继续运行。等待上限为 60 秒，传入 0 可立即取得状态。父轮在受理前中止时，调度器会拒绝本次提交。受理后，单独中止前台轮不会取消后台任务。
+宿主可用 `manager.list_tasks(session_id)` 获取当前快照，按会话 ID 和任务编号调用 `manager.status()`、`manager.cancel()` 和 `manager.wait()`。启用调度器后，`engine.get_profile("开发助手")` 返回的内置预设包含 `task_status`、`task_cancel` 和 `task_wait`。自定义 Profile（包括同名磁盘配置）仍需逐项授权。任务状态包括 `running`、`cancelling`、`completed`、`failed` 和 `cancelled`。等候超时时返回当时的任务状态，任务继续运行。等待上限为 60 秒，传入 0 可立即取得状态。父轮在受理前中止时，调度器会拒绝本次提交。受理后，单独中止前台轮不会取消后台任务。
 
 `TaskManager(on_complete=handler)` 接收各会话的任务终态。卸载会话会停止后续投递，已经进入的回调仍可能完成。也可以调用 `unsubscribe = manager.subscribe(session_id, handler)` 订阅单个会话，离开时调用 `unsubscribe()`。两个通道可并存。同步回调在工作线程中接收 `TaskReport`，应迅速将通知入队。`target` 标识执行角色或网关和模型。退订时已经发出的通知仍可能抵达，界面显示前应核对当前会话绑定。
 

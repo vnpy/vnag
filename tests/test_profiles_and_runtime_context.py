@@ -19,24 +19,22 @@ from vnag.gateway import BaseGateway
 from vnag.object import Delta, ModelInfo, Profile, Request, Response, ToolCall, ToolSchema, Usage
 from vnag.policy import PathPolicy, use_path_policy
 from vnag.profile import (
-    AGENTIC_SYSTEM_PROMPT,
-    AGENTIC_TOOLS,
+    ASK_USER_TOOL,
     BUILTIN_PROFILE_NAMES,
     BUILTIN_PROFILES,
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,
+    CODING_TOOLS,
     CORE_SYSTEM_PROMPT,
     IMAGE_READ_TOOL,
     SHELL_TOOL,
-    agentic_profile,
-    build_agentic_profile,
+    WEB_TOOLS,
     build_coding_profile,
     build_coding_prompt,
     build_runtime_context,
     build_system_prompt,
     build_tool_contracts,
     coding_profile,
-    default_profile,
     is_builtin_profile,
     is_dynamic_prompt_profile,
     resolve_session_prompt,
@@ -45,7 +43,7 @@ from vnag.profile import (
 from vnag.spill import spill_tool_output
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
-_EXPECTED_AGENTIC_TOOLS: tuple[str, ...] = (
+_EXPECTED_CODING_TOOLS: tuple[str, ...] = (
     SHELL_TOOL,
     "read",
     "write",
@@ -64,7 +62,7 @@ _EXPECTED_AGENTIC_TOOLS: tuple[str, ...] = (
     "delegate",
     "list_models",
 )
-_ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_AGENTIC_TOOLS, "get_skill")
+_ALL_KNOWN_TOOL_NAMES: tuple[str, ...] = (*_EXPECTED_CODING_TOOLS, "get_skill")
 
 
 def _mentions_tool(text: str, name: str) -> bool:
@@ -114,12 +112,10 @@ class _MockGateway(BaseGateway):
 def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     tmp_path: Path,
 ) -> None:
-    assert AGENTIC_TOOLS == _EXPECTED_AGENTIC_TOOLS
-    assert [p.name for p in BUILTIN_PROFILES] == ["全能助手"]
-    assert BUILTIN_PROFILE_NAMES == frozenset({"全能助手"})
-    assert is_builtin_profile(default_profile) is False
-    assert is_builtin_profile(coding_profile) is False
-    assert is_builtin_profile(agentic_profile) is True
+    assert CODING_TOOLS == _EXPECTED_CODING_TOOLS
+    assert [p.name for p in BUILTIN_PROFILES] == ["开发助手"]
+    assert BUILTIN_PROFILE_NAMES == frozenset({"开发助手"})
+    assert is_builtin_profile(coding_profile) is True
     assert is_builtin_profile(None) is False
 
     # 私有动态标记绝不泄露进 model_dump / JSON，JSON 重载后为 False
@@ -130,23 +126,23 @@ def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     assert is_dynamic_prompt_profile(reloaded_from_json) is False
     assert is_builtin_profile(reloaded_from_json) is False
 
-    # 1. 空隔离目录初始化只注册全能助手，零写盘，且内置对象禁止直接删除
+    # 1. 空隔离目录初始化只注册唯一内置「开发助手」，零写盘，且内置对象禁止直接删除
     home_empty: Path = tmp_path / "home_empty"
     engine_empty = AgentEngine(_MockGateway(), home_dir=home_empty)
     engine_empty.init()
     assert not home_empty.exists()
-    assert [p.name for p in engine_empty.get_all_profiles()] == ["全能助手"]
-    assert engine_empty.delete_profile("聊天助手") is False
+    assert [p.name for p in engine_empty.get_all_profiles()] == ["开发助手"]
+    assert engine_empty.get_profile("聊天助手") is None
+    assert engine_empty.get_profile("全能助手") is None
     assert engine_empty.delete_profile("开发助手") is False
-    assert engine_empty.delete_profile("全能助手") is False
     assert engine_empty.get_profile("开发助手") is coding_profile
-    assert agentic_profile.use_skills
-    assert agentic_profile.tools == list(_EXPECTED_AGENTIC_TOOLS)
-    custom = Profile(name="全能助手", prompt="仅对话", tools=[])
+    assert coding_profile.use_skills is True
+    assert coding_profile.tools == list(_EXPECTED_CODING_TOOLS)
+    custom = Profile(name="开发助手", prompt="仅对话", tools=[])
     assert engine_empty.update_profile(custom)
     assert engine_empty.get_all_profiles() == [custom]
     assert engine_empty.delete_profile(custom.name)
-    assert engine_empty.get_profile(custom.name) is agentic_profile
+    assert engine_empty.get_profile(custom.name) is coding_profile
     engine_empty.close()
 
     # 2. 磁盘同名自定义覆盖：优先加载、不篡改 prompt、允许编辑保存，删除覆盖后原位恢复内置预设
@@ -191,45 +187,100 @@ def test_builtin_profiles_disk_override_edit_and_delete_restores_builtin(
     assert engine_override.get_profile("开发助手") is edited
     assert "更新后的用户定制提示词。" in (profile_dir / "开发助手.json").read_text(encoding="utf-8")
 
-    # 删除磁盘覆盖后自动恢复旧名称的兼容查找，且磁盘文件被删除
+    # 删除磁盘覆盖后自动恢复唯一内置预设，且磁盘文件被删除
     assert engine_override.delete_profile("开发助手") is True
     assert not (profile_dir / "开发助手.json").exists()
-    assert [p.name for p in engine_override.get_all_profiles()] == ["全能助手"]
+    assert [p.name for p in engine_override.get_all_profiles()] == ["开发助手"]
     assert engine_override.get_profile("开发助手") is coding_profile
-    # 旧名称没有对应的磁盘配置，无法再次删除
     assert engine_override.delete_profile("开发助手") is False
     engine_override.close()
 
 
-@pytest.mark.parametrize("legacy", [default_profile, coding_profile])
-def test_legacy_session_restores_original_tools_without_listing_profile(tmp_path: Path, legacy: Profile) -> None:
-    engine = AgentEngine(_MockGateway(), home_dir=tmp_path)
-    engine.init()
-    try:
-        session_id = engine.create_agent(legacy, save=True).id
-    finally:
-        engine.close()
+def test_ask_user_visibility_and_removed_legacy_session_isolation(tmp_path: Path) -> None:
+    from vnag.interaction import get_ask_handler, set_ask_handler, use_ask_handler
+    from vnag.object import Message, Session
 
-    restored = AgentEngine(_MockGateway(), home_dir=tmp_path)
-    restored.init()
-    try:
-        assert restored.get_all_profiles() == [agentic_profile]
-        assert [meta.id for meta in restored.list_session_metas()] == [session_id]
-        agent = restored.get_agent(session_id)
-        assert agent is not None
-        assert agent.profile is legacy
-        assert agent.profile.tools == ([] if legacy is default_profile else list(CODING_CORE_TOOLS))
-        assert not agent.profile.use_skills
+    ws: Path = (tmp_path / "ws_ask").resolve()
+    home: Path = tmp_path / "home_ask"
+    ws.mkdir()
 
-        custom = Profile(name=legacy.name, prompt="自定义", tools=["read"])
-        assert restored.add_profile(custom)
-        assert restored.get_profile(legacy.name) is custom
-        assert restored.get_all_profiles() == [agentic_profile, custom]
-        assert restored.delete_profile(legacy.name)
-        assert restored.get_profile(legacy.name) is legacy
-        assert [meta.id for meta in restored.list_session_metas()] == [session_id]
+    gw = _MockGateway(
+        streams=[
+            [
+                Delta(
+                    id="h1",
+                    tool_calls=[ToolCall(id="call-ask", name=ASK_USER_TOOL, arguments={"question": "继续吗？"})],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            ],
+            [Delta(id="h2", content="无交互完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="i1", content="交互完成", finish_reason=FinishReason.STOP)],
+            [Delta(id="d1", content="禁用上下文完成", finish_reason=FinishReason.STOP)],
+        ]
+    )
+    old_global = get_ask_handler()
+    set_ask_handler(None)
+    try:
+        engine = AgentEngine(gw, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
+        engine.init()
+        try:
+            # 1. 无 ask_handler 时隐藏 ask_user（Schema 与新建提示词），并拒绝幻觉调用
+            ag_headless = engine.create_agent(coding_profile, save=False)
+            ag_headless.set_model("mock-model")
+            assert ag_headless.invoke("直接处理").content == "无交互完成"
+            assert ASK_USER_TOOL not in {s.name for s in gw.requests[0].tool_schemas}
+            assert _mentioned_known_tools(gw.requests[0].messages[0].content) == (
+                set(_EXPECTED_CODING_TOOLS) - {ASK_USER_TOOL}
+            )
+            ask_err = gw.requests[1].messages[-1].tool_results[0]
+            assert ask_err.is_error is True and "未被当前会话授权" in ask_err.content
+
+            # 2. 创建时传入可调用（含假值语义对象）的 ask_handler 时同时暴露 Schema 与提示词；use_ask_handler(None) 可显式屏蔽
+            class _FalsyAskHandler:
+                def __bool__(self) -> bool:
+                    return False
+
+                def __call__(self, payload: Any) -> str:
+                    return str(payload.question)
+
+            ag_interactive = engine.create_agent(coding_profile, save=False, ask_handler=_FalsyAskHandler())
+            ag_interactive.set_model("mock-model")
+            assert ag_interactive.invoke("交互任务").content == "交互完成"
+            assert ASK_USER_TOOL in {s.name for s in gw.requests[2].tool_schemas}
+            assert _mentioned_known_tools(gw.requests[2].messages[0].content) == set(_EXPECTED_CODING_TOOLS)
+
+            with use_ask_handler(None):
+                assert ag_interactive.invoke("无头屏蔽").content == "禁用上下文完成"
+            assert ASK_USER_TOOL not in {s.name for s in gw.requests[3].tool_schemas}
+
+            # 3. 已移除旧预设名称的历史会话不回退到开发助手；仅在显式注册同名自定义 Profile 后按其权限恢复
+            legacy = Session(
+                id="legacy-chat",
+                profile="聊天助手",
+                name="旧会话",
+                messages=[Message(role=Role.SYSTEM, content="旧提示"), Message(role=Role.USER, content="hi")],
+            )
+            engine.session_store.save(legacy)
+            legacy_json = tmp_path / "legacy-chat.json"
+            legacy_json.write_text(
+                legacy.model_copy(update={"id": "legacy-import"}).model_dump_json(),
+                encoding="utf-8",
+            )
+            assert "legacy-chat" not in {m.id for m in engine.list_session_metas()}
+            assert engine.get_agent("legacy-chat") is None
+            with pytest.raises(ValueError, match=r"缺少会话配置 \[聊天助手\]"):
+                engine.import_session(legacy_json)
+
+            custom_chat = Profile(name="聊天助手", prompt="自定义纯对话", tools=[])
+            engine.add_profile(custom_chat)
+            assert "legacy-chat" in {m.id for m in engine.list_session_metas()}
+            restored = engine.get_agent("legacy-chat")
+            assert restored is not None and restored.profile == custom_chat and restored._get_tool_schemas() == []
+            assert engine.import_session(legacy_json) is True
+        finally:
+            engine.close()
     finally:
-        restored.close()
+        set_ask_handler(old_global)
 
 
 @pytest.mark.parametrize("version", ["", "bad", "0" * 64, None])
@@ -323,7 +374,7 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
     assert build_system_prompt(["custom_ext"], include_runtime_context=False) == CORE_SYSTEM_PROMPT
     assert _mentioned_known_tools(CORE_SYSTEM_PROMPT) == set()
 
-    for single in _EXPECTED_AGENTIC_TOOLS:
+    for single in _EXPECTED_CODING_TOOLS:
         prompt_text: str = build_system_prompt([single], include_runtime_context=False)
         assert _mentioned_known_tools(prompt_text) == {single}
 
@@ -338,7 +389,7 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
         ("delegate", "list_models"),
         CODING_CORE_TOOLS,
         (*CODING_CORE_TOOLS, IMAGE_READ_TOOL),
-        _EXPECTED_AGENTIC_TOOLS,
+        _EXPECTED_CODING_TOOLS,
     ]
     for subset in subsets:
         prompt_text = build_system_prompt(subset, include_runtime_context=False)
@@ -347,41 +398,42 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
 
     assert "cat" in CODING_SYSTEM_PROMPT and "find" in CODING_SYSTEM_PROMPT and "rg" in CODING_SYSTEM_PROMPT
     assert "安全策略" in CODING_SYSTEM_PROMPT
-    assert "不可信" in AGENTIC_SYSTEM_PROMPT and "提示注入" in AGENTIC_SYSTEM_PROMPT
-    assert "并行" in AGENTIC_SYSTEM_PROMPT
-    assert AGENTIC_SYSTEM_PROMPT.startswith(CODING_SYSTEM_PROMPT)
+    assert "不可信" in CODING_SYSTEM_PROMPT and "提示注入" in CODING_SYSTEM_PROMPT
+    assert "并行" in CODING_SYSTEM_PROMPT
 
-    for text in (CODING_SYSTEM_PROMPT, AGENTIC_SYSTEM_PROMPT):
-        lowered: str = text.lower()
-        for banned in ("deepseek", "dsh", "wave ", "phase ", "stage ", "p1.5", "terminal-bench", "harbor"):
-            assert banned not in lowered
+    lowered: str = CODING_SYSTEM_PROMPT.lower()
+    for banned in ("deepseek", "dsh", "wave ", "phase ", "stage ", "p1.5", "terminal-bench", "harbor"):
+        assert banned not in lowered
 
     ws: Path = (tmp_path / "proj").resolve()
     ws.mkdir()
-    ap = build_agentic_profile(ws)
-    assert ap.name == "agentic"
-    assert ap.tools == list(_EXPECTED_AGENTIC_TOOLS)
+    ap = build_coding_profile(ws)
+    assert ap.name == "coding"
+    assert ap.tools == list(_EXPECTED_CODING_TOOLS)
     assert ap.use_skills is True
     assert ap.max_iterations == 200
     assert ap.compaction_ratio == 0.8
     assert str(ws) in ap.prompt
-    assert ap.prompt.startswith(AGENTIC_SYSTEM_PROMPT)
+    assert ap.prompt.startswith(CODING_SYSTEM_PROMPT)
     assert is_dynamic_prompt_profile(ap) is True
 
     with pytest.raises(ValueError, match="name"):
-        build_agentic_profile(ws, name="   ")
+        build_coding_profile(ws, name="   ")
     for bad_iters in (0, -2, True, 2.5):
         with pytest.raises(ValueError, match="max_iterations"):
-            build_agentic_profile(
+            build_coding_profile(
                 ws,
                 max_iterations=bad_iters,  # type: ignore[arg-type]  # 故意传入非法类型以验证入参校验
             )
 
     vision_p = build_coding_profile(ws, include_image_read=True)
-    assert _mentioned_known_tools(vision_p.prompt) == set(CODING_CORE_TOOLS)
-    no_vision_p = build_coding_profile(ws, include_image_read=False)
+    assert _mentioned_known_tools(vision_p.prompt) == set(_EXPECTED_CODING_TOOLS)
+    no_vision_p = build_coding_profile(ws, include_image_read=False, allow_web=False)
     assert IMAGE_READ_TOOL not in no_vision_p.tools
-    assert _mentioned_known_tools(no_vision_p.prompt) == set(CODING_CORE_TOOLS) - {IMAGE_READ_TOOL}
+    assert all(w not in no_vision_p.tools for w in WEB_TOOLS)
+    assert _mentioned_known_tools(no_vision_p.prompt) == (
+        set(_EXPECTED_CODING_TOOLS) - {IMAGE_READ_TOOL, *WEB_TOOLS}
+    )
     assert build_coding_prompt(ws, tools=("read",), include_runtime_context=False) == build_system_prompt(
         ("read",), include_runtime_context=False
     )
@@ -422,10 +474,10 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
             ag.close()
 
     req_n, req_c, req_m = gw_copy.requests
-    assert {s.name for s in req_n.tool_schemas} == {"read"}
+    assert {s.name for s in req_n.tool_schemas if s.name != "get_skill"} == {"read"}
     assert _mentioned_known_tools(req_n.messages[0].content) == {"read"}
-    assert req_c.messages[0].content == "显式覆写提示"
-    assert req_m.messages[0].content == "直接赋值覆写提示"
+    assert req_c.messages[0].content.startswith("显式覆写提示")
+    assert req_m.messages[0].content.startswith("直接赋值覆写提示")
 
     # 达到默认深度时，请求目录和动态提示词同时隐藏 delegate。
     gw_depth = _MockGateway(
@@ -469,7 +521,7 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
     )
     eng_depth = AgentEngine(gw_depth, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
     eng_depth.init()
-    parent_factory = eng_depth.create_agent(build_agentic_profile(ws), save=False)
+    parent_factory = eng_depth.create_agent(build_coding_profile(ws), save=False)
     parent_factory.set_model("mock-model")
     try:
         assert parent_factory.invoke("递归只读委托").content == "顶层汇总"
@@ -503,11 +555,12 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
                 Delta(
                     id="w1",
                     tool_calls=[
+                        ToolCall(id="tc-ask-child", name=ASK_USER_TOOL, arguments={"question": "不应触发父提问"}),
                         ToolCall(
                             id="tc-r2",
                             name="delegate",
                             arguments={"task": "只读孙任务"},
-                        )
+                        ),
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
@@ -519,9 +572,14 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
     )
     eng_wr = AgentEngine(gw_wr, home_dir=home, path_policy=PathPolicy(cwd=ws, home_dir=home))
     eng_wr.init()
-    worker = AgentTool(eng_wr, agentic_profile, "mock-model", name="worker")
+    worker = AgentTool(eng_wr, coding_profile, "mock-model", name="worker")
     eng_wr.register_tool(worker)
-    parent_wr = eng_wr.create_agent(Profile(name="主助手", prompt="系统", tools=[worker.name]), save=False)
+    parent_ask_called: list[str] = []
+    parent_wr = eng_wr.create_agent(
+        Profile(name="主助手", prompt="系统", tools=[worker.name]),
+        save=False,
+        ask_handler=lambda payload: parent_ask_called.append(payload.question) or "父答复",
+    )
     parent_wr.set_model("mock-model")
     try:
         assert parent_wr.invoke("先写后只读").content == "父完成"
@@ -529,7 +587,10 @@ def test_dynamic_marker_model_copy_and_nested_consult_tool_sync(
         parent_wr.close()
 
     req_w1, req_r2 = gw_wr.requests[1], gw_wr.requests[2]
-    assert _mentioned_known_tools(req_w1.messages[0].content) == set(_EXPECTED_AGENTIC_TOOLS)
+    assert parent_ask_called == []
+    assert ASK_USER_TOOL not in {s.name for s in req_w1.tool_schemas}
+    assert _mentioned_known_tools(req_w1.messages[0].content) == set(_EXPECTED_CODING_TOOLS) - {ASK_USER_TOOL}
+    assert gw_wr.requests[3].messages[-1].tool_results[0].is_error is True
     r2_schemas: set[str] = {s.name for s in req_r2.tool_schemas if s.name != "get_skill"}
     assert _mentioned_known_tools(req_r2.messages[0].content) == r2_schemas
     assert r2_schemas.isdisjoint({SHELL_TOOL, "job_kill", "write", "edit", "apply_patch", "write_todos", "ask_user"})
@@ -569,7 +630,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
     eng_ctx = AgentEngine(gw_ctx, home_dir=home)
     eng_ctx.init()
     with use_path_policy(PathPolicy(cwd=ws_ctx, home_dir=home)):
-        ag_ctx = eng_ctx.create_agent(agentic_profile, save=False)
+        ag_ctx = eng_ctx.create_agent(coding_profile, save=False)
         ag_ctx.set_model("mock-model")
         try:
             assert f"- cwd: {ws_ctx}" in ag_ctx.messages[0].content
@@ -583,7 +644,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
     eng1 = AgentEngine(gw1, home_dir=home)
     eng1.init()
     parent = eng1.create_agent(
-        agentic_profile,
+        coding_profile,
         save=True,
         path_policy=PathPolicy(cwd=ws_a, home_dir=home),
     )
@@ -635,7 +696,7 @@ def test_cross_workspace_fork_cold_load_and_policy_precedence(
     eng_hist = AgentEngine(_MockGateway(), home_dir=home)
     eng_hist.init()
     active = eng_hist.create_agent(
-        agentic_profile,
+        coding_profile,
         save=True,
         path_policy=PathPolicy(cwd=ws_a, home_dir=home),
     )
@@ -730,7 +791,9 @@ def test_runtime_context_discloses_sandbox_policy_and_extra_writable_roots(tmp_p
     sys_text = gw.requests[0].messages[0].content
     assert "- file_policy: workspace-write" in sys_text
     assert f"- additional_writable_roots: {extra}" in sys_text
-    assert {s.name for s in gw.requests[0].tool_schemas} == set(CODING_CORE_TOOLS)
+    assert {s.name for s in gw.requests[0].tool_schemas if s.name != "get_skill"} == (
+        set(_EXPECTED_CODING_TOOLS) - {ASK_USER_TOOL}
+    )
     assert IMAGE_READ_TOOL in {s.name for s in gw.requests[0].tool_schemas}
 
 
@@ -750,9 +813,8 @@ def test_zero_import_side_effects_and_late_cwd_binding(
     env["PYTHONPATH"] = str(_REPO_ROOT)
     probe: str = (
         "import json\n"
-        "from vnag.profile import coding_profile, agentic_profile\n"
-        "print(json.dumps({'coding_has_env': '运行环境:' in coding_profile.prompt, "
-        "'agentic_has_env': '运行环境:' in agentic_profile.prompt}))\n"
+        "from vnag.profile import coding_profile\n"
+        "print(json.dumps({'coding_has_env': '运行环境:' in coding_profile.prompt}))\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe],
@@ -763,7 +825,7 @@ def test_zero_import_side_effects_and_late_cwd_binding(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == {"coding_has_env": False, "agentic_has_env": False}
+    assert json.loads(proc.stdout) == {"coding_has_env": False}
     assert list(fake_home.iterdir()) == []
 
     # 无显式 PathPolicy 时在会话创建期读取当前 cwd，不固化 init 时旧目录
@@ -774,7 +836,8 @@ def test_zero_import_side_effects_and_late_cwd_binding(
     ag_late = engine_cwd.create_agent(coding_profile, save=False)
     try:
         assert f"- cwd: {work_b}" in ag_late.messages[0].content
-        assert resolve_session_prompt(default_profile, work_b) == default_profile.prompt
+        static_profile = Profile(name="静态", prompt="固定提示词", tools=[])
+        assert resolve_session_prompt(static_profile, work_b) == static_profile.prompt
     finally:
         ag_late.close()
 
@@ -792,16 +855,25 @@ def test_cli_initial_profile_and_reasoning_validation(
     engine = AgentEngine(_MockGateway(), home_dir=home_dir)
     engine.init()
     try:
-        # 未保存偏好时默认命中全能助手
+        # 未保存偏好时默认命中唯一内置开发助手
         default_profile_resolved = resolve_initial_profile(engine, home_dir=home_dir)
-        assert default_profile_resolved is agentic_profile
+        assert default_profile_resolved is coding_profile
+
+        custom_prof = Profile(name="自定义助手", prompt="自定义提示词", tools=["read"])
+        engine.add_profile(custom_prof)
 
         # 持久化偏好后自动按 cli_setting.json 解析
-        set_cli_value("profile_name", "开发助手", home_dir=home_dir)
-        assert resolve_initial_profile(engine, home_dir=home_dir) is coding_profile
+        set_cli_value("profile_name", "自定义助手", home_dir=home_dir)
+        assert resolve_initial_profile(engine, home_dir=home_dir) is custom_prof
+
+        # 持久化偏好失效时回退唯一内置开发助手并输出迁移告警
+        stale_warnings: list[str] = []
+        set_cli_value("profile_name", "聊天助手", home_dir=home_dir)
+        assert resolve_initial_profile(engine, home_dir=home_dir, on_warning=stale_warnings.append) is coding_profile
+        assert stale_warnings and "聊天助手" in stale_warnings[0]
 
         # 显式指定优先于已保存配置，不存在时显式报错
-        assert resolve_initial_profile(engine, home_dir=home_dir, explicit_profile="聊天助手").name == "聊天助手"
+        assert resolve_initial_profile(engine, home_dir=home_dir, explicit_profile="开发助手") is coding_profile
         with pytest.raises(ValueError, match="未找到 Profile"):
             resolve_initial_profile(engine, home_dir=home_dir, explicit_profile="不存在")
 
@@ -902,23 +974,13 @@ def test_gui_builtin_profile_order_protection_and_override_edit(
     combo = QtWidgets.QComboBox()
     model = QtGui.QStandardItemModel()
     combo.setModel(model)
-    MainWindow.update_profile_combo(SimpleNamespace(engine=engine, profile_combo=combo, profile_model=model))  # type: ignore[arg-type]  # 构造轻量对象验证排序逻辑
-    assert [combo.itemText(i) for i in range(combo.count())] == ["全能助手", "AAA自定义", "开发助手"]
+    dummy_window = SimpleNamespace(engine=engine, profile_combo=combo, profile_model=model)
+    MainWindow.update_profile_combo(dummy_window)  # type: ignore[arg-type]  # 构造轻量对象验证排序逻辑
+    assert [combo.itemText(i) for i in range(combo.count())] == ["开发助手", "AAA自定义"]
 
     dialog = ProfileDialog(engine)
     try:
-        # 唯一内置预设不可修改与删除
-        builtin_item = dialog.profile_list.item(0)
-        assert builtin_item.data(QtCore.Qt.ItemDataRole.UserRole) == "全能助手"
-        dialog.profile_list.setCurrentItem(builtin_item)
-        dialog.on_profile_selected(builtin_item)
-        dialog.prompt_text.setPlainText("试图覆盖")
-        dialog.save_profile()
-        assert "不能修改" in warnings[-1]
-        dialog.delete_profile()
-        assert "不能删除" in warnings[-1]
-
-        # 磁盘同名覆盖的 开发助手 允许编辑与删除，删除后恢复旧名兼容查找
+        # 磁盘同名覆盖的 开发助手 允许编辑与删除，删除后原位恢复唯一内置预设
         for i in range(dialog.profile_list.count()):
             item = dialog.profile_list.item(i)
             if item.data(QtCore.Qt.ItemDataRole.UserRole) == "开发助手":
@@ -931,6 +993,19 @@ def test_gui_builtin_profile_order_protection_and_override_edit(
         assert engine.get_profile("开发助手").prompt == "GUI 编辑后的覆盖提示"  # type: ignore[union-attr]  # 已在上行断言非空
         dialog.delete_profile()
         assert engine.get_profile("开发助手") is coding_profile
+
+        # 恢复后的唯一内置预设置顶且不可修改与删除
+        MainWindow.update_profile_combo(dummy_window)  # type: ignore[arg-type]  # 构造轻量对象验证排序逻辑
+        assert [combo.itemText(i) for i in range(combo.count())] == ["开发助手", "AAA自定义"]
+        builtin_item = dialog.profile_list.item(0)
+        assert builtin_item.data(QtCore.Qt.ItemDataRole.UserRole) == "开发助手"
+        dialog.profile_list.setCurrentItem(builtin_item)
+        dialog.on_profile_selected(builtin_item)
+        dialog.prompt_text.setPlainText("试图覆盖")
+        dialog.save_profile()
+        assert "不能修改" in warnings[-1]
+        dialog.delete_profile()
+        assert "不能删除" in warnings[-1]
     finally:
         dialog.close()
         combo.close()

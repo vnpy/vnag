@@ -41,14 +41,14 @@ GUI 在创建网关前绑定用户运行目录，与其他三个宿主共用网�
 
 ### 2. 创建或恢复会话
 
-`resolve_initial_profile()` 选 Profile（默认内置的“全能助手”），`resolve_resumed_agent()` 处理 `--resume`/`--continue`，`apply_agent_overrides()` 应用命令行指定的网关、模型和推理强度。显式指定了不存在的会话 ID 或模型不支持的推理档位时直接报错退出。
+`resolve_initial_profile()` 选 Profile（默认唯一内置的“开发助手”），`resolve_resumed_agent()` 处理 `--resume`/`--continue`，`apply_agent_overrides()` 应用命令行指定的网关、模型和推理强度。显式指定了不存在的会话 ID 或模型不支持的推理档位时直接报错退出。
 
 ### 3. 绑定回调
 
 | 回调 | 作用 | 无头 CLI | TUI | GUI | ACP |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `approve` | 工具审批（第 8 章） | `create_headless_approve()` | 弹出审批卡片 | 未安装 | 发送 `session/request_permission` |
-| `ask_handler` | `ask_user` 提问 | 拒绝并报错 | `InteractionGate` 模态框 | `AskDialogManager.create_handler()` | 发送 elicitation 请求 |
+| `ask_handler` | `ask_user` 提问 | 隐藏工具并拒绝幻觉调用 | `InteractionGate` 模态框 | `AskDialogManager.create_handler()` | 发送 elicitation 请求 |
 | `tracer` | `LogTracer` 子类，拿到完整 `ToolCall` / `ToolResult` | 默认 `LogTracer` | `TuiTurnTracer` | `StreamWorker` 内的追踪器 | `AcpTurnTracer` |
 | `on_subagent_progress` | 接收子任务状态与耗时 | 未安装 | 更新工具卡片 | 未安装 | 更新工具卡片 |
 

@@ -58,3 +58,4 @@ def _execute_ask_user(
 
 
 ask_user_tool: LocalTool = LocalTool(_execute_ask_user, name="ask_user", description=getdoc(ask_user) or "")
+ask_user_tool.requires_ask_handler = True

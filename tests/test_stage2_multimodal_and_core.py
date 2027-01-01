@@ -18,7 +18,7 @@ from PIL import GifImagePlugin, Image
 import pytest
 
 from vnag import image as _image
-from vnag.agent import AgentTool, TaskAgent, default_profile as agent_default_profile
+from vnag.agent import AgentTool, TaskAgent
 from vnag.compaction import (
     ATTACHMENT_ESTIMATE_TOKENS,
     PRUNE_ATTACHMENT_MARKER,
@@ -30,7 +30,7 @@ from vnag.compaction import (
     select_attachment_cutoff,
 )
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
-from vnag.engine import AgentEngine, default_profile
+from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.gateways import get_gateway_class
 from vnag.gateways.bailian_gateway import BailianGateway
@@ -61,9 +61,10 @@ from vnag.policy import PathAccessError, PathPolicy, get_active_path_policy, use
 from vnag.profile import (
     CODING_CORE_TOOLS,
     CODING_SYSTEM_PROMPT,
+    CODING_TOOLS,
     IMAGE_READ_TOOL,
     build_coding_profile,
-    default_profile as canonical_default_profile,
+    coding_profile,
 )
 from vnag.tools import file_tools
 
@@ -183,8 +184,6 @@ class _ScriptedGateway(BaseGateway):
 
 def test_agent_tool_registration_and_tool_directory_layout(tmp_path: Path) -> None:
     assert AgentTool.__module__ == "vnag.agent"
-    assert canonical_default_profile is default_profile
-    assert canonical_default_profile is agent_default_profile
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
     assert all(not name.startswith("agent_") for name in mgr.tools)
@@ -2023,7 +2022,7 @@ def test_coding_profile_include_image_read_option_preserves_default_core(
     ws: Path = (tmp_path / "ws").resolve()
     ws.mkdir()
 
-    default_before: dict[str, Any] = default_profile.model_dump()
+    coding_before: dict[str, Any] = coding_profile.model_dump()
     coding: Profile = build_coding_profile(ws)
     coding_with_image: Profile = build_coding_profile(ws, include_image_read=True)
     coding_without_image: Profile = build_coding_profile(ws, include_image_read=False)
@@ -2032,12 +2031,12 @@ def test_coding_profile_include_image_read_option_preserves_default_core(
     assert IMAGE_READ_TOOL == "read_image"
     assert IMAGE_READ_TOOL in CODING_CORE_TOOLS
 
-    assert coding.tools == list(CODING_CORE_TOOLS)
-    assert coding_with_image.tools == list(CODING_CORE_TOOLS)
-    assert coding_without_image.tools == [name for name in CODING_CORE_TOOLS if name != IMAGE_READ_TOOL]
+    assert coding.tools == list(CODING_TOOLS)
+    assert coding_with_image.tools == list(CODING_TOOLS)
+    assert coding_without_image.tools == [name for name in CODING_TOOLS if name != IMAGE_READ_TOOL]
     assert CODING_SYSTEM_PROMPT in coding_with_image.prompt
     assert IMAGE_READ_TOOL not in coding_without_image.prompt.split("运行环境:", 1)[0]
-    assert default_profile.model_dump() == default_before
+    assert coding_profile.model_dump() == coding_before
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")
     for tool_name in coding_with_image.tools:

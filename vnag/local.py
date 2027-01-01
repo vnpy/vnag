@@ -58,6 +58,7 @@ class LocalTool:
 
     # 仅向持久化会话提供回查工具。启用后整轮关闭正文日志，执行时仍需复核授权。
     requires_history: bool = False
+    requires_ask_handler: bool = False  # 仅在绑定交互提问处理器时向模型暴露
 
     def __init__(
         self,

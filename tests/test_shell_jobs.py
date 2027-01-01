@@ -15,7 +15,8 @@ from unittest.mock import Mock
 import pytest
 
 from vnag import sandbox, shell
-from vnag.engine import AgentEngine, agentic_profile
+from vnag.engine import AgentEngine
+from vnag.profile import coding_profile
 from vnag.gateways.openai_gateway import OpenaiGateway
 from vnag.interaction import ToolContext, use_tool_context
 from vnag.local import LocalTool
@@ -181,7 +182,7 @@ def test_registered_shell_schema_describes_runtime(shell_engine: AgentEngine) ->
 def test_registered_bash_formats_foreground_and_background_results(
     shell_engine: AgentEngine, policy: PathPolicy, command: str, foreground: str, background: str,
 ) -> None:
-    agent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    agent = shell_engine.create_agent(coding_profile, path_policy=policy)
     result = agent._execute_tool(ToolCall(id="foreground", name=SHELL_TOOL, arguments={"command": command}))
     assert not result.is_error and result.content == foreground
     assert shell_engine.shell_jobs.list_jobs(agent.task_owner) == "(no background jobs)"
@@ -217,7 +218,7 @@ def test_bash_same_or_weaker_mode_does_not_prompt(
         pytest.fail(f"不应打开审批: {call.id}")
 
     monkeypatch.setattr(shell, "wrap_command", record)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=PathPolicy(tmp_path, sandbox_mode=mode))
+    agent = shell_engine.create_agent(coding_profile, path_policy=PathPolicy(tmp_path, sandbox_mode=mode))
     agent.approve_file_escalation = unexpected_approval
     justifications = ["for test"] if request_mode and request_mode != mode else [None, "", " \t\n"]
     for justification in justifications:
@@ -243,7 +244,7 @@ def test_bash_blank_escalation_reason_is_rejected_before_approval(
         pytest.fail(f"不应打开审批: {call.id}")
 
     monkeypatch.setattr(shell, "wrap_command", unexpected_wrap)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=PathPolicy(tmp_path, sandbox_mode="read-only"))
+    agent = shell_engine.create_agent(coding_profile, path_policy=PathPolicy(tmp_path, sandbox_mode="read-only"))
     agent.approve_file_escalation = unexpected_approval
     result = agent._execute_tool(ToolCall(id="invalid-escalation", name=SHELL_TOOL, arguments={
         "command": "printf unexpected",
@@ -295,7 +296,7 @@ def test_bash_session_mode_and_approved_widening(
         return True
 
     monkeypatch.setattr(shell, "wrap_command", record)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=PathPolicy(tmp_path, sandbox_mode=session_mode))
+    agent = shell_engine.create_agent(coding_profile, path_policy=PathPolicy(tmp_path, sandbox_mode=session_mode))
     agent.approve_file_escalation = approve
     ordinary = ToolCall(id="ordinary", name=SHELL_TOOL, arguments={"command": "printf ok"})
     widened = ToolCall(id="widened", name=SHELL_TOOL, arguments={
@@ -335,7 +336,7 @@ def test_shell_cancelled_after_approval_does_not_publish_background(
         raise AssertionError("提权审批过程中已取消，不应启动命令")
 
     monkeypatch.setattr(shell, "_start_shell", unexpected_start)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=PathPolicy(tmp_path, sandbox_mode="read-only"))
+    agent = shell_engine.create_agent(coding_profile, path_policy=PathPolicy(tmp_path, sandbox_mode="read-only"))
     agent.approve_file_escalation = abort_and_approve
     result = agent._execute_tool(ToolCall(id="approved-after-cancel", name=SHELL_TOOL, arguments={
         "command": "echo unexpected", "run_in_background": True,
@@ -360,7 +361,7 @@ def test_shell_unexpected_approval_outcome_refuses_to_run(
         return cast(bool, "rogue")
 
     monkeypatch.setattr(shell, "wrap_command", unexpected_wrap)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=PathPolicy(tmp_path, sandbox_mode="read-only"))
+    agent = shell_engine.create_agent(coding_profile, path_policy=PathPolicy(tmp_path, sandbox_mode="read-only"))
     agent.approve_file_escalation = approve
     result = agent._execute_tool(ToolCall(id="unexpected-approval", name=SHELL_TOOL, arguments={
         "command": "echo unexpected",
@@ -731,7 +732,7 @@ def test_bash_dispatch_uses_each_session_environment_and_ignores_untrusted_field
     monkeypatch.setenv("DSH_UNMANAGED_TEST", "inherited")
     nested = policy.cwd / "nested"
     nested.mkdir()
-    parent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    parent = shell_engine.create_agent(coding_profile, path_policy=policy)
     child = shell_engine.fork_agent(
         parent.id, path_policy=PathPolicy(nested, sandbox_mode="danger-full-access"),
     )
@@ -813,7 +814,7 @@ def _wait_for_file(path: Path) -> None:
 def test_registered_bash_job_output_consumes_live_increments_and_kill_settles(
     shell_engine: AgentEngine, policy: PathPolicy, *, kill: bool,
 ) -> None:
-    agent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    agent = shell_engine.create_agent(coding_profile, path_policy=policy)
     command = (
         "printf 'first\\n'; while [ ! -f next ]; do sleep 0.02; done; "
         "printf 'second\\n'; printf 'last warning\\n' >&2; touch ready"
@@ -843,7 +844,7 @@ def test_registered_bash_job_output_consumes_live_increments_and_kill_settles(
     _wait_for_file(policy.cwd / "ready")
     denied = shell_engine.execute_tool(ToolCall(id="host", name="job_output", arguments=args))
     assert denied.is_error and denied.content == f"Error: job {job_id} belongs to another session"
-    other = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    other = shell_engine.create_agent(coding_profile, path_policy=policy)
     denied = other._execute_tool(ToolCall(id="other-owner", name="job_output", arguments=args))
     assert denied.is_error and denied.content == f"Error: job {job_id} belongs to another session"
     if kill:
@@ -873,7 +874,7 @@ def test_registered_job_kill_uses_latest_supplied_reason_without_signalling_agai
         terminate(process, grace_seconds=grace_seconds)
 
     monkeypatch.setattr(shell, "_terminate_process_tree", hold_termination)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    agent = shell_engine.create_agent(coding_profile, path_policy=policy)
     started = agent._execute_tool(ToolCall(id="start", name=SHELL_TOOL, arguments={
         "command": "touch ready; exec sleep 30", "run_in_background": True,
     }))
@@ -939,7 +940,7 @@ def test_bash_promotion_collects_pipe_output_before_monitor_tick(
         monitor(job, proc, readers, streams)
 
     command = f"printf %s {shlex.quote(before)}; touch ready; while [ ! -f release ]; do sleep 0.02; done; printf 'after\\n'"
-    agent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    agent = shell_engine.create_agent(coding_profile, path_policy=policy)
     try:
         with monkeypatch.context() as patch:
             patch.setattr(shell._TailPipeCapture, "append", observe)
@@ -1113,7 +1114,7 @@ def test_bash_job_output_reports_exact_spill_paths_for_each_stream(
     stdout: str, stderr: str, text: str,
 ) -> None:
     monkeypatch.setattr(shell, "_STREAM_BYTES", 4)
-    agent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    agent = shell_engine.create_agent(coding_profile, path_policy=policy)
     command = f"printf %s {shlex.quote(stdout)}; printf %s {shlex.quote(stderr)} >&2"
     started = agent._execute_tool(ToolCall(id="spill-start", name=SHELL_TOOL, arguments={
         "command": command, "run_in_background": True,
@@ -1314,7 +1315,7 @@ def test_foreground_preparation_deadline_does_not_publish_job(
 def test_slow_foreground_stop_remains_listed_until_settlement(
     shell_engine: AgentEngine, policy: PathPolicy, monkeypatch: pytest.MonkeyPatch, *, cancelled: bool,
 ) -> None:
-    agent = shell_engine.create_agent(agentic_profile, path_policy=policy)
+    agent = shell_engine.create_agent(coding_profile, path_policy=policy)
     abort = Event()
     pending: list[shell._ShellJob] = []
 
