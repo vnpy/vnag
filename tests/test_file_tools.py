@@ -5,19 +5,23 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from threading import Event
-from typing import Any
+import tracemalloc
+from typing import Any, BinaryIO, cast
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 
+from vnag.constant import FinishReason
 from vnag.engine import AgentEngine
 from vnag.gateway import BaseGateway
 from vnag.interaction import ToolContext, use_tool_context
 from vnag.local import LocalTool
-from vnag.object import ToolCall, ToolError
+from vnag.object import Delta, Profile, ToolCall, ToolError
 from vnag.policy import PathAccessError, PathMode, PathPolicy, use_path_policy
 from vnag.spill import use_spill_dir
 from vnag.tools import file_tools
@@ -67,6 +71,256 @@ def test_file_tools_exposes_only_7_core_tools() -> None:
         assert getattr(file_tools, attr).name == tool_name
 
 
+@pytest.mark.parametrize("path", ["   ", "\ufeff", " \ufeff\t"])
+def test_registered_text_tools_reject_blank_paths(allowed_root: Path, path: str) -> None:
+    options = (
+        (file_tools.read_tool, {}),
+        (file_tools.write_tool, {"content": "new"}),
+        (file_tools.edit_tool, {"old_string": "old", "new_string": "new"}),
+    )
+    for tool, arguments in options:
+        with pytest.raises(ToolError) as error:
+            tool.execute({"file_path": path, **arguments})
+        assert str(error.value) == "Error: invalid arguments: file_path must be a non-empty string"
+    assert not list(allowed_root.iterdir())
+
+
+def test_registered_text_tools_accept_next_line_as_filename(allowed_root: Path) -> None:
+    # U+0085 在 ECMAScript 中不属于可去除的空白，文件名应原样保留。
+    name = "\u0085"
+    file_tools.write_tool.execute({"file_path": name, "content": "old"})
+    assert "1: old" in file_tools.read_tool.execute({"file_path": name})
+    file_tools.edit_tool.execute({"file_path": name, "old_string": "old", "new_string": "new"})
+    assert (allowed_root / name).read_bytes() == b"new"
+
+
+def test_registered_file_validation_precedes_escalation(tmp_path: Path, allowed_root: Path) -> None:
+    target = allowed_root / "note.txt"
+    target.write_bytes(b"old")
+    permission = {"sandbox_permissions": "workspace-write", "justification": "Update note.txt."}
+    calls = [
+        ToolCall(
+            id="empty", name="edit",
+            arguments={"file_path": target.name, "old_string": "", "new_string": "new", **permission},
+        ),
+        ToolCall(
+            id="same", name="edit",
+            arguments={"file_path": target.name, "old_string": "old", "new_string": "old", **permission},
+        ),
+    ]
+    for tool_name, arguments in (
+        ("write", {"file_path": "new.txt", "content": "new"}),
+        ("edit", {"file_path": target.name, "old_string": "old", "new_string": "new"}),
+    ):
+        for reason in ({}, {"justification": ""}, {"justification": " \t\n"}):
+            calls.append(ToolCall(
+                id=f"call-{len(calls)}", name=tool_name,
+                arguments={**arguments, "sandbox_permissions": "workspace-write", **reason},
+            ))
+    gateway = Mock(spec=BaseGateway)
+    gateway.get_model_info.return_value = None
+    gateway.list_models.return_value = []
+    gateway.stream.side_effect = [
+        iter([Delta(id="first", tool_calls=calls, finish_reason=FinishReason.TOOL_CALLS)]),
+        iter([Delta(id="last", content="完成", finish_reason=FinishReason.STOP)]),
+    ]
+    approve = Mock(return_value=True)
+    home = tmp_path / "home"
+    policy = PathPolicy(cwd=allowed_root, home_dir=home, sandbox_mode="read-only")
+    with closing(AgentEngine(gateway, gateway_name="Offline", home_dir=home, path_policy=policy)) as engine:
+        engine.init()
+        agent = engine.create_agent(Profile(name="文件修改", prompt="测试", tools=["write", "edit"]), save=False)
+        agent.set_model("offline")
+        agent.approve_file_escalation = approve
+        agent.invoke("编辑")
+
+    approve.assert_not_called()
+    results = gateway.stream.call_args.args[0].messages[-1].tool_results
+    assert [result.content for result in results if result.is_error] == [
+        "Error: invalid arguments: old_string must be a non-empty string",
+        "Error: invalid arguments: old_string and new_string must differ",
+        "Error: invalid escalation: sandbox_permissions requires a justification",
+        "Error: invalid justification: expected a non-empty sentence",
+        "Error: invalid justification: expected a non-empty sentence",
+        "Error: invalid escalation: sandbox_permissions requires a justification",
+        "Error: invalid justification: expected a non-empty sentence",
+        "Error: invalid justification: expected a non-empty sentence",
+    ]
+    assert target.read_bytes() == b"old"
+    assert not (allowed_root / "new.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("data", "paging", "body"),
+    [
+        (b"hello\nworld", {}, "1: hello\n2: world\n\n(End of file - total 2 lines)"),
+        (b"hello\nworld\n", {}, "1: hello\n2: world\n\n(End of file - total 2 lines)"),
+        (b"hello\r\nworld\r\n", {}, "1: hello\n2: world\n\n(End of file - total 2 lines)"),
+        (b"", {}, "(End of file - total 0 lines)"),
+        (b"one\ntwo\nthree", {}, "1: one\n2: two\n3: three\n\n(End of file - total 3 lines)"),
+        (b"one\ntwo\nthree", {"offset": 2, "limit": 1},
+         "2: two\n\n(Showing lines 2-2 of 3. Use offset=3 to continue.)"),
+        (b"one\ntwo\nthree\nfour", {"offset": 2, "limit": 2},
+         "2: two\n3: three\n\n(Showing lines 2-3 of 4. Use offset=4 to continue.)"),
+    ],
+)
+def test_registered_read_renders_complete_window(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, data: bytes, paging: dict[str, int], body: str,
+) -> None:
+    monkeypatch.setattr(file_tools, "_READ_CHUNK_BYTES", 3)
+    target = allowed_root / "note.txt"
+    target.write_bytes(data)
+    result = file_tools.read_tool.execute({"file_path": target.name, **paging})
+    assert result == f"<path>{target}</path>\n<type>file</type>\n<content>\n{body}\n</content>"
+
+
+@pytest.mark.parametrize(("field", "value"), [("offset", 0), ("offset", 1.5), ("limit", 0), ("limit", -3)])
+def test_registered_read_rejects_invalid_paging(allowed_root: Path, field: str, value: float) -> None:
+    with pytest.raises(ToolError) as error:
+        file_tools.read_tool.execute({"file_path": "missing.txt", field: value})
+    assert str(error.value) == f"Error: invalid arguments: {field} must be a positive integer"
+
+
+def test_registered_read_reports_default_byte_and_line_caps(allowed_root: Path) -> None:
+    target = allowed_root / "large.txt"
+    prefix = "z" * 2000
+    read = file_tools.read_tool
+    target.write_bytes((prefix + "z" * (64 * 1024)).encode())
+    assert read.execute({"file_path": target.name}).endswith(
+        f"1: {prefix}... (line truncated to 2000 chars)\n\n(End of file - total 1 lines)\n</content>"
+    )
+
+    line = "y" * 100
+    target.write_bytes("\n".join([line] * 2000).encode())
+    assert read.execute({"file_path": target.name}).endswith(
+        f"506: {line}\n\n(Output capped. Showing lines 1-506. Use offset=507 to continue.)\n</content>"
+    )
+    resume = read.execute({"file_path": target.name, "offset": 2000})
+    assert f"2000: {line}\n\n(End of file - total 2000 lines)" in resume
+    with pytest.raises(ToolError, match=r'offset 2001 is out of range.*\(2000 lines\)'):
+        read.execute({"file_path": target.name, "offset": 2001})
+
+
+def test_registered_read_validates_utf8_across_chunks(allowed_root: Path) -> None:
+    target = allowed_root / "split.txt"
+    prefix = b"x\n" * (file_tools._READ_CHUNK_BYTES // 2 - 1) + b"\n"
+    line = file_tools._READ_CHUNK_BYTES // 2 + 1
+    args = {"file_path": target.name, "offset": line, "limit": 1}
+    for character in ("é", "€", "😀"):
+        target.write_bytes(prefix + f"{character}\ufefflater".encode())
+        result = file_tools.read_tool.execute(args)
+        assert result == (
+            f"<path>{target}</path>\n<type>file</type>\n<content>\n"
+            f"{line}: {character}\ufefflater\n\n(End of file - total {line} lines)\n</content>"
+        )
+    for tail in (b"\xe2A", b"\xc3"):
+        target.write_bytes(prefix + tail)
+        with pytest.raises(ToolError) as error:
+            file_tools.read_tool.execute(args)
+        assert str(error.value) == f'Error: cannot read "{target}": invalid UTF-8 text'
+
+
+def test_registered_read_preserves_interior_bom_when_initial_bom_crosses_chunks(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(file_tools, "_READ_CHUNK_BYTES", 1)
+    target = allowed_root / "bom.txt"
+    target.write_bytes("\ufeff€\n\ufeff😀\n".encode())
+    assert file_tools.read_tool.execute({"file_path": target.name}) == (
+        f"<path>{target}</path>\n<type>file</type>\n<content>\n"
+        "1: €\n2: \ufeff😀\n\n(End of file - total 2 lines)\n</content>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("file_type", "diagnostic"),
+    [("missing", "not found"), ("directory", "not a regular file"),
+     ("binary", "binary file"), ("invalid_utf8", "invalid UTF-8 text")],
+)
+def test_registered_read_reports_file_errors(allowed_root: Path, file_type: str, diagnostic: str) -> None:
+    target = allowed_root / "note.txt"
+    if file_type == "directory":
+        target.mkdir()
+    if file_type in {"binary", "invalid_utf8"}:
+        target.write_bytes(b"h\x00i" if file_type == "binary" else b"h\xffi")
+    with pytest.raises(ToolError) as error:
+        file_tools.read_tool.execute({"file_path": target.name})
+    assert str(error.value) == f'Error: cannot read "{target}": {diagnostic}'
+
+
+def test_registered_edit_reports_literal_match_results(allowed_root: Path) -> None:
+    target = allowed_root / "note.txt"
+    target.write_bytes(b"one\r\ntwo\r\na a a")
+    assert "2: two" in file_tools.read_tool.execute({"file_path": target.name})
+    edit = file_tools.edit_tool
+    args = {"file_path": target.name, "new_string": "b"}
+    for old_string, reason in (
+        ("missing", f'old_string was not found in "{target}"'),
+        ("a", f'old_string matched 3 times in "{target}"; provide a more specific old_string or set replace_all to true'),
+    ):
+        with pytest.raises(ToolError) as error:
+            edit.execute({**args, "old_string": old_string})
+        assert str(error.value) == f"Error: {reason}"
+        assert target.read_bytes() == b"one\r\ntwo\r\na a a"
+
+    assert edit.execute({**args, "old_string": "one\r\ntwo", "new_string": "one\nTWO"}) == (
+        f"The file {target} has been updated successfully."
+    )
+    assert target.read_bytes() == b"one\r\nTWO\r\na a a"
+    assert edit.execute({**args, "old_string": "a", "replace_all": True}) == (
+        f"The file {target} has been updated. All occurrences were successfully replaced."
+    )
+    assert target.read_bytes() == b"one\r\nTWO\r\nb b b"
+
+
+def test_registered_write_cleans_staging_when_target_becomes_directory(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = allowed_root / "occupied"
+    replace = os.replace
+
+    def occupy_then_replace(source: str, destination: Path) -> None:
+        destination.mkdir()
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", occupy_then_replace)
+    with pytest.raises(ToolError, match="cannot write"):
+        file_tools.write_tool.execute({"file_path": target.name, "content": "new"})
+    assert target.is_dir()
+    assert list(allowed_root.iterdir()) == [target]
+
+
+def test_registered_file_calls_follow_bound_workspace(tmp_path: Path, allowed_root: Path) -> None:
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    (allowed_root / "note.txt").write_bytes(b"default")
+    target = session_dir / "note.txt"
+    target.write_bytes(b"session")
+    policy = PathPolicy(cwd=session_dir, home_dir=tmp_path / "home")
+
+    with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline", home_dir=tmp_path / "home")) as engine:
+        for tool in (file_tools.read_tool, file_tools.write_tool, file_tools.edit_tool):
+            engine.register_tool(tool)
+            assert engine.is_tool_concurrency_safe(tool.name) == (tool.name == "read")
+        read = ToolCall(id="read", name="read", arguments={"file_path": "note.txt"})
+        write = ToolCall(id="write", name="write", arguments={"file_path": "new.txt", "content": "hi"})
+        edit = ToolCall(id="edit", name="edit", arguments={
+            "file_path": "note.txt", "old_string": "session", "new_string": "edited",
+        })
+        assert "1: default" in engine.execute_tool(read).content
+        current = engine.execute_tool(read, path_policy=policy)
+        assert not current.is_error and f"<path>{target}</path>" in current.content and "1: session" in current.content
+        with use_tool_context(ToolContext(engine, policy, Event().is_set)):
+            assert not engine.execute_tool(write, path_policy=policy).is_error
+        assert not engine.execute_tool(edit, path_policy=policy).is_error
+        assert "1: default" in engine.execute_tool(read).content
+
+    assert target.read_bytes() == b"edited"
+    assert (session_dir / "new.txt").read_bytes() == b"hi"
+    assert (allowed_root / "note.txt").read_bytes() == b"default"
+    assert not (allowed_root / "new.txt").exists()
+
+
 def test_write_creates_overwrites_utf8_and_rejects_directory(allowed_root: Path) -> None:
     assert "Created file" in file_tools.write("nested/note.txt", "ascii-only\n")
     assert "1: ascii-only" in file_tools.read("nested/note.txt")
@@ -80,28 +334,420 @@ def test_write_creates_overwrites_utf8_and_rejects_directory(allowed_root: Path)
         file_tools.write("a_dir", "cannot overwrite dir")
 
 
+def test_edit_rejects_a_directory_without_touching_its_contents(allowed_root: Path) -> None:
+    directory = allowed_root / "directory"
+    directory.mkdir()
+    child = directory / "keep.txt"
+    child.write_bytes(b"before")
+
+    with pytest.raises(ToolError, match="not a regular file"):
+        file_tools.edit_tool.execute({"file_path": directory.name, "old_string": "before", "new_string": "after"})
+
+    assert directory.is_dir()
+    assert child.read_bytes() == b"before"
+
+
+@pytest.mark.parametrize("operation", ["read", "edit"])
+def test_file_tools_report_unreadable_content_without_exposing_raw_errno(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    target = allowed_root / "locked.txt"
+    target.write_bytes(b"old\n")
+    arguments = {"file_path": target.name}
+    tool = file_tools.read_tool if operation == "read" else file_tools.edit_tool
+    if operation == "edit":
+        arguments.update(old_string="old", new_string="new")
+    denied = Mock(side_effect=PermissionError(errno.EACCES, "Permission denied", str(target)))
+
+    with monkeypatch.context() as mock, pytest.raises(ToolError) as error:
+        mock.setattr(Path, "open", denied)
+        tool.execute(arguments)
+
+    denied.assert_called_once()
+    assert str(error.value) == f'Error: cannot {operation} "{target}": permission denied'
+    assert target.read_bytes() == b"old\n"
+
+
 @requires_directory_permissions
-@pytest.mark.parametrize("existing", [False, True], ids=["create", "overwrite"])
-def test_write_reports_target_when_staging_is_denied(allowed_root: Path, *, existing: bool) -> None:
+@pytest.mark.parametrize("operation", ["read", "edit"])
+def test_registered_read_reports_filesystem_permission_denial(allowed_root: Path, operation: str) -> None:
+    target = allowed_root / "locked.txt"
+    target.write_bytes(b"private")
+    target.chmod(0)
+    tool = file_tools.read_tool if operation == "read" else file_tools.edit_tool
+    arguments = {"file_path": target.name}
+    if operation == "edit":
+        arguments.update(old_string="private", new_string="edited")
+    try:
+        with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline")) as engine:
+            engine.register_tool(tool)
+            result = engine.execute_tool(
+                ToolCall(id=operation, name=operation, arguments=arguments)
+            )
+        assert result.is_error
+        assert result.content == f'Error: cannot {operation} "{target}": permission denied'
+    finally:
+        target.chmod(0o600)
+    assert target.read_bytes() == b"private"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
+def test_registered_read_reports_symlink_loop_as_tool_error(allowed_root: Path) -> None:
+    target = allowed_root / "loop"
+    target.symlink_to(target)
+
+    policy = PathPolicy(cwd=allowed_root)
+    with pytest.raises(ToolError, match="symbolic link loop"):
+        file_tools.ensure_regular_file(target, str(target), operation="read")
+    with pytest.raises(ToolError, match="symbolic link loop"):
+        policy.resolve_file(target, "read")
+    with pytest.raises(ToolError, match="symbolic link loop"):
+        file_tools.read(target.name)
+    with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline")) as engine:
+        engine.register_tool(file_tools.read_tool)
+        result = engine.execute_tool(ToolCall(id="read", name="read", arguments={"file_path": target.name}))
+
+    assert result.is_error
+    assert result.content == f'Error: cannot resolve "{target}": symbolic link loop'
+
+
+def test_file_home_prefix_only_expands_the_leading_segment(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = allowed_root.parent / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (home / "note.txt").write_bytes(b"home note")
+    for relative in ("~user/x.txt", "a/~/b.txt"):
+        path = allowed_root / relative
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"workspace note")
+        assert f"<path>{path}</path>" in file_tools.read(relative)
+
+    policy = PathPolicy(cwd=allowed_root)
+    assert policy.resolve_file("~", "read") == home
+    assert stat.S_ISREG(policy.resolve_file("~/note.txt", "read").lstat().st_mode)
+    assert f"<path>{home / 'note.txt'}</path>" in file_tools.read("~/note.txt")
+    assert "1: home note" in file_tools.read("~/note.txt")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 反斜杠字面量及符号链接遍历")
+def test_file_posix_home_prefix_retains_physical_traversal(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = allowed_root.parent / "home"
+    physical = home / "real"
+    nested = physical / "sub"
+    nested.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (physical / "note.txt").write_bytes(b"beside link target")
+    (home / "link").symlink_to(nested, target_is_directory=True)
+    literal = allowed_root / r"~\note.txt"
+    literal.write_bytes(b"literal")
+
+    assert f"<path>{literal}</path>" in file_tools.read(literal.name)
+    output = file_tools.read("~/link/../note.txt")
+    assert f"<path>{physical / 'note.txt'}</path>" in output
+    assert "1: beside link target" in output
+
+
+@pytest.mark.parametrize("operation", ["read", "edit"])
+@pytest.mark.parametrize("cancel_after", [None, "metadata", "chunk"])
+def test_registered_read_and_edit_observe_cancellation_during_stream(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, operation: str, cancel_after: str | None,
+) -> None:
+    target = allowed_root / "note"
+    original = b"one\ntwo\n" + b"next\n" * (64 * 1024)
+    target.write_bytes(original)
+    cancelled = Event()
+    original_open = Path.open
+    stat_module = file_tools if operation == "read" else file_patch
+    original_stat = stat_module.ensure_regular_file
+    opened: list[BinaryIO] = []
+
+    def stat_then_cancel(path: Path, display_path: str, *, operation: str) -> os.stat_result:
+        metadata = original_stat(path, display_path, operation=operation)
+        if cancel_after == "metadata":
+            cancelled.set()
+        return metadata
+
+    def open_observed(path: Path, mode: str) -> BinaryIO:
+        stream = cast(BinaryIO, original_open(path, mode))
+        opened.append(stream)
+        if cancel_after == "chunk":
+            read = stream.read
+
+            def read_then_cancel(size: int) -> bytes:
+                assert not cancelled.is_set(), "取消后不应继续读取下一块"
+                chunk = read(size)
+                assert chunk and stream.tell() < target.stat().st_size
+                cancelled.set()
+                return chunk
+
+            monkeypatch.setattr(stream, "read", read_then_cancel)
+        return stream
+
+    tool = file_tools.read_tool if operation == "read" else file_tools.edit_tool
+    arguments = {"file_path": target.name, "limit": 2} if operation == "read" else {
+        "file_path": target.name, "old_string": "one", "new_string": "1",
+    }
+    with monkeypatch.context() as mock, use_tool_context(ToolContext(Mock(spec=AgentEngine), None, cancelled.is_set)):
+        mock.setattr(stat_module, "ensure_regular_file", stat_then_cancel)
+        mock.setattr(Path, "open", open_observed)
+        if cancel_after:
+            with pytest.raises(ToolError, match=f"^Error: {operation} aborted$"):
+                tool.execute(arguments)
+        else:
+            expected = "1: one\n2: two\n" if operation == "read" else "updated successfully"
+            assert expected in str(tool.execute(arguments))
+
+    assert len(opened) == (0 if cancel_after == "metadata" else 1)
+    assert all(stream.closed for stream in opened)
+    contents = original.replace(b"one", b"1", 1) if operation == "edit" and not cancel_after else original
+    assert target.read_bytes() == contents
+
+
+def test_read_reports_file_replaced_by_directory_after_metadata(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = allowed_root / "swap"
+    target.write_bytes(b"bytes")
+    original_stat = file_tools.ensure_regular_file
+
+    def stat_then_swap(path: Path, display_path: str, *, operation: str) -> os.stat_result:
+        metadata = original_stat(path, display_path, operation=operation)
+        path.unlink()
+        path.mkdir()
+        return metadata
+
+    monkeypatch.setattr(file_tools, "ensure_regular_file", stat_then_swap)
+    with pytest.raises(ToolError) as error:
+        file_tools.read_tool.execute({"file_path": target.name})
+    assert str(error.value) == f'Error: cannot read "{target}": not a regular file'
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("operation", ["read", "edit"])
+def test_registered_file_tools_report_file_removed_after_metadata(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    target = allowed_root / "swap"
+    target.write_bytes(b"bytes")
+    stat_module = file_tools if operation == "read" else file_patch
+    original_stat = stat_module.ensure_regular_file
+
+    def stat_then_remove(path: Path, display_path: str, *, operation: str) -> os.stat_result:
+        metadata = original_stat(path, display_path, operation=operation)
+        path.unlink()
+        return metadata
+
+    monkeypatch.setattr(stat_module, "ensure_regular_file", stat_then_remove)
+    tool = file_tools.read_tool if operation == "read" else file_tools.edit_tool
+    arguments = {"file_path": target.name}
+    if operation == "edit":
+        arguments.update(old_string="bytes", new_string="new")
+    with pytest.raises(ToolError) as error:
+        tool.execute(arguments)
+    assert str(error.value) == f'Error: cannot {operation} "{target}": not found'
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    ("line", "line_length"),
+    [("a", 200), ("中", 200), ("d", 14_000), ("e", 5000)],
+)
+def test_read_large_file_retains_only_the_requested_lines(
+    allowed_root: Path, line: str, line_length: int,
+) -> None:
+    line *= line_length
+    row = (line + "\r\n").encode()
+    input_bytes = 32 * 1024 * 1024
+    chunk = row * max(1, 64 * 1024 // len(row))
+    with (allowed_root / "large").open("wb") as stream:
+        for _ in range(input_bytes // len(chunk) + 1):
+            stream.write(chunk)
+
+    tracemalloc.start()
+    try:
+        result = file_tools.read("large", offset=2, limit=3)
+        retained, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    expected = line if line_length <= 2000 else f"{line[:2000]}... (line truncated to 2000 chars)"
+    assert result.splitlines()[3:6] == [f"{number}: {expected}" for number in (2, 3, 4)]
+    assert retained < input_bytes // 4
+    assert peak < input_bytes // 4
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 权限位")
+def test_write_uses_private_staging_and_preserves_published_mode(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = allowed_root / "note"
+    target.write_bytes(b"original")
+    target.chmod(0o640)
+    sync = os.fsync
+    inspected: list[Path] = []
+
+    def inspect_staging(fd: int) -> None:
+        stage, = allowed_root.glob(".note.*.tmpdir")
+        pending, = stage.iterdir()
+        assert stage.is_dir() and stat.S_IMODE(stage.stat().st_mode) == 0o700
+        assert pending == stage / "note.tmp"
+        assert pending.is_file() and stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+        inspected.append(stage)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", inspect_staging)
+    original_umask = os.umask(0o777)
+    try:
+        assert "Updated file" in file_tools.write(target.name, "new contents")
+    finally:
+        os.umask(original_umask)
+    assert len(inspected) == 1 and not inspected[0].exists()
+    assert target.read_bytes() == b"new contents"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 权限位")
+def test_write_creates_owner_only_file(allowed_root: Path) -> None:
+    file_tools.write("new.txt", "hello")
+    target = allowed_root / "new.txt"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert target.read_bytes() == b"hello"
+
+
+def test_write_never_reuses_an_existing_staging_directory(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_id = UUID("00000000-0000-4000-8000-000000000000")
+    stage = allowed_root / f".note.{os.getpid()}.{fixed_id}.tmpdir"
+    stage.mkdir()
+    keep = stage / "precious"
+    keep.write_bytes(b"keep")
+    monkeypatch.setattr(file_patch, "uuid4", lambda: fixed_id)
+
+    with pytest.raises(ToolError) as error:
+        file_tools.write("note", "new contents")
+
+    assert isinstance(error.value.__cause__, FileExistsError)
+    assert str(error.value).startswith(f'cannot write "{allowed_root / "note"}": ')
+    assert str(stage) not in str(error.value)
+    assert keep.read_bytes() == b"keep"
+    assert not (allowed_root / "note").exists()
+
+
+def test_two_writes_use_distinct_current_process_staging_directories(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    staging: list[Path] = []
+    sync = os.fsync
+
+    def inspect_staging(fd: int) -> None:
+        stage, = allowed_root.glob(".note.*.tmpdir")
+        staging.append(stage)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", inspect_staging)
+    file_tools.write("note", "one")
+    file_tools.write("note", "two")
+
+    assert len(set(staging)) == 2
+    for stage in staging:
+        assert stage.name.startswith(f".note.{os.getpid()}.")
+        assert UUID(stage.name.removeprefix(f".note.{os.getpid()}.").removesuffix(".tmpdir")).version == 4
+        assert not stage.exists()
+    assert (allowed_root / "note").read_bytes() == b"two"
+
+
+def test_atomic_write_reports_blocking_parent_without_replacing_it(allowed_root: Path) -> None:
+    blocker = allowed_root / "blocker"
+    blocker.write_bytes(b"file")
+    target = blocker / "child"
+    with pytest.raises(ToolError) as failure:
+        file_patch.atomic_write_text(target, "content")
+    assert str(failure.value).startswith(f'cannot write "{target}": ')
+    assert isinstance(failure.value.__cause__, OSError)
+    assert blocker.read_bytes() == b"file"
+
+
+def test_file_tools_keep_physical_parent_traversal_and_refuse_missing_ancestors(allowed_root: Path) -> None:
+    nested = allowed_root / "nested"
+    nested.mkdir()
+    target = allowed_root / "note.txt"
+    with use_path_policy(PathPolicy(cwd=Path("."))):
+        reply = file_tools.write("nested/../note.txt", "original\n")
+        assert "Created file" in reply
+        display_path = reply.splitlines()[0].removeprefix("<path>").removesuffix("</path>")
+        assert Path(display_path).is_absolute()
+        assert file_tools.read(display_path) == file_tools.read("nested/../note.txt")
+        assert target.read_bytes() == b"original\n"
+
+        with pytest.raises(ToolError, match="parent path segment is not a directory"):
+            file_tools.write_tool.execute({"file_path": "note.txt/child", "content": "forbidden"})
+
+        if os.name != "nt":
+            with pytest.raises(ToolError, match="parent traversal crosses a missing directory"):
+                file_tools.write_tool.execute({"file_path": "missing/deeper/../note.txt", "content": "forbidden"})
+            assert not (allowed_root / "missing").exists()
+
+    assert target.read_bytes() == b"original\n"
+    assert list(nested.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 符号链接需要额外权限")
+def test_file_tools_resolve_parent_after_following_a_symlink(allowed_root: Path) -> None:
+    physical = allowed_root / "physical"
+    (physical / "nested").mkdir(parents=True)
+    lexical = allowed_root / "lexical"
+    lexical.mkdir()
+    (lexical / "link").symlink_to(physical / "nested", target_is_directory=True)
+    actual = physical / "note.txt"
+    actual.write_bytes(b"physical")
+    apparent = lexical / "note.txt"
+    apparent.write_bytes(b"lexical")
+
+    # 工作目录本身也可经符号链接再上行，缺失的末级文件应落在物理目录。
+    linked_cwd = PathPolicy(cwd=lexical / "link" / "..")
+    with use_path_policy(linked_cwd):
+        assert "Created file" in file_tools.write("created.txt", "created")
+    assert (physical / "created.txt").read_bytes() == b"created"
+    assert not (lexical / "created.txt").exists()
+    assert "1: created" in file_tools.read("lexical/link/../created.txt")
+
+    relative = "lexical/link/../note.txt"
+    assert "1: physical" in file_tools.read(relative)
+    assert "Updated file" in file_tools.write(relative, "updated")
+
+    assert actual.read_bytes() == b"updated"
+    assert apparent.read_bytes() == b"lexical"
+
+
+@requires_directory_permissions
+@pytest.mark.parametrize("target_path", ["note", "missing/note", "existing"])
+def test_write_reports_target_when_staging_is_denied(allowed_root: Path, target_path: str) -> None:
     locked = allowed_root / "locked"
     locked.mkdir()
-    target = locked / "note"
-    if existing:
+    target = locked / target_path
+    if target_path == "existing":
         target.write_bytes(b"old\n")
     locked.chmod(0o555)
     try:
         with closing(AgentEngine(Mock(spec=BaseGateway), gateway_name="Offline")) as engine:
             engine.register_tool(file_tools.write_tool)
             result = engine.execute_tool(
-                ToolCall(id="write", name="write", arguments={"file_path": "locked/note", "content": "new\n"})
+                ToolCall(id="write", name="write", arguments={"file_path": f"locked/{target_path}", "content": "new\n"})
             )
         assert result.is_error
         assert result.content == f'Error: cannot write "{target}": permission denied'
-        if existing:
+        if target_path == "existing":
             assert target.read_bytes() == b"old\n"
         else:
-            assert not target.exists()
-        assert not list(locked.glob(".vnag-*.tmp"))
+            assert not list(locked.iterdir())
+        assert not list(locked.glob(".*.tmpdir"))
     finally:
         locked.chmod(0o755)
 
@@ -126,7 +772,28 @@ def test_write_reports_both_failures_when_directory_permission_is_revoked(
             f'write failed (cannot write "{target}": permission denied) and temp cleanup failed (permission denied)'
         )
         assert target.read_bytes() == b"old\n"
-        assert len(list(allowed_root.glob(".vnag-*.tmp"))) == 1
+        assert len(list(allowed_root.glob(".*.tmpdir"))) == 1
+    finally:
+        allowed_root.chmod(0o755)
+
+
+@requires_directory_permissions
+def test_write_reports_success_if_only_postpublication_cleanup_is_denied(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = allowed_root / "note"
+    replace = os.replace
+
+    def replace_then_revoke(source: str, destination: Path) -> None:
+        replace(source, destination)
+        allowed_root.chmod(0o555)
+
+    monkeypatch.setattr(os, "replace", replace_then_revoke)
+    try:
+        assert "Created file" in file_tools.write(target.name, "committed")
+        assert target.read_bytes() == b"committed"
+        stage, = allowed_root.glob(".note.*.tmpdir")
+        assert not list(stage.iterdir())
     finally:
         allowed_root.chmod(0o755)
 
@@ -188,6 +855,69 @@ def test_patch_reports_target_when_publication_is_denied(
     assert len(staged) == 1 and not staged[0].exists()
     assert target.read_bytes() == (b"other writer\n" if stage == "changed" else b"old\n")
     assert not last.exists()
+
+
+@pytest.mark.parametrize("operation", ["write", "move"])
+def test_publication_failure_preserves_files_and_allows_retry(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    source = allowed_root / "source.txt"
+    source.write_bytes(b"original\n")
+    target = allowed_root / "target.txt"
+    target.write_bytes(b"existing\n")
+    patch = (
+        "*** Begin Patch\n*** Update File: source.txt\n*** Move to: target.txt\n"
+        "@@\n-original\n+new\n*** End Patch"
+    )
+
+    def publish() -> str:
+        if operation == "write":
+            return file_tools.write(target.name, "new\n")
+        return file_tools.apply_patch(patch)
+
+    def deny_replace(temporary: str | Path, destination: Path) -> None:
+        assert destination == target
+        assert Path(temporary).read_bytes() == b"new\n"
+        raise PermissionError(errno.EACCES, "Permission denied", str(destination))
+
+    with monkeypatch.context() as mock, pytest.raises(ToolError, match="permission denied"):
+        mock.setattr(os, "replace", deny_replace)
+        publish()
+
+    assert target.read_bytes() == b"existing\n"
+    assert source.read_bytes() == b"original\n"
+    assert set(allowed_root.iterdir()) == {source, target}
+    assert not file_patch._WRITE_LOCK.locked()
+
+    assert publish()
+    assert target.read_bytes() == b"new\n"
+    if operation == "move":
+        assert not source.exists()
+    else:
+        assert source.read_bytes() == b"original\n"
+
+
+@requires_directory_permissions
+def test_patch_delete_denied_preserves_source_and_allows_retry(allowed_root: Path) -> None:
+    directory = allowed_root / "protected"
+    directory.mkdir()
+    target = directory / "source.txt"
+    target.write_bytes(b"keep\n")
+    patch = "*** Begin Patch\n*** Delete File: protected/source.txt\n*** End Patch"
+
+    directory.chmod(0o555)
+    try:
+        with pytest.raises(ToolError) as error:
+            file_tools.apply_patch(patch)
+        assert "Patch rejected before any change" in str(error.value)
+        assert f'cannot delete "{target}": {os.strerror(errno.EACCES)}' in str(error.value)
+        assert target.read_bytes() == b"keep\n"
+    finally:
+        directory.chmod(0o755)
+
+    result = file_tools.apply_patch(patch)
+    assert f"D {target}" in result
+    assert not target.exists()
 
 
 def test_waiting_write_cancels_without_blocking_read(allowed_root: Path) -> None:
@@ -282,7 +1012,7 @@ def test_patch_stops_before_next_operation_on_cancellation(allowed_root: Path, m
     )
     assert first.read_bytes() == b"after\n"
     assert not (allowed_root / "second").exists()
-    assert not list(allowed_root.glob(".*.tmp"))
+    assert not list(allowed_root.glob(".*.tmpdir"))
     assert not file_patch._WRITE_LOCK.locked()
 
 
@@ -305,8 +1035,11 @@ def test_patch_move_reports_retained_destination_when_delete_fails(
     )
     result = file_tools.apply_patch(patch)
     destination = allowed_root / "second"
-    assert "源文件无法删除" in result
-    assert f"destination {destination} was written; source {source} remains" in result
+    assert result == (
+        "Patch stopped after 0 of 1 operations.\nFailed:\n"
+        f'- operation 1 (move {source} -> {destination}, patch line 2): cannot delete "{source}": 源文件无法删除\n'
+        f"  destination {destination} was written; source {source} remains"
+    )
     assert source.read_bytes() == b"before\n"
     assert destination.read_bytes() == b"after\n"
     assert not file_patch._WRITE_LOCK.locked()
@@ -351,8 +1084,10 @@ def test_file_sandbox_checks_modes_and_canonical_roots(
     extra.mkdir()
     target = extra / "note"
     monkeypatch.setattr("vnag.policy._temporary_roots", lambda: ())
-    with pytest.raises(PathAccessError, match="workspace-write"):
-        file_tools.write(str(target), "blocked")
+    with pytest.raises(ToolError) as error:
+        file_tools.write_tool.execute({"file_path": str(target), "content": "blocked"})
+    assert "[sandbox: file access denied under workspace-write mode]" in str(error.value)
+    assert "retry this exact operation once with sandbox_permissions" in str(error.value)
     assert not target.exists()
     with use_path_policy(PathPolicy(allowed_root, additional_writable_roots=[extra])):
         file_tools.write(str(target), "allowed")
@@ -388,18 +1123,23 @@ def test_search_rejects_blank_path(allowed_root: Path, search: LocalTool, path: 
         (file_tools.glob_tool, {"pattern": False}, "pattern"),
         (file_tools.glob_tool, {"pattern": "x", "path": None}, "path"),
         (file_tools.grep_tool, {}, "pattern"),
+        (file_tools.grep_tool, {"include": ""}, "pattern"),
         (file_tools.grep_tool, {"pattern": 1}, "pattern"),
         (file_tools.grep_tool, {"pattern": "x", "path": 1}, "path"),
         (file_tools.grep_tool, {"pattern": "x", "include": None}, "include"),
         (file_tools.grep_tool, {"pattern": "x", "include": False}, "include"),
+        (file_tools.grep_tool, {"pattern": "x", "include": 1}, "include"),
         (file_tools.grep_tool, {"pattern": "x", "include": []}, "include"),
     ],
 )
 def test_search_rejects_invalid_argument_types(
-    search: LocalTool, arguments: dict[str, Any], field: str,
+    search: LocalTool, arguments: dict[str, Any], field: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    start = Mock()
+    monkeypatch.setattr(subprocess, "Popen", start)
     with pytest.raises(ToolError, match=field):
         search.execute(arguments)
+    start.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -746,19 +1486,31 @@ def test_glob_prunes_literal_directory_prefix_only_when_path_is_omitted(
     "pattern",
     [
         "*.py", "!src/*.py", "src/**/*.py", "*/lib/*.py", "{src,lib}/*",
-        "./src/*", "src//*.py", "src/.git/*", "子目录/*.py",
+        "./src/*", "src//*.py", "src/.git/*", "子目录/*.py", "**/*.py", "src/../src/*.py", ".git/*.py",
     ],
 )
-def test_glob_skips_pruning_for_nonliteral_directory_prefixes(pattern: str) -> None:
-    assert file_search._build_rg_pruning(pattern) == []
+def test_glob_skips_pruning_for_nonliteral_directory_prefixes(
+    allowed_root: Path, pattern: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawn = Mock(wraps=subprocess.Popen)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    assert file_tools.glob(pattern) == "No files found"
+    assert "--glob=!**" not in spawn.call_args.args[0]
 
 
-def test_glob_rg_pruning_argument_budget() -> None:
-    available = 8 * 1024 - len(b"--glob=!**\0--glob={}/\0")
-    directory = "a" * available
-    args = file_search._build_rg_pruning(f"{directory}/*.py")
-    assert sum(len(arg.encode()) + 1 for arg in args) == 8 * 1024
-    assert file_search._build_rg_pruning(f"{directory}a/*.py") == []
+@pytest.mark.parametrize(
+    ("depth", "width", "budget"), [(1, 8170, 8192), (1, 8171, 0), (1500, 1, 23), (16, 240, 262)],
+)
+def test_glob_rg_pruning_argument_budget(
+    allowed_root: Path, monkeypatch: pytest.MonkeyPatch, depth: int, width: int, budget: int,
+) -> None:
+    pattern = ("a" * width + "/") * depth + "*.ts"
+    spawn = Mock(wraps=subprocess.Popen)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    assert file_tools.glob_tool.execute({"pattern": pattern}) == "No files found"
+    argv = spawn.call_args.args[0]
+    pruning = argv[3:argv.index(f"--glob={pattern}")]
+    assert sum(len(arg.encode()) + 1 for arg in pruning) == budget
 
 
 @pytest.mark.parametrize("directory", ["src", "-"])
@@ -896,6 +1648,7 @@ def test_search_preserves_partial_results_with_diagnostics(
         (2, "", False, r"grep search failed \(exit 2\)$"),
         (2, "Regex parse error", True, "grep pattern rejected by ripgrep"),
         (3, "failed", True, r"grep search failed \(exit 3\): failed"),
+        (3, "", False, r"grep search failed \(exit 3\)$"),
         pytest.param(
             -9, "ignored", True, "grep search command was killed by signal SIGKILL",
             marks=pytest.mark.skipif(os.name != "posix", reason="SIGKILL 只在 POSIX 平台上可用"),
@@ -1045,7 +1798,7 @@ def test_cancel_during_staging_respects_publication_boundary(
     assert cancelled.is_set()
     if tool != "move":
         assert source.read_bytes() == b"old\n"
-    assert not list(allowed_root.glob(".vnag-*.tmp"))
+    assert not list(allowed_root.glob(".*.tmpdir"))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
@@ -1109,3 +1862,37 @@ def test_file_sandbox_request_never_grants_itself_permissions(allowed_root: Path
         assert not (allowed_root / "note").exists()
     write.execute({**target, "sandbox_permissions": "workspace-write"})
     assert (allowed_root / "note").read_bytes() == b"ok"
+
+
+def test_registered_edit_reports_rejected_escalation_without_changes(tmp_path: Path, allowed_root: Path) -> None:
+    target = allowed_root / "note"
+    target.write_bytes(b"original")
+    call = ToolCall(id="edit", name="edit", arguments={
+        "file_path": target.name, "old_string": "original", "new_string": "edited",
+        "sandbox_permissions": "danger-full-access", "justification": "Update note.",
+    })
+    gateway = Mock(spec=BaseGateway)
+    gateway.get_model_info.return_value = None
+    gateway.list_models.return_value = []
+    gateway.stream.side_effect = [
+        iter([Delta(id="first", tool_calls=[call], finish_reason=FinishReason.TOOL_CALLS)]),
+        iter([Delta(id="last", content="完成", finish_reason=FinishReason.STOP)]),
+    ]
+    approve = Mock(return_value=False)
+    home = tmp_path / "home"
+    policy = PathPolicy(cwd=allowed_root, home_dir=home)
+    with closing(AgentEngine(gateway, gateway_name="Offline", home_dir=home, path_policy=policy)) as engine:
+        engine.init()
+        agent = engine.create_agent(Profile(name="文件修改", prompt="测试", tools=["edit"]), save=False)
+        agent.set_model("offline")
+        agent.approve_file_escalation = approve
+        agent.invoke("编辑")
+
+    approve.assert_called_once_with(call)
+    result, = gateway.stream.call_args.args[0].messages[-1].tool_results
+    assert result.is_error
+    assert result.content == (
+        'Error: the user rejected escalating this operation to "danger-full-access"; '
+        "it stays denied, so stop and explain instead of working around it"
+    )
+    assert target.read_bytes() == b"original"

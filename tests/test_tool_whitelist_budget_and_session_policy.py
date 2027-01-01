@@ -780,7 +780,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
                     ToolCall(id=f"{name}-r-own", name="read", arguments={"file_path": "marker.txt"}),
                     ToolCall(id=f"{name}-r-other", name="read", arguments={"file_path": str(other_ws / "marker.txt")}),
                     ToolCall(id=f"{name}-grep", name="grep", arguments={"pattern": "ONLY", "path": "."}),
-                    ToolCall(id=f"{name}-img", name="read_image", arguments={"path": "chart.png"}),
+                    ToolCall(id=f"{name}-img", name="read_image", arguments={"file_path": "chart.png"}),
                     ToolCall(id=f"{name}-write", name="write", arguments={"file_path": "out.txt", "content": f"written-by-{name}"}),
                     ToolCall(id=f"{name}-shell", name=SHELL_TOOL, arguments={"command": py_pwd_cmd}),
                     ToolCall(
@@ -931,8 +931,8 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     img_agent_b.set_model("gpt-4o")
 
     # 预先通过各自会话执行 read_image（使快照进入进程缓存），再向会话 A 历史注入指向 ws_b 的跨区附件验证出站拦截
-    res_img_a = img_agent_a._execute_tool(ToolCall(id="ia", name="read_image", arguments={"path": "chart.png"}))
-    res_img_b = img_agent_b._execute_tool(ToolCall(id="ib", name="read_image", arguments={"path": "chart.png"}))
+    res_img_a = img_agent_a._execute_tool(ToolCall(id="ia", name="read_image", arguments={"file_path": "chart.png"}))
+    res_img_b = img_agent_b._execute_tool(ToolCall(id="ib", name="read_image", arguments={"file_path": "chart.png"}))
     cross_att: Attachment = res_img_b.attachments[0].model_copy(deep=True)
 
     img_agent_a.session.messages.extend([
@@ -940,8 +940,8 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
         Message(
             role=Role.ASSISTANT,
             tool_calls=[
-                ToolCall(id="ia", name="read_image", arguments={"path": "chart.png"}),
-                ToolCall(id="ia-cross", name="read_image", arguments={"path": str(ws_b / "chart.png")}),
+                ToolCall(id="ia", name="read_image", arguments={"file_path": "chart.png"}),
+                ToolCall(id="ia-cross", name="read_image", arguments={"file_path": str(ws_b / "chart.png")}),
             ],
         ),
         Message(
@@ -954,7 +954,7 @@ def test_multi_session_concurrent_and_interleaved_path_policy_isolation_with_sub
     ])
     img_agent_b.session.messages.extend([
         Message(role=Role.USER, content="看图B"),
-        Message(role=Role.ASSISTANT, tool_calls=[ToolCall(id="ib", name="read_image", arguments={"path": "chart.png"})]),
+        Message(role=Role.ASSISTANT, tool_calls=[ToolCall(id="ib", name="read_image", arguments={"file_path": "chart.png"})]),
         Message(role=Role.USER, tool_results=[res_img_b]),
     ])
 

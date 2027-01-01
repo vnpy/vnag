@@ -156,8 +156,7 @@ def _append_hunk_line(operation: PatchOperation, line_no: int, line_text: str) -
 def _patch_body(patch_text: str) -> tuple[int, list[str]]:
     """校验补丁首尾和可选的 heredoc 外壳，返回正文起始行号及正文行。"""
     first_line = patch_text.count("\n", 0, len(patch_text) - len(patch_text.lstrip(PATCH_WHITESPACE))) + 1
-    # 传输中重复转换的 CRCRLF 也算一个换行，正文内部的单独 CR 保持原样。
-    lines = re.split(r"\r{0,2}\n", patch_text.strip(PATCH_WHITESPACE))
+    lines = re.split(r"\r?\n", patch_text.strip(PATCH_WHITESPACE))
     if len(lines) >= 4 and lines[0] in ("<<EOF", "<<'EOF'", '<<"EOF"') and lines[-1].endswith("EOF"):
         lines = lines[1:-1]
         first_line += 1
@@ -167,7 +166,8 @@ def _patch_body(patch_text: str) -> tuple[int, list[str]]:
     if lines[-1].strip(PATCH_WHITESPACE) != _PATCH_END:
         raise ToolError(f"Invalid patch at line {first_line + len(lines) - 1}: Expected '{_PATCH_END}'")
 
-    return first_line + 1, lines[1:-1]
+    # 识别 heredoc 后才去掉正文中重复转换留下的第二个 CR。
+    return first_line + 1, [line.removesuffix("\r") for line in lines[1:-1]]
 
 
 def _read_operation_line(

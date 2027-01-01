@@ -2,7 +2,6 @@
 
 
 import json
-import math
 from typing import Any, Final
 
 from ..constant import ECMASCRIPT_WHITESPACE
@@ -30,10 +29,9 @@ def _check_timeout(values: dict[str, Any], field: str) -> None:
     if field not in values:
         return
     value = values.pop(field)
-    if value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
+    if value <= 0:
         expected = "a positive number" if field == "timeoutMs" else "a positive number of milliseconds"
-        rendered = json.dumps(value) if not isinstance(value, float) or math.isfinite(value) else "null"
-        raise ToolError(f"invalid arguments: invalid {field}: expected {expected}, got {rendered}")
+        raise ToolError(f"invalid arguments: invalid {field}: expected {expected}, got {json.dumps(value)}")
     value = min(value, _MAX_TIMEOUT_MS)
     values["timeout_ms"] = int(value) if isinstance(value, float) and value.is_integer() else value
 
@@ -74,10 +72,14 @@ class _ShellTool(LocalTool):
             agent = dispatch[1] if dispatch and dispatch[0].arguments is arguments else None
             owner = agent.task_owner if agent else None
             if self.name == SHELL_TOOL:
-                values["policy"] = resolve_tool_policy(arguments, values, strict_pair=SHELL_TOOL == "pwsh")
+                values["policy"] = resolve_tool_policy(
+                    arguments, values, subject="command", strict_pair=SHELL_TOOL == "pwsh",
+                )
                 values["managed"] = context is not None
             elif self.name == "job_output" and agent is not None:
                 values["steered"] = lambda: agent.pending_steers > 0
+            elif self.name == "job_kill":
+                values["notify"] = False  # 模型主动停止已有回执，宿主停止才另送通知。
             return str(self.function(jobs, owner, **values))
         except (ToolError, OSError, ValueError) as exc:
             raise _ShellError(sanitize_diagnostic(f"Error: {exc}", strip=False)) from exc

@@ -8,6 +8,7 @@ from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 import copy
+import errno
 from itertools import pairwise
 import os
 from pathlib import Path
@@ -149,6 +150,8 @@ class PathPolicy:
             raise PathAccessError(repr(path), f"路径必须为 str 或 Path，实际为 {type(path).__name__}")
 
         raw: str = str(path)
+        if not raw.strip(ECMASCRIPT_WHITESPACE):
+            raise PathAccessError(raw, "路径不能为空")
         _validate_raw_path(raw)
 
         # 1. 展开 ~ 并将相对路径锚定到 cwd，再通过 realpath 解析符号链接与 junction
@@ -191,8 +194,10 @@ class PathPolicy:
 
     def file_path(self, path: str | Path) -> Path:
         """以会话目录为基准展开文本工具路径，保留符号链接拼写供补丁诊断使用。"""
-        if not isinstance(path, str | Path) or not str(path).strip() or "\x00" in str(path):
+        if not isinstance(path, str | Path) or not str(path).strip(ECMASCRIPT_WHITESPACE):
             raise PathAccessError(str(path), "file_path must be a non-empty string")
+        if "\x00" in str(path):
+            raise PathAccessError(str(path), "file_path must not contain null bytes")
         if os.name == "nt":
             _validate_raw_path(str(path))
         candidate = Path(path)
@@ -266,7 +271,8 @@ def use_path_policy(policy: PathPolicy | None) -> Iterator[None]:
 
 
 def resolve_tool_policy(
-    arguments: dict[str, Any], values: dict[str, Any], *, strict_pair: bool = False,
+    arguments: dict[str, Any], values: dict[str, Any], *,
+    subject: Literal["operation", "command"] = "operation", strict_pair: bool = False,
 ) -> PathPolicy:
     """普通放行与单次提权分离，嵌套调用不能借用外层的审批。"""
     policy = resolve_path_policy()
@@ -289,9 +295,12 @@ def resolve_tool_policy(
     dispatch = active_dispatching_call.get()
     if not dispatch or dispatch[0].arguments is not arguments or not (approve := dispatch[1].approve_file_escalation):
         raise ToolError(f'sandbox escalation to "{mode}" requires approval, but no approval service is composed')
-    if approve(dispatch[0].model_copy(deep=True)) is not True:
+    approved = approve(dispatch[0].model_copy(deep=True))
+    if not isinstance(approved, bool):
+        raise ToolError("unreachable variant in EscalationOutcome")
+    if not approved:
         raise ToolError(
-            f'the user rejected escalating this operation to "{mode}"; '
+            f'the user rejected escalating this {subject} to "{mode}"; '
             "it stays denied, so stop and explain instead of working around it"
         )
     return policy.with_file_access(mode)
@@ -329,6 +338,8 @@ def ensure_regular_file(
             raise ToolError(f'cannot {operation} "{display_path}": not found') from exc
         raise ToolError(f'文件不存在: "{display_path}"{missing_hint}') from exc
     except OSError as exc:
+        if operation and exc.errno == errno.ELOOP:
+            raise ToolError(f'cannot {operation} "{display_path}": symbolic link loop') from exc
         raise ToolError(f'无法访问文件 "{display_path}": {exc}') from exc
 
     if operation and not stat.S_ISREG(file_stat.st_mode):
@@ -413,11 +424,15 @@ def _resolve_file_target(candidate: Path) -> Path:
             resolved = ancestor.resolve(strict=True)
             break
         except FileNotFoundError:
-            if ancestor.name == ".." or ancestor == ancestor.parent:
+            if ancestor.name in ("", ".."):  # 根目录没有文件名，不能继续回溯。
                 raise PathAccessError(str(candidate), f'cannot resolve "{candidate}": parent traversal crosses a missing directory') from None
             ancestor = ancestor.parent
         except NotADirectoryError as exc:
             raise PathAccessError(str(candidate), f'cannot resolve "{candidate}": a parent path segment is not a directory') from exc
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise
+            raise ToolError(f'cannot resolve "{candidate}": symbolic link loop') from exc
 
     if ancestor == candidate:
         return resolved
@@ -518,8 +533,6 @@ def _contains_git_hooks(path: Path) -> bool:
 
 def _validate_raw_path(raw: str) -> None:
     """在触碰文件系统前拦截非法字符、UNC（含混合分隔符）、Win32 设备路径、ADS 与保留设备名。"""
-    if not raw or not raw.strip():
-        raise PathAccessError(raw, "路径不能为空")
     if "\x00" in raw:
         raise PathAccessError(raw, "路径不能包含 NUL 字节")
 

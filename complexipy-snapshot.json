@@ -507,7 +507,7 @@
     "functions": [
       {
         "name": "_validate_raw_path",
-        "complexity": 19
+        "complexity": 17
       }
     ]
   },

@@ -17,7 +17,7 @@ import threading
 from typing import Final
 import zlib
 
-from .constant import AttachmentKind
+from .constant import ECMASCRIPT_WHITESPACE, AttachmentKind
 from .object import Attachment, ToolError, ToolOutput
 from .policy import PathAccessError, PathPolicy, ensure_regular_file, resolve_path_policy
 
@@ -26,6 +26,13 @@ IMAGE_MAX_BYTES: Final[int] = 5 * 1024 * 1024         # 单张图片最多 5 MiB
 IMAGE_CACHE_MAX_ITEMS: Final[int] = 32                # 最多保留 32 张快照
 IMAGE_CACHE_MAX_BYTES: Final[int] = 64 * 1024 * 1024  # 快照的图片数据合计最多 64 MiB
 UNAVAILABLE_IMAGE_MARKER: Final[str] = "[historical image attachment unavailable:"
+_IMAGE_TYPES: Final[dict[str, str]] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +46,12 @@ class ToolImageSnapshot:
     sha256: str
 
 
+class _UnknownImageFormatError(ToolError):
+    """文件签名不属于支持的格式，区别于已识别格式但文件头损坏。"""
+
+
 def read_image(
-    path: str,
+    file_path: str,
     policy: PathPolicy,
     *,
     max_bytes: int = IMAGE_MAX_BYTES,
@@ -50,11 +61,34 @@ def read_image(
 
     图片字节只缓存在当前进程。会话保存路径、摘要和附件元数据，不写入图片的 base64。
     """
-    abs_path, raw, mime, width, height = load_tool_image_bytes(
-        path,
-        policy=policy,
-        max_bytes=max_bytes,
-    )
+    if not file_path.strip(ECMASCRIPT_WHITESPACE):
+        raise ToolError("invalid arguments: file_path must be a non-empty string")
+
+    abs_path = policy.resolve(file_path, "read")
+    extension = os.path.splitext(Path(file_path).name)[1].lower()
+    declared = _IMAGE_TYPES.get(extension)
+    if extension and declared is None:
+        raise ToolError(
+            f'cannot read "{file_path}": the {extension} extension does not declare a supported image format; '
+            "read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats"
+        )
+
+    raw = _read_image_file(abs_path, max_bytes)
+    try:
+        mime, width, height = inspect_image_bytes(raw)
+    except ToolError as exc:
+        if declared is None and isinstance(exc, _UnknownImageFormatError):
+            reason = "the file content is not a supported image format; read_image accepts PNG/JPEG/WebP/GIF"
+        else:
+            reason = "the bytes do not decode as a supported PNG/JPEG/WebP/GIF image; the file may be truncated or corrupt"
+        raise ToolError(f'cannot read "{abs_path}": {reason}') from exc
+
+    if declared is not None and declared != mime:
+        raise ToolError(
+            f'cannot read "{abs_path}": the {extension} extension declares {declared}, '
+            "but the bytes use a different image format; rename the file to match its actual format "
+            "if it is PNG/JPEG/WebP/GIF, or convert it to one of those formats"
+        )
 
     digest: str = hashlib.sha256(raw).hexdigest()
     _TOOL_IMAGE_CACHE.put(
@@ -70,7 +104,10 @@ def read_image(
 
     display_path: str = str(abs_path)
     return ToolOutput(
-        content=f"已读取图片: {display_path}\n格式: {mime} ({width}x{height}, {len(raw)} bytes)",
+        content=(
+            f"<path>{display_path}</path>\n<type>image</type>\n<content>\n"
+            f"{mime} image, {width}x{height} px, {len(raw)} bytes\n</content>"
+        ),
         attachments=[
             Attachment(
                 kind=AttachmentKind.IMAGE,
@@ -186,7 +223,7 @@ def load_tool_image_bytes(
     """
     经 PathPolicy 受限读取并校验本地图片，返回 `(abs_path, raw_bytes, mime, width, height)`。
 
-    工具初读与网关回放共用此入口。优先使用显式策略，其次使用当前上下文的策略，最后以当前目录为工作区。
+    按内容识别格式，允许旧会话回放已通过校验但名称与格式不一致的图片。
     打开文件后再次检查文件类型，在系统提供文件编号时核对打开前后的设备号与文件编号。
     """
     if not path:
@@ -194,8 +231,20 @@ def load_tool_image_bytes(
 
     active_policy: PathPolicy = resolve_path_policy(policy)
     abs_path: Path = active_policy.resolve(path, "read")
+    raw = _read_image_file(abs_path, max_bytes)
+    if not raw:
+        raise ToolError(f'图片文件为空: "{abs_path}"')
+    mime, width, height = inspect_image_bytes(raw)
+    _validate_image_limits(
+        str(abs_path), len(raw), width, height, max_bytes=max_bytes, max_dimension=max_dimension,
+    )
+    return abs_path, raw, mime, width, height
+
+
+def _read_image_file(abs_path: Path, max_bytes: int) -> bytes:
+    """仅打开已获准的普通文件，复核文件身份与实际读取大小。"""
     display_path: str = str(abs_path)
-    path_stat: os.stat_result = ensure_regular_file(abs_path, display_path)
+    path_stat: os.stat_result = ensure_regular_file(abs_path, display_path, operation="read")
 
     # 平台支持时，禁止跟随末级符号链接，并避免在命名管道上阻塞。
     open_flags: int = (
@@ -209,7 +258,7 @@ def load_tool_image_bytes(
         fd = os.open(abs_path, open_flags)
         fd_stat: os.stat_result = os.fstat(fd)
         if not stat.S_ISREG(fd_stat.st_mode):
-            raise ToolError(f'路径 "{display_path}" 不是普通文件。')
+            raise ToolError(f'cannot read "{display_path}": not a regular file')
 
         # 路径检查和打开之间文件可能被替换，需核对实际打开的文件。
         if (
@@ -219,13 +268,9 @@ def load_tool_image_bytes(
         ):
             raise ToolError(f'图片文件在读取期间发生变化: "{display_path}"')
 
-        # 读入内存前按 fd 大小预检，拒绝空文件与超限大文件
-        if fd_stat.st_size == 0:
-            raise ToolError(f'图片文件为空: "{display_path}"')
+        # 在分配缓冲区前按描述符大小拒绝超限文件。
         if fd_stat.st_size > max_bytes:
-            raise ToolError(
-                f'图片文件过大: "{display_path}" ({fd_stat.st_size} bytes，上限 {max_bytes} bytes)。'
-            )
+            raise ToolError(f'cannot read "{display_path}": {fd_stat.st_size} bytes exceeds the {max_bytes}-byte limit')
 
         # 文件对象接管描述符，避免 finally 重复关闭。多读一字节以便发现读取期间的文件增长。
         with os.fdopen(fd, "rb") as f:
@@ -237,24 +282,10 @@ def load_tool_image_bytes(
         if fd != -1:
             os.close(fd)
 
-    if not raw:
-        raise ToolError(f'图片文件为空: "{display_path}"')
     if len(raw) > max_bytes:
-        raise ToolError(
-            f'图片文件过大: "{display_path}" (超过上限 {max_bytes} bytes)。'
-        )
+        raise ToolError(f'cannot read "{display_path}": content exceeds the {max_bytes}-byte limit')
 
-    # 文件扩展名不可信，格式和尺寸由实际读到的字节决定。
-    mime, width, height = inspect_image_bytes(raw)
-    _validate_image_limits(
-        display_path,
-        len(raw),
-        width,
-        height,
-        max_bytes=max_bytes,
-        max_dimension=max_dimension,
-    )
-    return abs_path, raw, mime, width, height
+    return raw
 
 
 def inspect_image_bytes(data: bytes) -> tuple[str, int, int]:
@@ -275,7 +306,7 @@ def inspect_image_bytes(data: bytes) -> tuple[str, int, int]:
         width, height = _parse_webp(data)
         return "image/webp", width, height
 
-    raise ToolError(
+    raise _UnknownImageFormatError(
         "不支持或无法识别的图片格式（仅支持有效的 PNG、JPEG、GIF、WebP 文件）。"
     )
 

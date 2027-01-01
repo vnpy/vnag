@@ -368,6 +368,153 @@ def test_tool_result_attachments_legacy_json_roundtrip_spill_and_data_url_reject
         assert "iVBORw0KGgo" not in bad_res.content
 
 
+def test_read_image_checks_declared_format_only_on_initial_read(tmp_path: Path) -> None:
+    raw = _make_png(5, 7)
+    wrong = tmp_path / "wrong.JPG"
+    wrong.write_bytes(raw)
+    policy = PathPolicy(cwd=tmp_path)
+    for name in (wrong.name, "wrong.JPG/", "wrong.JPG/."):
+        with pytest.raises(ToolError, match=r"the \.jpg extension declares image/jpeg.*rename the file"):
+            _image.read_image(name, policy)
+    with pytest.raises(ToolError, match=r"the \.bmp extension does not declare a supported image format"):
+        _image.read_image("missing.bmp", policy)
+    if os.name == "nt":
+        with pytest.raises(PathAccessError):
+            _image.read_image("foo.", policy)
+    else:
+        with pytest.raises(ToolError, match=r"the \. extension does not declare a supported image format"):
+            _image.read_image("foo.", policy)
+
+    # 旧会话已经记录的附件仍按内容摘要回放。
+    attachment = Attachment(
+        kind=AttachmentKind.IMAGE, name=wrong.name, path=str(wrong),
+        mime="image/png", sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    snapshot = _image.resolve_tool_image_bytes(attachment, policy=policy)
+    assert snapshot is not None and snapshot.data == raw
+
+
+def test_read_image_explains_unrecognized_and_broken_images(tmp_path: Path) -> None:
+    policy = PathPolicy(cwd=tmp_path)
+    unsupported = {
+        "empty": b"",
+        "notes": b"plain text",
+        "partial_png": b"\x89PN",
+        "partial_jpeg": b"\xff\xd8",
+        "invalid_gif_version": b"GIF90a",
+        "not_webp": b"RIFF\0\0\0\0WAVE",
+        "partial_riff": b"RIFF\0\0\0",
+    }
+    for name, data in unsupported.items():
+        (tmp_path / name).write_bytes(data)
+    corrupt = {
+        "broken": _make_png(1, 1)[:16],
+        "broken_jpeg": b"\xff\xd8\xff\xe0",
+        "broken_gif87": b"GIF87a...",
+        "broken_gif89": b"GIF89a...",
+        "broken_webp": b"RIFF\0\0\0\0WEBPVP8 ",
+        "empty.png": b"",
+    }
+    for name, data in corrupt.items():
+        (tmp_path / name).write_bytes(data)
+    with use_path_policy(policy):
+        for name in unsupported:
+            with pytest.raises(ToolError, match="the file content is not a supported image format"):
+                file_tools.read_image_tool.execute({"file_path": name})
+        for name in corrupt:
+            with pytest.raises(ToolError, match="do not decode as a supported PNG/JPEG/WebP/GIF image"):
+                file_tools.read_image_tool.execute({"file_path": name})
+        with pytest.raises(ToolError, match=r"the \.txt extension does not declare a supported image format"):
+            file_tools.read_image_tool.execute({"file_path": "notes.txt"})
+        if os.name != "nt":
+            with pytest.raises(ToolError, match=r"the \. extension does not declare a supported image format"):
+                file_tools.read_image_tool.execute({"file_path": "foo."})
+
+
+def test_extensionless_image_size_limit_precedes_format_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _make_png(1, 1)
+    (tmp_path / "photo").write_bytes(data)
+
+    def unexpected_inspection(raw: bytes) -> tuple[str, int, int]:
+        pytest.fail("超限图片不应进入格式识别")
+
+    monkeypatch.setattr(_image, "inspect_image_bytes", unexpected_inspection)
+    with pytest.raises(ToolError, match=f"{len(data)} bytes exceeds the {len(data) - 1}-byte limit"):
+        _image.read_image("photo", PathPolicy(cwd=tmp_path), max_bytes=len(data) - 1)
+
+
+def test_read_image_requires_file_path_for_new_calls(tmp_path: Path) -> None:
+    tool = file_tools.read_image_tool
+    assert tool.get_schema().parameters == {
+        "type": "object",
+        "properties": {
+            "file_path": {"type": "string", "description": "Path to the image file, resolved by the filesystem backend."},
+        },
+        "required": ["file_path"],
+    }
+    (tmp_path / "photo.png").write_bytes(_make_png(2, 3))
+    with use_path_policy(PathPolicy(cwd=tmp_path)):
+        with pytest.raises(ToolError) as failure:
+            tool.execute({"path": "photo.png"})
+        assert str(failure.value) == 'Error: invalid arguments: missing required property "file_path"'
+        assert tool.execute({"file_path": "photo.png"}) == file_tools.read_image(file_path="photo.png")
+
+
+def test_registered_read_image_reports_missing_and_nonregular_targets(tmp_path: Path) -> None:
+    directory = tmp_path / "folder.png"
+    directory.mkdir()
+    missing = tmp_path / "missing.png"
+    gateway = _ScriptedGateway(steps=[])
+    policy = PathPolicy(cwd=tmp_path, home_dir=tmp_path / "home")
+    engine = AgentEngine(gateway, home_dir=tmp_path / "home", path_policy=policy)
+    try:
+        engine.init()
+        for target, reason in ((missing, "not found"), (directory, "not a regular file")):
+            result = engine.execute_tool(ToolCall(id=target.name, name=IMAGE_READ_TOOL, arguments={"file_path": target.name}))
+            assert result.is_error and result.attachments == []
+            assert result.content == f'Error: cannot read "{target}": {reason}'
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("name", ["avatar", ".hidden", "\u0085"])
+def test_registered_read_image_sniffs_extensionless_paths(tmp_path: Path, name: str) -> None:
+    target = tmp_path / name
+    data = _make_png(1, 1)
+    target.write_bytes(data)
+    with use_path_policy(PathPolicy(cwd=tmp_path)):
+        result = file_tools.read_image_tool.execute({"file_path": name})
+    assert isinstance(result, ToolOutput)
+    assert result.content == (
+        f"<path>{target}</path>\n<type>image</type>\n<content>\n"
+        f"image/png image, 1x1 px, {len(data)} bytes\n</content>"
+    )
+    image, = result.attachments
+    assert image.name == name and image.mime == "image/png" and image.path == str(target)
+    assert image.sha256 == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("name", ["   ", "\ufeff", " \t\ufeff"])
+def test_registered_read_image_rejects_blank_path(tmp_path: Path, name: str) -> None:
+    with use_path_policy(PathPolicy(cwd=tmp_path)), pytest.raises(
+        ToolError, match=r"^Error: invalid arguments: file_path must be a non-empty string$",
+    ):
+        file_tools.read_image_tool.execute({"file_path": name})
+
+
+def test_registered_text_read_rejects_png_and_reads_utf8(tmp_path: Path) -> None:
+    (tmp_path / "red.png").write_bytes(_make_png(1, 1))
+    (tmp_path / "note.txt").write_bytes(b"hello\nworld")
+    policy = PathPolicy(cwd=tmp_path)
+    with use_path_policy(policy):
+        with pytest.raises(ToolError, match="binary file"):
+            file_tools.read_tool.execute({"file_path": "red.png"})
+        result = file_tools.read_tool.execute({"file_path": "note.txt"})
+        assert "<type>file</type>\n<content>\n1: hello\n2: world" in result
+
+
 def test_read_image_formats_validation_errors_and_security_boundaries(
     tmp_path: Path,
 ) -> None:
@@ -380,6 +527,9 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
 
     samples: dict[str, tuple[bytes, str, str]] = {
         "a.png": (_make_png(16, 12), "image/png", "16x12"),
+        "upper.PNG": (_make_png(5, 7), "image/png", "5x7"),
+        "no_extension": (_make_png(5, 7), "image/png", "5x7"),
+        ".hidden": (_make_png(5, 7), "image/png", "5x7"),
         "b.jpg": (_make_jpeg(32, 24, sof_marker=0xC0), "image/jpeg", "32x24"),
         "b_prog.jpeg": (_make_jpeg(48, 36, sof_marker=0xC2), "image/jpeg", "48x36"),
         "c87.gif": (_make_gif(10, 20, version=b"GIF87a"), "image/gif", "10x20"),
@@ -391,7 +541,6 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
     for fname, (payload, _, _) in samples.items():
         (ws / fname).write_bytes(payload)
 
-    # 伪造扩展名但内部为合法 PNG 时应以真实魔数为准识别 image/png
     (ws / "actually_png.jpg").write_bytes(_make_png(5, 7))
 
     # 精确字节上限边界：恰好 IMAGE_MAX_BYTES 应通过，IMAGE_MAX_BYTES + 1 应拒绝
@@ -442,7 +591,8 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
     policy: PathPolicy = PathPolicy(cwd=ws)
     with use_path_policy(policy):
         for fname, (_, expected_mime, expected_dim) in samples.items():
-            out: ToolOutput = file_tools.read_image(fname)
+            out = file_tools.read_image_tool.execute({"file_path": fname})
+            assert isinstance(out, ToolOutput)
             assert expected_mime in out.content
             assert expected_dim in out.content
             assert str(ws / fname) in out.content
@@ -454,11 +604,6 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
             assert att.path == str(ws / fname)
             assert att.url == ""
             assert att.sha256 == hashlib.sha256(samples[fname][0]).hexdigest()
-
-        # 真实魔数识别（扩展名为 .jpg 但实际为 PNG）与恰好 5 MiB 通过边界
-        real_png: ToolOutput = file_tools.read_image("actually_png.jpg")
-        assert real_png.attachments[0].mime == "image/png"
-        assert "5x7" in real_png.content
 
         exact_ok: ToolOutput = file_tools.read_image("exact_limit.png")
         assert exact_ok.attachments[0].mime == "image/png"
@@ -510,12 +655,21 @@ def test_read_image_formats_validation_errors_and_security_boundaries(
         path_policy=PathPolicy(cwd=ws, home_dir=tmp_path / "home"),
     )
     engine.init()
-    for bad_target in ("fake.png", "over_limit.png", "connect_openai.json", str(outside_img)):
-        err_res: ToolResult = engine.execute_tool(
-            ToolCall(id="e1", name=IMAGE_READ_TOOL, arguments={"path": bad_target})
-        )
-        assert err_res.is_error is True
-        assert err_res.attachments == []
+    try:
+        for bad_target, reason in (
+            ("fake.png", "the bytes do not decode as a supported PNG/JPEG/WebP/GIF image"),
+            ("actually_png.jpg", "the .jpg extension declares image/jpeg"),
+            ("over_limit.png", f"{_image.IMAGE_MAX_BYTES + 1} bytes exceeds the {_image.IMAGE_MAX_BYTES}-byte limit"),
+            ("connect_openai.json", "禁止访问凭据配置文件"),
+            (str(outside_img), "读取路径越界"),
+        ):
+            err_res = engine.execute_tool(
+                ToolCall(id="e1", name=IMAGE_READ_TOOL, arguments={"file_path": bad_target})
+            )
+            assert err_res.is_error and not err_res.attachments
+            assert reason in err_res.content
+    finally:
+        engine.close()
 
 
 def test_read_image_concurrent_batch_overlaps_and_preserves_request_order(
@@ -538,7 +692,7 @@ def test_read_image_concurrent_batch_overlaps_and_preserves_request_order(
     orig_read_image = _image.read_image
 
     def _wrapped_read_image(
-        path: str,
+        file_path: str,
         policy: PathPolicy,
         *,
         max_bytes: int = _image.IMAGE_MAX_BYTES,
@@ -548,9 +702,9 @@ def test_read_image_concurrent_batch_overlaps_and_preserves_request_order(
             active_count += 1
             max_active = max(max_active, active_count)
         try:
-            if path in {"img_0.png", "img_1.jpg"}:
+            if file_path in {"img_0.png", "img_1.jpg"}:
                 barrier.wait()
-            return orig_read_image(path, policy, max_bytes=max_bytes)
+            return orig_read_image(file_path, policy, max_bytes=max_bytes)
         finally:
             with state_lock:
                 active_count -= 1
@@ -563,7 +717,7 @@ def test_read_image_concurrent_batch_overlaps_and_preserves_request_order(
                 Delta(
                     id="step-1",
                     tool_calls=[
-                        ToolCall(id=f"call-{i}", name=IMAGE_READ_TOOL, arguments={"path": name})
+                        ToolCall(id=f"call-{i}", name=IMAGE_READ_TOOL, arguments={"file_path": name})
                         for i, name in enumerate(names)
                     ],
                     finish_reason=FinishReason.TOOL_CALLS,
@@ -991,7 +1145,7 @@ def test_anthropic_gateway_tool_result_image_projection_and_thinking_coexistence
             ],
             tool_calls=[
                 ToolCall(id="tu-plain", name="read", arguments={"path": "a.txt"}),
-                ToolCall(id="tu-img", name=IMAGE_READ_TOOL, arguments={"path": str(img_path)}),
+                ToolCall(id="tu-img", name=IMAGE_READ_TOOL, arguments={"file_path": str(img_path)}),
             ],
         ),
         Message(
@@ -1677,21 +1831,21 @@ def test_overflow_recovery_strips_older_tool_images_within_single_active_turn(
             [
                 Delta(
                     id="s1",
-                    tool_calls=[ToolCall(id="c1", name=IMAGE_READ_TOOL, arguments={"path": "page_0.png"})],
+                    tool_calls=[ToolCall(id="c1", name=IMAGE_READ_TOOL, arguments={"file_path": "page_0.png"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
             [
                 Delta(
                     id="s2",
-                    tool_calls=[ToolCall(id="c2", name=IMAGE_READ_TOOL, arguments={"path": "page_1.png"})],
+                    tool_calls=[ToolCall(id="c2", name=IMAGE_READ_TOOL, arguments={"file_path": "page_1.png"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
             [
                 Delta(
                     id="s3",
-                    tool_calls=[ToolCall(id="c3", name=IMAGE_READ_TOOL, arguments={"path": "page_2.png"})],
+                    tool_calls=[ToolCall(id="c3", name=IMAGE_READ_TOOL, arguments={"file_path": "page_2.png"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1744,7 +1898,7 @@ def test_mixed_history_overflow_preserves_active_turn_signatures_and_skips_stale
                     id="a1",
                     thinking="第一步思考",
                     reasoning=sig1,
-                    tool_calls=[ToolCall(id="c1", name=IMAGE_READ_TOOL, arguments={"path": "p0.png"})],
+                    tool_calls=[ToolCall(id="c1", name=IMAGE_READ_TOOL, arguments={"file_path": "p0.png"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -1753,7 +1907,7 @@ def test_mixed_history_overflow_preserves_active_turn_signatures_and_skips_stale
                     id="a2",
                     thinking="第二步思考",
                     reasoning=sig2,
-                    tool_calls=[ToolCall(id="c2", name=IMAGE_READ_TOOL, arguments={"path": "p1.png"})],
+                    tool_calls=[ToolCall(id="c2", name=IMAGE_READ_TOOL, arguments={"file_path": "p1.png"})],
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             ],
@@ -2330,8 +2484,8 @@ def test_load_tool_image_bytes_rejects_mid_read_symlink_and_inode_swap(
 
     # 1. ensure_regular_file 通过后将路径替换为指向工作区外的符号链接：O_NOFOLLOW 拒绝打开
     if hasattr(os, "O_NOFOLLOW"):
-        def _swap_to_symlink(abs_path: Path, display_path: str) -> os.stat_result:
-            st: os.stat_result = orig_ensure(abs_path, display_path)
+        def _swap_to_symlink(abs_path: Path, display_path: str, *, operation: str) -> os.stat_result:
+            st: os.stat_result = orig_ensure(abs_path, display_path, operation=operation)
             abs_path.unlink()
             os.symlink(outside_secret, abs_path)
             return st
@@ -2352,8 +2506,8 @@ def test_load_tool_image_bytes_rejects_mid_read_symlink_and_inode_swap(
 
     # 2. ensure_regular_file 通过后将目标替换为另一个独立普通文件（inode 变化）：fstat 身份校验拒绝
     if target.stat().st_ino != 0:
-        def _swap_to_other_file(abs_path: Path, display_path: str) -> os.stat_result:
-            st: os.stat_result = orig_ensure(abs_path, display_path)
+        def _swap_to_other_file(abs_path: Path, display_path: str, *, operation: str) -> os.stat_result:
+            st: os.stat_result = orig_ensure(abs_path, display_path, operation=operation)
             other.replace(abs_path)
             return st
 
@@ -2392,7 +2546,7 @@ def test_image_header_rejects_bad_dimensions_and_broken_segments(
     assert path.read_bytes() == header
 
 
-@pytest.mark.parametrize(("size", "message"), [(0, "图片文件为空"), (257, "图片文件过大")])
+@pytest.mark.parametrize(("size", "message"), [(0, "图片文件为空"), (257, "content exceeds the 256-byte limit")])
 def test_image_read_rechecks_actual_bytes_after_size_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, message: str,
 ) -> None:

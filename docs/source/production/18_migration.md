@@ -129,7 +129,7 @@ Python 中直接执行角色改用 `AgentTool.run(task, path_policy=...)`。角�
 
 ### 更新文件工具调用
 
-- `read`、`write`、`edit` 的路径字段由 `path` 改为 `file_path`，`apply_patch` 由 `patch` 改为 `input`。同步更新 Python 关键字参数、工具调用 JSON、审批回调与自定义技能。历史会话不会自动改写。
+- `read`、`write`、`edit` 和 `read_image` 的路径字段由 `path` 改为 `file_path`，`apply_patch` 由 `patch` 改为 `input`。同步更新 Python 关键字参数、工具调用 JSON、审批回调与自定义技能。历史会话不会自动改写。已保存的图片调用仍可按原参数和附件回放。再次执行时请传入 `file_path`，只提供旧的 `path` 会报告缺少必填参数。
 - 删除 `expected_version` 和补丁中的 `*** Expected Version:` 行。注册工具会忽略未声明的 JSON 字段，传入旧版本号无法阻止覆盖。补丁中的版本行属于语法错误。读取和写入回执不再提供文件摘要。整篇写入、补丁新增和移动目标都可直接覆盖已有文件。
 - 补丁提交开始后不会自动回滚。请处理部分完成报告，示例见[工具参考](18_reference.md)。
 

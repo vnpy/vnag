@@ -1,11 +1,14 @@
 from contextlib import closing, suppress
+import errno
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+from threading import Event
 import time
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,7 +17,7 @@ from vnag.gateway import BaseGateway
 from vnag.object import ModelInfo, Request, Response, ToolCall, ToolError
 from vnag import shell, spill
 from vnag.policy import PathPolicy, use_path_policy
-from vnag.profile import SHELL_TOOL
+from vnag.profile import SHELL_TOOL, build_system_prompt
 from vnag.tools import file_tools, terminal_tools
 from vnag.tools.helpers import file_patch as _patch, file_search as _local_search
 
@@ -99,6 +102,22 @@ def test_file_tools_reject_blank_paths(workspace: Path) -> None:
         })
 
     assert not list(workspace.iterdir())
+
+
+def test_file_mutation_schemas_request_paths_before_content() -> None:
+    for tool, fields, hint in (
+        (file_tools.write_tool, ["file_path", "content"], "before `content`"),
+        (file_tools.edit_tool, ["file_path", "old_string", "new_string"], "before `old_string` and `new_string`"),
+    ):
+        schema = tool.get_schema().parameters
+        assert list(schema["properties"])[:len(fields)] == schema["required"] == fields
+        assert f"Provide `file_path` {hint} in the arguments." in schema["properties"]["file_path"]["description"]
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), -float("inf")])
+def test_file_dispatch_rejects_non_json_numbers_before_field_validation(workspace: Path, number: float) -> None:
+    with pytest.raises(ToolError, match="tool execution arguments must be losslessly JSON-serializable"):
+        file_tools.read_tool.execute({"file_path": "never-read", "offset": number})
 
 
 @pytest.mark.parametrize("field", ["offset", "limit"])
@@ -212,6 +231,24 @@ def test_read_truncates_by_utf16_units_and_returns_utf8_text(workspace: Path) ->
         f"1: {'🙂' * 1000}",
         f"2: {'x' * 1999}�... (line truncated to 2000 chars)",
     ]
+
+
+def test_read_window_keeps_a_high_surrogate_and_counts_its_utf8_replacement(workspace: Path) -> None:
+    target = workspace / "emoji.txt"
+    target.write_text("abcd😀z", encoding="utf-8")
+    text = "abcd�... (line truncated to 5 chars)"
+    size = len(text.encode())
+
+    page = file_tools._read_lines(target, str(target), offset=1, limit=1, max_line_length=5, max_bytes=size)
+    assert page.lines == [(1, "abcd\ud83d... (line truncated to 5 chars)")]
+    assert page.remaining_bytes == 0
+    assert file_tools._format_read(str(target), page, offset=1).encode() == (
+        f"<path>{target}</path>\n<type>file</type>\n<content>\n1: {text}\n\n"
+        "(End of file - total 1 lines)\n</content>"
+    ).encode()
+
+    short_page = file_tools._read_lines(target, str(target), offset=1, limit=1, max_line_length=5, max_bytes=size - 1)
+    assert short_page.lines == [] and short_page.truncated_by_bytes
 
 
 def test_read_distinguishes_crlf_from_lone_cr_at_line_limit(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,14 +398,13 @@ def test_edit_strict_matching_crlf_preservation_and_write_errors(
     assert ok_all == f"The file {target} has been updated. All occurrences were successfully replaced."
     assert target.read_bytes() == b"alpha = 9\r\nbeta = 20\r\nalpha = 9\r\n"
 
-    def _boom_write(*_args: Any, **_kwargs: Any) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(file_tools.file_patch, "atomic_write_text", _boom_write)
-    with pytest.raises(ToolError, match="disk full"):
+    # 在刷盘时失败，让写入和编辑共同经过暂存文件的错误处理与清理。
+    monkeypatch.setattr(os, "fsync", Mock(side_effect=OSError(errno.ENOSPC, "disk full")))
+    with pytest.raises(ToolError, match="cannot write .*code.py.*disk full"):
         file_tools.write("code.py", "x")
-    with pytest.raises(ToolError, match="disk full"):
+    with pytest.raises(ToolError, match="cannot write .*code.py.*disk full"):
         file_tools.edit("code.py", "beta = 20", "beta = 30")
+    assert list(workspace.iterdir()) == [target]
     assert target.read_bytes() == b"alpha = 9\r\nbeta = 20\r\nalpha = 9\r\n"
 
 
@@ -588,6 +624,154 @@ def test_search_uses_packaged_binary_without_path(workspace: Path, monkeypatch: 
     assert file_tools.grep("needle") == "Found 1 match\n\nvisible\nLine 1: needle"
 
 
+@pytest.mark.parametrize("installed", [True, False])
+def test_search_resolves_package_once_even_on_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, installed: bool,
+) -> None:
+    (workspace / "input.txt").write_bytes(b"other")
+    lookup = Mock(wraps=_local_search.files)
+    if not installed:
+        lookup.side_effect = _local_search.PackageNotFoundError("ripgrep-bin")
+    monkeypatch.setattr(_local_search, "files", lookup)
+    _local_search._rg_path.cache_clear()
+    try:
+        description = file_tools.glob_tool.get_schema().description
+        assert "Returns up to 100 paths in modification-time order; a larger result keeps the first paths" in description
+        assert "sampled across top-level entries" not in description
+        lookup.assert_not_called()
+        for tool in (file_tools.glob_tool, file_tools.grep_tool):
+            if installed:
+                assert tool.execute({"pattern": "needle"}).startswith("No ")
+            else:
+                with pytest.raises(ToolError, match="ripgrep launch failed"):
+                    tool.execute({"pattern": "needle"})
+        lookup.assert_called_once_with("ripgrep-bin")
+    finally:
+        _local_search._rg_path.cache_clear()
+
+
+def test_search_defaults_and_grep_arguments(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _local_search._SEARCH_TIMEOUT_SECONDS == 30
+    assert _local_search._MAX_STDERR_BYTES == 64 * 1024
+    process = Mock()
+    process.poll.return_value = None
+    _local_search._stop_rg(process)
+    process.terminate.assert_called_once_with()
+    process.wait.assert_called_once_with(timeout=3)
+
+    (workspace / "-leading-dash").mkdir()
+    (workspace / "-leading-dash" / "file.ts").write_bytes(b"example")
+    spawn = Mock(wraps=subprocess.Popen)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    file_tools.glob("*")
+    file_tools.grep("foo.*bar")
+    file_tools.grep("x", path="-leading-dash", include="*.{ts,tsx}")
+    assert [call.kwargs["cwd"] for call in spawn.call_args_list] == [workspace] * 3
+    assert all(call.kwargs["stdin"] == subprocess.DEVNULL for call in spawn.call_args_list)
+    glob, default, filtered = (call.args[0] for call in spawn.call_args_list)
+    assert glob[:7] == [
+        _local_search._rg_path(), "--no-config", "--files", "--glob=*", "--sort=modified", "--no-ignore", "--hidden",
+    ]
+    excludes = [arg for name in (".git", ".svn", ".hg", ".bzr", ".jj", ".sl")
+                for arg in (f"--glob=!**/{name}", f"--glob=!**/{name}/**")]
+    assert glob[7:7 + len(excludes)] == excludes
+    assert default[1:4] == ["--no-config", "--json", "--regexp=foo.*bar"]
+    assert "--" not in default
+    assert filtered[1:5] == ["--no-config", "--json", "--regexp=x", "--glob=*.{ts,tsx}"]
+    assert filtered[-2:] == ["--", "-leading-dash"]
+
+
+@pytest.mark.parametrize("stage", ["lookup", "launch", "results"])
+def test_search_deadline_covers_the_whole_call(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    (workspace / "a.txt").write_bytes(b"needle")
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(_local_search, "time", clock)
+    monkeypatch.setattr(_local_search, "_SEARCH_TIMEOUT_SECONDS", 0.1)
+    module, attribute = {
+        "lookup": (_local_search, "_rg_path"),
+        "launch": (subprocess, "Popen"),
+        "results": (_local_search, "_display_path"),
+    }[stage]
+    original = getattr(module, attribute)
+
+    def expire(*args: Any, **kwargs: Any) -> Any:
+        value = original(*args, **kwargs)
+        clock.monotonic.return_value = 0.1
+        return value
+
+    monkeypatch.setattr(module, attribute, expire)
+    if stage == "lookup":
+        monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("超时后仍启动了检索")))
+
+    with pytest.raises(ToolError, match="^Error: tool call timed out after 100ms$"):
+        file_tools.grep_tool.execute({"pattern": "needle"})
+
+
+@pytest.mark.parametrize("first", ["timeout", "cancel", "failure"])
+def test_search_keeps_first_failure_during_cleanup(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, first: str,
+) -> None:
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(_local_search, "time", clock)
+    monkeypatch.setattr(_local_search, "_SEARCH_TIMEOUT_SECONDS", 0.1)
+    cancelled = Event()
+    cleaned = Event()
+    wait = _local_search._wait_for_rg
+    stop = _local_search._stop_rg
+
+    def interrupt(process: subprocess.Popen[bytes], name: str, deadline: float) -> None:
+        if first == "failure":
+            raise OSError("wait failed")
+        if first == "timeout":
+            clock.monotonic.return_value = deadline
+        else:
+            cancelled.set()
+        wait(process, name, deadline)
+
+    def cleanup(process: subprocess.Popen[bytes]) -> None:
+        clock.monotonic.return_value = 1.0
+        cancelled.set()
+        stop(process)
+        cleaned.set()
+
+    monkeypatch.setattr(_local_search, "get_cancel_check", lambda: cancelled.is_set)
+    monkeypatch.setattr(_local_search, "_wait_for_rg", interrupt)
+    monkeypatch.setattr(_local_search, "_stop_rg", cleanup)
+    expected = {
+        "timeout": "tool call timed out after 100ms",
+        "cancel": "grep was aborted before completion (tool timeout or caller cancellation)",
+        "failure": "grep subprocess failed before reporting an outcome (ripgrep provider failure)",
+    }
+    with pytest.raises(ToolError) as error:
+        file_tools.grep_tool.execute({"pattern": "x"})
+    assert cleaned.is_set()
+    assert str(error.value) == f"Error: {expected[first]}"
+
+
+@pytest.mark.parametrize(
+    ("tool", "pattern", "detail", "category"),
+    [
+        ("grep", "(", "rg: regex parse error:\n    (\nerror: unclosed group", "pattern rejected by ripgrep"),
+        ("glob", "[", "rg: error parsing glob '[': unclosed character class", "pattern rejected by ripgrep"),
+        ("grep", "x", "rg: missing.dir: IO error: no such file or directory", "search failed (exit 2)"),
+        ("grep", "x", "rg: ./locked: Permission denied (os error 13)", "search failed (exit 2)"),
+    ],
+)
+def test_search_reports_full_failure_to_the_model(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, tool: str, pattern: str, detail: str, category: str,
+) -> None:
+    monkeypatch.setattr(_local_search, "_run_rg_process", Mock(return_value=(2, "", detail)))
+    with closing(AgentEngine(_DummyGateway(), home_dir=workspace.parent / "home")) as engine:
+        engine.init()
+        result = engine.execute_tool(ToolCall(id="failure", name=tool, arguments={"pattern": pattern}))
+    assert result.is_error
+    assert result.content == f"Error: {tool} {category}: {detail}"
+
+
 def test_search_process_limits(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (workspace / "big").write_bytes(b"x" * 4096)
     monkeypatch.setattr(_local_search, "_MAX_STDOUT_BYTES", 512)
@@ -597,6 +781,259 @@ def test_search_process_limits(workspace: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(_local_search, "_SEARCH_TIMEOUT_SECONDS", 0)
     with pytest.raises(ToolError, match="^Error: tool call timed out after 0ms$"):
         file_tools.grep_tool.execute({"pattern": "x+", "path": "big"})
+
+
+@pytest.mark.parametrize("pattern", ["missing/*.ts", "notes.md/*.ts", "src/alpha.ts/*.ts", "SRC/*.ts"])
+def test_glob_literal_prefix_reports_missing_or_case_mismatched_directory(
+    workspace: Path, pattern: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawn = Mock(wraps=subprocess.Popen)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    (workspace / "src").mkdir()
+    (workspace / "src" / "alpha.ts").touch()
+    (workspace / "notes.md").touch()
+
+    assert file_tools.glob("src/*.ts") == str(Path("src") / "alpha.ts")
+    assert file_tools.glob(pattern) == "No files found"
+    if pattern == "SRC/*.ts":
+        assert "--glob={SRC}/" in spawn.call_args.args[0]
+
+
+def test_glob_literal_pruning_does_not_follow_directory_link(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(wraps=subprocess.Popen)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    (workspace / "src" / "nested").mkdir(parents=True)
+    (workspace / "src" / "nested" / "note.ts").touch()
+    try:
+        (workspace / "linked").symlink_to(workspace / "src", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"无法创建目录符号链接: {exc}")
+
+    assert file_tools.glob("src/nested/*.ts") == str(Path("src") / "nested" / "note.ts")
+    assert file_tools.glob("linked/nested/*.ts") == "No files found"
+    assert "--" not in spawn.call_args.args[0]
+
+
+def test_glob_orders_hidden_and_quoted_names_and_keeps_dash_literal(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = ("src/alpha.ts", "src/beta.ts", ".hidden.ts", "spaced dir/wei'rd name.ts", "-/file.ts")
+    for index, name in enumerate((*expected, ".git/config.ts", "notes.md")):
+        target = workspace / name
+        target.parent.mkdir(exist_ok=True)
+        target.touch()
+        os.utime(target, (1_600_000_000 + index,) * 2)
+    (workspace / ".ignore").write_bytes(b"src/\n")
+
+    spawn = Mock(wraps=subprocess.Popen)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    paths = file_tools.glob_tool.execute({"pattern": "**/*.ts"})
+    assert paths == "\n".join(str(Path(name)) for name in expected)
+    assert file_tools.glob_tool.execute({"pattern": "-/*.ts"}) == str(Path("-/file.ts"))
+    assert "--" not in spawn.call_args.args[0]
+
+
+@pytest.mark.parametrize("options", [{}, {"include": ""}])
+def test_grep_unfiltered_groups_each_file_once(workspace: Path, options: dict[str, str]) -> None:
+    (workspace / "src").mkdir()
+    (workspace / "src/alpha.ts").write_bytes(b"export const alpha = 1\n// TODO: refit alpha\n")
+    (workspace / "notes.md").write_bytes(b"alpha appears here too\n")
+    (workspace / ".ignore").write_bytes(b"ignored\n")
+    (workspace / "ignored").write_bytes(b"alpha\n")
+
+    result = file_tools.grep_tool.execute({"pattern": "alpha", **options})
+    assert isinstance(result, str)
+    header, first, second = result.split("\n\n")
+    assert header == "Found 3 matches"
+    assert {first, second} == {
+        f"{Path('src/alpha.ts')}\nLine 1: export const alpha = 1\nLine 2: // TODO: refit alpha",
+        "notes.md\nLine 1: alpha appears here too",
+    }
+
+
+@pytest.mark.parametrize("pattern", ["$(touch pwned)", "`touch pwned`", 'say "hi there"', "it's"])
+def test_search_treats_patterns_as_inert_arguments(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, pattern: str,
+) -> None:
+    (workspace / "ordinary.txt").write_text("needle\n", encoding="utf-8")
+    spawn = subprocess.Popen
+    argv: list[list[str]] = []
+
+    def capture(command: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        argv.append(command)
+        return spawn(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", capture)
+
+    assert file_tools.glob(pattern) == "No files found"
+    assert file_tools.grep(pattern) == "No matches found"
+    glob_argv, grep_argv = argv
+    assert f"--glob={pattern}" in glob_argv
+    assert grep_argv[1:4] == ["--no-config", "--json", f"--regexp={pattern}"]
+    assert [entry.name for entry in workspace.iterdir()] == ["ordinary.txt"]
+
+
+@pytest.mark.parametrize("pattern", ["a\nb", "--flag", "*?[a-z]{x,y}"])
+def test_search_passes_pattern_verbatim_to_rg(workspace: Path, monkeypatch: pytest.MonkeyPatch, pattern: str) -> None:
+    run = Mock(return_value=(1, "", ""))
+    monkeypatch.setattr(_local_search, "_run_rg_process", run)
+    assert file_tools.glob(pattern, path="docs dir") == "No files found"
+    assert file_tools.grep(pattern) == "No matches found"
+    assert file_tools.grep(pattern, include="") == "No matches found"
+    glob, grep, empty = run.call_args_list
+    assert glob.args[1][1] == f"--glob={pattern}"
+    assert glob.args[1][-2:] == ["--", "docs dir"]
+    assert grep.args[1][:2] == ["--json", f"--regexp={pattern}"]
+    assert empty.args == grep.args and empty.kwargs["cwd"] == grep.kwargs["cwd"]
+
+
+@pytest.mark.parametrize("enabled", [(), ("glob",), ("grep",), ("glob", "grep"), ("read", "grep")])
+def test_search_guidance_follows_enabled_tools(enabled: tuple[str, ...]) -> None:
+    guidance = build_system_prompt(enabled, include_runtime_context=False)
+    assert ("用 `read` 看命中上下文" in guidance) == ("read" in enabled and "grep" in enabled)
+    for tool, replacement in (("glob", "find"), ("grep", "rg")):
+        assert (f"`{tool}`" in guidance) == (tool in enabled)
+        assert (f"`{replacement}`" in guidance) == (tool in enabled)
+
+
+def test_glob_displays_only_workspace_absolutes_as_relative(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sibling = workspace.with_name(workspace.name + "-sibling") / "b.ts"
+    upward = workspace / ".." / "up.ts"
+    paths = [workspace / "deep/a.ts", workspace, sibling, "rel/b.ts", upward]
+    run = Mock(return_value=(0, "\n".join(map(str, paths)), ""))
+    monkeypatch.setattr(_local_search, "_run_rg_process", run)
+    assert file_tools.glob("*.ts").splitlines() == [str(Path("deep/a.ts")), ".", str(sibling), "rel/b.ts", str(upward)]
+
+
+def test_search_preserves_first_page_after_spill_failure(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (workspace / "a.ts").write_bytes(b"needle\nneedle\n")
+    (workspace / "b.ts").touch()
+    os.utime(workspace / "a.ts", (1_600_000_000, 1_600_000_000))
+    os.utime(workspace / "b.ts", (1_600_000_001, 1_600_000_001))
+    monkeypatch.setattr(_local_search, "GLOB_MAX_RESULTS", 1)
+    monkeypatch.setattr(_local_search, "GREP_MAX_MATCHES", 1)
+    # 使用普通文件占住目录位置，确保两次保存都失败。
+    blocked = workspace.parent / "blocked"
+    blocked.write_bytes(b"unchanged")
+    with spill.use_spill_dir(blocked):
+        assert file_tools.glob("*.ts") == (
+            "a.ts\n\n(Showing 1 of 2 paths. The complete result could not be saved; narrow pattern or path to see more.)"
+        )
+        assert file_tools.grep("needle") == (
+            "Found 1 of 2 matches\n\na.ts\nLine 1: needle\n\n"
+            "(The complete result could not be saved; narrow pattern, path, or include to see more.)"
+        )
+    assert blocked.read_bytes() == b"unchanged"
+
+
+def test_search_keeps_inline_results_out_of_spill_directory(workspace: Path) -> None:
+    (workspace / "note.txt").write_text("needle\n", encoding="utf-8")
+    spill_dir = workspace.parent / "spill"
+    spill_dir.mkdir()
+
+    with spill.use_spill_dir(spill_dir):
+        assert file_tools.glob("*.txt") == "note.txt"
+        assert file_tools.grep("needle") == "Found 1 match\n\nnote.txt\nLine 1: needle"
+
+    assert not list(spill_dir.iterdir())
+
+
+def test_grep_changes_only_workspace_absolute_matches_to_relative_paths(workspace: Path) -> None:
+    inner = workspace / "deep"
+    sibling = workspace.with_name(f"{workspace.name}-sibling")
+    inner.mkdir()
+    sibling.mkdir()
+    for folder in (inner, sibling):
+        (folder / "note.txt").write_text("before\nneedle\n", encoding="utf-8")
+
+    relative = str(Path("deep") / "note.txt")
+    for path, display in (
+        (workspace, relative),
+        (Path("deep"), relative),
+        (sibling, str(sibling / "note.txt")),
+    ):
+        assert file_tools.grep("needle", path=str(path)) == f"Found 1 match\n\n{display}\nLine 2: needle"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0, reason="需要 POSIX 非 root 目录权限")
+@pytest.mark.parametrize("name", ["glob", "grep"])
+def test_search_keeps_diagnostics_after_result_spill(workspace: Path, name: str) -> None:
+    locked = workspace / "locked"
+    locked.mkdir()
+    (locked / "hidden.txt").write_text("needle\n", encoding="utf-8")
+    spill_dir = workspace.parent / "spill"
+    if name == "glob":
+        for index in range(101):
+            (workspace / f"note-{index:03}.txt").touch()
+    else:
+        (workspace / "note.txt").write_text("needle\n" * 250 + "needle last\n", encoding="utf-8")
+
+    locked.chmod(0)
+    try:
+        with spill.use_spill_dir(spill_dir):
+            result = file_tools.glob("*.txt") if name == "glob" else file_tools.grep("needle")
+    finally:
+        locked.chmod(0o700)
+
+    assert "Permission denied" in result or "os error 13" in result
+    assert result.endswith("(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)")
+    (saved,) = spill_dir.iterdir()
+    stored = saved.read_text(encoding="utf-8")
+    if name == "glob":
+        assert "Showing 100 of 101 paths. Full sorted result stored at:" in result
+        assert set(stored.splitlines()) == {f"note-{index:03}.txt" for index in range(101)}
+    else:
+        assert result.startswith("Found 250 of 251 matches\n")
+        assert "Full grep result stored at:" in result
+        assert "Line 251: needle last" in stored
+    assert str(saved) in result
+
+
+def test_search_reaps_process_after_success_and_failure(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (workspace / "note.txt").write_text("needle\n", encoding="utf-8")
+    spawn = subprocess.Popen
+    started: list[subprocess.Popen[bytes]] = []
+
+    def capture(command: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        proc = spawn(command, **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", capture)
+
+    policy = PathPolicy(cwd=workspace)
+    with closing(AgentEngine(_DummyGateway(), home_dir=workspace.parent / "home", path_policy=policy)) as engine:
+        engine.init()
+        found = engine.execute_tool(ToolCall(id="ok", name="glob", arguments={"pattern": "*.txt"}))
+        assert not found.is_error and found.content == "note.txt"
+        failed = engine.execute_tool(ToolCall(id="fail", name="grep", arguments={"pattern": "("}))
+        assert failed.is_error and "pattern rejected by ripgrep" in failed.content
+        assert engine.shell_jobs.list_jobs(None) == "(no background jobs)"
+
+    assert [proc.returncode for proc in started] == [0, 2]
+    for proc in started:
+        assert proc.stdout is not None and proc.stdout.closed
+        assert proc.stderr is not None and proc.stderr.closed
+
+
+@pytest.mark.parametrize("pattern", ["*", "src/*.ts"])
+def test_glob_reports_a_missing_session_directory_as_search_failure(tmp_path: Path, pattern: str) -> None:
+    directory = tmp_path / "session"
+    directory.mkdir()
+    policy = PathPolicy(cwd=directory)
+    directory.rmdir()
+
+    with use_path_policy(policy), pytest.raises(ToolError, match="subprocess failed before reporting an outcome") as error:
+        file_tools.glob_tool.execute({"pattern": pattern})
+    assert "could not start" not in str(error.value)
+
+
+def test_glob_reports_missing_ripgrep_executable_as_launch_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_local_search, "_rg_path", lambda: str(workspace / "missing-rg"))
+    with pytest.raises(ToolError, match="could not start its search command"):
+        file_tools.glob_tool.execute({"pattern": "*"})
 
 
 def _script_command(executable: str, script: Path) -> str:
@@ -612,6 +1049,59 @@ def _execute_shell(workspace: Path, command: str, **arguments: str | float) -> s
         result = terminal_tools.shell_tool.execute({"command": command, "timeoutMs": 10_000, **arguments})
     assert isinstance(result, str)
     return result
+
+
+@pytest.mark.parametrize("outcome", ["missing", "cancel", "missing_after_cancel"])
+def test_unmanaged_shell_preserves_spawn_failure_during_cancel(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    requested = Event()
+    observed = Event()
+
+    def cancelled() -> bool:
+        if requested.is_set():
+            observed.set()
+            return True
+        return False
+
+    def fail_spawn(*args: Any, **kwargs: Any) -> None:
+        if outcome != "missing":
+            requested.set()
+            assert observed.wait(5)
+        if outcome == "cancel":
+            raise ToolError("tool call aborted")
+        raise FileNotFoundError(errno.ENOENT, "missing")
+
+    monkeypatch.setattr(shell, "get_cancel_check", lambda: cancelled)
+    monkeypatch.setattr(subprocess, "Popen", fail_spawn)
+    expected = "tool call aborted" if outcome == "cancel" else "cannot start .*ENOENT"
+    with pytest.raises(ToolError, match=expected):
+        _execute_shell(workspace, "echo ignored")
+    assert observed.is_set() == (outcome != "missing")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="使用 Bash 的物理路径输出")
+@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("workdir", [None, "relative"])
+def test_bash_uses_resolved_session_directory(
+    workspace: Path, background: bool, workdir: str | None,
+) -> None:
+    session = workspace / "session"
+    (session / "relative").mkdir(parents=True)
+    args: dict[str, Any] = {"command": "pwd -P", "run_in_background": background}
+    if workdir:
+        args["workdir"] = workdir
+    policy = PathPolicy(cwd=session, sandbox_mode="danger-full-access")
+    with closing(AgentEngine(_DummyGateway(), home_dir=workspace.parent / "home", path_policy=policy)) as engine:
+        engine.init()
+        result = engine.execute_tool(ToolCall(id="launch", name="bash", arguments=args))
+        assert not result.is_error
+        if background:
+            assert result.content.startswith("started background job bash-")
+            job_id = result.content.split()[-1]
+            result = engine.execute_tool(ToolCall(id="read", name="job_output", arguments={"job_id": job_id, "wait": True}))
+            assert not result.is_error and result.content.endswith("[status: completed, exit code: 0]")
+        assert result.content.splitlines()[0] == str(session / (workdir or "."))
 
 
 def _shell_output(workspace: Path, stdout: bytes, stderr: bytes) -> str:
@@ -762,7 +1252,7 @@ def test_shell_reports_signals_and_preserves_pipeline_status(workspace: Path, co
         ({"command": " \t\n"}, "invalid command"),
         ({"description": " \t", "command": "echo started"}, "invalid description"),
         ({"timeoutMs": 0, "command": "echo started"}, "invalid timeoutMs"),
-        ({"timeoutMs": float("nan"), "command": "echo started"}, "invalid timeoutMs"),
+        ({"timeoutMs": float("nan"), "command": "echo started"}, "tool execution arguments must be losslessly JSON-serializable"),
         ({"timeoutMs": "50", "command": "echo started"}, '"timeoutMs" must be a number'),
     ],
 )

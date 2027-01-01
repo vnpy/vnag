@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import math
 import operator
 from pathlib import Path
 import re
@@ -116,6 +117,9 @@ class LocalTool:
     def _parse_fields(self, arguments: dict[str, Any], *, optional: tuple[str, ...] = ()) -> dict[str, Any]:
         if not isinstance(arguments, dict):
             raise ToolError("invalid arguments: expected an object")
+        if any(isinstance(value, float) and not math.isfinite(value) for value in arguments.values()):
+            raise ToolError("tool execution arguments must be losslessly JSON-serializable")
+
         values: dict[str, Any] = {}
         errors = [
             f'missing required property "{name}"' for name in self.parameters.get("required", ())

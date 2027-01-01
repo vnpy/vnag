@@ -6,9 +6,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 import errno
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,13 +22,14 @@ from uuid import uuid4
 
 from .constant import ECMASCRIPT_WHITESPACE
 from .gateway import sanitize_diagnostic
-from .interaction import get_cancel_check
+from .interaction import active_tool_context, get_cancel_check
 from .object import ToolError
 from .policy import PathPolicy
 from .profile import SHELL_TOOL, shell_program
 from .sandbox import sandbox_diagnostic, wrap_command
-from .spill import get_active_spill_dir
+from .spill import get_active_spill_dir, slice_utf8_tail
 from .task import TaskOwner
+from .utility import get_active_home_dir, use_home_dir
 
 _STREAM_BYTES: Final[int] = 64_000
 _MAX_SPILL_BYTES: Final[int] = 64 * 1024 * 1024
@@ -295,16 +298,19 @@ def _join_readers_until(
     return all(not thread.is_alive() for thread in threads)
 
 
-def _shell_env(policy: PathPolicy, owner: TaskOwner | None) -> dict[str, str]:
+def _shell_env(policy: PathPolicy, owner: TaskOwner | None, program: str) -> dict[str, str]:
     """过滤父进程凭据和可能伪造的环境事实，再按本次调用写入受管字段。"""
     env = {key: value for key, value in os.environ.items() if not _ENV_FILTER.search(key)}
     env.update(NO_COLOR="1", PAGER="cat", GIT_PAGER="cat", DSH_SHELL="1")
-    env["DSH_HOME"] = str(policy.home_dir or policy.default_home_dir)
+    env["DSH_HOME"] = str(policy.home_dir or get_active_home_dir() or policy.default_home_dir)
     if SHELL_TOOL == "bash":
         env["TERM"] = "dumb"
-    elif policy.sandbox_mode != "danger-full-access":
-        # Windows 启动器在创建受限令牌前不能加载宿主注入的 Node 模块。
+    if SHELL_TOOL == "pwsh" and policy.sandbox_mode != "danger-full-access":
+        # 受限命令由已验证的 Node 启动，禁止加载宿主注入的模块。
         env = {key: value for key, value in env.items() if key.upper() not in {"NODE_OPTIONS", "NODE_PATH"}}
+        env["DSH_NODE_EXECUTABLE"] = program
+    elif node := shutil.which("node"):
+        env["DSH_NODE_EXECUTABLE"] = os.path.realpath(node)
     if owner is not None:
         env["DSH_SESSION_ID"] = owner.session_id
     return env
@@ -338,13 +344,14 @@ def _start_shell(
 
     argv = wrap_command(argv, policy)
     try:
+        env = _shell_env(policy, owner, argv[0])
         # 非严格解析可能折叠链接目标中的 missing/..，须确认原始路径可遍历。
         if workdir and os.name == "posix":
             (policy.cwd / workdir).stat()
         if stop.is_set():
             raise ToolError("tool call aborted")
         return subprocess.Popen(
-            argv, cwd=cwd, env=_shell_env(policy, owner), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=sys.platform != "win32",
         )
     except OSError as exc:
@@ -390,7 +397,7 @@ class _JobOutput:
     def __init__(self) -> None:
         """输出仅保存在作业所属会话，终态读取后释放。"""
         self.offsets = [0, 0]
-        self.chunks: deque[tuple[int, bytes]] = deque()
+        self.chunks: deque[tuple[int, str, int]] = deque()
         self.size = 0
         self.dropped = False
         self.paths: list[str] = []
@@ -410,23 +417,33 @@ class _JobOutput:
             self.append(channel, data)
 
     def append(self, channel: int, data: bytes) -> None:
-        """只淘汰最老的未读字节，后续读取报告一次丢失。"""
-        self.chunks.append((channel, data))
-        self.size += len(data)
-        while self.size > _JOB_BUFFER_BYTES:
-            channel, data = self.chunks.popleft()
-            kept = data[self.size - _JOB_BUFFER_BYTES:]
-            if kept:
-                self.chunks.appendleft((channel, kept))
-            self.size -= len(data) - len(kept)
+        """优先淘汰最旧的整块，单块超限时保留完整的 UTF-8 尾部。"""
+        if not data:
+            return
+
+        # 每次采集独立解码，避免将丢失区间两侧的残字节拼成新字符。
+        text = data.decode(errors="replace")
+        size = len(text) if text.isascii() else len(text.encode())
+        while self.chunks and self.size + size > _JOB_BUFFER_BYTES:
+            _, _, removed = self.chunks.popleft()
+            self.size -= removed
             self.dropped = True
 
+        if size > _JOB_BUFFER_BYTES:
+            text, _ = slice_utf8_tail(text, _JOB_BUFFER_BYTES)
+            size = len(text.encode())
+            self.dropped = True
+
+        if text:
+            self.chunks.append((channel, text, size))
+            self.size += size
+
     def render(self, *, consume: bool) -> str:
-        """按流合并后再解码，避免把相邻采集块之间的 UTF-8 字符拆开。"""
-        buffers = (bytearray(), bytearray())
-        for channel, data in self.chunks:
-            buffers[channel].extend(data)
-        text = _combine_streams(*(buf.decode(errors="replace") for buf in buffers))
+        """各流按采集顺序拼接，短输出仅在消费后释放。"""
+        buffers: tuple[list[str], list[str]] = ([], [])
+        for channel, text, _ in self.chunks:
+            buffers[channel].append(text)
+        text = _combine_streams("".join(buffers[0]), "".join(buffers[1]))
         if self.dropped:
             paths = ", ".join(self.paths) or "(unavailable)"
             text = _append_line(text, f"[some output was dropped from memory; full output: {paths}]")
@@ -452,27 +469,34 @@ class _ShellJob:
         self.stop = threading.Event()
         self.status: str = "running"
         self.detail: str = ""
-        self.reason: str = ""
+        self.reason: str | None = None
         self.detached: bool = False
         self.notice_pending: bool = False
         self.output = _JobOutput()
+        self.streams: tuple[_TailPipeCapture, ...] = ()
         self.result: str = ""
         self.error: str = ""
 
     def start(self, workdir: str) -> None:
         """后台作业的启动准备也归监控线程管理，不阻塞作业编号的交付。"""
-        worker = threading.Thread(target=self._run, args=(workdir, get_active_spill_dir()), daemon=True)
+        context = active_tool_context.get()
+        home_dir = context.engine.home_dir if context else get_active_home_dir()
+        worker = threading.Thread(
+            target=self._run, args=(workdir, get_active_spill_dir(), home_dir), daemon=True,
+        )
         worker.start()
 
-    def _run(self, workdir: str, directory: Path | None) -> None:
+    def _run(self, workdir: str, directory: Path | None, home_dir: Path | None) -> None:
         try:
-            proc = _start_shell(self.command, workdir, self.policy, self.owner, self.stop)
-            self.started.set()
+            with use_home_dir(home_dir):
+                proc = _start_shell(self.command, workdir, self.policy, self.owner, self.stop)
         except Exception as exc:
             self.fail(exc)
             return
 
         streams = tuple(_TailPipeCapture(_STREAM_BYTES, directory, name) for name in ("stdout", "stderr"))
+        self.streams = streams
+        self.started.set()
         readers = tuple(
             threading.Thread(target=_drain_pipe, args=(pipe, stream), daemon=True)
             for pipe, stream in zip((proc.stdout, proc.stderr), streams, strict=True)
@@ -484,9 +508,16 @@ class _ShellJob:
         except Exception as exc:
             if proc.poll() is None:
                 _terminate_process_tree(proc)
-            for stream in streams:
-                stream.abandon()
-            self.fail(exc)
+            started_readers = tuple(reader for reader in readers if reader.ident is not None)
+            _join_readers_until(started_readers, time.monotonic() + 0.5)
+            for reader, stream in zip(readers, streams, strict=True):
+                if reader.is_alive():
+                    stream.abandon()
+            with self.lock:
+                self.output.collect(streams)
+            self.fail(exc, during_execution=True)
+        finally:
+            self.streams = ()
 
     def _monitor(
         self, proc: subprocess.Popen[bytes], readers: tuple[threading.Thread, ...],
@@ -495,7 +526,12 @@ class _ShellJob:
         """定期搬运前台尾部，后台读取不会阻塞管道排空。"""
         while proc.poll() is None:
             if self.stop.is_set():
-                _terminate_process_tree(proc)
+                try:
+                    _terminate_process_tree(proc)
+                except OSError:
+                    # 终止请求失败时仍由作业持有进程，等真实退出后再交付失败。
+                    proc.wait()
+                    raise
                 break
             try:
                 proc.wait(timeout=0.15)
@@ -526,18 +562,18 @@ class _ShellJob:
                 self.detail = "killed before exit"
             if self.detached and diagnostic:
                 self.detail += "; " + diagnostic.replace("\n", " ")
-            if self.reason:
+            if self.reason is not None:
                 self.detail += f"; {self.reason}"
             self.done.set()
 
-    def fail(self, error: BaseException) -> None:
-        """后台启动故障保留可消费诊断，准备中收到停止请求时以取消状态结束。"""
+    def fail(self, error: BaseException, *, during_execution: bool = False) -> None:
+        """启动故障区分准备期的停止请求，进程运行故障保留实际原因。"""
         with self.lock:
             self.error = sanitize_diagnostic(str(error))
-            if self.stop.is_set() or (self.detached and isinstance(error, _SpawnError)):
+            if not during_execution and (self.stop.is_set() or (self.detached and isinstance(error, _SpawnError))):
                 self.status = "killed"
-                self.detail = "killed before exit"
-                if self.reason:
+                self.detail = "killed before exit" if isinstance(error, _SpawnError) else self.error
+                if self.reason is not None:
                     self.detail += f"; {self.reason}"
                 if isinstance(error, _SpawnError):
                     message = f"subprocess failed before reporting an outcome: Error: {error.diagnostic}"
@@ -547,29 +583,39 @@ class _ShellJob:
                 self.detail = self.error
             self.done.set()
 
-    def cancel(self, reason: str = "") -> str:
+    def cancel(self, reason: str | None = None, *, notify: bool = True) -> str:
         """发出停止信号后立即返回，不阻塞后续状态查询。"""
         with self.lock:
             if self.done.is_set():
                 return f"job {self.id} had already finished {self._status_line()}"
-            if not self.stop.is_set():
+            if not notify:
                 self.notice_pending = False
-                self.status = "stopping"
+            if reason is not None:
                 self.reason = reason
+            if not self.stop.is_set():
+                self.status = "stopping"
                 self.stop.set()
             return f"requested cancellation of job {self.id}"
 
-    def wait(self, timeout_ms: float, *, steered: Callable[[], bool] | None = None) -> bool:
+    def wait(
+        self, timeout_ms: float, *, steered: Callable[[], bool] | None = None,
+    ) -> Literal["finished", "timeout", "steered"]:
         """仅停止本次等待，是否终止命令由调用方决定。"""
+        if isinstance(timeout_ms, bool) or timeout_ms <= 0 or not math.isfinite(timeout_ms):
+            value = timeout_ms if math.isfinite(timeout_ms) else "null"
+            raise ToolError(f"invalid wait timeout: expected a positive number of milliseconds, got {value}")
+
         deadline = time.monotonic() + timeout_ms / 1000
-        while not self.done.is_set():
+        while True:
             _check_cancelled()
+            if self.done.is_set():
+                return "finished"
+            if steered and steered():
+                return "steered"
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (steered and steered()):
-                return False
+            if remaining <= 0:
+                return "timeout"
             self.done.wait(min(0.05, remaining))
-        _check_cancelled()
-        return True
 
     def _status_line(self, *, steered: bool = False) -> str:
         text = "user steered" if steered and not self.done.is_set() else self.detail
@@ -579,14 +625,19 @@ class _ShellJob:
     def read(self, *, steered: bool = False) -> str:
         """读取且仅消费当前未读部分和终态通知。"""
         with self.lock:
+            # 等待返回后仍可能取消；先检查，再消费游标与终态通知。
+            _check_cancelled()
             if self.done.is_set():
                 self.notice_pending = False
+            elif self.streams:
+                # 等待进程处理终止请求时，监控线程可能尚未搬运清理进度。
+                self.output.collect(self.streams)
             return _append_line(self.output.render(consume=True) or "(no new output)", self._status_line(steered=steered))
 
     def notice(self) -> str:
         """小输出随完成通知送达，大输出继续留给显式读取。"""
         with self.lock:
-            if not self.notice_pending or not self.done.is_set():
+            if not self.notice_pending or not self.done.is_set() or (self.owner is not None and self.owner.closed):
                 return ""
             self.notice_pending = False
             label = _notice_label(self.command)
@@ -601,14 +652,23 @@ class _ShellJob:
 
     def foreground(self, timeout_ms: float, *, promote: bool) -> str:
         """超时移交时一次性消费已有输出，没有名额时按原期限终止进程。"""
-        expired = not self.wait(timeout_ms)
+        try:
+            expired = self.wait(timeout_ms) == "timeout"
+        except ToolError as exc:
+            # 无后台接手时本就要等启动收尾，保留取消期间返回的实际启动错误。
+            if not promote and not self.started.is_set():
+                self.stop_attached(None)
+                if self.error:
+                    raise ToolError(self.error) from exc
+            raise
         if expired and not self.started.is_set():
-            self.cancel()
-            self.done.wait()
-            return f"(no output)\n[timed out after {timeout_ms}ms]"
+            self.cancel("timed out during preparation")
+            return f"(no output)\n[timed out after {timeout_ms}ms]\n[exit code: null]"
         if expired and promote:
             with self.lock:
                 if not self.done.is_set():
+                    # 管道可能已经读到输出，监控线程尚未推进作业游标。
+                    self.output.collect(self.streams)
                     self.detached = self.notice_pending = True
                     return _append_line(
                         self.output.render(consume=True),
@@ -618,15 +678,33 @@ class _ShellJob:
         if expired:
             self.cancel()
             self.done.wait()
+        return self._foreground_result(timeout_ms if expired else None)
+
+    def _foreground_result(self, expired_ms: float | None) -> str:
+        """超时先于退出状态报告，命令捕获终止信号并正常退出也保留超时提示。"""
         if self.error:
             raise ToolError(self.error)
         body = self.result
-        if expired:
-            body = _append_line(body, f"[timed out after {timeout_ms}ms]")
+        if expired_ms is not None:
+            body = _append_line(body, f"[timed out after {expired_ms}ms]")
         if self.detail != "exit code: 0":
             prefix = "killed by " if self.detail.startswith("signal: ") else ""
             body = _append_line(body, f"[{prefix}{self.detail}]")
         return body
+
+    def stop_attached(self, timeout_ms: float | None) -> bool:
+        """等待停止结果。只有作业表预留了名额，等待到期后才转交后台收尾。"""
+        # 准备超时已发出停止请求，清理时保留该原因。
+        if not self.stop.is_set():
+            self.cancel("tool call aborted")
+        if self.done.wait(None if timeout_ms is None else timeout_ms / 1000):
+            return False
+
+        with self.lock:
+            if self.done.is_set():
+                return False
+            self.detached = self.notice_pending = True
+            return True
 
 
 class ShellJobs:
@@ -639,31 +717,35 @@ class ShellJobs:
         self._attached: set[str] = set()
         self._closed = False
 
-    def _reserve(self, job: _ShellJob, *, background: bool) -> bool:
+    def _reserve(
+        self, command: str, owner: TaskOwner | None, policy: PathPolicy, *, background: bool,
+    ) -> tuple[_ShellJob, bool]:
         with self._lock:
-            if self._closed or (job.owner is not None and job.owner.closed):
+            if self._closed or (owner is not None and owner.closed):
                 raise ToolError("session is closed")
-            active = sum(item.owner is job.owner and not item.done.is_set() for item in self._jobs.values())
+            active = sum(item.owner is owner and not item.done.is_set() for item in self._jobs.values())
             admitted = active < _MAX_RUNNING
             if background and not admitted:
                 raise ToolError(
                     f"background job limit reached for this owner (limit: {_MAX_RUNNING}); "
                     "use job_kill to stop an unneeded job, wait for it to finish, then retry"
                 )
+            job = _ShellJob(command, owner, policy)
+            while job.id in self._jobs:
+                job.id = f"{SHELL_TOOL}-{uuid4().hex[:16]}"
             self._jobs[job.id] = job
             self._attached.add(job.id)
-            return admitted
+            return job, admitted
 
     def run(
         self, command: str, workdir: str, timeout_ms: float, policy: PathPolicy, owner: TaskOwner | None,
         *, background: bool, managed: bool = True,
     ) -> str:
-        """启动前申请名额。脱离前遇到调用取消或异常，原调用仍负有回收责任。"""
+        """启动前申请名额，前台调用退出时移交尚未停止的受管作业。"""
         if background and not managed:
             raise ToolError("background jobs unavailable: dispatch through AgentEngine.execute_tool() or an agent session")
         _check_cancelled()  # 权限审批期间调用方可能已经取消。
-        job = _ShellJob(command, owner, policy)
-        admitted = self._reserve(job, background=background)
+        job, admitted = self._reserve(command, owner, policy, background=background)
         job.detached = background
         detached = False
         try:
@@ -682,8 +764,7 @@ class ShellJobs:
             return result
         finally:
             if not detached and not job.done.is_set():
-                job.cancel()
-                job.done.wait()
+                detached = job.stop_attached(timeout_ms if managed and admitted and not background else None)
             with self._lock:
                 self._attached.discard(job.id)
                 if not detached:
@@ -717,13 +798,12 @@ class ShellJobs:
     ) -> str:
         """等待到期仍返回已有的增量，不影响作业运行。"""
         job = self._find(job_id, owner)
-        if wait:
-            job.wait(timeout_ms, steered=steered)
-        return job.read(steered=bool(wait and steered and steered()))
+        released = wait and job.wait(timeout_ms, steered=steered) == "steered"
+        return job.read(steered=released)
 
-    def kill(self, owner: TaskOwner | None, job_id: str, reason: str = "") -> str:
-        """停止指定的后台作业，保留最终状态供查询。"""
-        return self._find(job_id, owner).cancel(reason)
+    def kill(self, owner: TaskOwner | None, job_id: str, reason: str | None = None, *, notify: bool = True) -> str:
+        """停止指定的后台作业，保留最终状态。模型工具已有回执，可以抑制完成通知。"""
+        return self._find(job_id, owner).cancel(reason, notify=notify)
 
     def discard(self, owner: TaskOwner | None) -> None:
         """先禁止新的派发，再同时停止本会话全部进程。"""
@@ -735,7 +815,7 @@ class ShellJobs:
                 del self._jobs[job.id]
                 self._attached.discard(job.id)
         for job in jobs:
-            job.cancel()
+            job.cancel(notify=False)
         for job in jobs:
             job.done.wait()
 

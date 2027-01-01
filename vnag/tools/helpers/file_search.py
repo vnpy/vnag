@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+from threading import Lock
 import time
 from typing import IO, Final
 
@@ -36,6 +37,7 @@ _MAX_PRUNING_BYTES: Final[int] = 8 * 1024  # 额外目录剪枝参数的总字�
 _SEARCH_TIMEOUT_SECONDS: Final[float] = 30.0
 _MAX_STDOUT_BYTES: Final[int] = 20_000_000
 _MAX_STDERR_BYTES: Final[int] = 64 * 1024
+_RG_PATH_LOCK: Final[Lock] = Lock()  # 并发首次检索只读取一次安装记录
 _PARTIAL_NOTE: Final[str] = "(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)"
 
 
@@ -119,25 +121,31 @@ def _protected_globs(policy: PathPolicy, root: Path, search_path: str) -> list[s
 
 
 @cache
-def _rg_path() -> str:
-    """从安装记录定位同一环境的可执行文件，不依赖启动进程的 PATH。"""
+def _rg_path() -> str | None:
+    """首次检索时查找随包安装的程序。安装记录缺失也缓存到本进程结束。"""
     name = "rg.exe" if os.name == "nt" else "rg"
-    for entry in files("ripgrep-bin") or ():
-        if entry.name == name:
-            return str(Path(entry.locate()).resolve())
+    with suppress(OSError, PackageNotFoundError):
+        for entry in files("ripgrep-bin") or ():
+            if entry.name == name:
+                return str(Path(entry.locate()).resolve())
+    return None
 
-    raise FileNotFoundError(name)
 
-
-def _check_search_cancelled(name: str) -> None:
+def _check_search_active(name: str, deadline: float) -> float:
+    """检查调用方取消与整次检索共用的期限，返回可用于等待进程的剩余秒数。"""
     cancelled = get_cancel_check()
     if cancelled is not None and cancelled():
         raise ToolError(f"{name} was aborted before completion (tool timeout or caller cancellation)")
 
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ToolError(f"tool call timed out after {int(_SEARCH_TIMEOUT_SECONDS * 1000)}ms")
+    return remaining
 
-def _search(name: str, args: list[str], path: str | None, policy: PathPolicy) -> tuple[int, str, str]:
+
+def _search(name: str, args: list[str], path: str | None, policy: PathPolicy, deadline: float) -> tuple[int, str, str]:
     """校验物理目标，但将输入路径原样传给 rg，保留相对路径和显式的 ./ 前缀。"""
-    _check_search_cancelled(name)
+    _check_search_active(name, deadline)
     if path is not None and "\x00" in path:
         raise ToolError(f"{name} could not start its search command (ripgrep launch failed)")
 
@@ -146,13 +154,13 @@ def _search(name: str, args: list[str], path: str | None, policy: PathPolicy) ->
     if path is not None:
         argv.extend(["--", path])
 
-    try:
+    with _RG_PATH_LOCK:
         binary = _rg_path()
-    except (OSError, PackageNotFoundError) as exc:
-        _check_search_cancelled(name)
-        raise ToolError(f"{name} could not start its search command (ripgrep launch failed)") from exc
+    if binary is None:
+        _check_search_active(name, deadline)
+        raise ToolError(f"{name} could not start its search command (ripgrep launch failed)")
 
-    exit_code, stdout, stderr = _run_rg_process(binary, argv, cwd=policy.cwd)
+    exit_code, stdout, stderr = _run_rg_process(binary, argv, cwd=policy.cwd, deadline=deadline)
     if exit_code < 0:
         signame = signal.Signals(-exit_code).name if -exit_code in signal.Signals else "(unknown)"
         raise ToolError(f"{name} search command was killed by signal {signame}")
@@ -173,15 +181,10 @@ def _collect_pipe(pipe: IO[bytes], limit: int) -> tuple[bytearray, bool]:
     return data, truncated
 
 
-def _wait_for_rg(proc: subprocess.Popen[bytes], name: str) -> None:
+def _wait_for_rg(proc: subprocess.Popen[bytes], name: str, deadline: float) -> None:
     """在调用线程检查取消状态，让读管道的线程独立排空两条流。"""
-    deadline = time.monotonic() + _SEARCH_TIMEOUT_SECONDS
     while True:
-        _check_search_cancelled(name)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ToolError(f"tool call timed out after {int(_SEARCH_TIMEOUT_SECONDS * 1000)}ms")
-
+        remaining = _check_search_active(name, deadline)
         with suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=min(remaining, 0.05))
             return
@@ -200,37 +203,40 @@ def _stop_rg(proc: subprocess.Popen[bytes]) -> None:
     proc.wait()
 
 
-def _run_rg_process(rg_bin: str, argv: list[str], *, cwd: Path) -> tuple[int, str, str]:
+def _run_rg_process(rg_bin: str, argv: list[str], *, cwd: Path, deadline: float) -> tuple[int, str, str]:
     """并发排空两条输出流，进程退出后核对取消与完整性，再交给对应工具解析。"""
     name = "glob" if argv[0] == "--files" else "grep"
-    _check_search_cancelled(name)
+    _check_search_active(name, deadline)
     try:
         proc = subprocess.Popen(
             [rg_bin, "--no-config", *argv], cwd=cwd,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
     except (OSError, ValueError) as exc:
-        _check_search_cancelled(name)
+        _check_search_active(name, deadline)
+        # 工作目录失效时，不能把失败归因于 rg 程序本身。
+        if isinstance(exc, OSError) and (exc.filename in (cwd, str(cwd)) or not cwd.is_dir()):
+            raise ToolError(f"{name} subprocess failed before reporting an outcome (ripgrep provider failure)") from exc
         raise ToolError(f"{name} could not start its search command (ripgrep launch failed)") from exc
 
     assert proc.stdout is not None and proc.stderr is not None  # 上方两条流均指定为 PIPE
-    with ThreadPoolExecutor(max_workers=2) as readers:
-        try:
-            output = readers.submit(_collect_pipe, proc.stdout, _MAX_STDOUT_BYTES)
-            diagnostic = readers.submit(_collect_pipe, proc.stderr, _MAX_STDERR_BYTES)
-            _wait_for_rg(proc, name)
-        finally:
-            _stop_rg(proc)
-
-    _check_search_cancelled(name)
-    if proc.returncode < 0:
-        return proc.returncode, "", ""
-
     try:
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            try:
+                output = readers.submit(_collect_pipe, proc.stdout, _MAX_STDOUT_BYTES)
+                diagnostic = readers.submit(_collect_pipe, proc.stderr, _MAX_STDERR_BYTES)
+                _wait_for_rg(proc, name, deadline)
+            finally:
+                _stop_rg(proc)
+
         stdout, overflow = output.result()
         stderr, truncated = diagnostic.result()
     except OSError as exc:
         raise ToolError(f"{name} subprocess failed before reporting an outcome (ripgrep provider failure)") from exc
+
+    _check_search_active(name, deadline)
+    if proc.returncode < 0:
+        return proc.returncode, "", ""
 
     narrow = "narrow pattern, path, or include and retry"
     if overflow:
@@ -322,12 +328,12 @@ def _parse_rg_record(raw_line: str) -> _GrepMatch | None:
     return _GrepMatch(path["text"], number, text)
 
 
-def _parse_rg_matches(stdout: str, policy: PathPolicy) -> list[_GrepMatch]:
+def _parse_rg_matches(stdout: str, policy: PathPolicy, deadline: float) -> list[_GrepMatch]:
     """按 LF 切 JSON 记录，同一次检索的每个文件仅复核一次物理路径。"""
     matches: list[_GrepMatch] = []
     paths: dict[str, str | None] = {}
     for line in stdout.split("\n"):
-        _check_search_cancelled("grep")
+        _check_search_active("grep", deadline)
         if not line or (item := _parse_rg_record(line)) is None:
             continue
 
@@ -366,6 +372,7 @@ def _with_diagnostics(body: str, diagnostic: str | None) -> str:
 
 def run_glob(pattern: str, path: str | None, policy: PathPolicy) -> str:
     """按修改时间列出匹配路径，超出内联页时保存全部路径。"""
+    deadline = time.monotonic() + _SEARCH_TIMEOUT_SECONDS
     _validate_args(pattern, path, glob=True)
     argv = ["--files"]
     if path is None:
@@ -374,45 +381,47 @@ def run_glob(pattern: str, path: str | None, policy: PathPolicy) -> str:
     for name in _VCS_EXCLUDES:
         argv.extend((f"--glob=!**/{name}", f"--glob=!**/{name}/**"))
 
-    code, stdout, stderr = _search("glob", argv, path, policy)
+    code, stdout, stderr = _search("glob", argv, path, policy, deadline)
     paths: list[str] = []
     for line in stdout.split("\n"):
-        _check_search_cancelled("glob")
+        _check_search_active("glob", deadline)
         if line and (display := _display_path(line, policy)) is not None:
             paths.append(display)
 
     diagnostic = _check_rg_status("glob", code, stderr, has_results=bool(paths))
     body = "\n".join(paths[:GLOB_MAX_RESULTS]) if paths else "No files found"
     if len(paths) > GLOB_MAX_RESULTS:
-        _check_search_cancelled("glob")
+        _check_search_active("glob", deadline)
         hint = _spill_search_overflow("glob-results.txt", "\n".join(paths), "Full sorted result", "pattern or path")
         body += f"\n\n(Showing {GLOB_MAX_RESULTS} of {len(paths)} paths. {hint})"
 
+    _check_search_active("glob", deadline)
     return _with_diagnostics(body, diagnostic)
 
 
 def run_grep(pattern: str, path: str | None, include: str, policy: PathPolicy) -> str:
     """搜索正则并按文件分组，超出内联页时保存所有命中行的预览。"""
+    deadline = time.monotonic() + _SEARCH_TIMEOUT_SECONDS
     _validate_args(pattern, path, glob=False)
     argv = ["--json", f"--regexp={pattern}"]
     if include != "":
         _validate_include(include)
         argv.append(f"--glob={include}")
 
-    code, stdout, stderr = _search("grep", argv, path, policy)
-    matches = _parse_rg_matches(stdout, policy)
+    code, stdout, stderr = _search("grep", argv, path, policy, deadline)
+    matches = _parse_rg_matches(stdout, policy, deadline)
     diagnostic = _check_rg_status("grep", code, stderr, has_results=bool(matches))
     count = len(matches)
     if not count:
-        return _with_diagnostics("No matches found", diagnostic)
+        body = "No matches found"
+    else:
+        header = f"Found {count} {'match' if count == 1 else 'matches'}"
+        body = f"{header}\n\n{_format_grep_grouped(matches)}"
+        if count > GREP_MAX_MATCHES:
+            _check_search_active("grep", deadline)
+            hint = _spill_search_overflow("grep-results.txt", body, "Full grep result", "pattern, path, or include")
+            preview = _format_grep_grouped(matches[:GREP_MAX_MATCHES])
+            body = f"Found {GREP_MAX_MATCHES} of {count} matches\n\n{preview}\n\n({hint})"
 
-    header = f"Found {count} {'match' if count == 1 else 'matches'}"
-    full = f"{header}\n\n{_format_grep_grouped(matches)}"
-    if count <= GREP_MAX_MATCHES:
-        return _with_diagnostics(full, diagnostic)
-
-    _check_search_cancelled("grep")
-    hint = _spill_search_overflow("grep-results.txt", full, "Full grep result", "pattern, path, or include")
-    preview = _format_grep_grouped(matches[:GREP_MAX_MATCHES])
-    body = f"Found {GREP_MAX_MATCHES} of {count} matches\n\n{preview}\n\n({hint})"
+    _check_search_active("grep", deadline)
     return _with_diagnostics(body, diagnostic)

@@ -50,9 +50,9 @@ _TASK_CONTROLS: Final[tuple[str, ...]] = ("task_status", "task_wait", "task_canc
 _FS_TOOLS: Final[frozenset[str]] = frozenset({*_FILE_TOOLS, IMAGE_READ_TOOL})  # 受 PathPolicy 约束的全部文件工具
 
 _INSPECT_HINTS: Final[tuple[tuple[str, str], ...]] = (
-    ("read", "`read`（代 `cat`/`sed`）"),
-    ("glob", "`glob`（代 `find`）"),
-    ("grep", "`grep`（代 `rg`）"),
+    ("read", "`read` 代 cat/sed"),
+    ("glob", "`glob` 代 `find`"),
+    ("grep", "`grep` 代 `rg`"),
 )
 _TOOL_CONTRACTS: Final[dict[str, str]] = {
     "write": "- `write` 创建或完整替换文件，覆盖已有文件前先读取。",
@@ -88,7 +88,8 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
 
     lines: list[str] = []
     if inspect_parts := [desc for key, desc in _INSPECT_HINTS if key in enabled]:
-        lines.append(f"- 文件读取检索用 {'、'.join(inspect_parts)}。")
+        context = "用 `read` 看命中上下文。" if "grep" in enabled and "read" in enabled else ""
+        lines.append(f"- {'，'.join(inspect_parts)}。{context}")
 
     lines.extend(_TOOL_CONTRACTS[name] for name in ("write", "edit", "apply_patch") if name in enabled)
 
@@ -292,7 +293,7 @@ def build_coding_profile(
     compaction_ratio: float | None = 0.8,
     reasoning_effort: str | None = None,
 ) -> Profile:
-    """构造工程开发 Profile（默认核心 7 工具与 200 步上限，可选 `read_image`）；`cwd` 仅用于提示词环境块，工具实际边界由 `PathPolicy` 决定。"""
+    """构造工程开发 Profile（默认核心工具与 200 步上限，可选 `read_image`）；`cwd` 仅用于提示词环境块，工具实际边界由 `PathPolicy` 决定。"""
     tools: list[str] = [*CODING_CORE_TOOLS, IMAGE_READ_TOOL] if include_image_read else list(CODING_CORE_TOOLS)
     return _build_preset_profile(
         tools, cwd, name=name, max_iterations=max_iterations, temperature=temperature,

@@ -2,6 +2,7 @@
 
 
 import codecs
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Annotated, Any, Final
 from pydantic.json_schema import SkipJsonSchema
 
 from .. import image
+from ..constant import ECMASCRIPT_WHITESPACE
 from ..gateway import sanitize_diagnostic
 from ..interaction import get_cancel_check
 from ..local import LocalTool
@@ -23,6 +25,7 @@ READ_DEFAULT_OFFSET: Final[int] = 1  # 单位：1-based 行号
 READ_DEFAULT_LIMIT: Final[int] = 2000  # 默认页长，也是单次读取的行数上限
 READ_MAX_BYTES: Final[int] = 50 * 1024  # 仅计正文和行间换行的 UTF-8 字节数
 _READ_CHUNK_BYTES: Final[int] = 16 * 1024  # 限制定位页首时需逐行跳过的块内文本量
+_HIGH_SURROGATE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udbff]")
 
 
 def read(
@@ -44,6 +47,7 @@ def read(
     if limit > READ_DEFAULT_LIMIT:
         raise ToolError(f"invalid arguments: limit must be less than or equal to {READ_DEFAULT_LIMIT}")
 
+    file_patch.check_read_cancelled("read")
     target = resolve_path_policy().resolve_file(file_path, "read")
     display_path = str(target)
     ensure_regular_file(target, display_path, operation="read")
@@ -89,14 +93,10 @@ def edit(
 
     将原文和参数中的 CRLF 统一为 LF 后匹配，写回时按原文开头的主要换行风格恢复行尾，不保留原文件的 BOM。
     """
-    if not old_string:
-        raise ToolError("invalid arguments: old_string must be a non-empty string")
-
-    if old_string == new_string:
-        raise ToolError("invalid arguments: old_string and new_string must differ")
-
+    _validate_edit_strings(old_string, new_string)
     with file_patch.write_lock() as check_cancelled:
         target = resolve_path_policy().resolve_file(file_path, "write")
+        check_cancelled()
         original = file_patch.read_for_update(target)
         before = original.replace("\r\n", "\n")
         old_string = old_string.replace("\r\n", "\n")
@@ -114,10 +114,7 @@ def edit(
 
         after = file_patch.restore_newlines(before.replace(old_string, new_string), original)
         check_cancelled()
-        try:
-            file_patch.atomic_write_text(target, after)
-        except OSError as exc:
-            raise ToolError(f'cannot write "{target}": {exc}') from exc
+        file_patch.atomic_write_text(target, after)
 
     if replace_all:
         return f"The file {target} has been updated. All occurrences were successfully replaced."
@@ -165,19 +162,29 @@ def grep(
     return file_search.run_grep(pattern, path, include, resolve_path_policy())
 
 
-def read_image(path: str) -> ToolOutput:
+def read_image(
+    file_path: Annotated[str, "Path to the image file, resolved by the filesystem backend."],
+) -> ToolOutput:
     """
     读取工作区内的本地图片文件（支持 PNG、JPEG、GIF、WebP，单图上限 5 MiB），并以图像附件回传模型。
 
-    适用于查看截图、图表、扫描件、渲染后的 PDF 页面等视觉内容；按文件真实魔数校验格式与尺寸，
+    无扩展名时按文件内容识别格式，有扩展名时必须与内容一致。
     拒绝目录、越界路径、超大文件与非图片文件。读取文本或代码请使用 `read`。
     """
-    return image.read_image(path, resolve_path_policy(), max_bytes=image.IMAGE_MAX_BYTES)
+    return image.read_image(file_path, resolve_path_policy(), max_bytes=image.IMAGE_MAX_BYTES)
 
 
 def _format_file(display_path: str, content: str) -> str:
     """为读取正文和写入回执附上文件路径和类型。"""
     return f"<path>{display_path}</path>\n<type>file</type>\n<content>\n{content}\n</content>"
+
+
+def _validate_edit_strings(old_string: str, new_string: str) -> None:
+    """拒绝空匹配文本和新旧相同的替换参数。"""
+    if not old_string:
+        raise ToolError("invalid arguments: old_string must be a non-empty string")
+    if old_string == new_string:
+        raise ToolError("invalid arguments: old_string and new_string must differ")
 
 
 @dataclass(slots=True)
@@ -220,13 +227,13 @@ class _ReadPage:
         text = (self.pending + tail).removesuffix("\r")
         self.pending = ""
 
-        # 切在代理对中间时用替换字符，确保结果可序列化为 UTF-8。
         units = text.encode("utf-16-le") if len(text) * 2 > self.max_line_length else b""
         if len(units) > self.max_line_length * 2:
-            prefix = units[:self.max_line_length * 2].decode("utf-16-le", errors="replace")
+            prefix = units[:self.max_line_length * 2].decode("utf-16-le", errors="surrogatepass")
             text = f"{prefix}... (line truncated to {self.max_line_length} chars)"
 
-        line_bytes = len(text.encode()) + (1 if self.lines else 0)
+        # 截断留下的高代理码元与最终替换字符均计为 3 字节。
+        line_bytes = len(text.encode("utf-8", errors="surrogatepass")) + (1 if self.lines else 0)
         if line_bytes > self.remaining_bytes:
             self.truncated_by_bytes = True
             return
@@ -249,11 +256,15 @@ def _read_lines(
     decoder = codecs.getincrementaldecoder("utf-8")()
     first_chunk = True
     has_unfinished_line = False
+    file_patch.check_read_cancelled("read")
     try:
         with target.open("rb") as stream:
             # 在同一文件描述符上取样和解码，避免两次打开之间文件被替换。
-            file_patch.check_text_sample(stream.peek(8192), display_path)
+            sample = stream.peek(8192)
+            file_patch.check_read_cancelled("read")
+            file_patch.check_text_sample(sample, display_path)
             while data := stream.read(_READ_CHUNK_BYTES):
+                file_patch.check_read_cancelled("read")
                 chunk: str = decoder.decode(data)
                 if not chunk:
                     continue
@@ -269,11 +280,12 @@ def _read_lines(
                     page.collect(chunk, first_line, offset=offset, limit=limit)
 
             # 即使已收满一页，也要拒绝文件末尾残缺的 UTF-8 字符。
+            file_patch.check_read_cancelled("read")
             decoder.decode(b"", final=True)
     except UnicodeDecodeError as exc:
         raise ToolError(f'cannot read "{display_path}": invalid UTF-8 text') from exc
     except OSError as exc:
-        raise ToolError(f'cannot read "{display_path}": {exc}') from exc
+        raise ToolError(file_patch.file_error("read", display_path, exc)) from exc
 
     if has_unfinished_line:
         page.total_lines += 1
@@ -304,6 +316,8 @@ def _format_read(display_path: str, page: _ReadPage, *, offset: int) -> str:
 
     if lines:
         numbered = "\n".join(f"{number}: {text}" for number, text in lines)
+        # 只在输出时替换孤立的高代理码元，保证公共回执可序列化为 UTF-8。
+        numbered = _HIGH_SURROGATE_PATTERN.sub("\ufffd", numbered)
         return _format_file(display_path, f"{numbered}\n\n{footer}")
     return _format_file(display_path, footer)
 
@@ -311,7 +325,7 @@ def _format_read(display_path: str, page: _ReadPage, *, offset: int) -> str:
 class _FileTool(LocalTool):
     """文件和检索工具仅传递声明的参数，并按 JSON 类型向模型报告输入错误。"""
 
-    def __init__(self, function: Callable[..., str], *, description: str, read_only: bool = False) -> None:
+    def __init__(self, function: Callable[..., str | ToolOutput], *, description: str, read_only: bool = False) -> None:
         """分页参数在协议中为数字，文件修改工具额外声明单次权限请求。"""
         super().__init__(function, description=description, concurrency_safe=read_only, read_only=read_only)
         self.parameters.pop("additionalProperties", None)
@@ -339,10 +353,13 @@ class _FileTool(LocalTool):
             }
 
     def validate_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """先汇总缺失字段和类型错误，再检查文件路径与分页窗口。"""
+        """在单次提权前验证路径和编辑参数，并统一分页整数的表示。"""
         values = self._parse_fields(arguments)
-        if "file_path" in values and not values["file_path"].strip():
+        file_path = values.get("file_path")
+        if file_path is not None and not file_path.strip(ECMASCRIPT_WHITESPACE):
             raise ToolError("invalid arguments: file_path must be a non-empty string")
+        if self.function is edit:
+            _validate_edit_strings(values["old_string"], values["new_string"])
         if self.read_only:
             for key in ("offset", "limit"):
                 number = values.get(key)
@@ -350,14 +367,16 @@ class _FileTool(LocalTool):
                     values[key] = int(number)
         return values
 
-    def execute(self, arguments: dict[str, Any]) -> str:
+    def execute(self, arguments: dict[str, Any]) -> str | ToolOutput:
         """本次审批只作用于已经校验过的参数，返回后恢复原策略。"""
         try:
-            if self.name in ("glob", "grep") and (cancelled := get_cancel_check()) is not None and cancelled():
+            if (cancelled := get_cancel_check()) is not None and cancelled():
                 raise ToolError("tool call aborted before dispatch")
+
             values = self.validate_arguments(arguments)
             with use_path_policy(resolve_tool_policy(arguments, values)):
-                return str(self.function(**values))
+                result: str | ToolOutput = self.function(**values)
+                return result
         except file_search.SearchCommandError as exc:
             raise file_search.SearchCommandError(f"Error: {exc}") from exc
         except (ToolError, OSError, UnicodeError) as exc:
@@ -398,4 +417,6 @@ grep_tool: LocalTool = _FileTool(
     read_only=True,
 )
 
-read_image_tool: LocalTool = LocalTool(read_image, concurrency_safe=True, read_only=True)
+read_image_tool: LocalTool = _FileTool(
+    read_image, description="Read a PNG/JPEG/WebP/GIF file and return the image itself.", read_only=True,
+)
