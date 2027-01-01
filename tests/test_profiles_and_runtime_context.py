@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from datetime import date
 from functools import partial
 import json
 import os
@@ -307,7 +308,9 @@ def test_shell_prompt_includes_exit_code_guidance(
         assert "信号标记" not in prompt
 
     if job_output_enabled:
-        assert len(prompt) <= 500
+        assert "工作方式" in prompt
+        assert "并行" in prompt
+        assert "read_image" in prompt
 
 
 def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> None:
@@ -375,7 +378,10 @@ def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> No
             )
 
     vision_p = build_coding_profile(ws, include_image_read=True)
-    assert _mentioned_known_tools(vision_p.prompt) == {*CODING_CORE_TOOLS, IMAGE_READ_TOOL}
+    assert _mentioned_known_tools(vision_p.prompt) == set(CODING_CORE_TOOLS)
+    no_vision_p = build_coding_profile(ws, include_image_read=False)
+    assert IMAGE_READ_TOOL not in no_vision_p.tools
+    assert _mentioned_known_tools(no_vision_p.prompt) == set(CODING_CORE_TOOLS) - {IMAGE_READ_TOOL}
     assert build_coding_prompt(ws, tools=("read",), include_runtime_context=False) == build_system_prompt(
         ("read",), include_runtime_context=False
     )
@@ -687,6 +693,45 @@ def test_runtime_context_preserves_legacy_block_until_workspace_changes(tmp_path
     other = tmp_path / "other"
     updated = build_runtime_context(other, include_date=include_date)
     assert sync_runtime_context(legacy, other) == f"原提示词\n\n{updated}\n\n宿主配额为 1 CPU"
+
+
+def test_runtime_context_discloses_sandbox_policy_and_extra_writable_roots(tmp_path: Path) -> None:
+    ws: Path = (tmp_path / "ws").resolve()
+    extra: Path = (tmp_path / "extra_out").resolve()
+    home: Path = (tmp_path / "home").resolve()
+    for folder in (ws, extra, home):
+        folder.mkdir()
+
+    block = build_runtime_context(ws, sandbox_mode="workspace-write", additional_writable_roots=[extra])
+    assert "- file_policy: workspace-write" in block
+    assert f"- additional_writable_roots: {extra}" in block
+
+    # 同目录同策略保留冻结日期，策略或额外目录变更时同步刷新
+    frozen = f"头部\n\n{block.replace(date.today().isoformat(), '2020-01-01')}"
+    assert sync_runtime_context(frozen, ws, sandbox_mode="workspace-write", additional_writable_roots=[extra]) == frozen
+    readonly_synced = sync_runtime_context(frozen, ws, sandbox_mode="read-only")
+    assert "- file_policy: read-only" in readonly_synced
+    assert "- additional_writable_roots:" not in readonly_synced
+
+    gw = _MockGateway()
+    policy = PathPolicy(cwd=ws, home_dir=home, sandbox_mode="workspace-write", additional_writable_roots=[extra])
+    engine = AgentEngine(gw, home_dir=home, path_policy=policy)
+    engine.init()
+    try:
+        agent = engine.create_agent(build_coding_profile(ws), save=False)
+        agent.set_model("mock-model")
+        try:
+            agent.invoke("检查策略上下文")
+        finally:
+            agent.close()
+    finally:
+        engine.close()
+
+    sys_text = gw.requests[0].messages[0].content
+    assert "- file_policy: workspace-write" in sys_text
+    assert f"- additional_writable_roots: {extra}" in sys_text
+    assert {s.name for s in gw.requests[0].tool_schemas} == set(CODING_CORE_TOOLS)
+    assert IMAGE_READ_TOOL in {s.name for s in gw.requests[0].tool_schemas}
 
 
 def test_zero_import_side_effects_and_late_cwd_binding(

@@ -1235,24 +1235,46 @@ class TaskAgent:
         """确保会话首条消息始终为 system；已有历史对话后绝不原地改写 messages[0]，跨工作区仅尾部追加覆盖通知。"""
         policy: PathPolicy | None = self.path_policy or get_active_path_policy()
         session_cwd: Path | None = policy.cwd if policy is not None else None
+        sandbox_mode: str | None = policy.sandbox_mode if policy is not None else None
+        writable_roots: tuple[Path, ...] = policy.additional_writable_roots if policy is not None else ()
         if self.session.messages and self.session.messages[0].role == Role.SYSTEM:
             if is_dynamic_prompt_profile(self.profile):
                 target_cwd: Path = (session_cwd or Path.cwd()).expanduser().resolve()
                 if len(self.session.messages) == 1:
                     system_msg: Message = self.session.messages[0]
-                    system_msg.content = sync_runtime_context(system_msg.content, target_cwd)
+                    system_msg.content = sync_runtime_context(
+                        system_msg.content,
+                        target_cwd,
+                        sandbox_mode=sandbox_mode,
+                        additional_writable_roots=writable_roots,
+                    )
                 else:
-                    self._append_runtime_context_update_if_changed(target_cwd)
+                    self._append_runtime_context_update_if_changed(
+                        target_cwd,
+                        sandbox_mode=sandbox_mode,
+                        additional_writable_roots=writable_roots,
+                    )
             return
 
-        system_content: str = resolve_session_prompt(self.profile, session_cwd)
+        system_content: str = resolve_session_prompt(
+            self.profile,
+            session_cwd,
+            sandbox_mode=sandbox_mode,
+            additional_writable_roots=writable_roots,
+        )
         if self.profile.use_skills and (skill_catalog := self.engine.get_skill_catalog()):
             system_content += "\n\n" + skill_catalog
 
         self.session.messages.insert(0, Message(role=Role.SYSTEM, content=system_content))
         self.save_session()
 
-    def _append_runtime_context_update_if_changed(self, target_cwd: Path) -> None:
+    def _append_runtime_context_update_if_changed(
+        self,
+        target_cwd: Path,
+        *,
+        sandbox_mode: str | None = None,
+        additional_writable_roots: tuple[Path, ...] = (),
+    ) -> None:
         """已有对话跨工作区恢复或分叉时，在尾部追加运行环境覆盖通知以保前缀 KV Cache；同工作区幂等跳过。"""
         latest_runtime: tuple[str, bool] | None = None
         for msg in reversed(self.session.messages[1:]):
@@ -1264,7 +1286,12 @@ class TaskAgent:
         if latest_runtime is None or latest_runtime[0] == str(target_cwd):
             return
 
-        updated_block: str = build_runtime_context(target_cwd, include_date=latest_runtime[1])
+        updated_block: str = build_runtime_context(
+            target_cwd,
+            include_date=latest_runtime[1],
+            sandbox_mode=sandbox_mode,
+            additional_writable_roots=additional_writable_roots,
+        )
         update_text: str = (
             f"{CONTEXT_UPDATE_PREFIX}\n当前会话工作区与运行环境已变更，以下信息覆盖先前环境声明：\n{updated_block}"
         )

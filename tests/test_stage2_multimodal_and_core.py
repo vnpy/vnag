@@ -2026,14 +2026,17 @@ def test_coding_profile_include_image_read_option_preserves_default_core(
     default_before: dict[str, Any] = default_profile.model_dump()
     coding: Profile = build_coding_profile(ws)
     coding_with_image: Profile = build_coding_profile(ws, include_image_read=True)
+    coding_without_image: Profile = build_coding_profile(ws, include_image_read=False)
 
-    assert len(CODING_CORE_TOOLS) == 10
+    assert len(CODING_CORE_TOOLS) == 11
     assert IMAGE_READ_TOOL == "read_image"
-    assert IMAGE_READ_TOOL not in CODING_CORE_TOOLS
+    assert IMAGE_READ_TOOL in CODING_CORE_TOOLS
 
     assert coding.tools == list(CODING_CORE_TOOLS)
-    assert coding_with_image.tools == [*CODING_CORE_TOOLS, IMAGE_READ_TOOL]
+    assert coding_with_image.tools == list(CODING_CORE_TOOLS)
+    assert coding_without_image.tools == [name for name in CODING_CORE_TOOLS if name != IMAGE_READ_TOOL]
     assert CODING_SYSTEM_PROMPT in coding_with_image.prompt
+    assert IMAGE_READ_TOOL not in coding_without_image.prompt.split("运行环境:", 1)[0]
     assert default_profile.model_dump() == default_before
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty")

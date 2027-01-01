@@ -594,7 +594,16 @@ def _child_profile(ctx: SubagentContext, base: Profile) -> Profile:
     # 动态提示词按收窄后的目录重建，保留自定义 Profile 原有的正文。
     policy = ctx.parent_path_policy or ctx.engine.path_policy or get_active_path_policy()
     dynamic = is_dynamic_prompt_profile(base)
-    prompt = build_system_prompt(tools, cwd=policy.cwd if policy else None) if dynamic else base.prompt
+    prompt = (
+        build_system_prompt(
+            tools,
+            cwd=policy.cwd if policy else None,
+            sandbox_mode=policy.sandbox_mode if policy else None,
+            additional_writable_roots=policy.additional_writable_roots if policy else (),
+        )
+        if dynamic
+        else base.prompt
+    )
     suffix = _READ_ONLY_CONSTRAINT if ctx.force_read_only and _READ_ONLY_CONSTRAINT.strip() not in prompt else ""
     profile = base.model_copy(update={"tools": tools, "use_skills": use_skills, "prompt": prompt + suffix}, deep=True)
     if dynamic:

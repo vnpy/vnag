@@ -141,9 +141,9 @@ def test_profile_and_coding_preset_defaults_legacy_json_and_ui_spin_range(
     with pytest.raises(ValidationError):
         build_coding_profile(ws, compaction_ratio=0.0)
 
-    assert len(CODING_SYSTEM_PROMPT) <= 500
-    assert "read" in CODING_SYSTEM_PROMPT and "grep" in CODING_SYSTEM_PROMPT
-    assert "针对性测试" in CODING_SYSTEM_PROMPT
+    assert "read" in CODING_SYSTEM_PROMPT and "grep" in CODING_SYSTEM_PROMPT and "read_image" in CODING_SYSTEM_PROMPT
+    assert "针对性验证" in CODING_SYSTEM_PROMPT
+    assert "并行发出多个无依赖的只读工具调用" in CODING_SYSTEM_PROMPT
 
     widget_src: str = (_REPO_ROOT / "vnag" / "gui" / "dialog" / "profile.py").read_text(encoding="utf-8")
     tree: ast.AST = ast.parse(widget_src)

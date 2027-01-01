@@ -199,7 +199,7 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
 ) -> None:
     # 独立硬编码期望名单，防止常量漂移导致自指假通过
     expected_core_tools = (
-        SHELL_TOOL, "read", "write", "edit", "apply_patch", "glob", "grep", "job_list", "job_output", "job_kill",
+        SHELL_TOOL, "read", "write", "edit", "apply_patch", "glob", "grep", "job_list", "job_output", "job_kill", IMAGE_READ_TOOL,
     )
 
     assert CODING_CORE_TOOLS == expected_core_tools
@@ -212,7 +212,7 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
     assert spill.DEFAULT_SPILL_SKIP_TOOLS == frozenset({"read"})
 
     mgr: LocalManager = LocalManager(tools_dir=tmp_path / "empty_tools")
-    for tool_name in (*expected_core_tools, IMAGE_READ_TOOL):
+    for tool_name in expected_core_tools:
         assert mgr.get_tool(tool_name) is not None
 
     # Prompt 不得包含任何 Benchmark 题面专用词或过拟合特化词
@@ -237,10 +237,11 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
 
     assert f"`{SHELL_TOOL}`" in CODING_SYSTEM_PROMPT
     assert "`job_output`" in CODING_SYSTEM_PROMPT
+    assert "`read_image`" in CODING_SYSTEM_PROMPT
     assert "wait=true" in CODING_SYSTEM_PROMPT and "轮询" in CODING_SYSTEM_PROMPT
-    assert "最小完整交付物" in CODING_SYSTEM_PROMPT
-    assert "独立验收" in CODING_SYSTEM_PROMPT
-    assert "立即停止" in CODING_SYSTEM_PROMPT
+    assert "并行发出多个无依赖的只读工具调用" in CODING_SYSTEM_PROMPT
+    assert "针对性验证" in CODING_SYSTEM_PROMPT
+    assert "逐项核对" in CODING_SYSTEM_PROMPT
 
     # build_runtime_context 静态稳定、无动态时间戳、不触碰 ~/.vnag/ 且不暴露环境变量值
     ws: Path = (tmp_path / "proj").resolve()
@@ -286,16 +287,17 @@ def test_coding_presets_runtime_context_spill_and_profile_builders(
 
     custom_profile = build_coding_profile(
         ws,
-        name="coding-vision",
-        include_image_read=True,
+        name="coding-no-vision",
+        include_image_read=False,
         max_iterations=80,
         temperature=0.2,
         max_tokens=8192,
         compaction_ratio=None,
         reasoning_effort="high",
     )
-    assert custom_profile.name == "coding-vision"
-    assert custom_profile.tools == [*expected_core_tools, IMAGE_READ_TOOL]
+    assert custom_profile.name == "coding-no-vision"
+    assert custom_profile.tools == [name for name in expected_core_tools if name != IMAGE_READ_TOOL]
+    assert build_coding_profile(ws, include_image_read=True).tools == list(expected_core_tools)
     assert custom_profile.max_iterations == 80
     assert custom_profile.compaction_ratio is None
     assert custom_profile.temperature == 0.2
