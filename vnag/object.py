@@ -182,7 +182,7 @@ class Profile(BaseModel):
     use_skills: bool = False  # 是否允许用户点名和模型按权限加载技能
 
     temperature: float | None = None
-    max_tokens: int | None = None  # 留空按模型自动计算，默认输出预算为 65,536
+    max_tokens: int | None = None  # 留空按模型自动计算（未声明输出上限默认 65,536，已知模型软上限 384,000）
     max_iterations: int = 200  # 单轮 ReAct 最大推理-工具循环步数
 
     compaction_threshold: int = 0  # 固定触发压缩的输入 token 阈值；与 compaction_ratio 同时生效时取较小值

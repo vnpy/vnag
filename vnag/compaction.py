@@ -60,7 +60,7 @@ ATTACHMENT_ESTIMATE_TOKENS: Final[int] = 1024  # 单个工具结果附件的保�
 MAX_HEADROOM_TOKENS: Final[int] = 32_768  # 安全余量 token 封顶，避免超长窗口过早压缩
 DEFAULT_RETAIN_RATIO: Final[float] = 0.16  # 压缩后尾部原文默认保留占可用预算比例
 DEFAULT_MAX_TOKENS: Final[int] = 65_536  # 模型未声明输出上限时的默认 max_tokens
-DEFAULT_MAX_TOKENS_CAP: Final[int] = DEFAULT_MAX_TOKENS  # 自动推导输出预算的软上限
+DEFAULT_MAX_TOKENS_CAP: Final[int] = 384_000  # 自动推导已知高输出模型预算的软上限
 DEFAULT_THINKING_TEXT_HEADROOM: Final[int] = 8_192  # 固定思考预算之上额外为正文预留的最小 token 空间
 
 
@@ -269,7 +269,7 @@ def is_positive_int(value: Any) -> TypeGuard[int]:
 
 
 def resolve_max_tokens(profile: Profile, model_info: ModelInfo | None = None, *, thinking_budget: int | None = None) -> int:
-    """显式配置优先，自动输出预算兼顾模型限制、固定思考和输入空间。"""
+    """显式配置优先，自动输出预算兼顾模型上限、固定思考和输入空间。"""
     if is_positive_int(profile.max_tokens):
         return profile.max_tokens
 
@@ -279,12 +279,13 @@ def resolve_max_tokens(profile: Profile, model_info: ModelInfo | None = None, *,
     if budget <= thinking:
         budget = thinking + DEFAULT_THINKING_TEXT_HEADROOM
 
-    # 先扣除固定思考，再为输入保留剩余窗口的一半，最多预留 32K。
+    # 先扣除固定思考，再至少为输入保留剩余窗口的一半（64K 基线内沿用至多预留 32K 的小窗规则）。
     window: int = model_info.context_window if model_info else 0
     if window > 0:
         remaining: int = window - thinking if thinking < window else window
-        input_reserve: int = min(remaining, DEFAULT_MAX_TOKENS) // 2
-        budget = min(budget, window - input_reserve)
+        base_cap: int = min(DEFAULT_MAX_TOKENS, window - min(remaining, DEFAULT_MAX_TOKENS) // 2)
+        window_cap: int = max(base_cap, window - remaining // 2)
+        budget = min(budget, window_cap)
     return min(max_output, budget) if max_output > 0 else budget
 
 

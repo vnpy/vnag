@@ -359,10 +359,10 @@ def test_anthropic_gateway_missing_or_nonpositive_max_tokens_fails_loudly(
     try:
         agent.set_model("claude-sonnet-4-6")
         assert agent.invoke("你好").content == "默认预算成功"
-        assert sdk_calls[-1]["max_tokens"] == 65_536
+        assert sdk_calls[-1]["max_tokens"] == 128_000
 
         assert agent.generate_title() == "默认预算成功"
-        assert sdk_calls[-1]["max_tokens"] == 65_536
+        assert sdk_calls[-1]["max_tokens"] == 128_000
 
         agent.set_model("custom-unlisted-claude")
         assert agent.invoke("未知模型").content == "默认预算成功"
@@ -379,6 +379,15 @@ def test_anthropic_gateway_missing_or_nonpositive_max_tokens_fails_loudly(
         (65_537, 65_536, 32_769),
         (65_536, 8_192, 8_192),
         (128_000, 0, 65_536),
+        (128_000, 128_000, 65_536),
+        (200_000, 100_000, 100_000),
+        (200_000, 200_000, 100_000),
+        (400_000, 128_000, 128_000),
+        (400_000, 400_000, 200_000),
+        (1_000_000, 128_000, 128_000),
+        (1_000_000, 384_000, 384_000),
+        (1_000_000, 1_000_000, 384_000),
+        (2_000_000, 512_000, 384_000),
     ],
 )
 def test_auto_output_preserves_input_and_compaction_budget(
@@ -404,20 +413,28 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
     profile_nonpositive = Profile(name="非法零上限", prompt="系统", tools=[], max_tokens=0)
 
     small_info = ModelInfo(id="small-m", context_window=128_000, max_output_tokens=8_192)
+    medium_info = ModelInfo(id="medium-m", context_window=1_000_000, max_output_tokens=128_000)
     large_info = ModelInfo(id="large-m", context_window=1_000_000, max_output_tokens=384_000)
+    huge_info = ModelInfo(id="huge-m", context_window=1_000_000, max_output_tokens=500_000)
     zero_out_info = ModelInfo(id="zero-out", context_window=128_000, max_output_tokens=0)
     out_only_info = ModelInfo(id="out-only", context_window=0, max_output_tokens=6_000)
+    out_only_huge = ModelInfo(id="out-only-huge", context_window=0, max_output_tokens=512_000)
 
     assert resolve_max_tokens(profile_explicit, small_info) == 72_000
     assert resolve_max_tokens(profile_explicit, None) == 72_000
     assert resolve_max_tokens(profile_none, small_info) == 8_192
-    assert resolve_max_tokens(profile_none, large_info) == 65_536
+    assert resolve_max_tokens(profile_none, medium_info) == 128_000
+    assert resolve_max_tokens(profile_none, large_info) == 384_000
+    assert resolve_max_tokens(profile_none, huge_info) == 384_000
     assert resolve_max_tokens(profile_none, zero_out_info) == 65_536
     assert resolve_max_tokens(profile_none, out_only_info) == 6_000
+    assert resolve_max_tokens(profile_none, out_only_huge) == 384_000
     assert resolve_max_tokens(profile_none, None) == 65_536
     assert resolve_max_tokens(profile_nonpositive, small_info) == 8_192
     assert resolve_max_tokens(profile_nonpositive, None) == 65_536
-    assert resolve_max_tokens(profile_none, large_info, thinking_budget=65_536) == 73_728
+    assert resolve_max_tokens(profile_none, zero_out_info, thinking_budget=65_536) == 73_728
+    assert resolve_max_tokens(profile_none, large_info, thinking_budget=65_536) == 384_000
+    assert resolve_max_tokens(profile_none, huge_info, thinking_budget=384_000) == 392_192
     thinking_info = ModelInfo(id="fixed-thinking", context_window=65_536)
     assert 32_768 < resolve_max_tokens(profile_none, thinking_info, thinking_budget=32_768) < 65_536
 
@@ -431,6 +448,7 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
         ],
         static_models={
             "deepseek-v4-pro": large_info,
+            "claude-opus-4-7": medium_info,
             "deepseek-chat": small_info,
             "out-only-model": out_only_info,
         },
@@ -440,10 +458,18 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
 
     budget_large = resolve_compaction_budget(engine, profile_none, "", "deepseek-v4-pro")
     assert budget_large is not None
-    assert budget_large.reserved_output == 65_536
-    assert budget_large.threshold == 800_000
+    assert budget_large.reserved_output == 384_000
+    assert budget_large.threshold == 616_000
     assert resolve_summary_budget(engine, profile_none, "", "deepseek-v4-pro") == (
-        1_000_000 - 65_536
+        1_000_000 - 384_000
+    )
+
+    budget_medium = resolve_compaction_budget(engine, profile_none, "", "claude-opus-4-7")
+    assert budget_medium is not None
+    assert budget_medium.reserved_output == 128_000
+    assert budget_medium.threshold == 800_000
+    assert resolve_summary_budget(engine, profile_none, "", "claude-opus-4-7") == (
+        1_000_000 - 128_000
     )
 
     budget_explicit = resolve_compaction_budget(engine, profile_explicit, "", "deepseek-v4-pro")
@@ -469,7 +495,7 @@ def test_resolve_max_tokens_unified_across_request_and_compaction_budget(
         agent.close()
 
     assert [req.max_tokens for req in gw.requests] == [
-        65_536,
+        384_000,
         8_192,
         6_000,
         65_536,
