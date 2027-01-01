@@ -55,13 +55,12 @@ _INSPECT_HINTS: Final[tuple[tuple[str, str], ...]] = (
     ("grep", "`grep` 代 `rg`"),
 )
 _TOOL_CONTRACTS: Final[dict[str, str]] = {
-    "write": "- `write` 创建或完整替换文件，覆盖已有文件前先读取。",
-    "edit": "- `edit` 局部精确替换。除非刚创建或修改过文件，先读取原文。",
-    "apply_patch": "- `apply_patch` 适用于跨文件或多处修改。提供充分的上下文。预检拒绝时不写入，提交中途失败即停止，重试前重读受影响的文件。",
-    SHELL_TOOL: f"- `{SHELL_TOOL}` 构建测试，记下作业编号。",
+    "write": "- `write` 新建或全文替换，覆盖前先读。",
+    "edit": "- `edit` 局部精确替换，刚建或刚改才可免读。",
+    "apply_patch": "- `apply_patch` 跨文件或多处修改给足上下文。预检失败不写，提交失败即停，重试前重读相关文件。",
     "job_list": "- `job_list` 列出作业。",
     "job_kill": "- `job_kill` 停止多余作业。",
-    "job_output": "- 完成会通知，勿轮询或重跑。答复前用 `job_output` 取结果，受阻才设 `wait=true`。",
+    "job_output": "- 完成会通知，勿轮询或重跑。`job_output` 查收再答，受阻才设 wait=true。",
     IMAGE_READ_TOOL: "- 查看本地图片用 `read_image`。",
     "write_todos": "- 复杂多阶段任务用 `write_todos` 维护进度，简单任务勿建待办。",
     "ask_user": "- 仅在实质歧义、高风险确认或无法自行探查时调用 `ask_user`。",
@@ -81,14 +80,16 @@ CORE_SYSTEM_PROMPT: Final[str] = (
 
 
 def _shell_contract_line(enabled: set[str]) -> str:
-    """仅在会话可查收后台作业时提示记录作业编号。"""
+    """按后台作业是否可查收及当前平台生成 Shell 使用提示。"""
     if SHELL_TOOL not in enabled:
         return ""
 
-    if "job_output" in enabled:
-        return _TOOL_CONTRACTS[SHELL_TOOL]
+    execution_hint = "记下作业编号" if "job_output" in enabled else "前台执行并在到期时终止"
+    line = f"- `{SHELL_TOOL}` 构建测试，{execution_hint}。"
+    if SHELL_TOOL == "pwsh":
+        return line + "非零退出看 [exit code: N]。中断可仅报 1，无信号标记。"
 
-    return f"- `{SHELL_TOOL}` 构建测试，前台执行并在到期时终止。"
+    return line + "逐次检查 [exit code: N]，失败先排查。"
 
 
 def build_tool_contracts(tools: Iterable[str]) -> str:

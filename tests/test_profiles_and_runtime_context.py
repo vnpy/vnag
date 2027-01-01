@@ -286,8 +286,33 @@ def test_spilled_write_receipt_does_not_block_edit(tmp_path: Path, monkeypatch: 
     assert (tmp_path / "config").read_bytes() == b"new"
 
 
+@pytest.mark.parametrize("shell_tool", ["bash", "pwsh"])
+@pytest.mark.parametrize("job_output_enabled", [False, True])
+def test_shell_prompt_includes_exit_code_guidance(
+    monkeypatch: pytest.MonkeyPatch, shell_tool: str, job_output_enabled: bool,
+) -> None:
+    monkeypatch.setattr("vnag.profile.SHELL_TOOL", shell_tool)
+    tools = [shell_tool, *CODING_CORE_TOOLS[1:]] if job_output_enabled else [shell_tool]
+    prompt = build_system_prompt(tools, include_runtime_context=False)
+
+    assert prompt.count("[exit code: N]") == 1
+    execution_hint = "记下作业编号" if job_output_enabled else "前台执行并在到期时终止"
+    assert execution_hint in prompt
+
+    if shell_tool == "pwsh":
+        assert "非零退出看 [exit code: N]" in prompt
+        assert "中断可仅报 1，无信号标记" in prompt
+    else:
+        assert "逐次检查 [exit code: N]，失败先排查" in prompt
+        assert "信号标记" not in prompt
+
+    if job_output_enabled:
+        assert len(prompt) <= 500
+
+
 def test_dynamic_tool_contracts_never_leak_unenabled_tools(tmp_path: Path) -> None:
     assert build_tool_contracts([]) == ""
+    assert "[exit code:" not in build_tool_contracts(["job_output"])
     assert "写后版本" not in build_tool_contracts(["read"])
     for tool in ("write", "edit", "apply_patch"):
         assert "版本" not in build_tool_contracts([tool])
