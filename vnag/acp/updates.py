@@ -15,7 +15,7 @@ import threading
 from typing import Any, Final
 
 from ..agent import TaskAgent
-from ..constant import Role
+from ..constant import ECMASCRIPT_WHITESPACE, Role
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..host.preview import (
     SHELL_TOOL_NAMES,
@@ -218,12 +218,12 @@ def extract_plan_entries(arguments: Mapping[str, Any]) -> list[dict[str, str]] |
 
         content: Any = item.get("content")
         status: Any = item.get("status", "pending")
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str) or not (text := content.strip(ECMASCRIPT_WHITESPACE)):
             continue
 
         valid_status: str = status if status in ("pending", "in_progress", "completed") else "pending"
         entries.append({
-            "content": content.strip(),
+            "content": text,
             "priority": "medium",
             "status": valid_status,
         })

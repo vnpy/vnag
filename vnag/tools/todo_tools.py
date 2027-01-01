@@ -4,6 +4,7 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..constant import ECMASCRIPT_WHITESPACE
 from ..local import LocalTool
 from ..object import ToolError
 
@@ -55,10 +56,17 @@ def write_todos(todos: list[TodoItem]) -> str:
     简单两步以内任务无需建立待办。
     """
     normalized: list[TodoItem] = []
+    seen: set[str] = set()
     for index, raw_item in enumerate(todos, start=1):
-        text: str = raw_item.content.strip()
+        # 去重和宿主回放使用相同的首尾空白规则，保留原有大小写。
+        text: str = raw_item.content.strip(ECMASCRIPT_WHITESPACE)
         if not text:
             raise ToolError(f"第 {index} 条待办事项内容不能为空。")
+
+        if text in seen:
+            raise ToolError(f"第 {index} 条待办事项内容重复。")
+
+        seen.add(text)
         normalized.append(TodoItem(content=text, status=raw_item.status))
 
     return _format_todos(normalized)

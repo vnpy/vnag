@@ -13,7 +13,7 @@ from pydantic.json_schema import SkipJsonSchema
 from .. import image
 from ..constant import ECMASCRIPT_WHITESPACE
 from ..gateway import sanitize_diagnostic
-from ..interaction import get_cancel_check
+from ..interaction import active_dispatching_call, get_cancel_check
 from ..local import LocalTool
 from ..object import ToolError, ToolOutput
 from ..policy import PathAccessError, ensure_regular_file, resolve_path_policy, resolve_tool_policy, use_path_policy
@@ -185,6 +185,24 @@ def _validate_edit_strings(old_string: str, new_string: str) -> None:
         raise ToolError("invalid arguments: old_string must be a non-empty string")
     if old_string == new_string:
         raise ToolError("invalid arguments: old_string and new_string must differ")
+
+
+def _check_tool_image_support(arguments: dict[str, Any], file_path: str) -> None:
+    """当前会话网关不能回传工具图片时，在读盘前拒绝内置 read_image。"""
+    dispatch = active_dispatching_call.get()
+    # 审批回调里宿主另传的参数字典不受本轮派发绑定约束。
+    if dispatch is None or dispatch[0].arguments is not arguments:
+        return
+
+    agent = dispatch[1]
+    gateway_name = agent.gateway_name or agent.engine.default_gateway_name
+    if agent.engine.get_gateway(gateway_name).supports_tool_images:
+        return
+
+    raise ToolError(
+        f'cannot read "{file_path}" as an image: '
+        f'gateway "{gateway_name}" does not support tool image results'
+    )
 
 
 @dataclass(slots=True)
@@ -374,6 +392,10 @@ class _FileTool(LocalTool):
                 raise ToolError("tool call aborted before dispatch")
 
             values = self.validate_arguments(arguments)
+
+            if self.function is read_image:
+                _check_tool_image_support(arguments, values["file_path"])
+
             with use_path_policy(resolve_tool_policy(arguments, values)):
                 result: str | ToolOutput = self.function(**values)
                 return result

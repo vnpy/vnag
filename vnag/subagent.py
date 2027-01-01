@@ -23,8 +23,9 @@ from .interaction import ToolContext, active_tool_context, get_cancel_check, use
 from .local import LocalTool, is_async_callable, tool
 from .object import ModelInfo, Profile, ToolCall, ToolError, ToolSchema
 from .policy import PathPolicy, get_active_path_policy, use_path_policy
-from .profile import build_system_prompt, is_dynamic_prompt_profile, mark_dynamic_profile
+from .profile import SHELL_TOOL, build_system_prompt, is_dynamic_prompt_profile, mark_dynamic_profile
 from .progress import SubagentRun
+from .shell import ShellJobs, run_shell
 from .skill import SkillManager
 from .spill import get_active_spill_dir, use_spill_dir
 from .task import TaskManager, TaskOwner
@@ -156,6 +157,7 @@ class ToolDirectory:
             self.schemas = [
                 self._delegate_schema(item) if item.name == DELEGATE_TOOL_NAME else item for item in self.schemas
             ]
+        self.schemas = self._restrict_shell_schema(self.schemas)
 
     def _bind_roles(self, agent: "TaskAgent", schemas: list[ToolSchema]) -> list[ToolSchema]:
         """固定角色未指定网关时使用引擎默认网关，跨路由角色同时移出目录和授权名单。"""
@@ -241,6 +243,25 @@ class ToolDirectory:
             }
 
         return schema
+
+    def _restrict_shell_schema(self, schemas: list[ToolSchema]) -> list[ToolSchema]:
+        """内置 Shell 在本轮无法查收作业时，只改出站副本，避免污染共享 Schema。"""
+        shell = self.bindings.get(SHELL_TOOL)
+        job_output = self.bindings.get("job_output")
+        if shell is None or shell.function is not run_shell:
+            return schemas
+
+        if job_output is not None and job_output.function is ShellJobs.output:
+            return schemas
+
+        schema = shell.get_schema()
+        properties = schema.parameters["properties"]
+        del properties["run_in_background"]
+        properties["timeoutMs"]["description"] = (
+            "Timeout in milliseconds. The executor applies its configured default and cap, "
+            "and kills the command on expiry."
+        )
+        return [schema if item.name == SHELL_TOOL else item for item in schemas]
 
     def _resolve_delegate(self, call: ToolCall) -> ToolCall:
         arguments = call.arguments.copy()

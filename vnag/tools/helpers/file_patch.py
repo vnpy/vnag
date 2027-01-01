@@ -34,11 +34,13 @@ _SPACE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[\u00A0\u2002-\u200A\u202F
 
 @dataclass(frozen=True, slots=True)
 class _Operation:
-    """保留调用方的路径拼写，执行时重新解析实际写入目标。"""
+    """保留显示路径和预检时的物理目标，提交时复核写权限并拒绝链接改指。"""
 
     patch: PatchOperation
     source: Path
     destination: Path | None
+    physical_source: Path
+    physical_destination: Path | None
 
     @property
     def kind(self) -> str:
@@ -354,6 +356,15 @@ def _check_target(target: Path, states: dict[Path, str | None], *, source: bool,
         raise ToolError(f'cannot {verb} "{target}": not found')
 
 
+def _planned_target(target: Path, states: dict[Path, str | None]) -> Path:
+    """预检时若悬空链接的目标已由前一步创建，后续操作共享该目标的内容。"""
+    if target not in states and target.is_symlink():
+        pointed = target.resolve()
+        if states.get(pointed) is not None:
+            return pointed
+    return target
+
+
 def _preflight_destination(move_to: str | None, policy: PathPolicy) -> tuple[Path | None, Path | None]:
     """分别保留移动目标的显示路径和预检时的物理路径。"""
     if not move_to:
@@ -368,9 +379,9 @@ def _preflight_destination(move_to: str | None, policy: PathPolicy) -> tuple[Pat
         raise ToolError(f'cannot resolve move destination "{move_to}": {reason}') from exc
 
 
-def _check_targets(item: _Operation, source: Path, destination: Path | None) -> None:
-    """预检与提交都按当时的链接目标判断，避免移动后误删同一文件。"""
-    if destination == source:
+def _check_targets(item: _Operation) -> None:
+    """禁止移动到同一物理目标，也不允许通过末级链接删除或移走文件。"""
+    if item.physical_destination == item.physical_source:
         raise ToolError(f'cannot move "{item.source}" to itself')
     if item.kind in ("delete", "move") and item.source.is_symlink():
         raise ToolError(
@@ -378,8 +389,9 @@ def _check_targets(item: _Operation, source: Path, destination: Path | None) -> 
         )
 
 
-def _simulate(item: _Operation, source: Path, destination: Path | None, states: dict[Path, str | None]) -> None:
+def _simulate(item: _Operation, states: dict[Path, str | None]) -> None:
     """只在整项检查通过后推进状态，None 表示文件已被删除或移走。"""
+    source, destination = item.physical_source, item.physical_destination
     verb = "edit" if item.kind == "update" else item.kind
     _check_target(source, states, source=item.kind != "add", verb=verb)
     if item.kind == "add":
@@ -420,9 +432,12 @@ def _preflight_patch(operations: list[PatchOperation], policy: PathPolicy) -> li
             source = policy.resolve_file(source_path, "read")
             source_display = source_path
             destination_path, destination = _preflight_destination(patch.move_to, policy)
-            item = _Operation(patch, source_path, destination_path)
-            _check_targets(item, source, destination)
-            _simulate(item, source, destination, states)
+            item = _Operation(
+                patch, source_path, destination_path, _planned_target(source, states),
+                _planned_target(destination, states) if destination else None,
+            )
+            _check_targets(item)
+            _simulate(item, states)
         except (OSError, ToolError) as exc:
             kind = "move" if patch.move_to else patch.kind
             reason = exc.reason if isinstance(exc, PathAccessError) else str(exc)
@@ -524,6 +539,28 @@ def _stopped(
     return "\n".join(lines)
 
 
+def _check_commit_target(policy: PathPolicy, display: Path, planned: Path) -> None:
+    """复核写权限，避免提交时跟随已改指的链接。"""
+    if policy.resolve_file(display, "write") == planned:
+        return
+
+    # 前一步移走目标后，策略只校验了悬空链接，重建前还要检查实际落盘路径。
+    if display.is_symlink() and display.resolve() == planned and policy.resolve_file(planned, "write") == planned:
+        return
+
+    raise ToolError(
+        f'cannot write "{display}": path target changed since it was resolved — re-read the file, then retry'
+    )
+
+
+def _check_commit_paths(item: _Operation, policy: PathPolicy) -> None:
+    """移动的两端都通过授权和路径检查后才能发布。"""
+    _check_commit_target(policy, item.source, item.physical_source)
+    if item.destination is not None and item.physical_destination is not None:
+        _check_commit_target(policy, item.destination, item.physical_destination)
+    _check_targets(item)
+
+
 def _commit_patch(items: list[_Operation], policy: PathPolicy) -> str:
     """逐项复核写权限，首次失败或取消后不再开始下一项。"""
     cancelled = get_cancel_check()
@@ -533,9 +570,8 @@ def _commit_patch(items: list[_Operation], policy: PathPolicy) -> str:
 
         before: dict[Path, tuple[int, ...] | None] = {}
         try:
-            source = policy.resolve_file(item.source, "write")
-            destination = policy.resolve_file(item.destination, "write") if item.destination else None
-            _check_targets(item, source, destination)
+            _check_commit_paths(item, policy)
+            source, destination = item.physical_source, item.physical_destination
             before = {path: _identity(path) for path in (source, destination) if path is not None}
             _publish(item, source, destination)
         except (ToolError, OSError, UnicodeEncodeError) as exc:

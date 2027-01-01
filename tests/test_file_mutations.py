@@ -437,6 +437,100 @@ def test_patch_updates_through_link_but_rejects_unlinking_its_target(workspace: 
         assert not (workspace / "dest").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
+@pytest.mark.parametrize("kind", ["delete-add", "move-add", "delete-move-alias"])
+def test_patch_keeps_live_link_when_its_target_is_temporarily_missing(workspace: Path, kind: str) -> None:
+    target = workspace / "note"
+    link = workspace / "link"
+    source = workspace / "source"
+    moved = workspace / "moved"
+    target.write_bytes(b"old\n")
+    source.write_bytes(b"from-source\n")
+    link.symlink_to(target.name)
+
+    match kind:
+        case "delete-add":
+            operations = ("*** Delete File: note", "*** Add File: link", "+rebuilt")
+            expected_target = b"rebuilt\n"
+            expected_result = f"Success. Updated the following files:\nA {link}\nD {target}"
+        case "move-add":
+            operations = (
+                "*** Update File: note", "*** Move to: moved", "-old", "+moved",
+                "*** Add File: link", "+rebuilt",
+            )
+            expected_target = b"rebuilt\n"
+            expected_result = f"Success. Updated the following files:\nA {link}\nM {moved}"
+        case _:
+            operations = (
+                "*** Delete File: note",
+                "*** Update File: source", "*** Move to: link", "-from-source", "+moved-in",
+            )
+            expected_target = b"moved-in\n"
+            expected_result = f"Success. Updated the following files:\nM {link}\nD {target}"
+
+    assert file_tools.apply_patch(_patch(*operations)) == expected_result
+    assert target.read_bytes() == expected_target
+    assert link.is_symlink() and os.readlink(link) == target.name
+    assert link.read_bytes() == expected_target
+    if kind == "delete-add":
+        assert source.read_bytes() == b"from-source\n" and not moved.exists()
+    elif kind == "move-add":
+        assert moved.read_bytes() == b"moved\n" and source.read_bytes() == b"from-source\n"
+    else:
+        assert not source.exists() and not moved.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
+def test_patch_add_replaces_link_that_was_already_dangling(workspace: Path) -> None:
+    alias = workspace / "alias"
+    alias.symlink_to("missing")
+    file_tools.apply_patch(_patch("*** Add File: alias", "+created"))
+    assert not alias.is_symlink() and alias.read_bytes() == b"created\n"
+    assert not (workspace / "missing").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
+def test_patch_reuses_link_after_creating_its_missing_target(workspace: Path) -> None:
+    link = workspace / "alias"
+    link.symlink_to("missing")
+    report = file_tools.apply_patch(_patch(
+        "*** Add File: missing", "+first", "*** Add File: alias", "+second",
+        "*** Update File: missing", "-second", "+last",
+    ))
+    assert report.startswith("Success.")
+    assert link.is_symlink() and link.readlink() == Path("missing")
+    assert link.read_bytes() == (workspace / "missing").read_bytes() == b"last\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 创建符号链接需要额外权限")
+def test_patch_rejects_retargeted_link_without_writing_either_file(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = workspace / "note"
+    other = workspace / "other"
+    link = workspace / "link"
+    target.write_bytes(b"old\n")
+    other.write_bytes(b"old\n")
+    link.symlink_to(target.name)
+    replace = os.replace
+
+    def replace_then_retarget(temporary: str | Path, destination: Path) -> None:
+        replace(temporary, destination)
+        if destination.name == "first":
+            link.unlink()
+            link.symlink_to(other.name)
+
+    monkeypatch.setattr(os, "replace", replace_then_retarget)
+    report = file_tools.apply_patch(_patch(
+        "*** Add File: first", "+done", "*** Update File: link", "-old", "+new",
+    ))
+    assert "Patch stopped after 1 of 2 operations." in report and "Failed:" in report
+    assert "target changed" in report
+    assert (workspace / "first").read_bytes() == b"done\n"
+    assert target.read_bytes() == b"old\n" and other.read_bytes() == b"old\n"
+    assert link.is_symlink() and os.readlink(link) == other.name
+
+
 @pytest.mark.parametrize(
     ("hunk", "message"),
     [

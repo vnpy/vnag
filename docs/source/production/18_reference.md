@@ -37,7 +37,7 @@
 
 | 工具名 | 模块 | 并发安全 | 路径约束 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
-| `bash` / `pwsh` | `vnag/tools/terminal_tools.py` | 否 | 平台文件沙箱 | 前台执行命令或启动后台作业 |
+| `bash` / `pwsh` | `vnag/shell.py` | 否 | 平台文件沙箱 | 前台执行命令或启动后台作业 |
 | `read` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 按 1-based 行号分页读取 UTF-8 文本，每次最多 2000 行、50 KiB |
 | `write` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 创建 UTF-8 文件或整篇覆盖已有文件 |
 | `edit` | `vnag/tools/file_tools.py` | 否 | `PathPolicy` 写 | 精确替换字面片段，零命中或意外多处命中时报错 |
@@ -50,8 +50,8 @@
 | `read_image` | `vnag/tools/file_tools.py` | 是 | `PathPolicy` 读 | 读取 PNG、JPEG、GIF、WebP 图片并以附件回传，单图上限 5 MiB |
 | `web_search` | `vnag/tools/web_tools.py` | 是 | 无 | 联网搜索，提供方在 `tool_search.json` 配置 |
 | `web_fetch` | `vnag/tools/web_tools.py` | 是 | 无 | 经 Jina Reader 抓取网页并转为 Markdown |
-| `write_todos` | `vnag/tools/todo_tools.py` | 否 | 无 | 声明式覆盖当前任务的待办列表 |
-| `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问，需要宿主提供 `ask_handler` |
+| `write_todos` | `vnag/tools/todo_tools.py` | 否 | 无 | 提交完整清单，去除首尾空白后内容不能重复，即使状态不同也会拒绝。传 `[]` 清空 |
+| `ask_user` | `vnag/tools/interaction_tools.py` | 否 | 无 | 向用户提问。未配置处理器、问题为空或选项不合法时，工具返回 `is_error=True` |
 | `delegate` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 是 | 继承父会话 | 自由咨询可并发，固定角色按实际目标串行执行 |
 | `list_models` | `vnag/subagent.py`（`vnag/tools/subagent_tools.py` 兼容重导出） | 是 | 无 | 查看可用网关或查询指定网关的模型与推理档位 |
 
@@ -71,13 +71,15 @@
 
 子进程中的 `DSH_HOME`、`DSH_SHELL` 和会话标识 `DSH_SESSION_ID` 由宿主设置。若路径策略未指定运行目录，前后台命令都使用引擎实际选定的运行目录。宿主能找到 Node 时，`DSH_NODE_EXECUTABLE` 指向其可执行文件。Windows 受限模式使用 ACL 启动器选定的 Node。直接调用没有会话标识。
 
-`timeoutMs` 为正数，单位毫秒，`bash` 默认 60,000，`pwsh` 默认 120,000，最多 600,000。到期后，仍在运行的命令会返回已有输出和作业编号。传入 `run_in_background=true` 可立即获得编号，不设执行时限。同一会话最多同时登记 10 个活动作业。达到上限时，显式后台请求会失败，新的前台命令到期后会终止。脱离引擎直接执行本地工具时也没有可移交的作业表。
+自定义 `Profile` 启用了内置 Shell 却没有授权内置 `job_output` 时，命令只在前台运行。模型看不到 `run_in_background` 参数，强行请求后台执行会在启动前报错，前台命令超时会被终止。要在会话中收取长任务的结果，请同时启用 `job_output`。
+
+`timeoutMs` 为正数，单位毫秒，`bash` 默认 60,000，`pwsh` 默认 120,000，最多 600,000。启用后台作业后，到期仍在运行的命令会返回已有输出和作业编号。传入 `run_in_background=true` 可立即获得编号，不设执行时限。同一会话最多同时登记 10 个活动作业。达到上限时，显式后台请求会失败，新的前台命令到期后会终止。脱离引擎直接执行本地工具时也没有可移交的作业表。
 
 - 用 `job_list` 查看作业，再用 `job_output(job_id=...)` 收取上次读取以来的新输出。移交时已返回的部分不会重复出现。状态为 `stopping` 时也可读取命令在清理期间写出的内容。设置 `wait=true` 可等候结束，`timeout_ms` 须为有限正数，默认 30,000，最多 600,000。等待超时或用户通过 `steer()` 转向时会返回当前状态，作业继续运行。在取走输出前取消等待，未读内容仍可在后续读取或完成通知中取得。
 - `job_kill(job_id=..., reason=...)` 请求停止。作业停止期间再次调用时，最后一次显式传入的 `reason` 会写入终态。省略它会保留已有理由。作业完成后，可用 `job_output` 核实最终状态。模型调用该工具停止运行中的作业后，不再单独收到完成通知。宿主直接调用 `engine.shell_jobs.kill()` 停止会话作业时，默认保留带停止原因的完成通知。Shell 作业不依赖后台委派的 `TaskManager`。
 - 作业结束后，已启用 `job_output` 的会话在后续推理前接收完成通知。可放入 2,048 字节通知的短输出会随通知一起交付。完成通知可以随会话记录保存。空闲时不会自动发起新的模型请求。宿主直接启动的无主作业仅宿主可见。会话启动的作业只在当前会话实例中有效，关闭会话或引擎会停止其仍在运行的命令。
 
-启动准备超时会返回 `[timed out after …ms]` 和 `[exit code: null]`。取消或准备超时后，已获作业名额的前台调用再等待最多一个 `timeoutMs`。若仍未停止，`job_list` 中会显示 `stopping`，可用 `job_output` 确认终态。
+启动准备超时会返回 `[timed out after …ms]` 和 `[exit code: null]`。取消或准备超时后，允许后台执行且已获作业名额的前台调用再等待最多一个 `timeoutMs`。若仍未停止，`job_list` 中会显示 `stopping`，可用 `job_output` 确认终态。
 
 后台作业的两路未读输出共享 256 KiB，超限时先丢弃最早的整块，单块过大时从完整字符处保留尾部。前台 stdout、stderr 各保留最近的 64,000 字节。有标准错误时，返回内容用 `[stderr]` 分隔。会话中超长的流可分别保存原始字节，单流上限 64 MiB，超限或写入失败时提示 `(unavailable)`。结果文本仍受[通用溢写规则](../core/07_context.md)约束。可用同一会话的 `read` 分页查看溢写文件。
 
@@ -91,7 +93,7 @@
 
 每页正文和行间换行合计最多 50 KiB，不包含行号、外层标记和页脚。单行超过 2000 个 UTF-16 码元时截断。读取仍扫描到文件末尾，统计总行数并校验编码。分块读取期间也会检查取消请求。
 
-`read_image(file_path)` 支持 PNG、JPEG、WebP 和 GIF。可以省略扩展名，有扩展名时须与文件内容一致。若把 PNG 命名为 `.jpg`，请先改成 `.png` 或转换格式。成功时返回图片附件和标有 `<type>image</type>` 的文本。正文给出格式、像素尺寸和字节数。空文件或损坏文件会报错。旧会话仍按原附件摘要回放。
+`read_image(file_path)` 支持 PNG、JPEG、WebP 和 GIF。可以省略扩展名，有扩展名时须与文件内容一致。若把 PNG 命名为 `.jpg`，请先改成 `.png` 或转换格式。成功时返回图片附件和标有 `<type>image</type>` 的文本。正文给出格式、像素尺寸和字节数。空文件和无法识别的图片会报错。若[当前网关](16_gateways.md#多模态附件)无法回传工具图片，工具在读取文件前报错，本次回执不含附件。旧会话仍按原附件摘要回放。
 
 ### 搜索结果的范围
 
@@ -115,7 +117,7 @@
 
 ### 多文件补丁
 
-`apply_patch(input)` 先按顺序推演整份补丁，语法或预检失败时没有文件会被修改。同一文件可以连续更新，也可先删除再创建。`Add File` 和 `Move to` 可以覆盖已有普通文件。删除和移动不接受末级符号链接作为源文件。普通写入在替换目标前检查取消。移动在发布目标前做最后一次取消检查，开始发布后会继续尝试删除源文件。
+`apply_patch(input)` 先按顺序推演整份补丁，语法或预检失败时没有文件会被修改。同一文件可以连续更新，也可先删除再创建。`Add File` 和 `Move to` 可以覆盖已有普通文件。删除和移动不接受末级符号链接作为源文件。若 `link` 指向 `note`，同一补丁先删除 `note` 再通过 `link` 新建文件，会重建 `note` 并保留链接。若链接最初悬空，先创建目标再写链接也会保留链接。直接通过仍悬空的链接新建文件会替换链接本身。提交时会重新检查写权限，链接改指其他目标时停止。普通写入在替换目标前检查取消。移动在发布目标前做最后一次取消检查，开始发布后会继续尝试删除源文件。
 
 预检中找不到锚点或原文时，错误会给出补丁行号和首行预览。若预检通过后文件又被改动，提交时匹配失败会报告行号和失败阶段。请重新读取相关文件后再修改。
 

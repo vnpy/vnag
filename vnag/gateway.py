@@ -49,6 +49,7 @@ class BaseGateway(ABC):
 
     default_name: str = ""  # 网关默认注册名与配置标识（如 "openai"）
     default_setting: dict[str, Any] = {}  # 网关配置项模板，供 UI 表单与配置序列化参考
+    supports_tool_images: bool = True  # 是否支持在工具结果中回传图片，派生网关继承父类设置
 
     @abstractmethod
     def init(self, setting: dict[str, Any]) -> bool:

@@ -107,6 +107,7 @@ class GeminiGateway(BaseGateway):
     """连接 Google AI Studio Gemini API 的网关，支持思考配置、签名回放与函数调用。"""
 
     default_name: str = "Gemini"
+    supports_tool_images: bool = False
 
     default_setting: dict[str, Any] = {
         "api_key": "",

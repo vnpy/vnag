@@ -80,6 +80,7 @@ class CompletionGateway(BaseGateway):
     """
 
     default_name: str = "Completion"
+    supports_tool_images: bool = False
 
     default_setting: dict[str, Any] = {
         "base_url": "",

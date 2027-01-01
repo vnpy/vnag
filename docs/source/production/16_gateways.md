@@ -117,7 +117,9 @@ VNAG 的做法是给每条助手消息打上 `source_gateway`、`source_model` �
 `Attachment` 有 `kind`（`image` 或 `file`）、`path` 或 `url`（二选一）、`mime`、`name`、`sha256` 字段。本地附件的权限检查取决于来源。
 
 - **用户附件。** 通过 `agent.stream(prompt, attachments=[...])` 传入本地文件时，调用方应先确认路径和读取权限。OpenAI 和 Completion 网关会直接读取文件，不能依赖工具的 `PathPolicy` 替用户附件做检查。
-- **工具附件。** `read_image` 按 `PathPolicy` 读取图片，并通过 `ToolOutput` 返回附件。回放历史工具图片时，即使已有缓存，也要先按当前策略重新鉴权。工具附件禁止内联 `data:` URL。
+- **工具附件。** 会话调用 `read_image` 时先检查当前网关能否回传工具图片。Completion 及其派生网关、Gemini 和 Ollama 会在读取文件前返回工具错误，原会话可以继续。OpenAI Responses、Anthropic 和 Bedrock 按 `PathPolicy` 读取图片，并通过 `ToolOutput` 返回附件。回放历史工具图片时，即使已有缓存，也要先按当前策略重新鉴权。工具附件禁止内联 `data:` URL。
+
+自定义网关继承父类的 `supports_tool_images`。`BaseGateway` 默认为 `True`，Completion、Gemini 和 Ollama 设为 `False`。如果派生网关自行实现了工具图片回传，请覆写为 `True`。这个标志只描述网关的工具结果格式，模型是否支持图片输入还需单独确认。切换网关前请留意历史消息中的工具图片，无法回传这些附件的网关仍会在组装请求时报错。
 
 各网关在出站时把附件转换成自己的多模态格式。首帧前上下文溢出恢复时，出站剪枝按最近 1 轮与最近 1 条带附件的工具结果保留原图，更早的替换为省略说明（第 7 章）。
 

@@ -1,5 +1,6 @@
 import base64
 from collections.abc import Generator
+from contextlib import closing
 import hashlib
 import json
 import mimetypes
@@ -9,6 +10,7 @@ import struct
 import threading
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 import zlib
 
 import pytest
@@ -28,6 +30,7 @@ from vnag.compaction import (
 from vnag.constant import AttachmentKind, DeltaEvent, FinishReason, Role
 from vnag.engine import AgentEngine, default_profile
 from vnag.gateway import BaseGateway
+from vnag.gateways import get_gateway_class
 from vnag.gateways.bailian_gateway import BailianGateway
 from vnag.gateways.completion_gateway import CompletionGateway
 from vnag.gateways.deepseek_gateway import DeepseekGateway
@@ -502,6 +505,81 @@ def test_registered_read_image_rejects_blank_path(tmp_path: Path, name: str) -> 
         ToolError, match=r"^Error: invalid arguments: file_path must be a non-empty string$",
     ):
         file_tools.read_image_tool.execute({"file_path": name})
+
+
+def test_builtin_gateways_declare_whether_tool_images_are_supported() -> None:
+    assert BaseGateway.supports_tool_images is True
+    assert OpenaiGateway.supports_tool_images is True
+    for gateway_cls in (
+        CompletionGateway,
+        DeepseekGateway,
+        OpenrouterGateway,
+        BailianGateway,
+        MinimaxGateway,
+        MoonshotGateway,
+        VolcengineGateway,
+        ZhipuGateway,
+    ):
+        assert gateway_cls.supports_tool_images is False
+
+
+@pytest.mark.parametrize(
+    ("gateway_name", "sdk"),
+    [("Completion", "openai"), ("Gemini", "google.genai"), ("Ollama", "ollama")],
+)
+def test_session_read_image_checks_bound_gateway_before_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway_name: str, sdk: str,
+) -> None:
+    pytest.importorskip(sdk)
+    gateway = get_gateway_class(gateway_name)()
+    assert gateway.default_name == gateway_name and not gateway.supports_tool_images
+    profile = build_coding_profile(tmp_path, include_image_read=True)
+    with closing(AgentEngine(_ScriptedGateway(steps=[]), home_dir=tmp_path / "home")) as engine:
+        engine.init()
+        engine.add_gateway("text", gateway)
+        read = Mock(side_effect=AssertionError("不应进入图片读取"))
+        monkeypatch.setattr(_image, "read_image", read)
+        with closing(engine.create_agent(profile, save=False, gateway_name="text")) as agent:
+            missing = agent._execute_tool(
+                ToolCall(id="miss", name=IMAGE_READ_TOOL, arguments={"file_path": "missing.png"}),
+            )
+            assert missing.is_error and not missing.attachments
+            assert missing.content == (
+                'Error: cannot read "missing.png" as an image: gateway "text" does not support tool image results'
+            )
+
+            blank = agent._execute_tool(ToolCall(id="blank", name=IMAGE_READ_TOOL, arguments={"file_path": "   "}))
+            assert blank.is_error and not blank.attachments
+            assert blank.content == "Error: invalid arguments: file_path must be a non-empty string"
+            read.assert_not_called()
+
+
+def test_read_image_allows_supported_route_and_direct_calls(tmp_path: Path) -> None:
+    (tmp_path / "receipt.png").write_bytes(_make_png(2, 2))
+    policy = PathPolicy(tmp_path)
+    call = ToolCall(id="direct", name=IMAGE_READ_TOOL, arguments={"file_path": "receipt.png"})
+    profile = build_coding_profile(tmp_path, include_image_read=True)
+    with closing(AgentEngine(CompletionGateway(), home_dir=tmp_path / "home", path_policy=policy)) as engine:
+        engine.init()
+        direct = engine.execute_tool(call)
+        assert not direct.is_error and len(direct.attachments) == 1
+        with use_path_policy(policy):
+            assert len(file_tools.read_image(file_path="receipt.png").attachments) == 1
+
+        engine.add_gateway("visual", OpenaiGateway())
+        with closing(engine.create_agent(profile, save=False, gateway_name="visual")) as agent:
+            accepted = agent._execute_tool(call)
+            assert not accepted.is_error and len(accepted.attachments) == 1
+
+        def custom_read(file_path: str) -> ToolOutput:
+            return ToolOutput(content=f"custom:{file_path}")
+
+        engine._local_manager.register_tool(
+            LocalTool(custom_read, name=IMAGE_READ_TOOL, description="custom", read_only=True), overwrite=True,
+        )
+        with closing(engine.create_agent(profile, save=False)) as agent:
+            custom = agent._execute_tool(call)
+            assert not custom.is_error and custom.content == "custom:receipt.png" and not custom.attachments
 
 
 def test_registered_text_read_rejects_png_and_reads_utf8(tmp_path: Path) -> None:

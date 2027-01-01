@@ -2,27 +2,55 @@
 
 
 import json
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ..constant import ECMASCRIPT_WHITESPACE
 from ..gateway import sanitize_diagnostic
 from ..interaction import active_dispatching_call, active_tool_context, get_cancel_check
 from ..local import LocalTool
 from ..object import ToolError
-from ..policy import PathPolicy, resolve_tool_policy
+from ..policy import resolve_tool_policy
 from ..profile import SHELL_TOOL
-from ..shell import ShellJobs
-from ..task import TaskOwner
+from ..shell import ShellJobs, run_shell
+from ..subagent import get_active_subagent_context
 
-_DEFAULT_TIMEOUT_MS: Final[int] = 120_000 if SHELL_TOOL == "pwsh" else 60_000
+if TYPE_CHECKING:
+    from ..agent import TaskAgent
+
+
 _MAX_TIMEOUT_MS: Final[int] = 600_000
 
 
-def _execute(
-    jobs: ShellJobs, owner: TaskOwner | None, *, command: str, policy: PathPolicy, managed: bool,
-    timeout_ms: float = _DEFAULT_TIMEOUT_MS, workdir: str = "", run_in_background: bool = False,
-) -> str:
-    return jobs.run(command, workdir, timeout_ms, policy, owner, background=run_in_background, managed=managed)
+def _session_collects_jobs(agent: "TaskAgent") -> bool:
+    """当前会话仍授权并绑定内置 job_output 时，才允许创建可查收的后台作业。"""
+    if "job_output" not in agent.profile.tools:
+        return False
+
+    context = get_active_subagent_context()
+    if context is not None and not context.permits("job_output"):
+        return False
+
+    bound = agent.engine.get_local_tool("job_output")
+    return bound is not None and bound.function is ShellJobs.output
+
+
+def _bind_shell_execution(
+    arguments: dict[str, Any], values: dict[str, Any], *,
+    managed: bool, agent: "TaskAgent | None",
+) -> None:
+    """单次提权审批结束后，按当前会话能否查收作业决定是否允许后台执行。"""
+    values["policy"] = resolve_tool_policy(
+        arguments, values, subject="command", strict_pair=SHELL_TOOL == "pwsh",
+    )
+
+    # 宿主直调没有会话归属，继续沿用引擎作业表。
+    if agent is not None and not _session_collects_jobs(agent):
+        if values.get("run_in_background") is True:
+            raise ToolError("run_in_background is unavailable without job_output")
+
+        managed = False
+
+    values["managed"] = managed
 
 
 def _check_timeout(values: dict[str, Any], field: str) -> None:
@@ -72,10 +100,7 @@ class _ShellTool(LocalTool):
             agent = dispatch[1] if dispatch and dispatch[0].arguments is arguments else None
             owner = agent.task_owner if agent else None
             if self.name == SHELL_TOOL:
-                values["policy"] = resolve_tool_policy(
-                    arguments, values, subject="command", strict_pair=SHELL_TOOL == "pwsh",
-                )
-                values["managed"] = context is not None
+                _bind_shell_execution(arguments, values, managed=context is not None, agent=agent)
             elif self.name == "job_output" and agent is not None:
                 values["steered"] = lambda: agent.pending_steers > 0
             elif self.name == "job_kill":
@@ -121,7 +146,7 @@ _PWSH_DESCRIPTION: Final[str] = (
 )
 
 shell_tool: LocalTool = _ShellTool(
-    _execute, name=SHELL_TOOL,
+    run_shell, name=SHELL_TOOL,
     description=_PWSH_DESCRIPTION if SHELL_TOOL == "pwsh" else _BASH_DESCRIPTION,
     parameters={
         "type": "object",

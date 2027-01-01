@@ -39,6 +39,7 @@ class OllamaGateway(BaseGateway):
     """
 
     default_name: str = "Ollama"
+    supports_tool_images: bool = False
 
     default_setting: dict[str, Any] = {
         "host": "http://localhost:11434",

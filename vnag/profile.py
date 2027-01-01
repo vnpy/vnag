@@ -80,6 +80,17 @@ CORE_SYSTEM_PROMPT: Final[str] = (
 # --- 动态工具契约构造 ---
 
 
+def _shell_contract_line(enabled: set[str]) -> str:
+    """仅在会话可查收后台作业时提示记录作业编号。"""
+    if SHELL_TOOL not in enabled:
+        return ""
+
+    if "job_output" in enabled:
+        return _TOOL_CONTRACTS[SHELL_TOOL]
+
+    return f"- `{SHELL_TOOL}` 构建测试，前台执行并在到期时终止。"
+
+
 def build_tool_contracts(tools: Iterable[str]) -> str:
     """按已启用工具集合动态拼接紧凑工具使用契约，绝不提及任何未启用工具。"""
     enabled: set[str] = {name.strip() for name in tools if name and name.strip()}
@@ -95,8 +106,11 @@ def build_tool_contracts(tools: Iterable[str]) -> str:
 
     if enabled & _FS_TOOLS:
         lines.append("- 路径被拒属安全策略，勿绕过。")
+
+    if shell_line := _shell_contract_line(enabled):
+        lines.append(shell_line)
     lines.extend(
-        _TOOL_CONTRACTS[name] for name in (SHELL_TOOL, "job_list", "job_output", "job_kill", IMAGE_READ_TOOL)
+        _TOOL_CONTRACTS[name] for name in ("job_list", "job_output", "job_kill", IMAGE_READ_TOOL)
         if name in enabled
     )
 

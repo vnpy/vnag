@@ -28,7 +28,7 @@ from ..host.preview import (
     tool_failed,
 )
 from ..host.tasks import background_approval
-from ..constant import FATAL_WARNING_CODES, DeltaEvent, FinishReason
+from ..constant import ECMASCRIPT_WHITESPACE, FATAL_WARNING_CODES, DeltaEvent, FinishReason
 from ..gateway import redact_diagnostic_text, sanitize_diagnostic
 from ..interaction import AskPayload
 from ..object import Attachment, Delta, Message, Request, SubagentProgress, ToolCall, ToolError, ToolResult, Usage
@@ -248,7 +248,7 @@ def extract_todo_items(arguments: Mapping[str, Any]) -> tuple[tuple[str, str], .
     for item in raw_todos:
         if not isinstance(item, Mapping):
             continue
-        content: str = str(item.get("content") or "").strip()
+        content: str = str(item.get("content") or "").strip(ECMASCRIPT_WHITESPACE)
         status: str = str(item.get("status") or "pending").strip()
         if content:
             parsed.append((content, status))

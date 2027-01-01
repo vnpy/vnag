@@ -566,6 +566,25 @@ def test_web_fetch_uses_jina_reader_proxy_and_validates_url(tmp_path: Path) -> N
             web_tools.web_fetch("https://example.com/slow")
 
 
+@pytest.mark.parametrize("status", ["pending", "completed"])
+def test_write_todos_rejects_duplicate_content_without_echoing_body(status: str) -> None:
+    items = [{"content": "核对结果"}, {"content": " \ufeff核对结果 ", "status": status}]
+    with pytest.raises(ToolError) as error:
+        todo_tools.write_todos_tool.execute({"todos": items})
+    assert str(error.value) == "第 2 条待办事项内容重复。"
+
+
+def test_write_todos_preserves_case_and_allows_parallel_progress() -> None:
+    first = todo_tools.TodoItem(content="  Plan  ", status="in_progress")
+    second = todo_tools.TodoItem(content="plan", status="in_progress")
+    rendered = todo_tools.write_todos([first, second])
+    assert "共 2 项：已完成 0，进行中 2，待处理 0" in rendered
+    assert rendered.endswith("1. [-] Plan\n2. [-] plan")
+    assert first.content == "  Plan  "
+    with pytest.raises(ToolError, match="第 1 条待办事项内容不能为空"):
+        todo_tools.write_todos([todo_tools.TodoItem(content="\ufeff")])
+
+
 def test_write_todos_stateless_declarative_validation() -> None:
     assert todo_tools.write_todos_tool.name == "write_todos"
     assert todo_tools.write_todos_tool.concurrency_safe is False

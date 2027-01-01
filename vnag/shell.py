@@ -35,6 +35,7 @@ _STREAM_BYTES: Final[int] = 64_000
 _MAX_SPILL_BYTES: Final[int] = 64 * 1024 * 1024
 _JOB_BUFFER_BYTES: Final[int] = 256 * 1024
 _MAX_RUNNING: Final[int] = 10
+_DEFAULT_TIMEOUT_MS: Final[int] = 120_000 if SHELL_TOOL == "pwsh" else 60_000  # 前台默认超时：Bash 60 秒，PowerShell 120 秒
 _ENV_FILTER: Final[re.Pattern[str]] = re.compile(r"KEY|PASSWORD|SECRET|TOKEN|^DSH_", re.IGNORECASE)
 
 
@@ -826,3 +827,11 @@ class ShellJobs:
             owners = {job.owner for job in self._jobs.values()}
         for owner in owners:
             self.discard(owner)
+
+
+def run_shell(
+    jobs: ShellJobs, owner: TaskOwner | None, *, command: str, policy: PathPolicy, managed: bool,
+    timeout_ms: float = _DEFAULT_TIMEOUT_MS, workdir: str = "", run_in_background: bool = False,
+) -> str:
+    """在当前作业表中运行 Shell，只有允许后台执行时才能移交超时命令。"""
+    return jobs.run(command, workdir, timeout_ms, policy, owner, background=run_in_background, managed=managed)

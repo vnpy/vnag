@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 from threading import Event, Thread
 import time
 from typing import Literal, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,11 +18,13 @@ from vnag import sandbox, shell
 from vnag.engine import AgentEngine, agentic_profile
 from vnag.gateways.openai_gateway import OpenaiGateway
 from vnag.interaction import ToolContext, use_tool_context
-from vnag.object import ToolCall, ToolError
+from vnag.local import LocalTool
+from vnag.object import Profile, ToolCall, ToolError, ToolSchema
 from vnag.policy import FileSandboxMode, PathPolicy, use_path_policy
-from vnag.profile import SHELL_TOOL
+from vnag.profile import CODING_CORE_TOOLS, SHELL_TOOL, build_tool_contracts
 from vnag.shell import ShellJobs
 from vnag.spill import spill_tool_output, use_spill_dir
+from vnag.subagent import ToolDirectory
 from vnag.task import TaskOwner
 from vnag.tools.terminal_tools import job_kill_tool, job_list_tool, job_output_tool, shell_tool
 
@@ -1412,3 +1416,88 @@ def test_job_output_reads_term_cleanup_before_settlement(jobs: ShellJobs, policy
 
     final = jobs.output(owner, job_id, wait=True)
     assert final.startswith("final\n") and "stopping" not in final
+
+
+def _session_shell_schema(engine: AgentEngine, tools: list[str]) -> ToolSchema:
+    agent = engine.create_agent(Profile(name="命令回归", prompt="执行命令", tools=tools))
+    directory = ToolDirectory(agent, agent._get_tool_schemas(), frozenset(engine.get_local_schemas()))
+    return next(schema for schema in directory.schemas if schema.name == SHELL_TOOL)
+
+
+def test_foreground_shell_schema_is_copied_without_job_output(shell_engine: AgentEngine) -> None:
+    plain = _session_shell_schema(shell_engine, [SHELL_TOOL])
+    properties = plain.parameters["properties"]
+    assert list(properties) == [
+        "description", "command", "timeoutMs", "workdir", "sandbox_permissions", "justification",
+    ]
+    assert "kills the command on expiry" in properties["timeoutMs"]["description"]
+    assert "job_output" not in str(plain.parameters)
+    assert _session_shell_schema(shell_engine, list(CODING_CORE_TOOLS)) == shell_tool.get_schema()
+    assert "run_in_background" in shell_engine.get_local_schemas()[SHELL_TOOL].parameters["properties"]
+    assert "作业编号" not in build_tool_contracts([SHELL_TOOL])
+    assert "记下作业编号" in build_tool_contracts(CODING_CORE_TOOLS)
+
+
+def test_custom_shell_schema_is_not_rewritten(shell_engine: AgentEngine) -> None:
+    custom = LocalTool(
+        lambda command: command, name=SHELL_TOOL, description="custom shell", parameters=shell_tool.parameters,
+    )
+    shell_engine._local_manager.register_tool(custom, overwrite=True)
+    shell_engine._local_schemas[SHELL_TOOL] = custom.get_schema()
+    assert _session_shell_schema(shell_engine, [SHELL_TOOL]) == custom.get_schema()
+
+
+@pytest.mark.parametrize("tools", [[SHELL_TOOL], [SHELL_TOOL, "job_list", "job_kill"], [SHELL_TOOL, "job_output"]])
+def test_session_without_job_output_rejects_background_before_start(
+    shell_engine: AgentEngine, policy: PathPolicy, monkeypatch: pytest.MonkeyPatch, tools: list[str],
+) -> None:
+    if "job_output" in tools:
+        # 同名自定义工具无法从引擎作业表取回结果。
+        custom = LocalTool(lambda: "custom", name="job_output", description="custom output")
+        shell_engine._local_manager.register_tool(custom, overwrite=True)
+        shell_engine._local_schemas["job_output"] = custom.get_schema()
+
+    schema = _session_shell_schema(shell_engine, tools)
+    assert "run_in_background" not in schema.parameters["properties"]
+    start = Mock(side_effect=AssertionError("缺少 job_output 时不应启动后台命令"))
+    monkeypatch.setattr(shell, "_start_shell", start)
+    agent = shell_engine.create_agent(Profile(name="仅命令", prompt="执行命令", tools=tools), path_policy=policy)
+    result = agent._execute_tool(ToolCall(
+        id="forced-background", name=SHELL_TOOL,
+        arguments={"command": "echo unexpected", "run_in_background": True},
+    ))
+    assert result.is_error and "run_in_background" in result.content and "job_output" in result.content
+    start.assert_not_called()
+    assert shell_engine.shell_jobs.list_jobs(agent.task_owner) == "(no background jobs)"
+
+
+def test_session_without_job_output_reaps_preparation_timeout(
+    shell_engine: AgentEngine, policy: PathPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stopping = Event()
+    release = Event()
+
+    def wait_for_stop(command: str, workdir: str, policy: PathPolicy, owner: TaskOwner | None, stop: Event) -> None:
+        assert stop.wait(5)
+        stopping.set()
+        assert release.wait(5)
+        raise ToolError("tool call aborted")
+
+    monkeypatch.setattr(shell, "_start_shell", wait_for_stop)
+    agent = shell_engine.create_agent(Profile(name="仅命令", prompt="执行命令", tools=[SHELL_TOOL]), path_policy=policy)
+    call = ToolCall(id="prepare", name=SHELL_TOOL, arguments={"command": "echo test", "timeoutMs": 20})
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(agent._execute_tool, call)
+        try:
+            assert stopping.wait(5)
+            # 超过受管作业的额外等待期后，前台调用仍须等候启动线程退出。
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.25)
+            assert shell_engine.shell_jobs.list_jobs(agent.task_owner) == "(no background jobs)"
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+
+    assert not result.is_error and result.content == "(no output)\n[timed out after 20ms]\n[exit code: null]"
+    assert shell_engine.shell_jobs.list_jobs(agent.task_owner) == "(no background jobs)"
+    assert not shell_engine.shell_jobs.notices(agent.task_owner)
